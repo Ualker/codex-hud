@@ -15,7 +15,7 @@
 
 ## Windows WSL サポート
 
-Windows サポートは Ubuntu WSL 経由で `feature/windows-support-dual-entry` branch に用意されています。macOS/Linux では `integrate/upstream-main-20260714`、Windows (WSL) ではその feature branch を使用してください。
+Windows サポートは Ubuntu WSL 経由で `feature/windows-support-dual-entry` branch に用意されています。macOS/Linux では `main`、Windows (WSL) ではその feature branch を使用してください。
 
 > Claude Code の [claude-hud](https://github.com/jarrodwatts/claude-hud) にインスパイアされています。
 
@@ -48,7 +48,7 @@ Windows サポートは Ubuntu WSL 経由で `feature/windows-support-dual-entry
 ### macOS/Linux（this fork）
 
 ```bash
-git clone --branch integrate/upstream-main-20260714 https://github.com/Ualker/codex-hud.git
+git clone --branch main https://github.com/Ualker/codex-hud.git
 cd codex-hud
 ./bin/codex-hud-install
 

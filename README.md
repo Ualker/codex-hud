@@ -19,7 +19,7 @@ Real-time statusline HUD for [OpenAI Codex CLI](https://github.com/openai/codex)
 ### macOS/Linux (this fork)
 
 ```bash
-git clone --branch integrate/upstream-main-20260714 https://github.com/Ualker/codex-hud.git
+git clone --branch main https://github.com/Ualker/codex-hud.git
 cd codex-hud
 ./bin/codex-hud-install
 
@@ -27,7 +27,7 @@ cd codex-hud
 codex
 ```
 
-This fork is maintained on `integrate/upstream-main-20260714` for macOS/Linux. Use `74server` when container polling compatibility is needed; that branch retains `CHOKIDAR_USEPOLLING=1`. Windows/WSL belongs to an upstream branch and is not a verified install path for this fork.
+This fork is maintained on `main` for macOS/Linux. Use `74server` when container polling compatibility is needed; that branch retains `CHOKIDAR_USEPOLLING=1`. Windows/WSL belongs to an upstream branch and is not a verified install path for this fork.
 
 For an existing checkout, `codex-hud-upgrade` updates its current tracking branch; `codex-hud-sync` only builds the current source and refreshes aliases. Install/sync preserves RC symlinks, file modes and user overrides after the managed block; repeated runs do not accumulate blank lines. After building, use `codex-hud --reload --target EXACT_SESSION_NAME` for one HUD, or `--reload --all` for every HUD in the current directory. Reload checks that the HUD Node process starts and stays alive; any failure, including partial failure, returns nonzero. Main Codex panes are preserved.
 
