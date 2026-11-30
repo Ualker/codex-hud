@@ -9,6 +9,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
     ? selectedSession(filteredSessions(data.overview?.sessions ?? [], data.overviewFilter ?? 'all'),
       data.overviewSelectionId, data.overviewSelfSessionId) : undefined;
   const target = selected?.tmuxSession ?? data.hudSession;
+  const questionCount = selected ? selected.pendingQuestionCount : data.pendingQuestionCount;
   const entries = [
     `Target: ${target ?? 'no tmux target'}`,
     `Session: ${selected?.id ?? data.session?.id ?? 'not bound yet'}`,
@@ -21,6 +22,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
       ...(data.bindingInfo?.error ? [`Reason: ${data.bindingInfo.error}`] : []),
       ...(!data.session ? ['Send a message in Codex to create a rollout; check --doctor if binding stays unavailable.'] : []),
     ]),
+    ...(questionCount ? [`Questions awaiting your reply: ${questionCount}`] : []),
     'This HUD collectors:',
     ...Object.entries(data.collectorHealth ?? {}).flatMap(([name, health]) => health ? [
       `${name}: ${health.status}${health.lastSuccessAt ? ` · ${formatCompactAge(Date.now() - health.lastSuccessAt.getTime())} old` : ''}`,

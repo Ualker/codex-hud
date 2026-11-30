@@ -407,6 +407,14 @@ try {
     'a reached flag is a statement even with no window percentages'
   );
 
+  const { selectRateLimits } = await import('../../dist/collectors/account-limits.js');
+  assert.equal(selectRateLimits(null, null, null), undefined);
+  const oldReading = new Date('2026-08-11T03:36:00Z');
+  const liveWindow = { primary: { ...window(9), resets_at: emptyAccount.observedAt.getTime() / 1000 + 300 } };
+  const retained = selectRateLimits(liveWindow, oldReading, emptyAccount);
+  assert.equal(retained.source, 'account logs');
+  assert.equal(retained.observedAt, emptyAccount.observedAt);
+  assert.equal(retained.limits.primary.used_percent, 9);
   console.log('test-account-limits: PASS');
 } finally {
   const resolvedRoot = fs.realpathSync(tempRoot);

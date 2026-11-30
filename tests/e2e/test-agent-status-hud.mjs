@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -25,6 +25,8 @@ const ANSI_ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const TRANSITION_TIMEOUT_MS = 5_000;
 const INACTIVITY_TIMEOUT_MS = 3_000;
 const FRAME_LINES = 12;
+const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  !/^(CODEX_|CMUX_|TMUX|XDG_|NODE_OPTIONS|NODE_COMPILE_CACHE|NO_COLOR|FORCE_COLOR)/.test(key)));
 
 const ROOT_THREAD_ID = '11111111-1111-7111-8111-111111111111';
 const CHILD_THREAD_ID = '22222222-2222-7222-8222-222222222222';
@@ -96,6 +98,8 @@ function createHudEnvironment(testRoot, name, mainPane) {
   const environmentRoot = path.join(testRoot, name);
   const codexHome = path.join(environmentRoot, 'codex-home');
   const workspace = path.join(environmentRoot, 'workspace');
+  const rolloutHome = name === 'single' ? path.join(environmentRoot, 'custom-store') : codexHome;
+  fs.mkdirSync(path.join(rolloutHome, 'sessions'), { recursive: true });
   fs.mkdirSync(path.join(codexHome, 'sessions'), { recursive: true });
   fs.mkdirSync(path.join(codexHome, 'shell_snapshots'), { recursive: true });
   fs.mkdirSync(workspace, { recursive: true });
@@ -107,7 +111,10 @@ function createHudEnvironment(testRoot, name, mainPane) {
 
   return {
     codexHome,
+    rolloutHome,
     workspace,
+    home: testRoot,
+    logFile: path.join(environmentRoot, 'hud.log'),
     writePaneSnapshot(threadId) {
       fs.writeFileSync(
         path.join(codexHome, 'shell_snapshots', `${threadId}.1.sh`),
@@ -120,7 +127,9 @@ function createHudEnvironment(testRoot, name, mainPane) {
 
 function buildProcessEnv(environment, overrides = {}) {
   const env = {
-    ...process.env,
+    ...baseEnv,
+    HOME: environment.home,
+    CODEX_HUD_LOG_FILE: environment.logFile,
     CODEX_HOME: environment.codexHome,
     CODEX_HUD_MAIN_PANE: '%agent-test',
     CODEX_HUD_CWD: environment.workspace,
@@ -129,7 +138,9 @@ function buildProcessEnv(environment, overrides = {}) {
     LINES: String(FRAME_LINES),
     ...overrides,
   };
-  delete env.CODEX_SESSIONS_PATH;
+  if (environment.rolloutHome !== environment.codexHome) {
+    env.CODEX_SESSIONS_PATH = path.join(environment.rolloutHome, 'sessions');
+  }
   return env;
 }
 
@@ -321,7 +332,7 @@ async function runSingleModeFlow(testRoot, processStates, metrics) {
   const grandchildTurnId = 'grandchild-turn';
   const childAgentPath = '/root/child_e2e';
   const grandchildAgentPath = '/root/child_e2e/grandchild_e2e';
-  const rootPath = writeSession(environment.codexHome, ROOT_THREAD_ID, [
+  const rootPath = writeSession(environment.rolloutHome, ROOT_THREAD_ID, [
     canonicalSessionMeta({
       id: ROOT_THREAD_ID,
       timestamp: timestamp(seedStartedAtMs - 1_000),
@@ -343,7 +354,7 @@ async function runSingleModeFlow(testRoot, processStates, metrics) {
     }),
   ]);
 
-  const childPath = writeSession(environment.codexHome, CHILD_THREAD_ID, [
+  const childPath = writeSession(environment.rolloutHome, CHILD_THREAD_ID, [
     canonicalSessionMeta({
       id: CHILD_THREAD_ID,
       timestamp: timestamp(seedStartedAtMs),
@@ -406,7 +417,7 @@ async function runSingleModeFlow(testRoot, processStates, metrics) {
   metrics.timerResetSeconds = elapsedSeconds(rowFor(transition.frame, 'child_e2e'), 'child_e2e');
 
   const grandchildStartedAtMs = Date.now();
-  const grandchildPath = writeSession(environment.codexHome, GRANDCHILD_THREAD_ID, [
+  const grandchildPath = writeSession(environment.rolloutHome, GRANDCHILD_THREAD_ID, [
     canonicalSessionMeta({
       id: GRANDCHILD_THREAD_ID,
       timestamp: timestamp(grandchildStartedAtMs),
@@ -558,7 +569,7 @@ async function runSingleModeFlow(testRoot, processStates, metrics) {
   metrics.transitions.push(['missing exact rollout -> tracking error', transition.latencyMs]);
   cursor = transition.frameCount;
   assert.match(
-    processState.stderr,
+    fs.readFileSync(environment.logFile, 'utf8'),
     /exact active\/archive rollout is unavailable\./,
     'Tracking error details must be logged by the HUD process'
   );
@@ -588,7 +599,7 @@ async function runSingleModeFlow(testRoot, processStates, metrics) {
   cursor = transition.frameCount;
 
   const recoveryTurnId = 'recovery-turn';
-  const recoveryPath = writeSession(environment.codexHome, RECOVERY_THREAD_ID, [
+  const recoveryPath = writeSession(environment.rolloutHome, RECOVERY_THREAD_ID, [
     canonicalSessionMeta({
       id: RECOVERY_THREAD_ID,
       timestamp: timestamp(recoverySeedAtMs),
@@ -644,7 +655,7 @@ async function runOverviewFlow(testRoot, processStates, metrics) {
   environment.writePaneSnapshot(OVERVIEW_ROOT_ID);
   const nowMs = Date.now();
 
-  const rootPath = writeSession(environment.codexHome, OVERVIEW_ROOT_ID, [
+  const rootPath = writeSession(environment.rolloutHome, OVERVIEW_ROOT_ID, [
     canonicalSessionMeta({
       id: OVERVIEW_ROOT_ID,
       timestamp: timestamp(nowMs),
@@ -654,7 +665,7 @@ async function runOverviewFlow(testRoot, processStates, metrics) {
     }),
     assistantActivity(nowMs),
   ]);
-  const childPath = writeSession(environment.codexHome, OVERVIEW_CHILD_ID, [
+  const childPath = writeSession(environment.rolloutHome, OVERVIEW_CHILD_ID, [
     canonicalSessionMeta({
       id: OVERVIEW_CHILD_ID,
       timestamp: timestamp(nowMs),
@@ -789,6 +800,10 @@ async function main() {
   assert.equal(defaultTimeoutMs, 900_000);
 
   const testRoot = makeAgentTestRoot();
+  // Keep the Unix socket short on macOS even when TMPDIR is deeply nested.
+  const socketDir = fs.mkdtempSync('/tmp/hud-e2e-');
+  baseEnv.TMUX_TMPDIR = socketDir;
+  const privateTmux = args => execFileSync('tmux', args, { env: { ...baseEnv, HOME: testRoot }, stdio: 'pipe' });
   const processStates = new Set();
   const metrics = {
     defaultTimeoutMs,
@@ -798,6 +813,7 @@ async function main() {
   let stoppedProcesses = 0;
 
   try {
+    privateTmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', 'exec sleep 180']);
     await runSingleModeFlow(testRoot, processStates, metrics);
     await runOverviewFlow(testRoot, processStates, metrics);
     await runInvalidTimeoutFlow(testRoot, processStates, metrics);
@@ -808,6 +824,8 @@ async function main() {
       await stopHud(processState);
       stoppedProcesses++;
     }
+    try { privateTmux(['kill-server']); } catch { /* Already exited. */ }
+    fs.rmSync(socketDir, { recursive: true, force: true });
     cleanupAgentTestRoot(testRoot);
     assert.equal(fs.existsSync(testRoot), false, 'Test-owned temp root must be removed');
     console.log(

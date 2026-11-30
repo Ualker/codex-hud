@@ -72,6 +72,16 @@ try {
  tmux(['send-keys','-t',hud,'f']);
  tmux(['send-keys','-l','-t',hud,'\x1b[<65;5;3M']);
  await waitFor(()=>capture().includes('> '),'selected overview row is visible');
+ for (const [key, heading] of [['?', 'HUD help'], ['i', 'HUD info']]) {
+   tmux(['send-keys','-t',hud,key]);
+   await waitFor(()=>capture().includes(heading),'overlay open');
+   tmux(['send-keys','-t',hud,'Enter','f']);
+   await delay(200);
+   assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one','overlay consumes Enter');
+   assert.ok(capture().includes(heading));
+   tmux(['send-keys','-t',hud,'Escape']);
+   await waitFor(()=>!capture().includes(heading),'overlay closed');
+ }
  tmux(['send-keys','-t',hud,'Enter']);
  await waitFor(()=>tmux(['list-clients','-F','#{session_name}']).includes(second),'Enter switches the real client to selected session');
  assert.equal(tmux(['display-message','-p','-t',second,'#{pane_id}']),secondMain);
@@ -79,6 +89,7 @@ try {
  const diagnostic=doctor.panes.find(p=>p.pane===hud);
  assert.ok(diagnostic?.diagnosticsFresh,JSON.stringify(doctor));
  assert.ok('offset' in diagnostic.runtime.rollout);assert.ok('source' in diagnostic.runtime.binding);
+ assert.deepEqual(diagnostic.runtime.quota,{source:'unavailable'},'no quota observation has no provenance or age');
  assert.equal(tmux(['display-message','-p','-t',main,'#{pane_pid}']),mainPid);
  console.log('test-review-interaction-runtime: PASS (label/help/keys/reload/Escape/Enter/filter/doctor, main panes preserved)');
 }finally{

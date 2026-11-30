@@ -296,7 +296,7 @@ export function findRolloutByThreadId(
 ): SessionFile | null {
   const codexHome = getCodexHome();
   const activePath = findRolloutPathBySessionIdInRoot(
-    path.join(codexHome, 'sessions'),
+    getSessionsDir(),
     threadId,
     sinceMs
   );

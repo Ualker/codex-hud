@@ -264,6 +264,8 @@ export class HudFileWatcher {
   private shellSnapshotWatcher: FileWatcher | null = null;
   private rolloutWatcher: FileWatcher | null = null;
   private currentRolloutPath: string | null = null;
+  private overviewWatcher = new FileWatcher([]);
+  private overviewPaths = new Set<string>();
   private agentRolloutPaths = new Set<string>();
 
   private onConfigChangeCallbacks: (() => void | Promise<void>)[] = [];
@@ -292,6 +294,7 @@ export class HudFileWatcher {
     await this.sessionWatcher?.stop();
     await this.shellSnapshotWatcher?.stop();
     await this.rolloutWatcher?.stop();
+    await this.overviewWatcher.stop();
   }
 
   /**
@@ -344,6 +347,19 @@ export class HudFileWatcher {
 
   setAgentRolloutPaths(paths: readonly string[]): void {
     this.agentRolloutPaths = new Set(paths);
+  }
+
+  // Exact subscriptions include resumed files outside the date-limited tree.
+  onOverviewChange(callback: FileChangeCallback): void {
+    this.overviewWatcher.onChange(callback);
+  }
+
+  setOverviewRolloutPaths(paths: readonly string[]): void {
+    const next = new Set(paths.filter(file => file !== this.currentRolloutPath));
+    if (next.size) this.overviewWatcher.start();
+    for (const file of this.overviewPaths) if (!next.has(file)) this.overviewWatcher.unwatch(file);
+    for (const file of next) if (!this.overviewPaths.has(file)) this.overviewWatcher.add(file);
+    this.overviewPaths = next;
   }
 
   private startSessionWatcher(): void {

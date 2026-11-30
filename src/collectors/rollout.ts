@@ -1,3 +1,4 @@
+import { PendingQuestions, questionEvent, type QuestionEvent } from './async-questions.js';
 /**
  * Rollout file parser for extracting tool activity and plan updates
  * Parses ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl files
@@ -39,6 +40,7 @@ import { retainRateLimitWindows } from './rate-limit-windows.js';
  * Result of parsing a rollout file
  */
 export interface RolloutParseResult {
+  pendingQuestionCount: number;
   session: SessionInfo | null;
   toolActivity: ToolActivity;
   planProgress: PlanProgress | null;
@@ -95,12 +97,13 @@ export interface RolloutParseOutput {
 
 /** CommandExecution events and their enclosing output may arrive in different reads. */
 interface ExecutionState {
+  questions: PendingQuestions;
   openCallId: string | null;
   failures: Map<string, number>;
 }
 
 function emptyExecutionState(): ExecutionState {
-  return { openCallId: null, failures: new Map() };
+  return { openCallId: null, failures: new Map(), questions: new PendingQuestions() };
 }
 
 export function computeNextOffset(
@@ -132,8 +135,8 @@ function messageText(payload: ResponseItemPayload): string {
 }
 
 /**
- * The text a session is remembered by: its first real prompt, the label
- * `codex resume` lists it under. Undefined for injected messages.
+ * Retain the first substantive prompt. A standalone greeting can occur
+ * before the user supplies the task.
  */
 function sessionTitleFromMessage(
   payload: ResponseItemPayload
@@ -142,14 +145,15 @@ function sessionTitleFromMessage(
     return undefined;
   }
   const text = messageText(payload);
-  if (!text || INJECTED_USER_MESSAGE_PATTERN.test(text)) {
+  if (!text || INJECTED_USER_MESSAGE_PATTERN.test(text) ||
+      /^(?:你好(?:呀|啊|吗)?|您好|嗨|哈[啰喽]|hi|hello|hey)[\s!！。.,，~～?？]*$/iu.test(text)) {
     return undefined;
   }
   return sanitizeDisplayText(text, MAX_SESSION_TITLE_LENGTH);
 }
 
-function isTitleMessageRecord(record: RolloutLine): boolean {
-  return (
+function isTitleMessageRecord(record: BatchRecord): boolean {
+  return !(historyQuestion in record) && (
     record.type === 'response_item' &&
     sessionTitleFromMessage(record.payload as ResponseItemPayload) !== undefined
   );
@@ -264,34 +268,37 @@ function transitionTurn(
   timestamp: Date,
   options: {
     turnId?: string;
+    starting?: boolean;
     durationMs?: number;
     timeToFirstTokenMs?: number;
     error?: TurnActivity['lastTurnError'];
   } = {}
 ): TurnActivity {
-  const sameTurn =
-    !options.turnId ||
-    !previous?.turnId ||
-    options.turnId === previous.turnId;
+  const sameTurn = options.starting
+    ? !!options.turnId && previous?.turnId === options.turnId
+    : !options.turnId || !previous?.turnId || options.turnId === previous.turnId;
   const samePhase = previous?.phase === phase && sameTurn;
-  // The failure detail belongs to the failed phase; a completed turn clears
-  // it, and the phases in between carry it the way the duration is carried.
+  const prior = sameTurn ? previous : null;
+  const startedAtMs = prior?.turnStartedAtMs ?? (options.starting ? timestamp.getTime() : undefined);
+  const ended = phase === 'idle' || phase === 'failed';
   const lastTurnError =
     phase === 'failed'
       ? options.error
       : phase === 'idle'
         ? undefined
-        : previous?.lastTurnError;
+        : prior?.lastTurnError;
 
   return {
     phase,
-    turnId: options.turnId ?? previous?.turnId,
+    turnId: options.starting ? options.turnId : options.turnId ?? prior?.turnId,
+    turnStartedAtMs: startedAtMs,
     since: samePhase ? previous.since : timestamp,
     lastActivityAt: timestamp,
     lastTurnDurationMs:
-      options.durationMs ?? previous?.lastTurnDurationMs,
+      options.durationMs ?? (ended && startedAtMs !== undefined
+        ? Math.max(0, timestamp.getTime() - startedAtMs) : prior?.lastTurnDurationMs),
     lastTimeToFirstTokenMs:
-      options.timeToFirstTokenMs ?? previous?.lastTimeToFirstTokenMs,
+      options.timeToFirstTokenMs ?? prior?.lastTimeToFirstTokenMs,
     ...(lastTurnError ? { lastTurnError } : {}),
   };
 }
@@ -423,15 +430,21 @@ const HISTORY_STATE_MARKERS = [
   '"role":"user"',
   '"name":"update_plan"',
   'tools.update_plan',
+  'request_user_input_async', 'send_user_message_question_reply', '"accepted',
+  'turn_started', 'task_started', 'turn_aborted',
 ].map((marker) => Buffer.from(marker));
 const HISTORY_MARKER_OVERLAP = Math.max(
   ...HISTORY_STATE_MARKERS.map((marker) => marker.length - 1)
 );
 
+// Historical tool calls are replayed only as question state, never as running tools.
+const historyQuestion = Symbol('question');
+type BatchRecord = RolloutLine | { [historyQuestion]: QuestionEvent };
+
 interface RolloutBatch {
   pendingBytes?: number;
   hasMore?: boolean;
-  records: RolloutLine[];
+  records: BatchRecord[];
   nextOffset: number;
   truncated: boolean;
   malformedLines: number;
@@ -453,8 +466,10 @@ function hasTokenCount(records: readonly RolloutLine[]): boolean {
  * be outside the bounded windows. `update_plan` is converted to a synthetic
  * plan event so its latest state survives without creating an orphaned call.
  */
-function recoverHistoryStateRecord(record: RolloutLine): RolloutLine | undefined {
+function recoverHistoryStateRecord(record: RolloutLine): BatchRecord | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
+  const question = questionEvent(record);
+  if (question) return { [historyQuestion]: question };
   if (
     record.type === 'session_meta' ||
     record.type === 'turn_context' ||
@@ -512,7 +527,7 @@ function recoverHistoryStateRecord(record: RolloutLine): RolloutLine | undefined
 }
 
 interface HistoryStateScan {
-  records: RolloutLine[];
+  records: BatchRecord[];
   malformedLines: number;
 }
 
@@ -530,7 +545,7 @@ async function readSkippedHistoryState(
     return { records: [], malformedLines: 0 };
   }
 
-  const records: RolloutLine[] = [];
+  const records: BatchRecord[] = [];
   let malformedLines = 0;
   let lineFragments: Buffer[] = [];
   let lineBytes = 0;
@@ -709,7 +724,7 @@ async function readRolloutBatch(
 
   const headState = head.records
     .map(recoverHistoryStateRecord)
-    .filter((record): record is RolloutLine => record !== undefined);
+    .filter((record): record is BatchRecord => record !== undefined);
   // Both the head and the skipped-state scan recover the first prompt; a
   // large injected preamble must not turn a follow-up into the title.
   const middleState = await readSkippedHistoryState(
@@ -792,6 +807,7 @@ export async function parseRolloutFile(
   };
 
   const buildResult = (): RolloutParseResult => ({
+    pendingQuestionCount: executionState.questions.count(),
     session,
     toolActivity: { ...toolActivity, runningCalls: [...runningCalls.values()] },
     planProgress,
@@ -1035,6 +1051,7 @@ export async function parseRolloutFile(
   };
 
   for (const raw of batch.records) {
+    if (historyQuestion in raw) { executionState.questions.apply(raw[historyQuestion]); continue; }
     const entry = normalizeRolloutRecord(raw);
     if (!entry) { protocolHealth.malformedLines++; continue; }
     const timestamp = new Date(entry.timestamp);
@@ -1042,6 +1059,8 @@ export async function parseRolloutFile(
       continue;
     }
 
+    const question = questionEvent(entry, call => executionState.questions.has(call));
+    if (question) executionState.questions.apply(question);
     lastEventTime = timestamp;
     toolActivity.lastUpdateTime = timestamp;
     if (!KNOWN_TOP_LEVEL_TYPES.has(entry.type)) {
@@ -1271,7 +1290,7 @@ export async function parseRolloutFile(
         turnActivity,
         'thinking',
         startedAt,
-        { turnId: payload.turn_id }
+        { turnId: payload.turn_id, starting: true }
       );
     } else if (payload.type === 'task_complete') {
       if (!matchesActiveTurn(turnActivity, payload.turn_id, false)) {
@@ -1541,7 +1560,8 @@ export class RolloutParser {
       this.cachedResult?.session ?? null,
       this.cachedResult?.turnActivity ?? null,
       this.cachedResult?.rateLimits ?? null,
-      { openCallId: this.executionState.openCallId, failures: new Map(this.executionState.failures) }
+      { openCallId: this.executionState.openCallId, failures: new Map(this.executionState.failures),
+        questions: new PendingQuestions(this.executionState.questions) }
     );
 
     if (generation !== this.generation) return this.cachedResult;

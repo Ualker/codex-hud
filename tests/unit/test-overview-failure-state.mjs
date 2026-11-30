@@ -21,11 +21,21 @@ try {
   const record = (type, payload) => JSON.stringify({ timestamp: new Date(now).toISOString(), type, payload });
   fs.writeFileSync(file, [record('session_meta', { id: 'fixture', cwd: root }),
     record('event_msg', { type: 'task_complete', turn_id: 'one' })].join('\n') + '\n');
+  const fileTime = Math.floor(now / 1000);
+  fs.utimesSync(file, fileTime, fileTime);
   const binding = Buffer.from(JSON.stringify({ namespace: getCodexDataNamespace(), tmuxSession: 'hud-test',
     sessionId: 'fixture', rolloutPath: file, cwd: root })).toString('base64');
   fs.writeFileSync(path.join(root, 'bin/tmux'), `#!/bin/sh\nprintf '%s\\n' 'hud-test %2 0 %2 ${binding}'\n`, { mode: 0o755 });
   const collector = new OverviewCollector({ shared: false, now: () => now });
   assert.equal((await collector.refresh()).sessions[0].unavailable, false);
+  const before = fs.readFileSync(file, 'utf8');
+  const edited = before.replace('"task_complete"', '"task_started" ');
+  assert.equal(edited.length, before.length);
+  fs.writeFileSync(file, edited);
+  fs.utimesSync(file, fileTime, fileTime);
+  collector.noteRolloutChanged(file);
+  assert.equal((await collector.refresh()).sessions[0].turnActivity.phase, 'thinking',
+    'a watcher event invalidates a peer even when size and modification time match');
   // EISDIR also fails for root, unlike chmod-based permission fixtures.
   fs.renameSync(file, `${file}.saved`);
   fs.mkdirSync(file);

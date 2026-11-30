@@ -25,6 +25,22 @@ try {
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout, 'RENDERER_RAN\n');
   assert.doesNotMatch(ran.stdout, /DO_NOT_PRINT|SYNTHETIC_SECRET/);
+  const installer = fs.readFileSync(fileURLToPath(new URL('../../install.sh', import.meta.url)), 'utf8');
+  const aliasFunctions = installer.slice(installer.indexOf('alias_literal() {'), installer.indexOf('strip_managed_aliases() {'));
+  const marker = path.join(checkout, 'bin', 'codex-hud');
+  fs.writeFileSync(marker, '#!/bin/sh\nprintf "<%s>\\n" "$@"\n', { mode: 0o755 });
+  for (const shell of ['bash', 'zsh', 'fish']) {
+    if (spawnSync(shell, ['--version']).error?.code === 'ENOENT') continue;
+    const rc = path.join(root, shell + '.rc');
+    const env = { PATH: process.env.PATH, HOME: root, WRAPPER_PATH: marker, MARKER: '# codex-hud alias',
+      INSTALL_CMD_PATH: marker, SYNC_CMD_PATH: marker, UPGRADE_CMD_PATH: marker, UNINSTALL_CMD_PATH: marker, HUD_TEST_RC: rc };
+    const write = spawnSync('bash', ['-c', aliasFunctions + '\nwrite_aliases "$1" "$2"', 'fixture', rc, shell], { env, encoding: 'utf8' });
+    assert.equal(write.status, 0, write.stderr);
+    const flags = shell === 'bash' ? ['-O', 'expand_aliases'] : shell === 'fish' ? ['--no-config'] : ['-f'];
+    const invoke = spawnSync(shell, [...flags, '-c', `source "$HUD_TEST_RC"\neval 'codex-resume "two words"'`], { env, encoding: 'utf8' });
+    assert.equal(invoke.status, 0, shell + ': ' + invoke.stderr);
+    assert.equal(invoke.stdout, '<resume>\n<two words>\n', shell + ' preserves executable path and arguments');
+  }
   console.log('test-wrapper-quoted-checkout: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

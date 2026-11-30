@@ -114,7 +114,9 @@ export interface ContextUsage {
 export type HudDisplayMode = 'single' | 'overview';
 
 export interface SessionOverviewItem {
+  pendingQuestionCount?: number;
   id: string;
+  rolloutPath?: string;
   projectName?: string;
   cwd?: string;
   /**
@@ -247,6 +249,7 @@ export interface SessionMetaPayload {
 }
 
 export interface ResponseItemPayload {
+  internal_chat_message_metadata_passthrough?: unknown;
   type:
     | 'message'
     | 'reasoning'
@@ -481,6 +484,7 @@ export interface TurnError {
 }
 
 export interface TurnActivity {
+  turnStartedAtMs?: number;
   phase: TurnPhase;
   turnId?: string;
   since: Date;
@@ -617,8 +621,8 @@ export interface SessionInfo {
   cwd: string;
   cliVersion: string;
   /**
-   * The session's first real prompt, sanitized and bounded — the same label
-   * `codex resume` lists sessions under. Injected user-role messages (the
+   * The first substantive user prompt, sanitized and bounded. Greetings and
+   * injected user-role messages (the
    * AGENTS.md wrapper, environment context, skill bodies) are skipped.
    */
   title?: string;
@@ -643,6 +647,7 @@ export interface SessionInfo {
 // ============================================================================
 
 export interface HudData {
+  pendingQuestionCount?: number;
   layoutPreset?: 'standard' | 'coexist';
   sessionLabel?: string;
   labelDraft?: string;

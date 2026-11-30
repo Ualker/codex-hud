@@ -124,12 +124,11 @@ travels the same way: the row reads `Ready` and drops the previous task's
 title, context and activity. Each row ends with the
 tmux session hosting it — the name `tmux ls` and the session chooser use, so a
 row you want to reach is one you can address; sessions found by the rollout scan
-alone fall back to their session ID. A model column appears only when the
-listed sessions do not all run the same model, and a title column — the
-session's first prompt, the label `codex resume` lists it under — whenever the
-width allows, because two sessions open in one project used to differ only by
-the tail of an opaque tmux name; the same title sits on the single view's first
-row. The account's quota window is
+alone fall back to their session ID. A model column appears when the listed sessions use different models. Both views title a session from its first substantive prompt and give manual labels priority. A narrow overview shows a shared project name once when the rows have the same working directory.
+
+Delivered async questions appear alongside the live phase as `1 to answer` (`Q1` in narrow overview) and qualify for the `f` attention filter. A structured reply settles its exact call and question index. Aborting the originating turn clears its outstanding questions. The count survives continued work and turn completion. Enter is scoped to the active view while help or diagnostics is open.
+
+The account's quota window is
 listed below the sessions, because it is the one number that applies to every
 row at once; it takes a row from the list only once usage is high enough to be
 a warning. The scan runs when the mode is entered, so the session this HUD is
@@ -164,7 +163,7 @@ Ctx: ███████▁▁▁▁▁ 55% left (70.4K) · ↻3
 The context gauge is a fuel bar: filled cells show what remains, matching the
 `% left` label, and the color reflects pressure (cyan → yellow → red). `Last call`
 is the latest model request's token usage and `Total` the session's cumulative spend. The
-title is the session's first prompt. Every glyph comes from a set
+title comes from the first substantive prompt. Every glyph comes from a set
 verified against a terminal font that lacks the half-filled circles and light
 shades (◐ ░ ⏸ rendered wide or at the wrong height there): the activity marker
 is a dot that pulses once per painted frame, the gauge track is a low block,
@@ -350,7 +349,7 @@ shell's, so the wrapper bakes every consumed variable into the pane command.
 | `CODEX_HUD_ANIMATION` | `1` | Set `0` for static activity glyphs; text status still updates |
 | `CODEX_HUD_MODE` | `single` | Initial display mode: `single` or `overview` |
 | `CODEX_HUD_THEME` | follows `CODEX_HUD_TMUX_STYLE` | HUD accents: `default` / `blue-purple` (dark terminals); respects `NO_COLOR` |
-| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` uses the terminal foreground for auxiliary text instead of dim styling; selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` |
+| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` uses the terminal foreground for activity, model and auxiliary text; selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` |
 | `CODEX_HUD_HIDE_TITLES` | `0` | `1` hides prompt-derived session titles and uses separate overview snapshots without those titles; explicit `--label` values remain visible. Persists on reload; set `0` explicitly to disable |
 | `CODEX_HUD_LOG_FILE` | per-user default | Append HUD diagnostics (watcher/render/tracking errors) to this file. Defaults to `~/Library/Logs/codex-hud/hud.log` on macOS, `$XDG_STATE_HOME/codex-hud/hud.log` elsewhere; set `off` to discard them |
 | `CODEX_HUD_NO_ATTACH` | `0` | Deprecated: force a new session instead of attaching |

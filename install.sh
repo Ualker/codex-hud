@@ -279,30 +279,40 @@ backup_existing_aliases() {
     fi
 }
 
-write_aliases() {
-    local rc_file="$1"
-    local shell_name="$2"
-
-    if [[ "$shell_name" == "fish" ]]; then
-        echo "alias codex-hud '$WRAPPER_PATH'  $MARKER" >> "$rc_file"
-        echo "alias codex '$WRAPPER_PATH'  $MARKER" >> "$rc_file"
-        echo "alias cx '$WRAPPER_PATH'  $MARKER" >> "$rc_file"
-        echo "alias codex-resume '$WRAPPER_PATH resume'  $MARKER" >> "$rc_file"
-        echo "alias codex-hud-install '$INSTALL_CMD_PATH'  $MARKER" >> "$rc_file"
-        echo "alias codex-hud-sync '$SYNC_CMD_PATH'  $MARKER" >> "$rc_file"
-        echo "alias codex-hud-upgrade '$UPGRADE_CMD_PATH'  $MARKER" >> "$rc_file"
-        echo "alias codex-hud-uninstall '$UNINSTALL_CMD_PATH'  $MARKER" >> "$rc_file"
-        return 0
+# An alias body is parsed again when invoked. Quote the command path for
+# that parse, then quote the whole body when writing the RC assignment.
+alias_literal() {
+    local value="$1"
+    if [[ "$2" == "fish" ]]; then
+        value=${value//\\/\\\\}
     fi
+    printf "'"
+    while [[ "$value" == *"'"* ]]; do
+        printf '%s%s' "${value%%\'*}" "'\\''"
+        value="${value#*\'}"
+    done
+    printf "%s'" "$value"
+}
 
-    echo "alias codex-hud='$WRAPPER_PATH'  $MARKER" >> "$rc_file"
-    echo "alias codex='$WRAPPER_PATH'  $MARKER" >> "$rc_file"
-    echo "alias cx='$WRAPPER_PATH'  $MARKER" >> "$rc_file"
-    echo "alias codex-resume='$WRAPPER_PATH resume'  $MARKER" >> "$rc_file"
-    echo "alias codex-hud-install='$INSTALL_CMD_PATH'  $MARKER" >> "$rc_file"
-    echo "alias codex-hud-sync='$SYNC_CMD_PATH'  $MARKER" >> "$rc_file"
-    echo "alias codex-hud-upgrade='$UPGRADE_CMD_PATH'  $MARKER" >> "$rc_file"
-    echo "alias codex-hud-uninstall='$UNINSTALL_CMD_PATH'  $MARKER" >> "$rc_file"
+write_aliases() {
+    local rc_file="$1" shell_name="$2"
+    local separator="=" name target body
+    [[ "$shell_name" != "fish" ]] || separator=" "
+    for name in codex-hud codex cx codex-resume codex-hud-install codex-hud-sync codex-hud-upgrade codex-hud-uninstall; do
+        case "$name" in
+            codex-hud-install) target="$INSTALL_CMD_PATH" ;;
+            codex-hud-sync) target="$SYNC_CMD_PATH" ;;
+            codex-hud-upgrade) target="$UPGRADE_CMD_PATH" ;;
+            codex-hud-uninstall) target="$UNINSTALL_CMD_PATH" ;;
+            *) target="$WRAPPER_PATH" ;;
+        esac
+        body="$target"
+        if [[ "$target" == *[!a-zA-Z0-9_./-]* ]]; then
+            body=$(alias_literal "$target" "$shell_name") || return 1
+        fi
+        [[ "$name" != "codex-resume" ]] || body+=" resume"
+        printf 'alias %s%s%s  %s\n' "$name" "$separator" "$(alias_literal "$body" "$shell_name")" "$MARKER" >> "$rc_file" || return 1
+    done
 }
 
 strip_managed_aliases() {

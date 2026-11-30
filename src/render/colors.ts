@@ -52,10 +52,13 @@ export const colors = {
 // Keep ordinary content neutral. Color signals activity or a state requiring
 // attention, rather than giving each kind of metadata its own bright hue.
 const bluePurple = (process.env.CODEX_HUD_THEME ?? process.env.CODEX_HUD_TMUX_STYLE) === 'blue-purple';
-const accent = bluePurple ? (text: string) => ansi('38;2;146;180;255', text) : colors.cyan;
-const secondaryAccent = bluePurple ? (text: string) => ansi('38;2;185;163;227', text) : colors.cyan;
+const foreground = (text: string) => text;
+const accentMark = bluePurple ? (text: string) => ansi('38;2;146;180;255', text) : colors.cyan;
+const accent = HIGH_CONTRAST ? foreground : accentMark;
+const secondaryAccent = HIGH_CONTRAST ? foreground : bluePurple ? (text: string) => ansi('38;2;185;163;227', text) : colors.cyan;
 
 export const theme = {
+  selection: HIGH_CONTRAST ? colors.inverse : colors.underline,
   // Model and primary info
   model: secondaryAccent,
   modelBracket: colors.dim,
@@ -439,7 +442,7 @@ export function remainingBar(usedPercent: number, width: number = 10): string {
   const filled = Math.round(((100 - clamped) / 100) * width);
   const empty = Math.max(0, width - filled);
 
-  const colorFn = getContextColor(clamped);
+  const colorFn = clamped < 70 ? accentMark : getContextColor(clamped);
 
   return (
     colorFn(progressChars.filled.repeat(filled)) +

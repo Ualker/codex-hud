@@ -402,6 +402,19 @@ try {
     assert.deepEqual(updated.turnActivity, withUsageRecord.turnActivity);
   }
 
+  const evt = (ms, payload) => ({ timestamp: new Date(ms).toISOString(), type: 'event_msg', payload });
+  const base = Date.parse('2026-07-30T01:00:00Z');
+  appendRecords([evt(base, { type: 'task_started', turn_id: 'long' }),
+    evt(base + 240000, { type: 'task_complete', turn_id: 'long', duration_ms: 240000, time_to_first_token_ms: 800 }),
+    evt(base + 241000, { type: 'task_started', turn_id: 'short' })]);
+  await parser.parse();
+  appendRecords([evt(base + 241500, { type: 'agent_message', turn_id: 'short' }),
+    evt(base + 242000, { type: 'task_complete', turn_id: 'short' })]);
+  const short = (await parser.parse()).turnActivity;
+  assert.equal(short.lastTurnDurationMs, 1000, 'missing duration is derived from the matching start');
+  assert.equal(short.lastTimeToFirstTokenMs, undefined);
+  const { isCompletedTurnNotifiable } = await import('../../dist/notify.js');
+  assert.equal(isCompletedTurnNotifiable(short.phase, short.lastTurnDurationMs), false);
   console.log('test-rollout-current-protocol: PASS');
 } finally {
   const resolvedRoot = fs.realpathSync(tempRoot);

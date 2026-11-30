@@ -30,7 +30,7 @@ jobs:
           cache: npm
       - name: Install tmux and sqlite3
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux sqlite3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux sqlite3 fish
       - name: Install tmux on macOS
         if: runner.os == 'macOS'
         run: brew install tmux
@@ -41,3 +41,5 @@ jobs:
         run: bash tests/run-suite.sh unit
       - name: Integration tests
         run: bash tests/run-suite.sh integration
+      - name: Agent status end-to-end
+        run: node tests/e2e/test-agent-status-hud.mjs

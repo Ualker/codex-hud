@@ -2,9 +2,10 @@
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { parentPort } from 'node:worker_threads';
-import { getSqliteDiagnostics, runSqliteStatement } from '../utils/sqlite-probe.js';
+import { getSqliteDiagnostics, runSqliteStatement, SQLITE_BUSY_TIMEOUT_MS } from '../utils/sqlite-probe.js';
 
 interface Database {
+  exec(sql: string): void;
   prepare(sql: string): { all(): Record<string, unknown>[] };
   close(): void;
 }
@@ -37,6 +38,7 @@ function database(file: string): Database {
   close(file);
   if (handles.size >= 4) close(handles.keys().next().value!);
   const db = new sqlite!.DatabaseSync(file, { readOnly: true });
+  db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
   handles.set(file, { db, identity });
   return db;
 }

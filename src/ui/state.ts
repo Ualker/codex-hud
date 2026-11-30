@@ -70,7 +70,7 @@ export function savePreferences(session: string | undefined, preferences: UiPref
     savedValues.delete(session); });
 }
 export function needsAttention(row: SessionOverviewItem): boolean {
-  return row.unavailable === true || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(row.turnActivity?.phase ?? '');
+  return (row.pendingQuestionCount ?? 0) > 0 || row.unavailable === true || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(row.turnActivity?.phase ?? '');
 }
 export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFilter): SessionOverviewItem[] {
   return filter === 'attention' ? rows.filter(needsAttention) : rows;

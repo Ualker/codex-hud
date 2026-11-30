@@ -58,8 +58,13 @@ done < <(env | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort -u)
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux -f /dev/null new-session -d -s bootstrap "sleep 30"
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux -f /dev/null set-option -g base-index 1
 
+# tmux dispatches a single command string through default-shell. Exercise a
+# shell with different syntax whenever installed (including the Linux CI lane).
+fixture_shell=$(command -v fish || echo /bin/sh)
+env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-option -g default-shell "$fixture_shell"
+
 set +e
-output=$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" PATH="$FAKE_BIN_DIR:$PATH" SHELL=/bin/sh CODEX_HUD_HEIGHT=5 CODEX_HUD_HEIGHT_AUTO=0 "$ROOT_DIR/bin/codex-hud" 2>&1)
+output=$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" PATH="$FAKE_BIN_DIR:$PATH" SHELL="$fixture_shell" CODEX_HUD_HEIGHT=5 CODEX_HUD_HEIGHT_AUTO=0 "$ROOT_DIR/bin/codex-hud" 2>&1)
 status=$?
 set -e
 
