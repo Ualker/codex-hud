@@ -19,7 +19,7 @@
 ### macOS/Linux（本仓库）
 
 ```bash
-git clone --branch integrate/upstream-main-20260714 https://github.com/Ualker/codex-hud.git
+git clone --branch main https://github.com/Ualker/codex-hud.git
 cd codex-hud
 ./bin/codex-hud-install
 
@@ -27,7 +27,7 @@ cd codex-hud
 codex
 ```
 
-本仓库的 macOS/Linux 功能以 `integrate/upstream-main-20260714` 为维护分支；需要容器轮询兼容时使用 `74server`，该分支保留 `CHOKIDAR_USEPOLLING=1` 监听策略。Windows/WSL 属于上游的独立分支，不作为本 fork 的已验证安装入口。
+本仓库的 macOS/Linux 功能以 `main` 为维护分支；需要容器轮询兼容时使用 `74server`，该分支保留 `CHOKIDAR_USEPOLLING=1` 监听策略。Windows/WSL 属于上游的独立分支，不作为本 fork 的已验证安装入口。
 
 已有 checkout：`codex-hud-upgrade` 更新当前跟踪分支；`codex-hud-sync` 只构建当前源码并刷新别名。安装/同步会保留 shell 配置的符号链接、文件权限与托管段后面的用户覆盖，重复执行不会累积空行。构建完成后，用 `codex-hud --reload --target 完整会话名` 重启指定 HUD；同目录全部 HUD 使用 `--reload --all`。重启会检查 HUD Node 进程是否启动并保持存活，任何失败（含部分失败）均返回非零；主 Codex pane 保留。
 
