@@ -515,6 +515,8 @@ interface TrackedAgentNode extends AgentState {
 // Tracking-error retries start at 1s and cap at 10s between attempts.
 const MIN_TRACKING_RETRY_MS = 1000;
 const MAX_TRACKING_RETRY_MS = 10_000;
+// Chokidar coalesces changes to the same file for 50 ms.
+const COALESCED_WRITE_RECHECK_MS = 100;
 
 // Rollout files never predate their thread's spawn by more than this slack
 // (covers timezone-vs-UTC drift in date directories plus clock skew).
@@ -1075,7 +1077,12 @@ export class AgentActivityCollector {
         throw new Error('Agent rollout changed while reading; retrying.');
       }
       candidate.lastObservedVersion = observedVersion ?? finalVersion;
-      candidate.nextCheckAtMs = nowMs + this.idleCheckIntervalMs;
+      // A fast follow-up can share the watch event that ended this turn.
+      // Recheck once after that burst. An unchanged file resumes the idle cadence.
+      const checkInterval = current.rolloutPath && candidate.lifecycle === 'idle'
+        ? Math.min(COALESCED_WRITE_RECHECK_MS, this.idleCheckIntervalMs)
+        : this.idleCheckIntervalMs;
+      candidate.nextCheckAtMs = nowMs + checkInterval;
       if (generation !== this.generation) return;
       const stagedNodes = this.stageSeeds(seeds, candidate.threadId, replaced);
       if (replaced) this.removeDescendants(candidate.threadId);
