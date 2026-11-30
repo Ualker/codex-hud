@@ -1,4 +1,7 @@
 import { open } from 'fs/promises';
+
+export const MAX_JSONL_RECORD_BYTES = 64 * 1024 * 1024;
+
 export class JsonlReadError extends Error {
   constructor(public readonly code: 'JSONL_RECORD_TOO_LARGE' | 'JSONL_INVALID' | 'JSONL_TRUNCATED', message: string, options?: ErrorOptions) {
     super(message, options);
@@ -11,7 +14,7 @@ export class JsonlReadError extends Error {
  * their state and commit it only after this function succeeds; a partial last
  * line is retried from its beginning on the next scan.
  */
-export async function scanCompleteJsonl(filePath: string, fromOffset: number, consume: (record: unknown) => void | Promise<void>, maxLineBytes: number = 64 * 1024 * 1024): Promise<number> {
+export async function scanCompleteJsonl(filePath: string, fromOffset: number, consume: (record: unknown) => void | Promise<void>, maxLineBytes: number = MAX_JSONL_RECORD_BYTES): Promise<number> {
   if (!Number.isSafeInteger(fromOffset) || fromOffset < 0) {
     throw new RangeError('JSONL offset must be a non-negative safe integer.');
   }
@@ -154,7 +157,7 @@ export async function readCompleteJsonl<T>(filePath: string, fromOffset: number,
       }
       if (!options.batchBytes || bytes.includes(0x0a) || endOffset >= requestedEnd)
         break;
-      const capacity = Math.min(options.maxBytes ?? 64 * 1024 * 1024, Math.max(bytes.length * 2, options.batchBytes));
+      const capacity = Math.min(options.maxBytes ?? MAX_JSONL_RECORD_BYTES, Math.max(bytes.length * 2, options.batchBytes));
       if (capacity <= bytes.length) {
         throw new JsonlReadError('JSONL_RECORD_TOO_LARGE', `JSONL record at byte ${startOffset} exceeds the ${capacity}-byte limit: ${filePath}`);
       }

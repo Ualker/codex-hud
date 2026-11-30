@@ -241,18 +241,13 @@ function showUiNotice(message: string): void {
   renderNow();
 }
 
-function showModeNotice(): void {
-  const actions = uiPreferences.label ? 'i info' : 'r rename · i info';
-  showUiNotice(`This HUD: ${displayMode} · ${actions} · info ${hudDetailsExpanded() ? 'full' : 'compact'} · tools ${toolDetailsMode()} · ${uiPreferences.layout}`);
-}
-
 function toggleDisplayMode(): void {
   noteWakeSignal();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
   helpVisible = false;
   inspectionVisible = false;
   persistUi();
-  showModeNotice();
+  showUiNotice(`View: ${displayMode}`);
   if (displayMode === 'overview') {
     void overviewCache.refresh(true).catch(() => {
       // Keep the previous overview snapshot.
@@ -542,7 +537,7 @@ function updateWorkingDirectory(cwd: string): void {
     project: { ...initialProject, cwd, projectName: path.basename(cwd) }, collectedAt: new Date(0) });
   void Promise.allSettled([
     gitCache.refresh(true), refreshSlowProject(true),
-    saveWorkingDirectory(HUD_TMUX_SESSION, cwd), publishCurrentHudBinding(),
+    saveWorkingDirectory(HUD_TMUX_SESSION, HUD_CWD_REAL), publishCurrentHudBinding(),
   ]).then(() => renderNow());
 }
 
@@ -1285,7 +1280,7 @@ function setupKeyListener(): void {
     // Any interaction with the pane re-arms the hotkey hint.
     revealStatusHint();
     if (input === '\u001b[I') {
-      showModeNotice();
+      renderNow();
       return;
     }
     if (input === '\u001b[O') return;
@@ -1354,8 +1349,8 @@ function setupKeyListener(): void {
         return;
       }
       if (navigation) {
-        overviewSelectionId = moveSelection(rows,
-          overviewSelectionId ?? currentOverviewRowId(), direction);
+        const selected = selectedSession(rows, overviewSelectionId, currentOverviewRowId());
+        overviewSelectionId = moveSelection(rows, selected?.id, direction);
         renderNow();
         return;
       }
@@ -1395,7 +1390,7 @@ function setupKeyListener(): void {
     } else if (mouse.handled) {
       if (mouse.click) toggleDisplayMode();
       else if (mouse.wheel && (helpVisible || inspectionVisible || displayMode === 'overview')) handleKey(mouse.wheel > 0 ? 'j' : 'k');
-      else showModeNotice();
+      else renderNow();
     }
     // A transport read can contain several key presses. Only recognize a
     // complete stream of HUD keys; arbitrary pasted text is never a command.

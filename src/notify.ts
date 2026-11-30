@@ -24,6 +24,7 @@ import { runShellCommand } from './notify-command.js';
 export { runShellCommand, stopNotifications } from './notify-command.js';
 
 import { logHudError } from './utils/hud-log.js';
+import { alertWindow } from './collectors/rate-limit-windows.js';
 import { claimQuotaNotification } from './utils/quota-notification.js';
 import type { RateLimitSnapshot } from './types.js';
 
@@ -90,11 +91,11 @@ export function isCompletedTurnNotifiable(
 const REFIRE_COOLDOWN_MS = 5 * 60_000;
 
 export function rateLimitNotificationScope(account: string, limits?: RateLimitSnapshot, nowMs: number = Date.now()): string {
-  return JSON.stringify([account, limits?.limit_id,
-    limits?.primary?.window_minutes, limits?.primary?.resets_at,
-    limits?.secondary?.window_minutes, limits?.secondary?.resets_at,
-    // A windowless exhaustion cannot leave a permanent account-wide tombstone.
-    limits?.primary?.resets_at || limits?.secondary?.resets_at ? undefined : Math.floor(nowMs / 86_400_000)]);
+  const window = alertWindow(limits);
+  const reason = limits?.spend_control_reached ? 'spend-control' : limits?.rate_limit_reached_type ?? 'quota';
+  const scope = window ? window.window_minutes ?? (window === limits?.primary ? 'primary' : 'secondary') : reason;
+  // A windowless exhaustion cannot leave a permanent account-wide claim.
+  return JSON.stringify([account, limits?.limit_id, scope, window?.resets_at ?? `day-${Math.floor(nowMs / 86_400_000)}`]);
 }
 
 function eventScope(event: HudNotifyEvent, context: NotifyContext): string {

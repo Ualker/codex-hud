@@ -8,16 +8,22 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   const selected = data.displayMode === 'overview'
     ? selectedSession(filteredSessions(data.overview?.sessions ?? [], data.overviewFilter ?? 'all'),
       data.overviewSelectionId, data.overviewSelfSessionId) : undefined;
-  const target = selected?.tmuxSession ?? data.hudSession;
-  const questionCount = selected ? selected.pendingQuestionCount : data.pendingQuestionCount;
+  const inOverview = data.displayMode === 'overview';
+  const questionCount = inOverview ? selected?.pendingQuestionCount : data.pendingQuestionCount;
   const entries = [
-    `Target: ${target ?? 'no tmux target'}`,
-    `Session: ${selected?.id ?? data.session?.id ?? 'not bound yet'}`,
-    `Directory: ${selected?.cwd ?? data.project.cwd}`,
     ...(selected ? [
+      `Target: ${selected.tmuxSession}`,
+      `Session: ${selected.id}`,
+      `Directory: ${selected.cwd ?? 'unknown'}`,
       `Selected state: ${selected.unavailable ? 'session log unavailable' : selected.turnActivity?.phase ?? 'waiting for first turn'}`,
       'Enter in overview: open this target',
+    ] : inOverview ? [
+      'No available overview target',
+      'Return to overview and select an open session with j/k.',
     ] : [
+      `Target: ${data.hudSession ?? 'no tmux target'}`,
+      `Session: ${data.session?.id ?? 'not bound yet'}`,
+      `Directory: ${data.project.cwd}`,
       `Binding: ${data.bindingInfo?.source ?? 'unknown'}`,
       ...(data.bindingInfo?.error ? [`Reason: ${data.bindingInfo.error}`] : []),
       ...(!data.session ? ['Send a message in Codex to create a rollout; check --doctor if binding stays unavailable.'] : []),

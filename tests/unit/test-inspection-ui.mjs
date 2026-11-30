@@ -25,4 +25,17 @@ assert.ok(stripAnsi(selected).includes('%42'), 'compact address is a complete ac
 assert.ok(selected.includes('\x1b[4m'), 'selection is underlined');
 assert.ok(/\x1b\[(?:31|91|38;2;[^m]+)m/.test(selected), 'failure retains its semantic color');
 assert.ok(!selected.includes('\x1b[7m'), 'selection does not erase semantic colors');
+const remote = { id: 'remote', tmuxSession: 'hud-remote', cwd: '/remote', projectName: 'remote',
+  turnActivity: { phase: 'failed' } };
+const filtered = { ...overview, overviewSelfSessionId: 'local', overviewSelectionId: undefined, overviewFilter: 'attention',
+  overview: { updatedAt: new Date(), sessions: [
+    { id: 'local', tmuxSession: 'hud-local' },
+    { id: 'history', projectName: 'history', turnActivity: { phase: 'failed' } }, remote,
+  ] } };
+const frame = input => renderHud(input, { width: 100, maxLines: 6, showDetails: true }).map(stripAnsi).join('\n');
+assert.match(frame(filtered), /> +remote/, 'Enter target is marked even when the local row is filtered out');
+assert.match(frame({ ...filtered, inspectionVisible: true }), /Target: hud-remote/);
+const gone = frame({ ...filtered, inspectionVisible: true, overviewSelectionId: 'gone' });
+assert.match(gone, /No available overview target/);
+assert.doesNotMatch(gone, /Target:|Directory:|hud-local/);
 console.log('test-inspection-ui: PASS');

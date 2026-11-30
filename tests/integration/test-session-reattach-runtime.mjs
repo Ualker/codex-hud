@@ -136,6 +136,22 @@ try {
     const main = tmux(['show-option', '-qv', '-t', name, '@codex_hud_main_pane']);
     assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), pid, 'reuse must preserve the existing main process');
   }
+  const linkedProject = path.join(root, 'linked-project');
+  const alias = path.join(root, 'shortcut');
+  fs.mkdirSync(linkedProject);
+  fs.symlinkSync(linkedProject, alias);
+  const launchAlias = () => track(spawn('/bin/bash', ['-c', 'cd -L -- "$1" && exec "$2"', 'bash',
+    alias, path.join(project, 'bin/codex-hud')], { env: launchEnv }));
+  const before = sessions();
+  launchAlias();
+  let linked;
+  await waitFor(() => { linked = sessions().find(name => !before.includes(name)); return linked && attached(linked) === 1; },
+    'first launch through symlink attaches');
+  assert.equal(tmux(['show-option', '-qv', '-t', linked, '@codex_hud_cwd']), linkedProject);
+  await detach(linked);
+  launchAlias();
+  await waitFor(() => attached(linked) === 1, 'second launch through the same symlink reattaches');
+  assert.equal(sessions().length, before.length + 1);
   console.log('test-session-reattach-runtime: PASS (oldest first, no duplicates, directory scope, concurrent launches, retry after failure, process preservation)');
 } finally {
   for (const child of children) child.stdin.destroy();

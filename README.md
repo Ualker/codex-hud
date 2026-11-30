@@ -29,7 +29,7 @@ codex
 
 This fork is maintained on `main` for macOS/Linux. Use `74server` when container polling compatibility is needed; that branch retains `CHOKIDAR_USEPOLLING=1`. Windows/WSL belongs to an upstream branch and is not a verified install path for this fork.
 
-For an existing checkout, `codex-hud-upgrade` updates its current tracking branch; `codex-hud-sync` only builds the current source and refreshes aliases. Install/sync preserves RC symlinks, file modes and user overrides after the managed block; repeated runs do not accumulate blank lines. After building, use `codex-hud --reload --target EXACT_SESSION_NAME` for one HUD, or `--reload --all` for every HUD in the current directory. Reload checks that the HUD Node process starts and stays alive; any failure, including partial failure, returns nonzero. Main Codex panes are preserved.
+For an existing checkout, `codex-hud-upgrade` updates its current tracking branch; `codex-hud-sync` only builds the current source and refreshes aliases. Install/sync preserves RC symlinks, file modes and user overrides after the managed block; repeated runs do not accumulate blank lines. After building, use `codex-hud --reload --target EXACT_SESSION_NAME` for one HUD, or `--reload --all` for every HUD in the current directory. If the saved project directory is inaccessible, reload reports its path and keeps the original HUD running. Reload checks that the HUD Node process starts and stays alive; any failure, including partial failure, returns nonzero. Main Codex panes are preserved.
 
 If runtime activation fails after the source fast-forward, upgrade attempts to restore the old dependencies and build. If recovery also fails, it retains the staging directory and backups, reports their paths and prints guarded restore commands. Resolve the filesystem error and recover the missing directories before running `codex-hud-sync`.
 
@@ -77,7 +77,9 @@ codex-hud --doctor --json
 npm run bench
 ```
 
-Compact permissions use short cells such as `Approval: ask · [workspace-write]`; `d` retains the full permission and environment inventory. Mode/detail/tool/layout changes show brief feedback, as does focus when the terminal supports focus events. Help reflects the installed toggle key and pages on narrow panes. Compact overview addresses use live pane IDs (for example `%11`), which also work with `--target`; full details retain session names. Press `i` to inspect the full selected target, binding status, collector errors, log backlog and quota age. Warning rows also point to this key.
+HUD launch flags can appear in any order before Codex arguments, for example `codex-hud --new-session --label "API debugging"`.
+
+Compact permissions use short cells such as `Approval: ask · [workspace-write]`; `d` retains the full permission and environment inventory. Changing the view, detail level, tools or layout briefly shows the new setting. Focusing the HUD keeps the task title visible and shows shortcuts when space permits. Help reflects the installed toggle key and pages on narrow panes. Compact overview addresses use live pane IDs (for example `%11`), which also work with `--target`; full details retain session names. Press `i` to inspect the full selected target, binding status, collector errors, log backlog and quota age. Warning rows also point to this key.
 
 `--cd DIR` / `-C DIR` sets the HUD project, Git status and session directory as well as Codex’s working directory. Original Codex arguments retain their relative-path meaning. A validated runtime directory change, including a managed worktree, refreshes project/Git data and the directory used on HUD reload. Controls also work when the HUD is in another window of the same tmux session.
 

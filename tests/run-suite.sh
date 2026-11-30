@@ -7,7 +7,7 @@ set -euo pipefail
 while IFS= read -r name; do
     case "$name" in CODEX_HUD_*|CMUX_*) unset "$name" ;; esac
 done < <(compgen -e)
-unset NO_COLOR FORCE_COLOR TMUX TMUX_PANE
+unset NO_COLOR FORCE_COLOR TMUX TMUX_PANE CODEX_HOME CODEX_SESSIONS_PATH
 export TERM=xterm-256color
 
 suite="${1:-}"

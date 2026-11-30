@@ -105,8 +105,12 @@ try {
     await until(()=>screen().includes('Selected task')&&screen().includes('Unrelated task'),'overview targets missing');
     client=spawn('tmux',['-S',socket,'-C','attach-session','-t','hud-origin'],{env,stdio:['pipe','pipe','pipe']});client.stdout.on('data',()=>{});client.stderr.on('data',()=>{});
     await until(()=>tmux(['list-clients','-F','#{session_name}']).includes('hud-origin'),'client missing');
+    const marked = label => screen().split('\n').some(row => row.startsWith('> ') && row.includes(label));
+    await until(() => marked('Selected task'), 'the initial Enter target is visibly selected');
     tmux(['send-keys','-t',hud,'j']);
-    await until(()=>screen().split('\n').some(s=>s.startsWith('> ')&&s.includes('Selected task')),'selection missing');
+    await until(() => marked('Unrelated task'), 'j advances from the visible selection');
+    tmux(['send-keys','-t',hud,'k']);
+    await until(() => marked('Selected task'), 'k returns to the task to be removed');
     tmux(['kill-session','-t','target-0']);
     await until(()=>!screen().includes('Selected task')&&screen().includes('Unrelated task'),'removed target still shown');
     const before=screen();

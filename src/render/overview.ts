@@ -1,6 +1,6 @@
 /** Overview rows, column budgets and selection visibility. */
 import type { HudData, LayoutConfig, SessionOverviewItem } from '../types.js';
-import { filteredSessions, needsAttention } from '../ui/state.js';
+import { filteredSessions, needsAttention, selectedSession } from '../ui/state.js';
 import { colors, theme, remainingBar, getContextColor, padEnd,
   sanitizeTerminalText, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
@@ -161,10 +161,11 @@ export function renderOverviewLayout(
   // stamp keeps counting what it actually dropped. Reserving a line therefore
   // means telling orderForViewport that the budget is one smaller.
   const reserved = (quotaAlert ? 1 : 0) + (scanningNote ? 1 : 0) + (overviewWarning ? 1 : 0) + (summaryLine ? 1 : 0);
+  const selected = selectedSession(allSessions, data.overviewSelectionId, data.overviewSelfSessionId);
   const overview = {
     sessions: orderForViewport(
       allSessions,
-      data.overviewSelectionId ?? data.overviewSelfSessionId,
+      selected?.id ?? data.overviewSelfSessionId,
       Math.max(1, maxLines - reserved)
     ),
   };
@@ -335,12 +336,10 @@ export function renderOverviewLayout(
         ? [colors.dim(overviewAddress(session, addressBudget))]
         : []),
     ];
-    // Mark the row this HUD is bound to; the address column tells the rows
-    // apart, but not which one you are already looking at.
-    const selected = session.id === data.overviewSelectionId && Boolean(session.tmuxSession);
-    const marker = selected ? theme.info('> ') : '  ';
+    const isSelected = session === selected;
+    const marker = isSelected ? theme.info('> ') : '  ';
     const row = truncateAnsi(marker + parts.join(columnSeparator), width);
-    return selected ? theme.selection(row) : row;
+    return isSelected ? theme.selection(row) : row;
   });
 
   if (scanningNote) {

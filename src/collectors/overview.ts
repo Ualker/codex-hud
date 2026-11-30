@@ -46,6 +46,17 @@ function reviveOverview(value: unknown): SessionOverview | null {
   };
 }
 
+function applyPaneState(row: SessionOverviewItem, binding: OpenHudBinding | undefined, now: number): SessionOverviewItem {
+  const activity = row.turnActivity && row.rolloutPhase && row.turnActivity.phase !== row.rolloutPhase
+    ? { ...row.turnActivity, phase: row.rolloutPhase } : row.turnActivity;
+  return {
+    ...row,
+    turnActivity: withDetectorPhases(activity, binding?.approvalNeeded === true,
+      binding?.likelyInterrupted === true, binding?.codexExited === true, row.lastActivityAt, now),
+    pendingQuestionCount: binding?.codexExited ? 0 : row.rolloutPendingQuestionCount,
+  };
+}
+
 /** Small row snapshots outlive parsers; work and memory stay bounded even with 100 open HUDs. */
 export class OverviewCollector {
   private readonly discovery = new OverviewRollouts();
@@ -83,8 +94,8 @@ export class OverviewCollector {
     // socket or another user's server are never valid navigation targets here.
     const server = process.env.TMUX?.split(',')[0] ?? process.env.TMUX_TMPDIR ?? 'default';
     const privacy = process.env.CODEX_HUD_HIDE_TITLES === '1' ? '-private' : '';
-    // Older HUDs publish rows without rollout paths or pending question counts.
-    const cacheKey = `overview-v2-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
+    // Older HUD snapshots cannot undo detector overrides without the raw rollout phase.
+    const cacheKey = `overview-v3-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
     const shared = this.options.shared === false || this.hasPendingChanges()
       ? null : readSharedSnapshot(cacheKey, 1500, reviveOverview, now);
     if (shared?.namespace === namespace && shared.updatedAt > this.previous.updatedAt) {
@@ -178,7 +189,7 @@ export class OverviewCollector {
       // A shared row may be newer than this HUD's dormant parser. Skipping
       // parsing must not publish that old local state with a fresh timestamp.
       if (!result?.session || identityMismatch || (!parsed && previous)) {
-        sessions.push({
+        sessions.push(applyPaneState({
           ...previous, id: file.sessionId, rolloutPath: file.path,
           cwd: previous?.cwd ?? binding?.cwd,
           projectName: previous?.projectName ?? (binding?.cwd ? path.basename(binding.cwd) : undefined),
@@ -186,32 +197,34 @@ export class OverviewCollector {
           tmuxSession: binding?.tmuxSession, tmuxPane: binding?.tmuxPane,
           unavailable: unavailable || identityMismatch || (!deferred && !previous),
           refreshing: deferred,
-        });
+        }, binding, now));
         continue;
       }
       if (isSubagentSessionSource(result.session.source)) continue;
       const usage = result.tokenUsage;
       const context = usage ? buildContextUsage(usage, result.compactCount, result.lastCompactTime ?? undefined) : undefined;
-      sessions.push({
+      sessions.push(applyPaneState({
         id: result.session.id, rolloutPath: file.path, cwd: result.session.cwd,
         projectName: path.basename(result.session.cwd), tmuxSession: binding?.tmuxSession, tmuxPane: binding?.tmuxPane,
         title: sessionTitle(result.session.title, binding?.label), label: binding?.label, model: result.session.model,
-        turnActivity: withDetectorPhases(result.turnActivity, binding?.approvalNeeded === true,
-          binding?.likelyInterrupted === true, binding?.codexExited === true, result.lastEventTime ?? undefined),
-        pendingQuestionCount: binding?.freshPrompt || binding?.codexExited ? 0 : result.pendingQuestionCount,
+        turnActivity: result.turnActivity ?? undefined, rolloutPhase: result.turnActivity?.phase,
+        rolloutPendingQuestionCount: result.pendingQuestionCount,
         lastActivityAt: result.lastEventTime ?? result.turnActivity?.lastActivityAt,
         contextUsage: context ?? undefined,
         unavailable, refreshing: deferred || result.hasMore === true,
-        ...(binding?.freshPrompt ? { freshPrompt: true } : {}),
-      });
+      }, binding, now));
     }
     for (const binding of withoutRollout) {
+      const id = hudBindingRowId(binding);
+      const previousActivity = previousById.get(id)?.turnActivity;
+      const exitedAt = previousActivity?.phase === 'exited' ? previousActivity.since : new Date(now);
       sessions.push({
-        id: hudBindingRowId(binding), cwd: binding.cwd,
+        id, cwd: binding.cwd,
         projectName: binding.cwd ? path.basename(binding.cwd) : undefined,
         tmuxSession: binding.tmuxSession, tmuxPane: binding.tmuxPane, title: binding.label, label: binding.label,
-        neverStarted: binding.freshPrompt || !binding.rolloutPath,
-        ...(binding.freshPrompt ? { freshPrompt: true } : {}),
+        neverStarted: !binding.codexExited && (binding.freshPrompt || !binding.rolloutPath),
+        ...(binding.codexExited ? { turnActivity: { phase: 'exited', since: exitedAt, lastActivityAt: exitedAt } }
+          : binding.freshPrompt ? { freshPrompt: true } : {}),
         ...(!binding.freshPrompt && binding.rolloutPath ? { unavailable: true } : {}),
       });
     }

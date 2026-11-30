@@ -14,6 +14,8 @@ assert.equal(visualLength('codex'), 5);
 assert.equal(visualLength('中文'), 4);
 assert.equal(visualLength('e\u0301'), 1);
 assert.equal(visualLength('👨‍👩‍👧‍👦'), 2);
+for (const text of ['©', '⚠', '↔', '™', '❤', '❤\uFE0E']) assert.equal(visualLength(text), 1, text);
+for (const emoji of ['⚠️', '❤️', '1️⃣', '🇨🇳', '👩‍💻']) assert.equal(visualLength(emoji), 2, emoji);
 assert.equal(truncate('中文状态', 5), '中文…');
 assert.equal(visualLength(truncate('中文状态', 5)), 5);
 assert.equal(truncateAnsi('A中文B', 4), 'A中…');

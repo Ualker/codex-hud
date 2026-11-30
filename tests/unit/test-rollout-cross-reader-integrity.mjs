@@ -55,5 +55,15 @@ try {
   const recovered = await parser.parse();
   assert.equal(recovered.tokenUsage.last_token_usage.total_tokens, 30000);
   assert.equal(recovered.turnActivity.phase, 'idle', 'malformed usage cannot block completion');
+  const unicodeCwd = path.join(fs.realpathSync(root), '中文项目');
+  fs.mkdirSync(unicodeCwd);
+  for (const boundary of [4096, 1024 * 1024 + 4096]) {
+    const entry = record('session_meta', { id: 'unicode-project', instructions: '', cwd: unicodeCwd });
+    const line = JSON.stringify(entry);
+    entry.payload.instructions = 'x'.repeat(boundary - 1 - Buffer.byteLength(line.slice(0, line.indexOf('中'))));
+    fs.writeFileSync(file, encode([entry]));
+    assert.equal((await parserFor().parse()).session.cwd, unicodeCwd);
+    assert.equal(peekRolloutMetadata(file).cwd, unicodeCwd, 'first-line scan agrees with the parser at byte ' + boundary);
+  }
   console.log('test-rollout-cross-reader-integrity: PASS');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

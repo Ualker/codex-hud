@@ -16,7 +16,10 @@ const file = path.join(root, 'root.jsonl');
 const bindings = path.join(root, 'bindings');
 const record = (type, payload) => JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n';
 fs.writeFileSync(file, record('session_meta', { id: 'root', cwd: root }) + record('event_msg', { type: 'task_complete', turn_id: 'old' }));
-fs.writeFileSync(bindings, `hud-root %2 0 %2 ${Buffer.from(JSON.stringify({ namespace: getCodexDataNamespace(), tmuxSession: 'hud-root', sessionId: 'root', rolloutPath: file })).toString('base64')}`);
+const setBinding = (state = {}) => fs.writeFileSync(bindings, `hud-root %2 0 %2 ${Buffer.from(JSON.stringify({
+  namespace: getCodexDataNamespace(), tmuxSession: 'hud-root', sessionId: 'root', rolloutPath: file, ...state,
+})).toString('base64')}`);
+setBinding();
 process.env.HUD_TEST_BINDINGS = bindings;
 process.env.PATH = path.join(root, 'bin') + path.delimiter + process.env.PATH;
 fs.writeFileSync(path.join(root, 'bin', 'tmux'), '#!/bin/sh\ncat "$HUD_TEST_BINDINGS"\n', { mode: 0o755 });
@@ -39,5 +42,29 @@ try {
   b.noteRolloutChanged();
   assert.equal(phase(await b.refresh(['root'])), 'idle', 'completion also bypasses the stale shared row');
   assert.equal(phase(await a.refresh(['root'])), 'idle');
+  fs.appendFileSync(file, record('event_msg', { type: 'task_started', turn_id: 'tool' }) +
+    record('response_item', { type: 'function_call', name: 'exec_command', call_id: 'c', arguments: '{}' }));
+  now += 1600;
+  assert.equal(phase(await a.refresh()), 'running-tool');
+  now += 1600;
+  assert.equal(phase(await b.refresh()), 'running-tool');
+  setBinding({ approvalNeeded: true });
+  now += 1600;
+  assert.equal(phase(await a.refresh()), 'awaiting-approval');
+  assert.equal(a.getDiagnostics().parsedLastRefresh, 0, 'a pane flag does not require another log read');
+  assert.equal(phase(await b.refresh()), 'awaiting-approval', 'shared snapshot carries the overlay');
+  setBinding();
+  now += 1600;
+  assert.equal(phase(await b.refresh()), 'running-tool', 'clearing approval restores the raw shared phase');
+  assert.equal(b.getDiagnostics().parsedLastRefresh, 0);
+  setBinding({ rolloutPath: undefined, codexExited: true, freshPrompt: true });
+  now += 1600;
+  const exited = (await b.refresh()).sessions[0];
+  assert.equal(exited.turnActivity.phase, 'exited', 'Codex can exit before its first turn');
+  assert.ok(!exited.freshPrompt && !exited.neverStarted);
+  setBinding({ rolloutPath: undefined, freshPrompt: true });
+  now += 1600;
+  const ready = (await b.refresh()).sessions[0];
+  assert.ok(ready.neverStarted && !ready.turnActivity, 'a new Codex at the prompt is ready again');
   console.log('test-overview-shared-freshness: PASS');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

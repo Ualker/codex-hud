@@ -205,6 +205,20 @@ STUB_QUERY_LOG="$query_log" run_list "$sessions" "$panes" >/dev/null
 [[ "$(grep -c '^tmux list-sessions$' "$query_log")" == 1 ]]
 [[ "$(grep -c '^ps ' "$query_log")" == 1 ]]
 
+# Modern sessions carry scope and recency in the inventory, including cwd's
+# literal separator. The most recently created row can sort first by name.
+mkdir -p "$TEST_HOME/a|b"
+(
+  cd "$TEST_HOME/a|b"
+  namespace=$(node "$ROOT_DIR/dist/namespace.js" "" "" "$TEST_HOME" "$PWD")
+  : > "$query_log"
+  out=$(STUB_QUERY_LOG="$query_log" run_list "codex-hud-z|%1|%2|attached|101|\$5|$namespace|$PWD
+codex-hud-a|%3|%4|detached|102|\$6|$namespace|$PWD
+codex-hud-other|%5|%6|attached|103|\$7|0000000000000000|$PWD" "")
+  assert_contains "$out" "codex-hud-a  ?  [detached]  HUD: missing  (newest here)" "creation time selects the newest matching session"
+  [[ "$(grep -c '^tmux ' "$query_log")" == 2 ]]
+)
+
 # A shell parent is supported, and unrelated Node/lookalike script names are excluded.
 out="$(STUB_PS_TABLE="4200 1 05-00:00:00 zsh /bin/zsh
 4201 4200 05-00:00:00 node node $ROOT_DIR/dist/index.js.bak
