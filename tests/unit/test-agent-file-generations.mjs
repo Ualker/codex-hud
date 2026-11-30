@@ -57,6 +57,19 @@ try {
   fs.appendFileSync(child, encode([taskStarted({ turnId: 'fallback', timestamp, startedAt: now / 1000 + 33 })]));
   assert.equal((await idle.collect(now + 38000)).rows[0].status, 'running', 'a missed event still has a bounded fallback');
 
+  // A watcher can coalesce a rapid restart with the preceding completion.
+  fs.writeFileSync(child, encode([meta, started]));
+  const burst = create({ idleCheckIntervalMs: 5000, inactivityTimeoutMs: 3000 });
+  assert.equal((await burst.collect(now)).visibleAgentCount, 1);
+  fs.appendFileSync(child, encode([taskComplete({ turnId: 'child-turn',
+    timestamp: new Date(now + 100).toISOString(), completedAt: now / 1000 })]));
+  burst.noteRolloutChanged(child);
+  assert.equal((await burst.collect(now + 100)).visibleAgentCount, 0);
+  fs.appendFileSync(child, encode([taskStarted({ turnId: 'quick-followup',
+    timestamp: new Date(now + 140).toISOString(), startedAt: now / 1000 })]));
+  assert.equal((await burst.collect(now + 1100)).visibleAgentCount, 1,
+    'a coalesced follow-up must be visible before its running inactivity timeout');
+
   fs.writeFileSync(main, encode(rootRecords.slice(0, 2)));
   assert.equal((await collector.collect(now + 40000)).visibleAgentCount, 0, 'root replacement discards the previous tree');
 
