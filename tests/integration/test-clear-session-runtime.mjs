@@ -10,9 +10,8 @@ import { canonicalSessionMeta, taskStarted, taskComplete, writeRolloutFile } fro
 // No user pane or real model request is involved.
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hc-')));
 const home = path.join(root, 'home'), codexHome = path.join(home, '.codex');
-const socket = path.join(root, 'tmux'), bin = path.join(root, 'bin');
-for (const dir of [codexHome, socket, bin]) fs.mkdirSync(dir, { recursive: true });
-fs.symlinkSync('/bin/sleep', path.join(bin, 'codex'));
+const socket = path.join(root, 'tmux');
+for (const dir of [codexHome, socket]) fs.mkdirSync(dir, { recursive: true });
 const env = { ...process.env, HOME: home, TMUX_TMPDIR: socket, TERM: 'xterm-256color' };
 for (const key of Object.keys(env)) if (/^(CODEX_HUD_|CMUX_)/.test(key) ||
   ['TMUX', 'TMUX_PANE', 'CODEX_HOME', 'CODEX_SESSIONS_PATH', 'XDG_STATE_HOME'].includes(key)) delete env[key];
@@ -58,8 +57,10 @@ async function until(check, label, timeout = 12000) {
   assert.fail(`${label}\n${capture()}\n${fs.existsSync(path.join(root, 'hud.log')) ? fs.readFileSync(path.join(root, 'hud.log'), 'utf8') : ''}`);
 }
 try {
+  // Ubuntu's uutils sleep exits when invoked under the name "codex".
+  const fakeCodex = `${quote(process.execPath)} --title=codex -e 'setTimeout(() => {}, 120_000)'`;
   const main = tmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'clear-test', '-x', '150', '-y', '40',
-    '-P', '-F', '#{pane_id}', `printf 'Ready · Full Access · Fast\n'; exec ${quote(path.join(bin, 'codex'))} 120`]);
+    '-P', '-F', '#{pane_id}', `printf 'Ready · Full Access · Fast\n'; exec ${fakeCodex}`]);
   nativePid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
   const oldPath = rollout(oldId, 'PREVIOUS TASK TITLE', true);
   log(26, oldId);
