@@ -24,7 +24,7 @@ import type {
   TokenUsageInfo,
   TurnActivity,
 } from '../types.js';
-import { readCompleteJsonl } from '../utils/jsonl-tail.js';
+import { MAX_JSONL_RECORD_BYTES, readCompleteJsonl } from '../utils/jsonl-tail.js';
 import { extractCommandHead } from '../utils/command-head.js';
 import { runsShellCommand } from '../utils/tool-names.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
@@ -408,12 +408,6 @@ const INITIAL_HEAD_BYTES = 64 * 1024;
  * at the end, while the middle is transcript the HUD never displays.
  */
 const INITIAL_TAIL_BYTES = 2 * 1024 * 1024;
-/**
- * Backstop for incremental reads. A rollout that grows by this much between
- * two passes is pathological; surfacing it beats materializing it.
- */
-const MAX_INCREMENTAL_READ_BYTES = 64 * 1024 * 1024;
-
 const RECOVERABLE_EVENT_TYPES = new Set([
   'plan_update',
   'context_compacted',
@@ -569,10 +563,10 @@ async function readSkippedHistoryState(
     }
 
     lineBytes += fragment.length;
-    if (lineBytes > MAX_INCREMENTAL_READ_BYTES) {
+    if (lineBytes > MAX_JSONL_RECORD_BYTES) {
       if (candidate) {
         throw new Error(
-          `Rollout state record exceeds the ${MAX_INCREMENTAL_READ_BYTES}-byte limit: ${rolloutPath}`
+          `Rollout state record exceeds the ${MAX_JSONL_RECORD_BYTES}-byte limit: ${rolloutPath}`
         );
       }
       // State markers occur in the JSON envelope or at the start of an
@@ -690,7 +684,7 @@ async function readRolloutBatch(
     ...(await readCompleteJsonl<RolloutLine>(rolloutPath, offset, {
       skipMalformed: true,
       validateRecord: (record) => normalizeRolloutRecord(record) !== null,
-      maxBytes: MAX_INCREMENTAL_READ_BYTES,
+      maxBytes: MAX_JSONL_RECORD_BYTES,
       batchBytes: 4 * 1024 * 1024,
     })),
     partialHistory: false,

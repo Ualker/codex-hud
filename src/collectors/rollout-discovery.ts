@@ -3,6 +3,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getSessionsDir } from '../utils/codex-path.js';
 import { fileWasReplaced, sameFileVersion, readFileVersion, type FileVersion } from '../utils/file-version.js';
+import { MAX_JSONL_RECORD_BYTES, JsonlReadError } from '../utils/jsonl-tail.js';
+import { logHudError } from '../utils/hud-log.js';
 import type { SessionInfo } from '../types.js';
 const DEFAULT_LOOKBACK_DAYS = 30;
 
@@ -31,36 +33,28 @@ export function normalizePath(input?: string | null): string | null {
 /**
  * Peek at the first line of a rollout file to get its CWD
  */
-function readFirstLine(filePath: string, maxBytes: number = 1024 * 1024): string | null {
+function readFirstLine(filePath: string): string | null {
   const fd = fs.openSync(filePath, 'r');
   try {
-    const bufferSize = 4096;
-    const buffer = Buffer.alloc(bufferSize);
-    let bytesReadTotal = 0;
-    let line = '';
-
-    while (bytesReadTotal < maxBytes) {
-      const bytesRead = fs.readSync(fd, buffer, 0, bufferSize, bytesReadTotal);
-      if (bytesRead <= 0) {
-        break;
-      }
-      bytesReadTotal += bytesRead;
-
-      const chunk = buffer.toString('utf8', 0, bytesRead);
-      const newlineIndex = chunk.indexOf('\n');
-      if (newlineIndex !== -1) {
-        line += chunk.slice(0, newlineIndex);
-        return line;
-      }
-
-      line += chunk;
+    const chunks: Buffer[] = [];
+    let length = 0;
+    while (length < MAX_JSONL_RECORD_BYTES) {
+      const chunkSize = length === 0 ? 4096 : 64 * 1024;
+      const buffer = Buffer.allocUnsafe(Math.min(chunkSize, MAX_JSONL_RECORD_BYTES - length));
+      const count = fs.readSync(fd, buffer, 0, buffer.length, length);
+      if (count === 0) break;
+      const bytes = buffer.subarray(0, count);
+      const newline = bytes.indexOf(0x0a);
+      const fragment = newline < 0 ? bytes : bytes.subarray(0, newline);
+      chunks.push(fragment);
+      length += fragment.length;
+      if (newline >= 0) break;
     }
-
-    if (bytesReadTotal >= maxBytes) {
-      throw new Error(`Rollout first line exceeds ${maxBytes} bytes: ${filePath}`);
+    if (length === MAX_JSONL_RECORD_BYTES) {
+      throw new JsonlReadError('JSONL_RECORD_TOO_LARGE', `Rollout first record exceeds the ${MAX_JSONL_RECORD_BYTES}-byte limit: ${filePath}`);
     }
-
-    return line.length > 0 ? line : null;
+    if (!length) return null;
+    return (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length)).toString('utf8');
   } finally {
     fs.closeSync(fd);
   }
@@ -71,6 +65,7 @@ interface RolloutCwdCacheEntry {
   sessionId: string | null;
   source?: SessionInfo['source'];
   version: FileVersion;
+  readLimitExceeded?: boolean;
 }
 
 // Appends cannot change session_meta, but rotation/replacement can. Keep the
@@ -88,7 +83,7 @@ export function peekRolloutMetadata(filePath: string): RolloutCwdCacheEntry | nu
     return null;
   }
   if (cached && !fileWasReplaced(cached.version, version) &&
-    ((cached.cwd !== null && cached.sessionId !== null) || sameFileVersion(cached.version, version))) {
+    (cached.readLimitExceeded || (cached.cwd !== null && cached.sessionId !== null) || sameFileVersion(cached.version, version))) {
     cached.version = version;
     return cached;
   }
@@ -96,6 +91,7 @@ export function peekRolloutMetadata(filePath: string): RolloutCwdCacheEntry | nu
   let cwd: string | null = null;
   let sessionId: string | null = null;
   let source: SessionInfo['source'];
+  let readLimitExceeded = false;
   try {
     const firstLine = readFirstLine(filePath);
     if (firstLine) {
@@ -108,14 +104,17 @@ export function peekRolloutMetadata(filePath: string): RolloutCwdCacheEntry | nu
         }
       }
     }
-  } catch {
-    // Ignore errors or malformed files
+  } catch (error) {
+    if (error instanceof JsonlReadError) {
+      readLimitExceeded = true;
+      logHudError('rollout-discovery', error);
+    }
   }
 
   if (rolloutCwdCache.size >= ROLLOUT_CWD_CACHE_LIMIT) {
     rolloutCwdCache.clear();
   }
-  const metadata = { cwd, sessionId, source, version };
+  const metadata = { cwd, sessionId, source, version, readLimitExceeded };
   rolloutCwdCache.set(filePath, metadata);
   return metadata;
 }

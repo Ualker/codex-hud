@@ -29,7 +29,7 @@ codex
 
 本仓库的 macOS/Linux 功能以 `main` 为维护分支；需要容器轮询兼容时使用 `74server`，该分支保留 `CHOKIDAR_USEPOLLING=1` 监听策略。Windows/WSL 属于上游的独立分支，不作为本 fork 的已验证安装入口。
 
-已有 checkout：`codex-hud-upgrade` 更新当前跟踪分支；`codex-hud-sync` 只构建当前源码并刷新别名。安装/同步会保留 shell 配置的符号链接、文件权限与托管段后面的用户覆盖，重复执行不会累积空行。构建完成后，用 `codex-hud --reload --target 完整会话名` 重启指定 HUD；同目录全部 HUD 使用 `--reload --all`。重启会检查 HUD Node 进程是否启动并保持存活，任何失败（含部分失败）均返回非零；主 Codex pane 保留。
+已有 checkout：`codex-hud-upgrade` 更新当前跟踪分支；`codex-hud-sync` 只构建当前源码并刷新别名。安装/同步会保留 shell 配置的符号链接、文件权限与托管段后面的用户覆盖，重复执行不会累积空行。构建完成后，用 `codex-hud --reload --target 完整会话名` 重启指定 HUD；同目录全部 HUD 使用 `--reload --all`。保存的项目目录无法进入时，重载会指出路径并保留原 HUD。重启会检查 HUD Node 进程是否启动并保持存活，任何失败（含部分失败）均返回非零；主 Codex pane 保留。
 
 如果源码快进后的运行产物切换失败，升级会尝试恢复旧依赖和构建；恢复也失败时会保留暂存目录与备份，报告路径并打印带目标检查的恢复命令。先解决文件系统错误、恢复缺失目录，再运行 `codex-hud-sync`。
 
@@ -52,6 +52,8 @@ codex
 | `codex-hud --hud-version` | 显示包版本和 checkout revision |
 
 ## 交互、恢复与诊断
+
+启动参数可以按任意顺序放在 Codex 参数之前，例如 `codex-hud --new-session --label "接口调试"`。
 
 以下按键在 HUD pane 获得焦点时使用；主 pane 中仍可通过 `Prefix+H` 切换视图。
 
@@ -81,7 +83,7 @@ npm run bench
 
 HUD 参数放在 Codex 参数或控制命令前。`standard` 保留常规布局；`coexist` 适合与 Codex 原生底栏共存，优先显示任务、子代理与告警，平静时的 Context 放进完整详情，高占用时仍显示。常驻权限标识改用信息强调色，与黄色即时告警区分。可选的 `blue-purple` 配色同步作用于 HUD 的蓝紫强调色和目标 tmux session；黄色告警、红色错误保持语义。`--tmux-style default` 恢复默认配色和局部 tmux 样式。`CODEX_HUD_THEME=blue-purple` 可单独设置 HUD 配色，优先于 tmux 样式；未设置样式变量的 shell 重载时，沿用该 session 的 tmux 配色。对应环境变量为 `CODEX_HUD_LABEL`、`CODEX_HUD_LAYOUT`、`CODEX_HUD_TMUX_STYLE`。
 
-日常权限行使用 `Approval: ask · [workspace-write]` 等短标识，`d` 保留完整权限与环境清单。切换模式、详情、工具和布局后会显示短暂反馈；终端支持焦点事件时，重新聚焦也显示当前模式。帮助使用实际安装的切换快捷键，窄屏分页后所有命令仍可访问。
+日常权限行使用 `Approval: ask · [workspace-write]` 等短标识，`d` 保留完整权限与环境清单。切换模式、详情、工具或布局后会短暂显示变更内容。重新聚焦 HUD 时，任务标题保留在首行，空间足够时显示快捷键。帮助使用实际安装的切换快捷键，窄屏分页后所有命令仍可访问。
 
 任务标题使用加粗文字，项目与地址作为辅助信息；5／8／12 行布局都优先保留审批、失败和额度耗尽，环境清单与历史随后显示。`t` 只调整工具文本，`d` 展开历史与环境信息，`c` 切换常规／原生底栏共存布局，偏好只作用于当前 HUD。按 `r` 可直接修改当前 HUD 的标签：`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空；空标签恢复任务标题。也可以使用上面的 `--label NAME --reload --target SESSION_NAME`，单独 `--label` 是启动参数。
 

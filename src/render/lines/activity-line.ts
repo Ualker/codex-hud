@@ -29,6 +29,7 @@ import type {
   RateLimitWindow,
   TurnActivity,
 } from '../../types.js';
+import { alertWindow } from '../../collectors/rate-limit-windows.js';
 import { hudDetailsExpanded } from '../detail-level.js';
 import { isExecutionTool } from '../../utils/tool-names.js';
 import { extractCommandHead } from '../../utils/command-head.js';
@@ -547,10 +548,9 @@ export function rateLimitAlertKind(
   ) {
     return null;
   }
-  if (
-    Boolean(limits.rate_limit_reached_type) ||
-    limits.spend_control_reached === true
-  ) {
+  const spent = alertWindow(limits);
+  if (spent && isExpiredWindow(spent, nowMs)) return null;
+  if (limits.rate_limit_reached_type || limits.spend_control_reached) {
     return 'reached';
   }
   const liveWindows = knownWindows.filter(

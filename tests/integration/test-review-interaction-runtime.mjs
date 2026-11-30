@@ -25,6 +25,14 @@ try {
  tmux(['set-option','-t','hud-one','@codex_hud_main_pane',main]);tmux(['set-option','-t','hud-one','@codex_hud_pane',hud]);
  const capture=()=>tmux(['capture-pane','-p','-t',hud]);
  await waitFor(()=>capture().includes('Runtime label'),'real renderer paints label');
+ tmux(['resize-window', '-t', 'hud-one', '-x', '60', '-y', '35']);
+ await waitFor(() => capture().split('\n')[0].includes('Runtime label'), 'title visible in a narrow HUD');
+ tmux(['send-keys', '-t', hud, '-H', '1b', '5b', '49']);
+ for (let sample = 0; sample < 8; sample++) {
+   await delay(75);
+   assert.ok(capture().split('\n')[0].includes('Runtime label'), 'focusing the HUD preserves the title');
+ }
+ tmux(['resize-window', '-t', 'hud-one', '-x', '150', '-y', '35']);
  tmux(['send-keys','-t',hud,'r']);
  await waitFor(()=>capture().includes('Rename this HUD'),'inline rename opens');
  tmux(['send-keys','-t',hud,'C-u']);

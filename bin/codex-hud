@@ -621,16 +621,21 @@ session_data_namespace() {
 # Runtime cwd is authoritative after /resume or a worktree switch. Older HUDs
 # without that option retain their launch-name compatibility path.
 session_matches_current_directory() {
-    local name="$1" stored canonical
+    local name="$1" marker="${2:-}" stored="${3:-}"
     [[ "$name" == codex-hud-* ]] || return 1
     if [[ -z "$DATA_NAMESPACE" ]]; then
         DATA_NAMESPACE=$(node "$HUD_DIR/dist/namespace.js" "${CODEX_HOME:-}" "${CODEX_SESSIONS_PATH:-}" "$HOME" "$PWD") || return 1
     fi
-    [[ "$(session_data_namespace "$name")" == "$DATA_NAMESPACE" ]] || return 1
-    stored=$(tmux show-option -qv -t "$name" @codex_hud_cwd 2>/dev/null || true)
+    if ! [[ "$marker" =~ ^[a-f0-9]{16}$ ]]; then
+        marker=$(session_data_namespace "$name") || return 1
+    fi
+    [[ "$marker" == "$DATA_NAMESPACE" ]] || return 1
+    if [[ "$#" -lt 3 ]]; then
+        stored=$(tmux show-option -qv -t "$name" @codex_hud_cwd 2>/dev/null || true)
+    fi
     if [[ -n "$stored" ]]; then
-        canonical=$(cd "$stored" 2>/dev/null && pwd -P) || canonical="$stored"
-        [[ "$canonical" == "$SESSION_CWD" ]]
+        # Different logical paths may name the same directory (including --cd).
+        [[ "$stored" == "$SESSION_CWD" || "$stored" -ef "$SESSION_CWD" ]]
         return
     fi
     case "$name" in
@@ -1206,7 +1211,7 @@ create_session() {
     hud_cmd=$(build_hud_pane_command "$cwd" "$main_pane_id" "$SESSION_NAME" "$session_start" "$toggle_key" "$HUD_HEIGHT" "$term_width")
     # --reload rebuilds the pane command from these instead of reviving the
     # original one, so a respawn bakes the caller's current environment.
-    tmux set-option -t "$SESSION_NAME" -q @codex_hud_cwd "$cwd"
+    tmux set-option -t "$SESSION_NAME" -q @codex_hud_cwd "$SESSION_CWD"
     tmux set-option -t "$SESSION_NAME" -q @codex_hud_session_start "$session_start"
     tmux set-option -t "$SESSION_NAME" -q @codex_hud_toggle_key "$toggle_key"
     
@@ -1299,25 +1304,7 @@ has_passthrough_command() {
 
 # Main function
 main() {
-    local codex_args=()
-
-    # Wrapper options precede Codex argv. Once Codex arguments begin, retain
-    # every byte, including option values and Codex's own -- delimiter.
-    while [[ "$#" -gt 0 ]]; do
-        case "$1" in
-            --attach)
-                FORCE_ATTACH="1"
-                ;;
-            --new-session)
-                FORCE_NEW_SESSION="1"
-                ;;
-            *)
-                codex_args+=("$@")
-                break
-                ;;
-        esac
-        shift
-    done
+    local codex_args=("$@")
 
     # Already inside a codex-hud tmux session (e.g. `codex resume ...` typed in
     # the codex pane after exit, with the shell alias active): run the real
@@ -1358,7 +1345,7 @@ main() {
     # Get current working directory
     local cwd
     cwd=$(get_cwd "${codex_args[@]}") || error "Unable to resolve Codex working directory."
-    SESSION_CWD="$cwd"
+    SESSION_CWD=$(cd -- "$cwd" && pwd -P) || error "Unable to resolve Codex working directory."
     PROJECT_SLUG=$(session_project_slug "$cwd")
     SESSION_HASH=$(hash_cwd "$cwd")
     LEGACY_SESSION_PREFIX="codex-hud-${SESSION_HASH}"
@@ -1599,7 +1586,7 @@ list_sessions() {
 
     echo "Active codex-hud sessions:"
     rows=$(tmux list-sessions \
-        -F "#{session_name}|#{@codex_hud_main_pane}|#{@codex_hud_pane}|#{?session_attached,attached,detached}" \
+        -F "#{session_name}|#{@codex_hud_main_pane}|#{@codex_hud_pane}|#{?session_attached,attached,detached}|#{session_created}|#{session_id}|#{@codex_hud_namespace}|#{@codex_hud_cwd}" \
         2>/dev/null | grep "^codex-hud-") || rows=""
     if [[ -z "$rows" ]]; then
         echo "  (none)"
@@ -1608,13 +1595,19 @@ list_sessions() {
 
     panes=$(tmux list-panes -a -F "#{pane_id}|#{?pane_dead,dead,live}|#{pane_pid}|#{pane_current_path}" 2>/dev/null) || panes=""
     # Recency is informational; automatic attachment selects detached sessions.
-    local newest_here
-    newest_here=$(printf '%s\n' "$rows" | cut -d'|' -f1 | sessions_in_current_directory | sort | tail -n1)
+    local newest_here created session_id marker stored
+    newest_here=$(
+        while IFS='|' read -r name main_pane hud_pane attached created session_id marker stored; do
+            if session_matches_current_directory "$name" "$marker" "$stored"; then
+                printf '%s|%s|%s\n' "$created" "$session_id" "$name"
+            fi
+        done <<< "$rows" | LC_ALL=C sort -t '|' -k1,1n -k2.2,2n -k3,3 | tail -n1 | cut -d'|' -f3
+    )
     process_table=$(ps -axww -o pid=,ppid=,etime=,comm=,command= 2>/dev/null) || process_table=""
     dist_mtime=$(file_mtime_epoch "$HUD_DIR/dist/index.js") || dist_mtime=""
     now=$(date +%s)
 
-    while IFS='|' read -r name main_pane hud_pane attached; do
+    while IFS='|' read -r name main_pane hud_pane attached created session_id marker stored; do
         [[ -n "$name" ]] || continue
         # The path is the last field and may itself contain the separator, so
         # take everything after the first three fields rather than field four.
@@ -1658,8 +1651,7 @@ reload_hud_pane_for_session() {
         return 1
     fi
     main_pane=$(get_main_pane_id_for_session "$session_name") || return 1
-    resolve_hud_height_for_tmux_target "$hud_pane" || return 1
-    set_fixed_hud_height "$session_name" "$hud_pane" "$HUD_HEIGHT" "$main_pane" || return 1
+    [[ -n "$main_pane" && "$main_pane" != "$hud_pane" ]] || return 1
     # Rebuild the pane command so the relaunch bakes the caller's *current*
     # environment (CODEX_HUD_NOTIFY_CMD and friends) instead of reviving the
     # values frozen at session creation. Sessions created by older wrappers
@@ -1668,7 +1660,13 @@ reload_hud_pane_for_session() {
     local stored_start
     local stored_toggle
     local pane_width
-    stored_cwd=$(tmux show-option -t "$session_name" -qv @codex_hud_cwd)
+    stored_cwd=$(tmux show-option -t "$session_name" -qv @codex_hud_cwd) || return 1
+    if [[ -n "$stored_cwd" ]] && ! (cd -- "$stored_cwd") 2>/dev/null; then
+        warn "Cannot reload HUD in $session_name: saved directory is unavailable: $stored_cwd"
+        return 1
+    fi
+    resolve_hud_height_for_tmux_target "$hud_pane" || return 1
+    set_fixed_hud_height "$session_name" "$hud_pane" "$HUD_HEIGHT" "$main_pane" || return 1
     stored_start=$(tmux show-option -t "$session_name" -qv @codex_hud_session_start)
     stored_toggle=$(tmux show-option -t "$session_name" -qv @codex_hud_toggle_key)
     if [[ -n "$stored_cwd" && -n "$stored_start" ]]; then
@@ -1843,8 +1841,13 @@ show_hud_version() {
 }
 
 # HUD options precede Codex arguments, whose own parsing remains untouched.
-while [[ "${1:-}" == --label || "${1:-}" == --layout || "${1:-}" == --tmux-style ]]; do
-    [[ "$#" -ge 2 ]] || error "$1 requires a value"
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --attach) FORCE_ATTACH="1"; shift; continue ;;
+        --new-session) FORCE_NEW_SESSION="1"; shift; continue ;;
+        --label|--layout|--tmux-style) [[ "$#" -ge 2 ]] || error "$1 requires a value" ;;
+        *) break ;;
+    esac
     case "$1" in
         --label) export CODEX_HUD_LABEL="$2" ;;
         --layout)
@@ -1856,6 +1859,13 @@ while [[ "${1:-}" == --label || "${1:-}" == --layout || "${1:-}" == --tmux-style
     esac
     shift 2
 done
+
+# Once a launch flag is present, the remaining arguments belong to Codex.
+# In particular a later --kill must never turn a launch into a HUD command.
+if [[ "$FORCE_ATTACH" == 1 || "$FORCE_NEW_SESSION" == 1 ]]; then
+    main "$@"
+    exit $?
+fi
 
 # Check for special flags first
 case "${1:-}" in

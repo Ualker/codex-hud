@@ -215,10 +215,13 @@ function graphemeWidth(grapheme: string): number {
       return 1;
     }
   }
-  if (
-    grapheme.includes('\u200d') ||
-    /\p{Extended_Pictographic}/u.test(grapheme)
-  ) {
+  // Text-presentation symbols such as ⚠ and © occupy one cell in tmux.
+  // Emoji presentation, flags, and keycaps occupy two cells per cluster.
+  if (!grapheme.includes('\uFE0E') && (
+    /\p{Emoji_Presentation}/u.test(grapheme) ||
+    /\p{Emoji}\uFE0F/u.test(grapheme) ||
+    /^[#*0-9]\uFE0F?\u20E3$/u.test(grapheme)
+  )) {
     return 2;
   }
 

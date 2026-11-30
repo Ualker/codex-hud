@@ -24,7 +24,7 @@ function writeReport(name, value) {
   fs.renameSync(temporary, file);
 }`;
 fs.writeFileSync(path.join(fixture, 'dist/index.js'), `${reportWriter}
-const report = {pid: process.pid, cwd: process.cwd(), hudCwd: process.env.CODEX_HUD_CWD, signals: 0};
+const report = {pid: process.pid, cwd: process.cwd(), hudCwd: process.env.CODEX_HUD_CWD, label: process.env.CODEX_HUD_LABEL, signals: 0};
 const save = () => writeReport('hud', report);
 for (const signal of ['SIGUSR1','SIGUSR2']) process.on(signal, () => {report.signals++; save();});
 save(); setInterval(() => {}, 1000);
@@ -59,7 +59,7 @@ try {
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120');
   for (const args of [['--cd', '../project b'], [`--cd=${projectB}`], ['-C../project b'], ['-c', '--cd', '--', '-C', '../project b']]) {
     for (const name of ['main', 'hud']) fs.rmSync(path.join(root, `${name}.json`), { force: true });
-    const child = spawn(path.join(fixture, 'bin/codex-hud'), ['--new-session', ...args], { cwd: projectA, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(path.join(fixture, 'bin/codex-hud'), ['--new-session', '--label', 'Project label', '--layout', 'coexist', ...args], { cwd: projectA, env, stdio: ['ignore', 'pipe', 'pipe'] });
     children.push(child);
     let output = '';
     child.stdout.on('data', chunk => output += chunk); child.stderr.on('data', chunk => output += chunk);
@@ -75,14 +75,16 @@ try {
     assert.equal(read('main').cwd, expected, output);
     assert.equal(read('hud').hudCwd, expected);
     assert.equal(read('hud').cwd, expected);
+    assert.equal(read('hud').label, 'Project label', 'HUD launch flags can follow --new-session');
     assert.equal(tmux('show-option', '-qv', '-t', session, '@codex_hud_cwd'), expected);
     assert.match(session, expected === projectA ? /^codex-hud-project-a-/ : /^codex-hud-project-b-/);
     assert.deepEqual(read('main').args, args, 'Codex argv retains its original relative paths and delimiters');
     const mainPane = tmux('show-option', '-qv', '-t', session, '@codex_hud_main_pane');
     const mainPid = tmux('display-message', '-p', '-t', mainPane, '#{pane_pid}');
-    const control = command => {
+    const control = (command, status = 0) => {
       const result = spawnSync(path.join(fixture, 'bin/codex-hud'), [command, '--target', session], { cwd: fixture, env: { ...env, COLUMNS: '40' }, encoding: 'utf8', timeout: 15000 });
-      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.equal(result.status, status, result.stdout + result.stderr);
+      return result.stderr;
     };
     control('--toggle-mode');
     tmux('new-window', '-t', session, '-n', 'extra', 'exec sleep 120');
@@ -91,6 +93,15 @@ try {
     await until(() => read('hud').signals === 3, 'controls target the HUD in a non-current window');
     control('--reload');
     assert.equal(tmux('display-message', '-p', '-t', mainPane, '#{pane_pid}'), mainPid, 'controls and reload preserve the main process');
+    if (args[0] === '--cd') {
+      const pane = tmux('show-option', '-qv', '-t', session, '@codex_hud_pane');
+      const hudPid = tmux('display-message', '-p', '-t', pane, '#{pane_pid}');
+      fs.renameSync(expected, expected + '.moved');
+      assert.ok(control('--reload', 1).includes(expected), 'report the missing directory');
+      assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_dead}|#{pane_pid}'), '0|' + hudPid);
+      assert.equal(tmux('display-message', '-p', '-t', mainPane, '#{pane_pid}'), mainPid);
+      fs.renameSync(expected + '.moved', expected);
+    }
     tmux('kill-session', '-t', session);
   }
   console.log('test-wrapper-working-directory: PASS');

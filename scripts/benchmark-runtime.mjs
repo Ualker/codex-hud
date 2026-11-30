@@ -79,9 +79,9 @@ try {
           encode('event_msg', { type: 'token_count', info: { last_token_usage: { total_tokens: 24000 }, model_context_window: 128000 } }));
         rollouts.push(rollout);
         const name = `codex-hud-benchmark-${i}`;
-        // A harmless sleeper with Codex's argv[0] exercises the live-process
-        // cache; an ordinary sleep would benchmark a permanently exited CLI.
-        const main = tmux(['new-session', '-d', '-s', name, '-P', '-F', '#{pane_id}', `exec /bin/bash -c 'exec -a codex sleep ${sleeperSeconds}'`]);
+        // tmux execs this argument vector directly, including Node paths with spaces.
+        const main = tmux(['new-session', '-d', '-s', name, '-P', '-F', '#{pane_id}',
+          process.execPath, '--title=codex', '-e', `setTimeout(() => {}, ${sleeperSeconds * 1000})`]);
         const mainPid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
         const pane = tmux(['split-window', '-d', '-t', name, '-P', '-F', '#{pane_id}', `exec sleep ${sleeperSeconds}`]);
         tmux(['set-option', '-t', name, '@codex_hud_pane', pane]);

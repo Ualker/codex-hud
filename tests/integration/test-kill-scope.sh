@@ -48,6 +48,7 @@ chmod +x "$FAKE_BIN_DIR/tmux"
 
 export PATH="$FAKE_BIN_DIR:$PATH"
 export HOME="$TEST_HOME"
+unset CODEX_HOME CODEX_SESSIONS_PATH
 
 cd "$WORK_DIR"
 

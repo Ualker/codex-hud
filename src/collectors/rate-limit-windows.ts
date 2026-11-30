@@ -16,6 +16,23 @@
 
 import type { RateLimitSnapshot, RateLimitWindow } from '../types.js';
 
+/** The reset that can release this alert. A spend control applies to the account. */
+export function alertWindow(limits: RateLimitSnapshot | undefined): RateLimitWindow | undefined {
+  if (!limits || limits.spend_control_reached) return undefined;
+  const windows = [limits.primary, limits.secondary].filter((w): w is RateLimitWindow => Boolean(w));
+  switch (limits.rate_limit_reached_type) {
+    case 'primary': return limits.primary ?? undefined;
+    case 'secondary': return limits.secondary ?? undefined;
+    case 'weekly': return windows.find(w => w.window_minutes === 7 * 24 * 60);
+    case 'five_hour': return windows.find(w => w.window_minutes === 5 * 60);
+  }
+  // Retained credit readings can identify a spent window even without a type.
+  // If both are spent, work can resume only after the later reset.
+  const spent = windows.filter(w => (w.used_percent ?? 0) >= 100);
+  return spent.sort((a, b) => (b.resets_at ?? 0) - (a.resets_at ?? 0))[0]
+    ?? (windows.length === 1 ? windows[0] : undefined);
+}
+
 function isLiveDatedWindow(
   window: RateLimitWindow | null | undefined,
   nowMs: number

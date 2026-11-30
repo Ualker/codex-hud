@@ -1,3 +1,4 @@
+import { rateLimitAlertKind, renderRateLimitLine } from '../../dist/render/lines/activity-line.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -73,6 +74,25 @@ try {
   assert.equal(selectedSession(remaining, 'removed'), undefined, 'removed explicit selection never targets another task');
   assert.equal(selectedSession(remaining, undefined), remaining[0], 'an initial unselected view can choose its first target');
   assert.equal(selectedSession(remaining, undefined, 'filtered-out'), remaining[0], 'a filter without an explicit selection can choose its first target');
+  const clock = 2_000_000_000;
+  const weekly = { limit_id: 'codex', rate_limit_reached_type: 'weekly',
+    primary: { window_minutes: 300, used_percent: 20, resets_at: clock + 100 },
+    secondary: { window_minutes: 10080, used_percent: 100, resets_at: clock + 3600 } };
+  const rolled = { ...weekly, primary: { ...weekly.primary, resets_at: clock + 18100 } };
+  const scope = limits => rateLimitNotificationScope(root, limits, clock * 1000);
+  assert.equal(scope(weekly), scope(rolled), 'healthy window rollover cannot re-notify a weekly exhaustion');
+  assert.notEqual(scope(weekly), scope({ ...weekly, secondary: { ...weekly.secondary, resets_at: clock + 604800 } }));
+  assert.equal(rateLimitAlertKind(rolled, clock * 1000), 'reached');
+  const reset = (clock + 3600) * 1000;
+  assert.equal(rateLimitAlertKind(rolled, reset), null);
+  const line = renderRateLimitLine({ rateLimits: rolled }, 110, reset, { includeBelowPressure: true });
+  assert.match(line, /5h 80% left/);
+  assert.doesNotMatch(line, /limit reached/);
+  const credits = { ...rolled, rate_limit_reached_type: null, windowsRetained: true, credits: { has_credits: false } };
+  assert.equal(rateLimitAlertKind(credits, clock * 1000), 'credits-exhausted');
+  assert.equal(rateLimitAlertKind(credits, reset), null, 'the known spent window releases the retained credit warning');
+  assert.equal(rateLimitAlertKind({ ...rolled, spend_control_reached: true }, reset), 'reached');
+  assert.equal(scope({ ...weekly, spend_control_reached: true }), scope({ ...rolled, spend_control_reached: true }));
   console.log('test-review-state-boundaries: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

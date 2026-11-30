@@ -28,7 +28,7 @@ tmux() {
     show-option)
       case "\${@: -1}" in
         @codex_hud_pane) echo %2 ;;
-        @codex_hud_cwd) [[ "$STORED" == yes ]] && echo /work || true ;;
+        @codex_hud_cwd) [[ "$STORED" == yes ]] && pwd || true ;;
         @codex_hud_session_start) [[ "$STORED" == yes ]] && echo 100 || true ;;
       esac ;;
     display) echo 80 ;;

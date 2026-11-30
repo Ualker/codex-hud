@@ -134,6 +134,9 @@ export interface SessionOverviewItem {
   label?: string;
   model?: string;
   turnActivity?: TurnActivity;
+  /** Raw log values survive temporary pane detector overrides and shared-cache handoff. */
+  rolloutPhase?: TurnPhase;
+  rolloutPendingQuestionCount?: number;
   lastActivityAt?: Date;
   activeAgentCount?: number;
   contextUsage?: ContextUsage;
