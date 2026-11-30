@@ -13,6 +13,7 @@ for (const width of [28, 60, 120]) {
   const contents = pages.flatMap(rows => rows.slice(1, -1)).map(stripAnsi).join('');
   assert.ok(contents.includes(target), 'full target remains recoverable across wrapped pages');
   assert.match(contents, /Cannot read session log/);
+  assert.match(contents, /Quota: unavailable/);
   assert.match(contents, /codex-hud --doctor --json/);
 }
 const overview = { ...data, inspectionVisible: false, displayMode: 'overview', overviewSelectionId: 'selected',

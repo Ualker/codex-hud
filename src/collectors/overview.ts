@@ -8,7 +8,8 @@ import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapsho
 import { withDetectorPhases } from '../utils/detector-phases.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { isSubagentSessionSource } from './agent-activity.js';
-import { findActiveRollouts, peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
+import { OverviewRollouts } from './overview-rollouts.js';
+import { peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
 import { hudBindingRowId, listOpenHudBindings, type OpenHudBinding } from './open-huds.js';
 import { compareOverviewSessions } from './overview-order.js';
 import { RolloutParser } from './rollout.js';
@@ -47,6 +48,7 @@ function reviveOverview(value: unknown): SessionOverview | null {
 
 /** Small row snapshots outlive parsers; work and memory stay bounded even with 100 open HUDs. */
 export class OverviewCollector {
+  private readonly discovery = new OverviewRollouts();
   private parsers = new Map<string, RolloutParser>();
   private checkedAt = new Map<string, number>();
   private checkedVersions = new Map<string, { size: number; modifiedAt: number }>();
@@ -58,7 +60,10 @@ export class OverviewCollector {
 
   constructor(private options: { shared?: boolean; now?: () => number } = {}) {}
 
-  noteRolloutChanged(): void { this.changeGeneration++; }
+  noteRolloutChanged(file?: string): void {
+    this.changeGeneration++;
+    if (file) this.checkedVersions.delete(file);
+  }
   noteBindingChanged(): void {
     this.bindingGeneration++;
     this.noteRolloutChanged();
@@ -78,7 +83,8 @@ export class OverviewCollector {
     // socket or another user's server are never valid navigation targets here.
     const server = process.env.TMUX?.split(',')[0] ?? process.env.TMUX_TMPDIR ?? 'default';
     const privacy = process.env.CODEX_HUD_HIDE_TITLES === '1' ? '-private' : '';
-    const cacheKey = `overview-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
+    // Older HUDs publish rows without rollout paths or pending question counts.
+    const cacheKey = `overview-v2-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
     const shared = this.options.shared === false || this.hasPendingChanges()
       ? null : readSharedSnapshot(cacheKey, 1500, reviveOverview, now);
     if (shared?.namespace === namespace && shared.updatedAt > this.previous.updatedAt) {
@@ -86,8 +92,9 @@ export class OverviewCollector {
       this.lastParseCount = 0;
       return shared;
     }
+    const started = performance.now();
     const [scanned, bindings] = await Promise.all([
-      Promise.resolve(findActiveRollouts(30 * 60, undefined, 1, { strict: true })),
+      this.discovery.find(now),
       listOpenHudBindings({ strict: true, namespace }),
     ]);
     const filesById = new Map<string, SessionFile>();
@@ -112,13 +119,13 @@ export class OverviewCollector {
         (metadata?.sessionId && metadata.sessionId !== binding.sessionId)) {
         withoutRollout.push(binding);
       } else {
-        filesById.set(binding.sessionId, { path: binding.rolloutPath, sessionId: binding.sessionId, size: stats.size, timestamp: stats.mtime, modifiedAt: stats.mtime });
+        filesById.set(binding.sessionId, { path: binding.rolloutPath, sessionId: binding.sessionId, source: metadata?.source, size: stats.size, timestamp: stats.mtime, modifiedAt: stats.mtime });
       }
     }
     // Identity/type metadata outlives the much smaller parser LRU. Filtering
     // before scheduling also keeps deferred subagents out of placeholder rows.
     const files = [...filesById.values()].filter(file =>
-      !isSubagentSessionSource(peekRolloutMetadata(file.path)?.source));
+      !isSubagentSessionSource(file.source));
 
     const previousById = new Map(this.previous.sessions.map(row => [row.id, row]));
     const priority = new Set(priorityIds);
@@ -137,7 +144,6 @@ export class OverviewCollector {
     };
     files.sort((a, b) => urgency(b) - urgency(a));
     const sessions: SessionOverviewItem[] = [];
-    const started = performance.now();
     this.lastParseCount = 0;
     for (const file of files) {
       let parser = this.parsers.get(file.path);
@@ -173,7 +179,7 @@ export class OverviewCollector {
       // parsing must not publish that old local state with a fresh timestamp.
       if (!result?.session || identityMismatch || (!parsed && previous)) {
         sessions.push({
-          ...previous, id: file.sessionId,
+          ...previous, id: file.sessionId, rolloutPath: file.path,
           cwd: previous?.cwd ?? binding?.cwd,
           projectName: previous?.projectName ?? (binding?.cwd ? path.basename(binding.cwd) : undefined),
           title: sessionTitle(previous?.title, binding?.label), label: binding?.label,
@@ -187,11 +193,12 @@ export class OverviewCollector {
       const usage = result.tokenUsage;
       const context = usage ? buildContextUsage(usage, result.compactCount, result.lastCompactTime ?? undefined) : undefined;
       sessions.push({
-        id: result.session.id, cwd: result.session.cwd,
+        id: result.session.id, rolloutPath: file.path, cwd: result.session.cwd,
         projectName: path.basename(result.session.cwd), tmuxSession: binding?.tmuxSession, tmuxPane: binding?.tmuxPane,
         title: sessionTitle(result.session.title, binding?.label), label: binding?.label, model: result.session.model,
         turnActivity: withDetectorPhases(result.turnActivity, binding?.approvalNeeded === true,
           binding?.likelyInterrupted === true, binding?.codexExited === true, result.lastEventTime ?? undefined),
+        pendingQuestionCount: binding?.freshPrompt || binding?.codexExited ? 0 : result.pendingQuestionCount,
         lastActivityAt: result.lastEventTime ?? result.turnActivity?.lastActivityAt,
         contextUsage: context ?? undefined,
         unavailable, refreshing: deferred || result.hasMore === true,

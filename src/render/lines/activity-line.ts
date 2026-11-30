@@ -409,11 +409,11 @@ function turnPhasePresentation(
 export function renderTurnActivityLine(
   activity: TurnActivity | undefined,
   width: number = Number.POSITIVE_INFINITY,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  pendingQuestions = 0
 ): string | null {
-  if (!activity) {
-    return null;
-  }
+  const pending = pendingQuestions > 0 ? theme.warning(`${pendingQuestions} to answer`) : '';
+  if (!activity) return pending || null;
   const presentation = turnPhasePresentation(activity, nowMs);
   const eventAgeMs = Math.max(
     0,
@@ -441,9 +441,10 @@ export function renderTurnActivityLine(
   const base = presentation.color(
     `${presentation.icon} ${presentation.label}`
   );
-  let line = base + lastTurn + freshness;
+  const status = pending ? `${base} · ${pending}` : base;
+  let line = status + lastTurn + freshness;
   if (lastTurn && Number.isFinite(width) && visualLength(line) > width) {
-    line = base + freshness;
+    line = status + freshness;
   }
   return truncateAnsi(line, width);
 }

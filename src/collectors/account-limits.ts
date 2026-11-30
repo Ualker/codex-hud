@@ -20,8 +20,7 @@ import * as path from 'node:path';
 
 import type { RateLimitSnapshot } from '../types.js';
 import { findActiveRollouts, peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
-import { getStateDatabaseCandidates } from './state-databases.js';
-import { querySqlite } from './sqlite.js';
+import { recentIndexedRolloutPaths } from './state-databases.js';
 import { listOpenHudBindings } from './open-huds.js';
 import { getSessionsDir } from '../utils/codex-path.js';
 import { validRateLimits } from '../protocol/rollout-record.js';
@@ -188,15 +187,8 @@ export async function findLatestAccountRateLimits(activePaths: readonly string[]
     for (const binding of process.env.TMUX ? await listOpenHudBindings() : []) {
       if (binding.rolloutPath) paths.add(binding.rolloutPath);
     }
-    for (const database of getStateDatabaseCandidates().slice(0, 2)) {
-      const columns = await querySqlite(database, ['PRAGMA table_info(threads)']);
-      if (!columns?.split('\n').some(row => row.split('\x1f')[1] === 'updated_at')) continue;
-      const cutoff = Math.floor(Date.now() / 1000) - LOOKBACK_SECONDS;
-      const rows = await querySqlite(database, [
-        `SELECT rollout_path FROM threads WHERE updated_at >= ${cutoff} AND archived = 0 ORDER BY updated_at DESC LIMIT 96`,
-      ]);
-      for (const file of rows?.split('\n') ?? []) if (file) paths.add(file);
-    }
+    const indexed = await recentIndexedRolloutPaths(Date.now() - LOOKBACK_SECONDS * 1000, 96);
+    for (const file of indexed ?? []) paths.add(file);
     const sessionsRoot = fs.realpathSync(getSessionsDir()) + path.sep;
     const known = new Set(candidates.map(candidate => candidate.path));
     for (const file of [...paths].slice(0, 192)) {
@@ -275,38 +267,33 @@ export async function findLatestAccountRateLimits(activePaths: readonly string[]
  * within one window only ever grows: the newer reading is never the more
  * optimistic mistake.
  */
+export function selectRateLimits(
+  sessionLimits: RateLimitSnapshot | null | undefined,
+  sessionObservedAt: Date | null | undefined,
+  account: AccountRateLimits | null | undefined
+): { limits: RateLimitSnapshot; source: 'session log' | 'account logs'; observedAt?: Date } | undefined {
+  const session = sessionLimits
+    ? { limits: sessionLimits, source: 'session log' as const, observedAt: sessionObservedAt ?? undefined }
+    : undefined;
+  if (!account) return session;
+  const accountReading = { ...account, source: 'account logs' as const };
+  if (!session) return accountReading;
+
+  const newerAccount = account.observedAt.getTime() >= (session.observedAt?.getTime() ?? 0);
+  if (hasRateLimitSignal(session.limits) !== hasRateLimitSignal(account.limits)) {
+    const newest = newerAccount ? accountReading : session;
+    const older = newerAccount ? session : accountReading;
+    return { ...newest, limits: retainRateLimitWindows(older.limits, newest.limits, newest.observedAt?.getTime() ?? 0) };
+  }
+  if (session.limits.limit_id !== undefined && account.limits.limit_id !== undefined &&
+      session.limits.limit_id !== account.limits.limit_id) return session;
+  return newerAccount ? accountReading : session;
+}
+
 export function preferFreshestRateLimits(
   sessionLimits: RateLimitSnapshot | null | undefined,
   sessionObservedAt: Date | null | undefined,
   account: AccountRateLimits | null | undefined
 ): RateLimitSnapshot | undefined {
-  if (!account) {
-    return sessionLimits ?? undefined;
-  }
-  if (!sessionLimits) {
-    return account.limits;
-  }
-  const sessionInformative = hasRateLimitSignal(sessionLimits);
-  const accountInformative = hasRateLimitSignal(account.limits);
-  const sessionAt = sessionObservedAt?.getTime() ?? 0;
-  if (sessionInformative !== accountInformative) {
-    // A fresh windowless exhaustion is meaningful even when its own file
-    // has never recorded percentages. Preserve the other source's windows.
-    if (account.observedAt.getTime() >= sessionAt) {
-      return retainRateLimitWindows(sessionLimits, account.limits, account.observedAt.getTime());
-    }
-    return retainRateLimitWindows(account.limits, sessionLimits, sessionAt);
-  }
-  const sessionLimitId = sessionLimits.limit_id;
-  const accountLimitId = account.limits.limit_id;
-  if (
-    sessionLimitId !== undefined &&
-    accountLimitId !== undefined &&
-    sessionLimitId !== accountLimitId
-  ) {
-    return sessionLimits;
-  }
-  return account.observedAt.getTime() >= sessionAt
-    ? account.limits
-    : sessionLimits;
+  return selectRateLimits(sessionLimits, sessionObservedAt, account)?.limits;
 }

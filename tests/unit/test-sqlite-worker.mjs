@@ -102,6 +102,19 @@ try {
   try { ({ DatabaseSync } = await import('node:sqlite')); }
   catch (error) { if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error; }
   if (DatabaseSync) {
+    const locked = path.join(root, 'brief-lock.sqlite');
+    const holder = new DatabaseSync(locked);
+    try {
+      holder.exec("CREATE TABLE facts(value); INSERT INTO facts VALUES ('old');");
+      assert.equal(await querySqlite(locked, ['SELECT value FROM facts']), 'old');
+      holder.exec("BEGIN EXCLUSIVE; UPDATE facts SET value='after lock';");
+      const released = new Promise(resolve => setTimeout(() => { holder.exec('COMMIT'); resolve(); }, 30));
+      const observed = await querySqlite(locked, ['SELECT value FROM facts LIMIT 1']);
+      await released;
+      assert.equal(observed, 'after lock', 'a brief writer lock must not fail a reader');
+    } finally {
+      holder.close();
+    }
     await checkReplacedWalFiles(DatabaseSync);
     const writer = new DatabaseSync(wal);
     writer.exec('PRAGMA wal_autocheckpoint=0');

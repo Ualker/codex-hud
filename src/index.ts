@@ -34,7 +34,7 @@ import {
 } from './collectors/open-huds.js';
 import {
   findLatestAccountRateLimits,
-  preferFreshestRateLimits,
+  selectRateLimits,
   type AccountRateLimits,
 } from './collectors/account-limits.js';
 import { OverviewCollector } from './collectors/overview.js';
@@ -173,6 +173,8 @@ let isShuttingDown = false;
 let gitRefreshTimer: NodeJS.Timeout | null = null;
 let projectRefreshTimer: NodeJS.Timeout | null = null;
 let accountLimitsRefreshTimer: NodeJS.Timeout | null = null;
+let lastOverviewRefreshMs = 0;
+let overviewWakeTimer: NodeJS.Timeout | null = null;
 let overviewRefreshTimer: NodeJS.Timeout | null = null;
 let agentRefreshTimer: NodeJS.Timeout | null = null;
 let rolloutFallbackTimer: NodeJS.Timeout | null = null;
@@ -255,6 +257,8 @@ function toggleDisplayMode(): void {
     void overviewCache.refresh(true).catch(() => {
       // Keep the previous overview snapshot.
     });
+  } else {
+    hudFileWatcher.setOverviewRolloutPaths([]);
   }
 }
 
@@ -553,11 +557,15 @@ function currentOverviewRowId(): string | undefined {
 }
 
 async function refreshOverviewData(): Promise<SessionOverview> {
-  return overviewCollector.refresh([
+  const snapshot = await overviewCollector.refresh([
     overviewSelectionId,
     currentOverviewRowId(),
     ...overviewCache.get().sessions.slice(0, 8).map(row => row.id),
   ].filter((id): id is string => Boolean(id)));
+  if (displayMode === 'overview' && !isShuttingDown) {
+    hudFileWatcher.setOverviewRolloutPaths(snapshot.sessions.flatMap(row => typeof row.rolloutPath === 'string' ? [row.rolloutPath] : []));
+  }
+  return snapshot;
 }
 
 const overviewCache = new AsyncSnapshotCache<SessionOverview>(
@@ -812,20 +820,20 @@ function collectData(): HudData {
     rolloutData?.lastCompactTime
   );
   const accountLimits = accountLimitsCache.get();
-  const rateLimits = preferFreshestRateLimits(
+  const quotaReading = selectRateLimits(
     rolloutData?.rateLimits,
     rolloutData?.rateLimitsAt,
     accountLimits
   );
+  const rateLimits = quotaReading?.limits;
   // Pure memory: both sources feed the trend so the baseline builds from
   // every dated reading, not just whichever snapshot wins the display.
   quotaTrend.observe(rolloutData?.rateLimits, rolloutData?.rateLimitsAt);
   quotaTrend.observe(accountLimits?.limits, accountLimits?.observedAt);
   const quotaProjections = quotaTrend.projectAll(rateLimits) ?? undefined;
   const boundSession = rolloutData?.session ?? session?.metadata ?? undefined;
-  const quotaFromAccount = rateLimits === accountLimits?.limits;
-  const freshness = { rateLimitsSource: quotaFromAccount ? 'account logs' : 'session log',
-    rateLimitsObservedAt: (quotaFromAccount ? accountLimits?.observedAt : rolloutData?.rateLimitsAt) ?? undefined,
+  const freshness = { rateLimitsSource: quotaReading?.source ?? 'unavailable',
+    rateLimitsObservedAt: quotaReading?.observedAt,
     pendingBytes: rolloutData?.pendingBytes };
   const codexExited = codexLiveness.isCodexGone() && isLivenessProbeCandidate({
     turnActivity: rolloutData?.turnActivity, lastEventAt: rolloutData?.lastEventTime,
@@ -838,9 +846,12 @@ function collectData(): HudData {
     rolloutData?.lastEventTime ?? undefined
   );
 
+  const pendingQuestionCount = codexExited || freshPromptDetector.isPaneOnFreshSession()
+    ? 0 : rolloutData?.pendingQuestionCount;
   if (displayMode === 'overview') {
     return {
       ...baseData,
+      pendingQuestionCount,
       ...freshness,
       displayMode,
       overview: overviewCache.get(),
@@ -877,6 +888,7 @@ function collectData(): HudData {
 
   return {
     ...baseData,
+    pendingQuestionCount,
     ...freshness,
     session: boundSession,
     toolActivity: rolloutData?.toolActivity ?? undefined,
@@ -1107,6 +1119,7 @@ async function shutdown(): Promise<void> {
   if (accountLimitsRefreshTimer) {
     clearInterval(accountLimitsRefreshTimer);
   }
+  if (overviewWakeTimer) clearTimeout(overviewWakeTimer);
   if (overviewRefreshTimer) {
     clearInterval(overviewRefreshTimer);
   }
@@ -1155,7 +1168,6 @@ function startCollectorTimers(): void {
   let lastGitRefreshMs = 0;
   let lastAgentsRefreshMs = 0;
   let lastRolloutSweepMs = 0;
-  let lastOverviewRefreshMs = 0;
   let lastAccountLimitsRefreshMs = Date.now();
 
   gitRefreshTimer = setInterval(() => {
@@ -1314,10 +1326,16 @@ function setupKeyListener(): void {
     }
     const navigation = ['j', 'k', '\u001b[A', '\u001b[B'].includes(input);
     const direction = input === 'j' || input === '\u001b[B' ? 1 : -1;
-    if ((helpVisible || inspectionVisible) && navigation) {
-      if (inspectionVisible) inspectionPage += direction;
-      else helpPage += direction;
-      renderNow();
+    if (TOGGLE_KEYS.includes(input)) {
+      toggleDisplayMode();
+      return;
+    }
+    if (helpVisible || inspectionVisible) {
+      if (navigation) {
+        if (inspectionVisible) inspectionPage += direction;
+        else helpPage += direction;
+        renderNow();
+      }
       return;
     }
     if (input === 'c' || input === 'C') {
@@ -1351,10 +1369,6 @@ function setupKeyListener(): void {
         });
         return;
       }
-    }
-    if (TOGGLE_KEYS.includes(input)) {
-      toggleDisplayMode();
-      return;
     }
     let notice: string;
     if (input === 't' || input === 'T') {
@@ -1457,9 +1471,30 @@ async function main(): Promise<void> {
     void refreshSlowProject(true);
   });
 
+  // Coalesce peer appends without running the current pane's binding probes.
+  const schedulePeerRefresh = (): void => {
+    if (displayMode !== 'overview' || isShuttingDown || overviewWakeTimer) return;
+    overviewWakeTimer = setTimeout(async () => {
+      overviewWakeTimer = null;
+      if (displayMode !== 'overview' || isShuttingDown) return;
+      lastOverviewRefreshMs = Date.now();
+      try {
+        await overviewCache.refresh(true);
+        renderNow();
+        if (overviewCollector.hasPendingChanges()) schedulePeerRefresh();
+      } catch { /* The regular refresh retries and retains the last snapshot. */ }
+    }, Math.max(100, lastOverviewRefreshMs + 1000 - Date.now()));
+  };
+  hudFileWatcher.onOverviewChange(rolloutPath => {
+    if (displayMode !== 'overview') return;
+    overviewCollector.noteRolloutChanged(rolloutPath);
+    noteWakeSignal();
+    schedulePeerRefresh();
+  });
+
   hudFileWatcher.onRolloutChange(async (rolloutPath, event) => {
     const wakingOverview = displayMode === 'overview' && computeCadence().deepIdle;
-    overviewCollector.noteRolloutChanged();
+    overviewCollector.noteRolloutChanged(rolloutPath);
     if (wakingOverview) {
       noteWakeSignal();
       // Wake the data cache as well as the render timer. A refresh already
@@ -1471,7 +1506,7 @@ async function main(): Promise<void> {
     }
     const generation = bindingGeneration;
     const currentPath = sessionFinder.getCurrentSession()?.path;
-    const trackedAgent = agentActivityCollector.noteRolloutChanged(rolloutPath);
+    const trackedAgent = agentActivityCollector.noteRolloutChanged(rolloutPath, event === 'add');
     const candidate = !trackedAgent && rolloutPath !== currentPath && await isRootRolloutForCwd(rolloutPath,HUD_CWD_REAL);
     if (candidate) sessionFinder.setDeepIdle(false);
     // Parsing the bound file must not wait for unrelated process/SQLite

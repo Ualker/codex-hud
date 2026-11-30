@@ -121,9 +121,10 @@ session，并保证该行在 session 数超过可显示行数时仍然可见。�
 也同样传播：该行显示 `Ready`，并撤下上一任务的标题、Context 和活动状态。每行末尾是承载它的 tmux
 session 名——即 `tmux ls` 和 session 选择器里显示的那个名字，所以看到需要处理的行就
 能直接定位；仅由 rollout 扫描发现、没有 HUD pane 的 session 回退显示 Session ID。
-只有列出的 session 使用了不同模型时才会出现模型列；宽度允许时还有一列标题——会话的
-首条提示词，也就是 `codex resume` 列表里用的那个标签——因为同一项目开两个 session 时，
-两行此前只差一段不透明 tmux 名的尾巴；单视图第 1 行也显示同一个标题。账号配额窗口列在 session 之后
+概览只在模型不同时显示模型列。标题取第一条实质请求，跳过单独的“你好”等问候，手动设置的标签优先。单视图使用相同的标题。同一目录的多个会话在窄窗中共用一个项目名，给任务标题留出更多空间。
+异步提问送达后，活动状态旁会出现 `1 to answer`（窄概览显示 `Q1`），也能用 `f` 筛出。每个问题按调用 ID 和序号结算，结构化答复或对应回合的取消会更新计数。任务继续运行或完成时，仍可看到待回答的问题。帮助和诊断页中，Enter 不会打开背后选中的会话。
+
+账号配额窗口列在 session 之后
 ——它是唯一对所有行同时成立的数字；只有用量高到构成告警时，它才会占用一行 session
 列表。扫描在进入该模式时才发起，因此当前 HUD 绑定的 session 会立即列出，其余稍后
 补齐。聚焦 HUD 后按 `t`，或在主 pane 执行 `codex-hud --cycle-details`，可循环切换工具详情（`targets` → `full` → `off`）。按 `d` 独立切换 HUD 简洁/完整详情。
@@ -156,7 +157,7 @@ Ctx: ███████▁▁▁▁▁ 55% left (70.4K) · ↻3
 ● exec: npm test 1.4s · ✗ exec: rg pattern @other-repo exit 1
 ```
 
-上下文进度条是"油量表"语义：实心格表示剩余量，与旁边的 `% left` 文字一致；颜色反映压力（青 → 黄 → 红）。`Last call` 是最近一次模型请求的 token 用量，一个用户回合可能包含多次模型请求，`Total` 是本 session 的累计消耗。标题取自会话的首条提示词。全部字形都来自一套在缺少半填充圆和浅色阴影的终端字体上验证过的安全集（◐ ░ ⏸ 在那里会变宽或高度不齐）：活动标记是每绘一帧跳一次的圆点，进度条底纹是低块，暂停的调用标 `▲`。
+上下文进度条是"油量表"语义：实心格表示剩余量，与旁边的 `% left` 文字一致；颜色反映压力（青 → 黄 → 红）。`Last call` 是最近一次模型请求的 token 用量，一个用户回合可能包含多次模型请求，`Total` 是本 session 的累计消耗。标题取自会话的第一条实质请求。全部字形都来自一套在缺少半填充圆和浅色阴影的终端字体上验证过的安全集（◐ ░ ⏸ 在那里会变宽或高度不齐）：活动标记是每绘一帧跳一次的圆点，进度条底纹是低块，暂停的调用标 `▲`。
 
 尚未绑定 Codex session 时，HUD 显示 `○ Waiting for a Codex session…`，而不是渲染一个可能被误认为故障的半截画面。
 
@@ -281,7 +282,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | `CODEX_HUD_ANIMATION` | `1` | 设为 `0` 固定活动图标，保留文字状态变化 |
 | `CODEX_HUD_MODE` | `single` | 初始显示模式：`single` 或 `overview` |
 | `CODEX_HUD_THEME` | 跟随 `CODEX_HUD_TMUX_STYLE` | HUD 强调色：`default` / `blue-purple`（深色终端）；尊重 `NO_COLOR` |
-| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` 用终端前景色显示辅助信息，取消淡化；概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
+| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` 用终端前景色显示活动、模型和辅助文字，取消淡化；概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
 | `CODEX_HUD_HIDE_TITLES` | `0` | `1` 隐藏提示词生成的会话标题，使用不含这些标题的独立总览缓存；手动 `--label` 保留。重载沿用，显式设为 `0` 关闭 |
 | `CODEX_HUD_LOG_FILE` | 每用户默认路径 | 将 HUD 诊断信息（watcher/渲染/追踪错误）追加写入该文件。macOS 默认 `~/Library/Logs/codex-hud/hud.log`，其他平台为 `$XDG_STATE_HOME/codex-hud/hud.log`；设为 `off` 则丢弃 |
 | `CODEX_HUD_NO_ATTACH` | `0` | 已废弃：强制新建会话而不复用 |

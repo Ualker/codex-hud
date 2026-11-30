@@ -1,3 +1,5 @@
+import { basename } from 'node:path';
+import { parseRolloutFilename } from './rollout-discovery.js';
 import { asRecord, AGENT_ACTIVITY_KINDS, type JsonRecord } from '../protocol/rollout-record.js';
 import type {
   AgentActivity,
@@ -783,9 +785,13 @@ export class AgentActivityCollector {
     return [...this.nodes.values()].flatMap(node => node.rolloutPath ? [node.rolloutPath] : []);
   }
 
-  noteRolloutChanged(filePath: string): boolean {
+  noteRolloutChanged(filePath: string, added = false): boolean {
+    // A child may be announced before its JSONL exists. Wake its exact-id
+    // resolver on creation, then let the normal parent/metadata checks run.
+    const appearedId = added ? parseRolloutFilename(basename(filePath))?.sessionId : undefined;
     let tracked = false;
-    for (const node of this.nodes.values()) if (node.rolloutPath === filePath) {
+    for (const node of this.nodes.values()) if (node.rolloutPath === filePath ||
+      (node.trackingError !== null && node.threadId === appearedId)) {
       node.nextCheckAtMs = 0;
       node.nextRetryAtMs = 0;
       tracked = true;

@@ -26,3 +26,5 @@ assert.equal(contrast.status, 0, contrast.stderr);
 const [address, selected] = JSON.parse(contrast.stdout);
 assert.equal(address, 'address', 'high contrast uses the terminal foreground for auxiliary text');
 assert.match(selected, /\x1b\[7m/, 'selection uses reverse video without a theme-specific background');
+const brightTheme = render({ CODEX_HUD_THEME: 'blue-purple', CODEX_HUD_HIGH_CONTRAST: '1' });
+assert.deepEqual(brightTheme.slice(0, 2), ['model', 'info'], 'key text follows the terminal foreground on white or black');

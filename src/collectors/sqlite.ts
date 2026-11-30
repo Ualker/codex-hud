@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mergeSqliteDiagnostics } from '../utils/sqlite-probe.js';
+import { mergeSqliteDiagnostics, SQLITE_BUSY_TIMEOUT_MS } from '../utils/sqlite-probe.js';
 import { startProbe } from '../utils/probe-latency.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { logHudError } from '../utils/hud-log.js';
@@ -195,7 +195,7 @@ async function execute(file: string, statements: string[]): Promise<string | nul
     if (nativeSupported) return reply.value;
   }
   try {
-    const result = await exec('sqlite3', ['-readonly', '-separator', '\x1f', file, statements.join(';\n') + ';'], {
+    const result = await exec('sqlite3', ['-readonly', '-cmd', `.timeout ${SQLITE_BUSY_TIMEOUT_MS}`, '-separator', '\x1f', file, statements.join(';\n') + ';'], {
       encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024,
     });
     return result.stdout.trimEnd();

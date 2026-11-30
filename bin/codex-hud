@@ -1180,7 +1180,7 @@ create_session() {
     # not append kill-session because detach/terminal-close sessions are reusable.
     local codex_launch_cmd
     codex_launch_cmd="${attach_gate_cmd}cd ${cwd_escaped} && $codex_cmd || :; exec $resume_shell_escaped"
-    tmux respawn-pane -k -t "$main_pane_id" "$codex_launch_cmd"
+    tmux respawn-pane -k -t "$main_pane_id" bash -c "$codex_launch_cmd"
     SESSION_CODEX_STARTED="true"
     
     # Wait a moment for the session to be ready

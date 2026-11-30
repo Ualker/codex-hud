@@ -13,6 +13,7 @@ export interface SessionFile {
   size: number;
   modifiedAt: Date;
   metadata?: SessionInfo;
+  source?: SessionInfo['source'];
 }
 
 export function normalizePath(input?: string | null): string | null {
@@ -154,7 +155,7 @@ export function parseRolloutFilename(filename: string): { timestamp: Date; sessi
 /**
  * Find all rollout files in a date directory
  */
-function findRolloutsInDir(dirPath: string, strict: boolean = false): SessionFile[] {
+function findRolloutsInDir(dirPath: string, strict = false, sinceMs = -Infinity): SessionFile[] {
   const results: SessionFile[] = [];
 
   if (!strict && !fs.existsSync(dirPath)) {
@@ -177,7 +178,7 @@ function findRolloutsInDir(dirPath: string, strict: boolean = false): SessionFil
       const fullPath = path.join(dirPath, file);
       try {
         const stats = fs.statSync(fullPath);
-        if (!stats.isFile()) continue;
+        if (!stats.isFile() || stats.mtimeMs < sinceMs) continue;
         if (peekRolloutMetadata(fullPath)?.sessionId !== parsed.sessionId) continue;
         results.push({
           path: fullPath,
@@ -302,13 +303,12 @@ export function findActiveRollouts(
     const day = date.getDate().toString().padStart(2, '0');
 
     const dayDir = path.join(sessionsDir, year, month, day);
-    rollouts = rollouts.concat(findRolloutsInDir(dayDir, options.strict));
+    rollouts = rollouts.concat(findRolloutsInDir(dayDir, options.strict, cutoff.getTime()));
   }
 
   // Filter to recently modified and CWD
   return rollouts
     .filter((r) => {
-      if (r.modifiedAt < cutoff) return false;
       if (normalizedTarget && peekRolloutCwd(r.path) !== normalizedTarget) return false;
       return true;
     })

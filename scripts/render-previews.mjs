@@ -39,7 +39,7 @@ const data = {
   planProgress: { totalSteps: 7, completedSteps: 4, steps: [{ step: 'Verify layout and control regressions', status: 'in_progress' }] },
 };
 const sessions = ['Review compact layout', 'Check async collectors', 'Release checklist'].map((title, i) => ({
-  id: `session-demo-00${i + 1}`, projectName: 'codex-hud', title,
+  id: `session-demo-00${i + 1}`, projectName: 'codex-hud', cwd: '/work/codex-hud', title,
   model: 'gpt-6-astra', tmuxSession: `codex-hud-demo-20260909${100000 + i * 1000}-${11223 + i}`,
   tmuxPane: `%${11 + i * 2}`,
   turnActivity: { phase: ['running-tool', 'awaiting-approval', 'idle'][i] },

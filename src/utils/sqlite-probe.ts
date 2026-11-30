@@ -5,6 +5,9 @@ interface Database {
   prepare(sql: string): { all(): Record<string, unknown>[] };
 }
 
+// Short writer/checkpoint locks are normal. Both read-only backends wait
+// off the UI thread; persistent locks still surface as failed queries.
+export const SQLITE_BUSY_TIMEOUT_MS = 100;
 const BUDGET_MS = 50;
 const loggedAt = new Map<string, number>();
 let diagnostics = { statements: 0, failures: 0, overBudget: 0, maxMs: 0, lastErrorCode: '' };

@@ -390,12 +390,12 @@ function renderExpandedLayout(
     data.turnActivity?.phase === 'awaiting-approval',
     data.session?.cwd ?? data.project.cwd
   );
-  const turnLine = renderTurnActivityLine(data.turnActivity, width);
+  const turnLine = renderTurnActivityLine(data.turnActivity, width, Date.now(), data.pendingQuestionCount);
   const turnLineShown = paneFreshLine ?? turnLine;
   const awaitingApproval =
     data.turnActivity?.phase === 'awaiting-approval';
   const urgentTurn = Boolean(turnLineShown &&
-    ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(data.turnActivity?.phase ?? '') &&
+    ((data.pendingQuestionCount ?? 0) > 0 || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(data.turnActivity?.phase ?? '')) &&
     !paneFreshLine);
   const agentLines = renderAgentLines(data.agentActivity, width);
   const agentSummaryLine = renderAgentSummaryLine(data.agentActivity, width);
@@ -600,7 +600,7 @@ function renderCoexistLayout(data: HudData, layout: LayoutConfig, width: number,
   // Actionable state and capacity precede expandable agent/history rows.
   const state = data.paneFreshSession
     ? colors.dim('Session ready · no turns yet')
-    : renderTurnActivityLine(data.turnActivity, width) ?? renderBindingHintLine(data, width);
+    : renderTurnActivityLine(data.turnActivity, width, Date.now(), data.pendingQuestionCount) ?? renderBindingHintLine(data, width);
   const rows = [
     identity, state,
     rateLimitAlertKind(data.rateLimits, now) !== null ? renderRateLimitLine(data, width, now) : null,

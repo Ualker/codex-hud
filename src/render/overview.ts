@@ -98,7 +98,14 @@ export function renderOverviewLayout(
   const summary = data.overviewFilter === 'attention'
     ? `Attention ${attentionCount}/${sessions.length} · f show all`
     : `All ${sessions.length} · ${attentionCount} need attention · f filter`;
-  const summaryLine = data.overview?.namespace ? colors.dim(summary) : null;
+  const compactColumns = width < 72;
+  const matching = filteredSessions(sessions, data.overviewFilter ?? 'all');
+  const first = matching[0];
+  const groupWidth = Math.min(18, width - visualLength(summary) - 3);
+  const sharedProject = compactColumns && matching.length > 1 && data.overview?.namespace && groupWidth >= 4 &&
+    first.cwd && first.projectName && matching.every(row => row.cwd === first.cwd) && matching.some(row => row.title)
+      ? truncate(sanitizeTerminalText(first.projectName), groupWidth) : '';
+  const summaryLine = data.overview?.namespace ? colors.dim(sharedProject ? `${sharedProject} · ${summary}` : summary) : null;
   const healthLine = renderHealthLine({
     ...data,
     protocolHealth: undefined,
@@ -130,7 +137,7 @@ export function renderOverviewLayout(
     }
   }
 
-  allSessions = filteredSessions(allSessions, data.overviewFilter ?? 'all');
+  allSessions = allSessions === sessions ? matching : filteredSessions(allSessions, data.overviewFilter ?? 'all');
   if (!allSessions.length) return [
     ...emptyStateWarnings,
     colors.dim(healthLine ? 'No matching cached sessions · f: show all' : 'No sessions need attention · f: show all'),
@@ -207,6 +214,7 @@ export function renderOverviewLayout(
 
   // Pad the leading columns to shared widths so the overview scans as a table.
   const projectNames = overview.sessions.map((session) => {
+    if (sharedProject) return session.id === data.overviewSelfSessionId ? '[me]' : '';
     const shortId = session.id.length > 8 ? session.id.slice(0, 8) : session.id;
     const project =
       sanitizeTerminalText(
@@ -217,7 +225,12 @@ export function renderOverviewLayout(
   const desiredProjectWidth = Math.max(
     ...projectNames.map((name) => visualLength(name))
   );
-  const phaseLabels = overview.sessions.map((session) => phaseLabel(session));
+  const phaseLabels = overview.sessions.map(session => {
+    const phase = phaseLabel(session);
+    const count = session.pendingQuestionCount ?? 0;
+    if (!count || session.freshPrompt) return phase;
+    return phase + theme.warning(compactColumns ? ` Q${count}` : ` · ${count} to answer`);
+  });
   const phaseColumnWidth = Math.max(
     ...phaseLabels.map((label) => visualLength(label))
   );
@@ -225,7 +238,6 @@ export function renderOverviewLayout(
   // Sessions without context data (never started, or a rollout that could not
   // be parsed) must still occupy the gauge column, or every column after them
   // shifts left and the table stops scanning as a table.
-  const compactColumns = width < 72;
   const contextText = (session: SessionOverviewItem): string => {
     const ctx = session.freshPrompt || session.unavailable ? undefined : session.contextUsage;
     return ctx
@@ -328,7 +340,7 @@ export function renderOverviewLayout(
     const selected = session.id === data.overviewSelectionId && Boolean(session.tmuxSession);
     const marker = selected ? theme.info('> ') : '  ';
     const row = truncateAnsi(marker + parts.join(columnSeparator), width);
-    return selected ? colors.underline(row) : row;
+    return selected ? theme.selection(row) : row;
   });
 
   if (scanningNote) {
@@ -369,6 +381,7 @@ function boundSessionAsOverviewItem(
     title: data.sessionLabel || session.title,
     model: session.model,
     turnActivity: data.turnActivity,
+    pendingQuestionCount: data.pendingQuestionCount,
     lastActivityAt: data.turnActivity?.lastActivityAt,
     contextUsage: data.contextUsage,
   };
