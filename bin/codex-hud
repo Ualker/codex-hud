@@ -685,7 +685,10 @@ configure_session_attachments() {
     local session="$1" current updated name hooks old_hook
     # Let tmux refresh the outer terminal's identity on every attach, including
     # a plain 'tmux attach' after the original cmux tab has been closed.
-    current=$(tmux display-message -p -t "$session:" '#{update-environment}') || return 1
+    # On tmux 3.2a the format expansion for an array is empty. show-options
+    # returns one entry per line, including the inherited list for this session.
+    current=$(tmux show-options -Aqv -t "$session" update-environment) || return 1
+    current=${current//$'\n'/ }
     updated="$current"
     for name in CMUX_WORKSPACE_ID CMUX_SURFACE_ID; do
         case " $updated " in
