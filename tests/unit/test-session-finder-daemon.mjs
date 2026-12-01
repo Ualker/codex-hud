@@ -579,9 +579,19 @@ log(T0 + 12_000, 502, span('thread/start', 1), THREAD_D);
 log(T0 + 17_000, 103, span('thread/start', 2), THREAD_A);
 log(T0 + 26_000, 103, span('thread/start', 5), THREAD_B);
 log(T0 + 34_000, 103, span('thread/start', 8), THREAD_C);
+const heartbeatMs = Date.now() - 30_000 + 0.5;
 for (const connection of [2, 5, 8]) {
-  log(Date.now() - 30_000, 103, span('account/rateLimits/read', connection));
+  log(heartbeatMs, 103, span('account/rateLimits/read', connection));
 }
+// Same integer millisecond, wrong process and plain body text are three
+// distinct near misses when a later HUD verifies connection 8's old lastMs.
+log(heartbeatMs - 0.25, 103, span('account/read', 8));
+log(heartbeatMs, 777, span('account/read', 8));
+log(heartbeatMs, 103, 'previous request mentioned app_server.connection_id=8');
+// Real SQLite timestamps have nanoseconds. The persisted JS millisecond
+// number rounds this fraction and cannot reproduce the original ts_nanos.
+executeSql(dbPath, `UPDATE logs SET ts_nanos = ts_nanos + 137
+  WHERE ts = ${Math.floor(heartbeatMs / 1000)} AND ts_nanos = ${(heartbeatMs % 1000) * 1_000_000};`);
 // Rows a daemon client does log can name other panes' threads: %3's TUI
 // mentions A, and %4's agents overview lists A and B (Train2, 12:49).
 log(Date.now() - 20_000, 302, 'thread named by the TUI', THREAD_A);
@@ -790,6 +800,74 @@ try {
     { '%2': rolloutB, '%3': rolloutC },
     'a reloaded HUD picks up the ledger its predecessors recorded'
   );
+
+  const modern = JSON.parse(record);
+  const legacy = structuredClone(modern);
+  delete legacy.value.dbIdentity;
+  const { processUuid, lastRowId } = legacy.value.ledger;
+  const reloadFrom = (envelope) => {
+    fs.writeFileSync(sharedFile, JSON.stringify(envelope));
+    return reload();
+  };
+  // Remove even X so connection 5 needs both its saved firstMs for pairing
+  // and its saved selection for B. Its exact old heartbeat still exists
+  // although a newer request has advanced the live connection's lastMs.
+  // Connection 8's exact request now exists only above the snapshot cursor.
+  executeSql(dbPath, `DELETE FROM logs WHERE thread_id = '${THREAD_X}';
+    UPDATE logs SET id = (SELECT MAX(id) + 1 FROM logs)
+    WHERE process_uuid = '${processUuid}' AND feedback_log_body = '${q(span('account/rateLimits/read', 8))}';`);
+  log(Date.now() - 2000, 103, span('account/read', 5));
+  const recovered = { '%2': rolloutB, '%3': null };
+  const unbound = { '%2': null, '%3': null };
+  assert.deepEqual(reloadFrom(legacy), recovered,
+    'only a real request for this process, connection and lastMs within the old cursor recovers a pruned selection');
+  const upgraded = JSON.parse(fs.readFileSync(sharedFile));
+  assert.equal(upgraded.value.dbIdentity, modern.value.dbIdentity, 'the next HUD receives a current-format snapshot');
+  assert.deepEqual(reload(), recovered, 'an unverified sibling stays unbound after the migration has been written');
+
+  const previousDaemon = structuredClone(legacy);
+  previousDaemon.value.ledger.processUuid = `pid:${fixturePid(103)}:previous-incarnation`;
+  assert.deepEqual(reloadFrom(previousDaemon), unbound, 'the same daemon PID cannot admit another process UUID');
+
+  // Byte-for-byte identical requests and a matching path/watermark cannot
+  // override an explicit identity from the original database.
+  fs.copyFileSync(dbPath, `${dbPath}.replacement`);
+  fs.renameSync(`${dbPath}.replacement`, dbPath);
+  assert.deepEqual(reloadFrom(modern), unbound, 'a known mismatched database inode cannot enter legacy recovery');
+
+  // Ensure the maximum ID is exactly the snapshot cursor even when the
+  // original final (unrelated) row was pruned along with B's thread.
+  executeSql(dbPath, `DELETE FROM logs WHERE id > ${lastRowId};
+    INSERT OR IGNORE INTO logs (id, ts, ts_nanos, level, target)
+    VALUES (${lastRowId}, ${Math.floor(heartbeatMs / 1000)}, 0, 'INFO', 'fixture');`);
+  assert.deepEqual(reloadFrom(legacy), recovered, 'a legacy cursor equal to the database watermark is admissible');
+  executeSql(dbPath, `DELETE FROM logs WHERE id = ${lastRowId};`);
+  assert.deepEqual(reloadFrom(legacy), unbound, 'a database behind the legacy cursor rejects even a real older heartbeat');
+
+  // Make the cursor admissible again, then prune the client's connect line.
+  // These synthetic PIDs have no OS birth time from either /proc or ps.
+  log(Date.now(), 777, 'unrelated activity');
+  executeSql(dbPath, `DELETE FROM logs WHERE process_uuid = 'pid:${fixturePid(202)}:uuid-${fixturePid(202)}'
+    AND feedback_log_body LIKE 'connected app-server%';`);
+  assert.deepEqual(reloadFrom(legacy), unbound,
+    'an uncorroborated old client PID cannot claim a verified daemon connection after the connect line is pruned');
+
+  // Supply the same OS birth observations on every test platform, including
+  // Linux where these synthetic PIDs deliberately have no real /proc entries.
+  const { verifyLegacyDaemonLedger } = await import('../../dist/collectors/legacy-daemon-ledger.js');
+  const client = { pid: String(fixturePid(202)), startMs: T0 + 5_000 };
+  const peer = { pid: String(fixturePid(302)), startMs: T0 + 9_000 };
+  const confirmed = await verifyLegacyDaemonLedger(dbPath, legacy.value.ledger, [client, peer]);
+  assert.deepEqual(confirmed?.connectedAtMs, [[client.pid, T0 + 6_630]],
+    'a unique old connect can be recovered for the same live TUI after its SQLite line is pruned');
+  const reused = await verifyLegacyDaemonLedger(dbPath, legacy.value.ledger, [{ ...client, startMs: T0 + 15_000 }, peer]);
+  assert.deepEqual(reused?.connectedAtMs, [], 'the same TUI PID with a later OS birth cannot claim the old connect');
+  const ambiguous = structuredClone(legacy.value.ledger);
+  const original = new Map(ambiguous.connections).get(5);
+  ambiguous.connections.push([99, { ...original, firstMs: original.firstMs + 50 }]);
+  const competing = await verifyLegacyDaemonLedger(dbPath, ambiguous, [client, peer]);
+  assert.deepEqual(competing?.connectedAtMs, [],
+    'a sibling without surviving requests still makes the historical client-to-connection pairing ambiguous');
 
   console.log('test-session-finder-daemon: PASS');
 } finally {
