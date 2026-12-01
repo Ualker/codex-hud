@@ -86,14 +86,18 @@ function verifiedClosures(session: SessionInfo): Map<string, number> | undefined
   }
 }
 
-export function reconcilePendingQuestions(questions: PendingQuestions, session: SessionInfo | null): number {
+export function reconcilePendingQuestions(
+  questions: PendingQuestions,
+  session: SessionInfo | null,
+  asOf = Infinity,
+): number {
   const count = questions.count();
   if (!count || !session) return count;
   const closures = verifiedClosures(session);
   if (!closures) return count;
   questions.settle((call, index, askedAt) => {
     const closedAt = closures.get(`async:${call}:${index}`);
-    return closedAt !== undefined && askedAt > 0 && closedAt >= askedAt;
+    return closedAt !== undefined && askedAt > 0 && askedAt <= closedAt && closedAt <= asOf;
   });
   return questions.count();
 }

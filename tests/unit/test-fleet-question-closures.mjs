@@ -75,6 +75,14 @@ try {
   fs.renameSync(file, file + '.old');
   fs.writeFileSync(file, header + request('batch', ['First?', 'Replacement?']));
   assert.equal((await live.parse()).pendingQuestionCount, 2, 'a replaced rollout cannot inherit the old cursor');
+
+  const answer = JSON.stringify({ type: 'response_item', timestamp: new Date((time + 5) * 1000).toISOString(),
+    payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '> Same title?\n\nYes.' }] } });
+  fs.writeFileSync(file, header + request('batch', ['Same title?', 'Same title?']) + answer + '\n');
+  publish({ ...cursor(), closed: { [sibling]: { ...receipt, at: time + 10 } } });
+  assert.equal((await parser().parse()).pendingQuestionCount, 1, 'a later closure cannot disambiguate an earlier quote');
+  publish({ ...cursor(), closed: { [sibling]: { ...receipt, at: time + 1 } } });
+  assert.equal((await parser().parse()).pendingQuestionCount, 0, 'one title was unique by the time the user answered');
   console.log('test-fleet-question-closures: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
