@@ -6,6 +6,8 @@
 import type { HudData, RenderOptions, LayoutConfig, LayoutMode } from '../types.js';
 import { renderHud } from './header.js';
 import { hudDetailsNotice } from './detail-level.js';
+import { compactHeaderControls, markHiddenRows } from './viewport.js';
+import type { MouseControl } from '../utils/mouse-input.js';
 import {
   advanceSpinnerFrame,
   colors,
@@ -25,7 +27,7 @@ const SHOW_CURSOR = '\x1b[?25h';
 // WheelUpPane binding sees `mouse_any_flag` and hands wheel and click events
 // to the pane (`send-keys -M`) instead of entering copy-mode — which froze
 // the view on its last frame, indistinguishable from a dead HUD. The events
-// let [view] toggle the view; wheel reports are consumed without changing modes.
+// activate the displayed header controls and navigate lists or overlay pages.
 const MOUSE_ON = '\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1004h';
 const MOUSE_OFF = '\x1b[?2004l\x1b[?1004l\x1b[?1006l\x1b[?1000l';
 
@@ -35,17 +37,17 @@ let hasEverRendered = false;
 // the binding this session actually has. It used to teach only the clunky
 // path (focus the pane first) even when the wrapper had installed a global
 // toggle that works from the Codex pane.
-const STATUS_HINT = process.env.CODEX_HUD_TOGGLE_KEY
-  ? `[view] · ${process.env.CODEX_HUD_TOGGLE_KEY} view · t tools · d details · r rename · i info · ? help`
-  : '[view] · Ctrl+T view · t tools · d details · r rename · i info · ? help';
-let viewHotspot: { start: number; end: number } | undefined;
+const STATUS_HINT = `[view] [?] help · ${process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T'} view · t tools · d details · r rename · i info`;
+let headerButtons: { start: number; hasHelp: boolean } | undefined;
 
-export function isViewToggleClick(column: number, row: number): boolean {
-  return row === 1 && viewHotspot !== undefined
-    && column >= viewHotspot.start && column <= viewHotspot.end;
+export function headerControlAt(column: number, row: number): MouseControl | null {
+  if (row !== 1 || !headerButtons) return null;
+  const offset = column - headerButtons.start;
+  if (offset >= 0 && offset < '[view]'.length) return 'view';
+  if (headerButtons.hasHelp && offset >= 7 && offset < 10) return 'help';
+  return null;
 }
-// The hint is for discoverability; after a few minutes it has served its
-// purpose and the first line gets its full width back.
+// After the initial teaching hint expires, only the two buttons need space.
 const STATUS_HINT_VISIBLE_MS = 5 * 60_000;
 const RENDERER_LOADED_AT = Date.now();
 // Once the initial window closes the hint is the only record of the hotkeys,
@@ -73,7 +75,7 @@ function statusHintVisible(): boolean {
  */
 export function invalidateRenderedFrame(): void {
   lastStdoutFrame = null;
-  viewHotspot = undefined;
+  headerButtons = undefined;
 }
 
 /**
@@ -85,7 +87,7 @@ export function invalidateRenderedFrame(): void {
  * thing the failure path must do is look broken.
  */
 export function renderFallbackFrame(summary: string): void {
-  viewHotspot = undefined;
+  headerButtons = undefined;
   try {
     const width = getTerminalWidth();
     const height = Math.max(1, getTerminalHeight());
@@ -108,16 +110,18 @@ export function renderFallbackFrame(summary: string): void {
 }
 
 function applyStatusHint(lines: string[], width: number, hint: string, notice: string | null = null): string[] {
-  viewHotspot = undefined;
+  headerButtons = undefined;
   if (!hint || lines.length === 0 || width <= 0) {
     return lines;
   }
 
   let firstLine = lines[0] ?? '';
-  const noticeHint = notice ? truncateAnsi(`[view] ${notice}`, Math.max(0, width - 1)) : '';
+  const controls = compactHeaderControls(width);
+  if (!controls) return lines;
+  const noticeHint = notice ? truncateAnsi(`${controls} ${notice}`, width - 1) : '';
   const showNotice = noticeHint.length > 0 && visualLength(noticeHint) + 1 <= width;
   const shownHint = showNotice ? noticeHint
-    : visualLength(firstLine) + 1 + visualLength(hint) <= width ? hint : '[view]';
+    : visualLength(firstLine) + 1 + visualLength(hint) <= width ? hint : controls;
   const status = colors.dim(shownHint);
   const statusLen = visualLength(status);
   if (statusLen + 1 > width) {
@@ -132,7 +136,7 @@ function applyStatusHint(lines: string[], width: number, hint: string, notice: s
   }
 
   const padded = padEnd(firstLine, width - statusLen - 1);
-  viewHotspot = { start: width - statusLen + 1, end: width - statusLen + 6 };
+  headerButtons = { start: width - statusLen + 1, hasHelp: shownHint.startsWith('[view] [?]') };
   const nextLines = [...lines];
   nextLines[0] = `${padded} ${status}`;
   return nextLines;
@@ -185,20 +189,7 @@ export function fitLinesToViewport(
   }
 
   const limited = lines.slice(0, maxLines);
-  const truncatedCount = lines.length - maxLines;
-  const moreText = `+${truncatedCount} hidden`;
-  const indicator = colors.dim(moreText);
-  const separatorWidth = 1;
-  const available = Math.max(
-    0,
-    width - visualLength(indicator) - separatorWidth
-  );
-  const preserved = truncateAnsi(
-    limited[limited.length - 1] ?? '',
-    available
-  );
-  limited[limited.length - 1] =
-    available > 0 ? `${preserved} ${indicator}` : truncateAnsi(indicator, width);
+  limited[maxLines - 1] = markHiddenRows(limited[maxLines - 1], lines.length - maxLines, width);
   return limited;
 }
 
@@ -263,7 +254,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
   
   const maxLines = Math.max(1, height);
   const hintVisible = statusHintVisible();
-  const hint = data.labelDraft !== undefined ? '' : hintVisible ? STATUS_HINT : '[view]';
+  const hint = data.labelDraft !== undefined ? '' : hintVisible ? STATUS_HINT : compactHeaderControls(width);
   const options: RenderOptions = {
     measure: { wantedRows: 0 },
     width,
@@ -281,7 +272,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
   advanceSpinnerFrame();
   const fitted = fitLinesToViewport(renderHud(data, options), maxLines, width);
   const lines = truncateLines(
-    applyStatusHint(fitted, width, hint, data.uiNotice ?? hudDetailsNotice()),
+    applyStatusHint(fitted, width, hint, maxLines > 1 ? data.uiNotice ?? hudDetailsNotice() : null),
     width
   );
   // The layout reports its uncompressed height using the cells already

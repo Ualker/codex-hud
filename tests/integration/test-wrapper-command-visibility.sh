@@ -113,16 +113,16 @@ export TMUX_PANE_HEIGHT="5"
 
 "$ROOT_DIR/bin/codex-hud" --new-session >"$OUTPUT_FILE" 2>&1
 
-if grep -q '^send-keys .*@codex_hud_client_attached' "$LOG_FILE"; then
+if grep -q '^send-keys .*#{session_attached}' "$LOG_FILE"; then
   fail "Codex launch is still injected into the interactive shell with send-keys"
 fi
 
-launch_line="$(grep -m1 '^respawn-pane .*@codex_hud_client_attached' "$LOG_FILE" || true)"
+launch_line="$(grep -m1 '^respawn-pane .*#{session_attached}' "$LOG_FILE" || true)"
 if [[ -z "$launch_line" ]]; then
   fail "expected a direct respawn-pane launch command"
 fi
 
-for required in '@codex_hud_client_attached' 'cd ' 'codex' 'exec '; do
+for required in '#{session_attached}' 'cd ' 'codex' 'exec '; do
   if [[ "$launch_line" != *"$required"* ]]; then
     fail "respawn-pane launch is missing required component: $required"
   fi
@@ -169,7 +169,7 @@ export CMUX_CODEX_WRAPPER_SHIM="$TEST_TMP_DIR/missing-cmux-codex-shim"
 export CMUX_BUNDLED_CLI_PATH="$CMUX_BIN_DIR/cmux"
 "$ROOT_DIR/bin/codex-hud" --new-session >"$STALE_SHIM_OUTPUT_FILE" 2>&1
 
-launch_line="$(grep -m1 '^respawn-pane .*@codex_hud_client_attached' "$LOG_FILE" || true)"
+launch_line="$(grep -m1 '^respawn-pane .*#{session_attached}' "$LOG_FILE" || true)"
 escaped_cmux_wrapper_path="$(printf '%q' "$CMUX_WRAPPER_PATH")"
 if [[ "$launch_line" != *"$escaped_cmux_wrapper_path"* ]]; then
   fail "stale cmux shim did not fall back to the stable cmux-codex-wrapper"

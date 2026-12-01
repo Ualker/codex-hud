@@ -25,17 +25,16 @@ UPGRADE_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-upgrade"
 UNINSTALL_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-uninstall"
 BACKUP_FILE="$HOME/.codex-hud-backup-aliases"
 MARKER="# codex-hud alias"
-SOURCE_MARKER="# codex-hud: load bashrc"
 MODE="install"
-UPGRADE_TRANSACTION_ROOT=""
-UPGRADE_WORKTREE=""
-UPGRADE_BACKUP_ROOT=""
+BUILD_TRANSACTION_ROOT=""
+BUILD_CANDIDATE=""
+BUILD_BACKUP_ROOT=""
 UPGRADE_ORIGINAL_HEAD=""
-UPGRADE_ARTIFACTS_ACTIVATED="0"
-UPGRADE_NEW_NODE_MODULES="0"
-UPGRADE_NEW_DIST="0"
-UPGRADE_HAD_NODE_MODULES="0"
-UPGRADE_HAD_DIST="0"
+BUILD_ARTIFACTS_ACTIVATED="0"
+BUILD_NEW_NODE_MODULES="0"
+BUILD_NEW_DIST="0"
+BUILD_HAD_NODE_MODULES="0"
+BUILD_HAD_DIST="0"
 
 # Print functions
 error() { echo -e "${RED}Error:${NC} $1" >&2; exit 1; }
@@ -198,13 +197,6 @@ process.exit(major > 20 || (major === 20 && minor >= 19) ? 0 : 1);
     fi
 }
 
-# Detect user's shell
-detect_shell() {
-    local shell_name
-    shell_name=$(basename "$SHELL")
-    echo "$shell_name"
-}
-
 # Get zsh rc file location (respects ZDOTDIR when set)
 get_zsh_rc_file() {
     if [[ -n "${ZDOTDIR:-}" ]]; then
@@ -219,25 +211,6 @@ get_zsh_rc_file() {
         return 0
     fi
     echo "$HOME/.zshrc"
-}
-
-# Get the RC file for a given shell
-get_rc_file() {
-    local shell_name="$1"
-    case "$shell_name" in
-        bash)
-            echo "$HOME/.bashrc"
-            ;;
-        zsh)
-            get_zsh_rc_file
-            ;;
-        fish)
-            echo "$HOME/.config/fish/config.fish"
-            ;;
-        *)
-            echo ""
-            ;;
-    esac
 }
 
 # Backup existing codex aliases if present
@@ -280,118 +253,6 @@ backup_existing_aliases() {
     fi
 }
 
-# An alias body is parsed again when invoked. Quote the command path for
-# that parse, then quote the whole body when writing the RC assignment.
-alias_literal() {
-    local value="$1"
-    if [[ "$2" == "fish" ]]; then
-        value=${value//\\/\\\\}
-    fi
-    printf "'"
-    while [[ "$value" == *"'"* ]]; do
-        printf '%s%s' "${value%%\'*}" "'\\''"
-        value="${value#*\'}"
-    done
-    printf "%s'" "$value"
-}
-
-write_aliases() {
-    local rc_file="$1" shell_name="$2"
-    local separator="=" name target body
-    [[ "$shell_name" != "fish" ]] || separator=" "
-    for name in codex-hud codex cx codex-resume codex-hud-install codex-hud-sync codex-hud-upgrade codex-hud-uninstall; do
-        case "$name" in
-            codex-hud-install) target="$INSTALL_CMD_PATH" ;;
-            codex-hud-sync) target="$SYNC_CMD_PATH" ;;
-            codex-hud-upgrade) target="$UPGRADE_CMD_PATH" ;;
-            codex-hud-uninstall) target="$UNINSTALL_CMD_PATH" ;;
-            *) target="$WRAPPER_PATH" ;;
-        esac
-        body="$target"
-        if [[ "$target" == *[!a-zA-Z0-9_./-]* ]]; then
-            body=$(alias_literal "$target" "$shell_name") || return 1
-        fi
-        [[ "$name" != "codex-resume" ]] || body+=" resume"
-        printf 'alias %s%s%s  %s\n' "$name" "$separator" "$(alias_literal "$body" "$shell_name")" "$MARKER" >> "$rc_file" || return 1
-    done
-}
-
-strip_managed_aliases() {
-    local rc_file
-    rc_file=$(resolve_rc_path "$1") || return 1
-    local replacement_file="${2:-}"
-    local temp_file
-    temp_file=$(prepare_rc_temp "$rc_file") || return 1
-
-    awk \
-        -v replacement="$replacement_file" \
-        -v marker="$MARKER" \
-        -v wrapper="$WRAPPER_PATH" \
-        -v install_cmd="$INSTALL_CMD_PATH" \
-        -v sync_cmd="$SYNC_CMD_PATH" \
-        -v upgrade_cmd="$UPGRADE_CMD_PATH" \
-        -v uninstall_cmd="$UNINSTALL_CMD_PATH" '
-        function emit_replacement(    line) {
-            if (replacement != "" && !inserted) {
-                while ((getline line < replacement) > 0) {
-                    print line
-                }
-                close(replacement)
-                inserted = 1
-            }
-        }
-        function managed_alias(line) {
-            return line ~ /^alias (codex-hud|codex|cx|codex-resume|codex-hud-install|codex-hud-sync|codex-hud-upgrade|codex-hud-uninstall)(=| )/
-        }
-        function current_managed_alias(line) {
-            return line == "alias codex-hud=\047" wrapper "\047" ||
-                line == "alias codex=\047" wrapper "\047" ||
-                line == "alias cx=\047" wrapper "\047" ||
-                line == "alias codex-resume=\047" wrapper " resume\047" ||
-                line == "alias codex-hud-install=\047" install_cmd "\047" ||
-                line == "alias codex-hud-sync=\047" sync_cmd "\047" ||
-                line == "alias codex-hud-upgrade=\047" upgrade_cmd "\047" ||
-                line == "alias codex-hud-uninstall=\047" uninstall_cmd "\047" ||
-                line == "alias codex-hud \047" wrapper "\047" ||
-                line == "alias codex \047" wrapper "\047" ||
-                line == "alias cx \047" wrapper "\047" ||
-                line == "alias codex-resume \047" wrapper " resume\047" ||
-                line == "alias codex-hud-install \047" install_cmd "\047" ||
-                line == "alias codex-hud-sync \047" sync_cmd "\047" ||
-                line == "alias codex-hud-upgrade \047" upgrade_cmd "\047" ||
-                line == "alias codex-hud-uninstall \047" uninstall_cmd "\047"
-        }
-        index($0, marker) {
-            emit_replacement()
-            if ($0 ~ "^[[:space:]]*" marker "[[:space:]]*$") {
-                legacy_block = 1
-            }
-            next
-        }
-        legacy_block && managed_alias($0) {
-            emit_replacement()
-            next
-        }
-        legacy_block {
-            legacy_block = 0
-        }
-        current_managed_alias($0) {
-            emit_replacement()
-            next
-        }
-        {
-            print
-        }
-        END {
-            if (replacement != "" && !inserted) {
-                print ""
-                emit_replacement()
-            }
-        }
-    ' "$rc_file" > "$temp_file" || { rm -f "$temp_file"; return 1; }
-    replace_rc_file "$rc_file" "$temp_file"
-}
-
 # Add our alias to the RC file
 add_alias() {
     local rc_file
@@ -406,46 +267,25 @@ add_alias() {
     fi
     
     # Back up any user-owned aliases before we rewrite our managed block.
-    if ! grep -q "$MARKER" "$rc_file" 2>/dev/null; then
+    if [[ "$shell_name" != bash-login ]] && ! grep -q "$MARKER" "$rc_file" 2>/dev/null; then
         backup_existing_aliases "$rc_file"
     fi
 
     # Preserve user overrides after the managed block in every shell, and
     # keep repeated install/sync byte-for-byte stable.
-    local replacement_file
-    replacement_file=$(mktemp) || return 1
-    write_aliases "$replacement_file" "$shell_name" || { rm -f "$replacement_file"; return 1; }
-    strip_managed_aliases "$rc_file" "$replacement_file" || { rm -f "$replacement_file"; return 1; }
-    rm -f "$replacement_file"
+    rewrite_managed_aliases "$rc_file" "$shell_name" install || return 1
+    claim_alias_backups "$rc_file" || return 1
 
     info "Configured aliases in $rc_file"
-}
-
-# Ensure bash login shells load ~/.bashrc
-ensure_bashrc_sourced() {
-    local bash_profile="$HOME/.bash_profile"
-    local bashrc="$HOME/.bashrc"
-
-    if [[ ! -f "$bash_profile" ]]; then
-        touch "$bash_profile"
-    fi
-
-    if grep -q "$SOURCE_MARKER" "$bash_profile" 2>/dev/null; then
-        return 0
-    fi
-
-    echo "" >> "$bash_profile"
-    echo "$SOURCE_MARKER" >> "$bash_profile"
-    echo "if [ -f \"$bashrc\" ]; then" >> "$bash_profile"
-    echo "  . \"$bashrc\"" >> "$bash_profile"
-    echo "fi" >> "$bash_profile"
 }
 
 # Build the project at an explicit checkout path.
 build_project_at() {
     local project_dir="$1"
-    step "Installing Node.js dependencies..."
-    (cd "$project_dir" && npm ci) || return 1
+    if [[ "${2:-install}" == install ]]; then
+        step "Installing Node.js dependencies..."
+        (cd "$project_dir" && npm ci) || return 1
+    fi
     
     step "Building TypeScript project..."
     (cd "$project_dir" && npm run build) || return 2
@@ -453,23 +293,52 @@ build_project_at() {
     info "Build complete"
 }
 
-build_project() {
-    local status=0
-    build_project_at "$SCRIPT_DIR" || status=$?
-    case "$status" in
-        0) return 0 ;;
-        1) error "Failed to install dependencies" ;;
-        2) error "Failed to build project" ;;
-        *) error "Unexpected build failure" ;;
-    esac
+begin_build_transaction() {
+    BUILD_TRANSACTION_ROOT=$(mktemp -d "$1/.codex-hud-update-XXXXXX") || error "Unable to create the build staging directory."
+    BUILD_CANDIDATE="$BUILD_TRANSACTION_ROOT/candidate"
+    BUILD_BACKUP_ROOT="$BUILD_TRANSACTION_ROOT/backup"
+    trap cleanup_build_transaction EXIT
 }
 
-restore_upgrade_artifact() {
+build_local_checkout() {
+    local dependencies="$1" status=0
+    begin_build_transaction "$SCRIPT_DIR/.cache"
+    mkdir "$BUILD_CANDIDATE"
+    # Include uncommitted sources and project npm settings. Keep the candidate on
+    # the same filesystem as the live runtime and outside the files being copied.
+    (set -o pipefail
+     cd "$SCRIPT_DIR" && tar -cf - --exclude=./.git --exclude=./.cache --exclude=./node_modules --exclude=./dist . |
+        tar -xf - -C "$BUILD_CANDIDATE") || error "Failed to stage the current checkout."
+    if [[ "$dependencies" == reuse ]]; then
+        ln -s "$SCRIPT_DIR/node_modules" "$BUILD_CANDIDATE/node_modules"
+    fi
+    build_project_at "$BUILD_CANDIDATE" "$dependencies" || status=$?
+    case "$status" in
+        0) ;;
+        1) error "Failed to install dependencies in staging; current runtime preserved." ;;
+        *) error "Failed to build the staged checkout; current runtime preserved." ;;
+    esac
+    local input
+    for input in package.json package-lock.json tsconfig.json .npmrc src; do
+        if [[ -e "$SCRIPT_DIR/$input" || -e "$BUILD_CANDIDATE/$input" ]]; then
+            diff -qr "$SCRIPT_DIR/$input" "$BUILD_CANDIDATE/$input" >/dev/null ||
+                error "Build input changed during staging: $input. Retry the build."
+        fi
+    done
+    if ! stage_build_artifacts "" "$dependencies"; then
+        error "Could not activate the staged runtime; check recovery diagnostics."
+    fi
+    BUILD_ARTIFACTS_ACTIVATED=1
+    cleanup_build_transaction
+    trap - EXIT
+}
+
+restore_build_artifact() {
     local name="$1"
     local new_flag="$2"
     local had_flag="$3"
     local destination="$SCRIPT_DIR/$name"
-    local backup="$UPGRADE_BACKUP_ROOT/$name"
+    local backup="$BUILD_BACKUP_ROOT/$name"
 
     if [[ "${!new_flag}" == "1" ]]; then
         rm -rf "$destination" || return 1
@@ -485,27 +354,27 @@ restore_upgrade_artifact() {
     fi
 }
 
-rollback_upgrade_artifacts() {
-    if [[ "$UPGRADE_ARTIFACTS_ACTIVATED" == "1" ]]; then
+rollback_build_artifacts() {
+    if [[ "$BUILD_ARTIFACTS_ACTIVATED" == "1" ]]; then
         return 0
     fi
     local status=0
-    restore_upgrade_artifact node_modules UPGRADE_NEW_NODE_MODULES UPGRADE_HAD_NODE_MODULES || status=1
-    restore_upgrade_artifact dist UPGRADE_NEW_DIST UPGRADE_HAD_DIST || status=1
+    restore_build_artifact node_modules BUILD_NEW_NODE_MODULES BUILD_HAD_NODE_MODULES || status=1
+    restore_build_artifact dist BUILD_NEW_DIST BUILD_HAD_DIST || status=1
     return "$status"
 }
 
-cleanup_upgrade_transaction() {
-    if [[ -z "$UPGRADE_TRANSACTION_ROOT" ]]; then
+cleanup_build_transaction() {
+    if [[ -z "$BUILD_TRANSACTION_ROOT" ]]; then
         return 0
     fi
-    if ! rollback_upgrade_artifacts; then
-        warn "Runtime recovery is incomplete. Upgrade files retained at: $UPGRADE_TRANSACTION_ROOT"
+    if ! rollback_build_artifacts; then
+        warn "Runtime recovery is incomplete. Build files retained at: $BUILD_TRANSACTION_ROOT"
         warn "Resolve the filesystem error, then restore missing directories before running codex-hud-sync:"
         local name destination backup
         for name in node_modules dist; do
             destination="$SCRIPT_DIR/$name"
-            backup="$UPGRADE_BACKUP_ROOT/$name"
+            backup="$BUILD_BACKUP_ROOT/$name"
             if [[ -e "$backup" || -L "$backup" ]]; then
                 printf '  if [ ! -e %q ] && [ ! -L %q ]; then mv %q %q; fi\n' \
                     "$destination" "$destination" "$backup" "$destination" >&2
@@ -513,53 +382,74 @@ cleanup_upgrade_transaction() {
         done
         return 1
     fi
-    if [[ -n "$UPGRADE_WORKTREE" ]]; then
-        git -C "$SCRIPT_DIR" worktree remove --force "$UPGRADE_WORKTREE" >/dev/null 2>&1 || true
+    if [[ "$MODE" == upgrade && -n "$BUILD_CANDIDATE" ]]; then
+        git -C "$SCRIPT_DIR" worktree remove --force "$BUILD_CANDIDATE" >/dev/null 2>&1 || true
     fi
-    rm -rf "$UPGRADE_TRANSACTION_ROOT" || return 1
-    UPGRADE_TRANSACTION_ROOT=""
-    UPGRADE_WORKTREE=""
-    UPGRADE_BACKUP_ROOT=""
+    rm -rf "$BUILD_TRANSACTION_ROOT" || return 1
+    BUILD_TRANSACTION_ROOT=""
+    BUILD_CANDIDATE=""
+    BUILD_BACKUP_ROOT=""
 }
 
 directory_identity() {
     stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
 }
 
-stage_upgrade_artifacts() {
-    local target_commit="$1" deps_id dist_id
-    if [[ ! -d "$UPGRADE_WORKTREE/node_modules" || ! -d "$UPGRADE_WORKTREE/dist" ]]; then
+# A checkout can track extra files inside its generated directories. Carry
+# forward only those the local build did not produce, using the working copy.
+preserve_tracked_runtime_files() {
+    local roots=(dist) file source target
+    [[ "$1" != install ]] || roots+=(node_modules)
+    command_exists git && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+    local list="$BUILD_TRANSACTION_ROOT/tracked-runtime"
+    git -C "$SCRIPT_DIR" ls-files -z -- "${roots[@]}" > "$list" || return 1
+    while IFS= read -r -d '' file; do
+        source="$SCRIPT_DIR/$file"
+        target="$BUILD_CANDIDATE/$file"
+        [[ -e "$target" || -L "$target" ]] && continue
+        [[ -f "$source" || -L "$source" ]] || continue
+        mkdir -p "$(dirname "$target")" && cp -pP "$source" "$target" || return 1
+    done < "$list"
+    return 0
+}
+
+stage_build_artifacts() {
+    local target_commit="$1" dependencies="${2:-install}" deps_id dist_id
+    if [[ ! -d "$BUILD_CANDIDATE/node_modules" || ! -f "$BUILD_CANDIDATE/dist/index.js" || ! -f "$BUILD_CANDIDATE/dist/namespace.js" ]]; then
         return 1
     fi
-    deps_id=$(directory_identity "$UPGRADE_WORKTREE/node_modules") || return 1
-    dist_id=$(directory_identity "$UPGRADE_WORKTREE/dist") || return 1
+    if [[ -z "$target_commit" ]]; then preserve_tracked_runtime_files "$dependencies" || return 1; fi
+    deps_id=$(directory_identity "$BUILD_CANDIDATE/node_modules") || return 1
+    dist_id=$(directory_identity "$BUILD_CANDIDATE/dist") || return 1
 
-    mkdir -p "$UPGRADE_BACKUP_ROOT" || return 1
-    if [[ -e "$SCRIPT_DIR/node_modules" ]]; then
-        mv "$SCRIPT_DIR/node_modules" "$UPGRADE_BACKUP_ROOT/node_modules" || return 1
-        UPGRADE_HAD_NODE_MODULES="1"
-    fi
-    if ! mv "$UPGRADE_WORKTREE/node_modules" "$SCRIPT_DIR/node_modules"; then
-        rollback_upgrade_artifacts
-        return 1
-    fi
-    UPGRADE_NEW_NODE_MODULES="1"
-
-    if [[ -e "$SCRIPT_DIR/dist" ]]; then
-        if ! mv "$SCRIPT_DIR/dist" "$UPGRADE_BACKUP_ROOT/dist"; then
-            rollback_upgrade_artifacts
+    mkdir -p "$BUILD_BACKUP_ROOT" || return 1
+    if [[ "$dependencies" == install ]]; then
+        if [[ -e "$SCRIPT_DIR/node_modules" || -L "$SCRIPT_DIR/node_modules" ]]; then
+            mv "$SCRIPT_DIR/node_modules" "$BUILD_BACKUP_ROOT/node_modules" || return 1
+            BUILD_HAD_NODE_MODULES="1"
+        fi
+        if ! mv "$BUILD_CANDIDATE/node_modules" "$SCRIPT_DIR/node_modules"; then
+            rollback_build_artifacts
             return 1
         fi
-        UPGRADE_HAD_DIST="1"
+        BUILD_NEW_NODE_MODULES="1"
     fi
-    if ! mv "$UPGRADE_WORKTREE/dist" "$SCRIPT_DIR/dist"; then
-        rollback_upgrade_artifacts
+
+    if [[ -e "$SCRIPT_DIR/dist" || -L "$SCRIPT_DIR/dist" ]]; then
+        if ! mv "$SCRIPT_DIR/dist" "$BUILD_BACKUP_ROOT/dist"; then
+            rollback_build_artifacts
+            return 1
+        fi
+        BUILD_HAD_DIST="1"
+    fi
+    if ! mv "$BUILD_CANDIDATE/dist" "$SCRIPT_DIR/dist"; then
+        rollback_build_artifacts
         return 1
     fi
-    UPGRADE_NEW_DIST="1"
-    [[ "$(git -C "$SCRIPT_DIR" rev-parse HEAD)" == "$target_commit" &&
-       "$(directory_identity "$SCRIPT_DIR/node_modules")" == "$deps_id" &&
-       "$(directory_identity "$SCRIPT_DIR/dist")" == "$dist_id" ]]
+    BUILD_NEW_DIST="1"
+    if [[ -n "$target_commit" && "$(git -C "$SCRIPT_DIR" rev-parse HEAD)" != "$target_commit" ]]; then return 1; fi
+    if [[ "$dependencies" == install && "$(directory_identity "$SCRIPT_DIR/node_modules")" != "$deps_id" ]]; then return 1; fi
+    [[ "$(directory_identity "$SCRIPT_DIR/dist")" == "$dist_id" ]]
 }
 
 upgrade_checkout_transactionally() {
@@ -595,27 +485,21 @@ upgrade_checkout_transactionally() {
     git -C "$SCRIPT_DIR" merge-base --is-ancestor "$UPGRADE_ORIGINAL_HEAD" "$target_commit" \
         || error "The fetched target is not a fast-forward of the active checkout."
 
-    local checkout_parent
-    checkout_parent=$(dirname "$SCRIPT_DIR")
-    UPGRADE_TRANSACTION_ROOT=$(mktemp -d "$checkout_parent/.codex-hud-update-XXXXXX") \
-        || error "Unable to create the upgrade staging directory."
-    UPGRADE_WORKTREE="$UPGRADE_TRANSACTION_ROOT/candidate"
-    UPGRADE_BACKUP_ROOT="$UPGRADE_TRANSACTION_ROOT/backup"
-    trap cleanup_upgrade_transaction EXIT
+    begin_build_transaction "$(dirname "$SCRIPT_DIR")"
 
     step "Creating an isolated upgrade worktree..."
-    git -C "$SCRIPT_DIR" worktree add --detach "$UPGRADE_WORKTREE" "$target_commit" >/dev/null \
+    git -C "$SCRIPT_DIR" worktree add --detach "$BUILD_CANDIDATE" "$target_commit" >/dev/null \
         || error "Failed to create the isolated upgrade worktree."
 
     local build_status=0
-    build_project_at "$UPGRADE_WORKTREE" || build_status=$?
+    build_project_at "$BUILD_CANDIDATE" || build_status=$?
     case "$build_status" in
         0) ;;
         1) error "Failed to install dependencies in the isolated upgrade worktree; active checkout was not changed." ;;
         2) error "Failed to build the isolated upgrade worktree; active checkout was not changed." ;;
         *) error "Unexpected isolated build failure; active checkout was not changed." ;;
     esac
-    if [[ -n "$(git -C "$UPGRADE_WORKTREE" status --short --untracked-files=no)" ]]; then
+    if [[ -n "$(git -C "$BUILD_CANDIDATE" status --short --untracked-files=no)" ]]; then
         error "The isolated build modified tracked files; upgrade aborted before changing the active checkout."
     fi
 
@@ -638,15 +522,15 @@ upgrade_checkout_transactionally() {
     fi
 
     step "Activating the verified build..."
-    if ! stage_upgrade_artifacts "$target_commit"; then
-        if rollback_upgrade_artifacts; then
+    if ! stage_build_artifacts "$target_commit"; then
+        if rollback_build_artifacts; then
             error "Repository was updated, but runtime activation failed. Previous runtime artifacts were restored. Run codex-hud-sync after resolving the filesystem error."
         fi
-        error "Repository was updated, but runtime activation and recovery failed. Backups are retained at $UPGRADE_BACKUP_ROOT; see the recovery instructions below."
+        error "Repository was updated, but runtime activation and recovery failed. Backups are retained at $BUILD_BACKUP_ROOT; see the recovery instructions below."
     fi
-    UPGRADE_ARTIFACTS_ACTIVATED="1"
+    BUILD_ARTIFACTS_ACTIVATED="1"
     info "Repository updated"
-    cleanup_upgrade_transaction
+    cleanup_build_transaction
     trap - EXIT
 }
 
@@ -661,9 +545,27 @@ setup_wrapper() {
     info "Wrapper is executable"
 }
 
+configure_shells() {
+    local login zsh_rc
+    zsh_rc=$(get_zsh_rc_file)
+    migrate_bash_login
+    login=$(bash_login_file)
+    add_alias "$HOME/.bashrc" bash
+    add_alias "$login" bash-login
+    add_alias "$zsh_rc" zsh
+    add_alias "$HOME/.config/fish/config.fish" fish
+}
+
 # Main installation
 main() {
     case "$MODE" in
+        ensure-runtime)
+            if ! runtime_dependencies_present "$SCRIPT_DIR"; then
+                build_local_checkout install
+            elif runtime_needs_build "$SCRIPT_DIR"; then
+                build_local_checkout reuse
+            fi
+            return 0 ;;
         install)
             header "Codex HUD Installer"
             ;;
@@ -684,40 +586,17 @@ main() {
     if [[ "$MODE" == "upgrade" ]]; then
         upgrade_checkout_transactionally
     else
-        build_project
+        build_local_checkout install
     fi
     
     # Setup wrapper
     setup_wrapper
     
-    # Detect shell and configure aliases for bash and zsh
-    local shell_name
-    shell_name=$(detect_shell)
-    step "Detected shell: $shell_name"
-    
-    local bash_rc="$HOME/.bashrc"
-    local bash_profile="$HOME/.bash_profile"
-    local zsh_rc
+    with_shell_config_lock configure_shells
+
+    local bash_rc="$HOME/.bashrc" zsh_rc
     zsh_rc=$(get_zsh_rc_file)
-    
-    step "Configuring aliases in $bash_rc..."
-    add_alias "$bash_rc" "bash"
 
-    step "Ensuring bash login shells load $bash_rc..."
-    ensure_bashrc_sourced
-
-    if [[ -f "$bash_profile" ]]; then
-        step "Configuring aliases in $bash_profile..."
-        add_alias "$bash_profile" "bash"
-    fi
-    
-    step "Configuring aliases in $zsh_rc..."
-    add_alias "$zsh_rc" "zsh"
-
-    local fish_config="$HOME/.config/fish/config.fish"
-    step "Configuring aliases in $fish_config..."
-    add_alias "$fish_config" "fish"
-    
     case "$MODE" in
         install)
             header "Installation Complete!"
@@ -752,6 +631,7 @@ case "${1:-}" in
         show_help
         exit 0
         ;;
+    --ensure-runtime) MODE=ensure-runtime; shift ;;
     --sync)
         MODE="sync"
         shift

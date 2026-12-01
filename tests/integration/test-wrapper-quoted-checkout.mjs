@@ -25,8 +25,7 @@ try {
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout, 'RENDERER_RAN\n');
   assert.doesNotMatch(ran.stdout, /DO_NOT_PRINT|SYNTHETIC_SECRET/);
-  const installer = fs.readFileSync(fileURLToPath(new URL('../../install.sh', import.meta.url)), 'utf8');
-  const aliasFunctions = installer.slice(installer.indexOf('alias_literal() {'), installer.indexOf('strip_managed_aliases() {'));
+  const aliasFunctions = fs.readFileSync(fileURLToPath(new URL('../../scripts/shell-rc.sh', import.meta.url)), 'utf8');
   const marker = path.join(checkout, 'bin', 'codex-hud');
   fs.writeFileSync(marker, '#!/bin/sh\nprintf "<%s>\\n" "$@"\n', { mode: 0o755 });
   for (const shell of ['bash', 'zsh', 'fish']) {

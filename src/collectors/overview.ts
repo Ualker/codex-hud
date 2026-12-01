@@ -4,12 +4,14 @@ import { createHash } from 'crypto';
 import type { SessionOverview, SessionOverviewItem } from '../types.js';
 import { buildContextUsage } from '../context-usage.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { sameFileVersion, type FileVersion } from '../utils/file-version.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { withDetectorPhases } from '../utils/detector-phases.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { isSubagentSessionSource } from './agent-activity.js';
-import { OverviewRollouts } from './overview-rollouts.js';
-import { peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
+import { fleetQuestionRevisions } from './fleet-question-closures.js';
+import { OverviewRollouts, type OverviewFile } from './overview-rollouts.js';
+import { peekRolloutMetadata } from './rollout-discovery.js';
 import { hudBindingRowId, listOpenHudBindings, type OpenHudBinding } from './open-huds.js';
 import { compareOverviewSessions } from './overview-order.js';
 import { RolloutParser } from './rollout.js';
@@ -61,8 +63,7 @@ function applyPaneState(row: SessionOverviewItem, binding: OpenHudBinding | unde
 export class OverviewCollector {
   private readonly discovery = new OverviewRollouts();
   private parsers = new Map<string, RolloutParser>();
-  private checkedAt = new Map<string, number>();
-  private checkedVersions = new Map<string, { size: number; modifiedAt: number }>();
+  private fileChecks = new Map<string, { at: number; version?: FileVersion; complete: boolean; questionRevision?: symbol }>();
   private changeGeneration = 0;
   private bindingGeneration = 0;
   private collectedGeneration = 0;
@@ -73,7 +74,8 @@ export class OverviewCollector {
 
   noteRolloutChanged(file?: string): void {
     this.changeGeneration++;
-    if (file) this.checkedVersions.delete(file);
+    const check = file ? this.fileChecks.get(file) : undefined;
+    if (check) check.version = undefined;
   }
   noteBindingChanged(): void {
     this.bindingGeneration++;
@@ -108,7 +110,7 @@ export class OverviewCollector {
       this.discovery.find(now),
       listOpenHudBindings({ strict: true, namespace }),
     ]);
-    const filesById = new Map<string, SessionFile>();
+    const filesById = new Map<string, OverviewFile>();
     for (const file of scanned) {
       const previous = filesById.get(file.sessionId);
       if (!previous || file.timestamp > previous.timestamp ||
@@ -130,7 +132,8 @@ export class OverviewCollector {
         (metadata?.sessionId && metadata.sessionId !== binding.sessionId)) {
         withoutRollout.push(binding);
       } else {
-        filesById.set(binding.sessionId, { path: binding.rolloutPath, sessionId: binding.sessionId, source: metadata?.source, size: stats.size, timestamp: stats.mtime, modifiedAt: stats.mtime });
+        filesById.set(binding.sessionId, { path: binding.rolloutPath, sessionId: binding.sessionId, source: metadata?.source,
+          size: stats.size, timestamp: stats.mtime, modifiedAt: stats.mtime, version: metadata?.version ?? stats });
       }
     }
     // Identity/type metadata outlives the much smaller parser LRU. Filtering
@@ -139,19 +142,27 @@ export class OverviewCollector {
       !isSubagentSessionSource(file.source));
 
     const previousById = new Map(this.previous.sessions.map(row => [row.id, row]));
+    const questionRevisions = fleetQuestionRevisions(this.previous.sessions.flatMap(row =>
+      row.rolloutPendingQuestionCount && row.rolloutPath ? [row.rolloutPath] : []));
     const priority = new Set(priorityIds);
     const interval = (id: string): number => priority.has(id) || previousById.get(id)?.unavailable ||
       ['awaiting-approval', 'failed', 'interrupted'].includes(previousById.get(id)?.turnActivity?.phase ?? '') ? 5000 : 30_000;
     const urgency = (file: typeof files[number]): number => {
-      const checked = this.checkedAt.get(file.path);
-      if (checked === undefined) return priority.has(file.sessionId) ? 1000 : 999;
-      const version = this.checkedVersions.get(file.path);
+      const check = this.fileChecks.get(file.path);
+      if (!check) return priority.has(file.sessionId) ? 1000 : 999;
+      const previous = previousById.get(file.sessionId);
+      // Fleet can settle a question without changing this rollout.
+      const questionRevision = questionRevisions.get(file.path);
       if (this.parsers.get(file.path)?.getCached()?.hasMore ||
-        version?.size !== file.size || version.modifiedAt !== file.modifiedAt.getTime()) {
+        !check.version || !sameFileVersion(check.version, file.version) ||
+        (questionRevision !== undefined && questionRevision !== check.questionRevision) ||
+        (previous?.label && !byId.get(file.sessionId)?.label)) {
         // Appends and existing backlogs share an age tier, so neither can starve peers.
-        return 100 + (now - checked) / interval(file.sessionId);
+        return 100 + (now - check.at) / interval(file.sessionId);
       }
-      return (now - checked) / interval(file.sessionId);
+      // A verified complete row remains usable after its parser leaves the LRU.
+      if (check.complete && previous?.rolloutPath === file.path && !previous.unavailable && !previous.refreshing) return 0;
+      return (now - check.at) / interval(file.sessionId);
     };
     files.sort((a, b) => urgency(b) - urgency(a));
     const sessions: SessionOverviewItem[] = [];
@@ -174,11 +185,12 @@ export class OverviewCollector {
         this.parsers.set(file.path, parser);
         while (this.parsers.size > PARSER_LIMIT) this.parsers.delete(this.parsers.keys().next().value!);
         this.lastParseCount++;
-        this.checkedAt.set(file.path, now);
-        this.checkedVersions.set(file.path, { size: file.size, modifiedAt: file.modifiedAt.getTime() });
+        const read = { at: now, version: file.version, complete: false, questionRevision: questionRevisions.get(file.path) };
+        this.fileChecks.set(file.path, read);
         try {
-          await parser.parse();
-          unavailable = false;
+          const result = await parser.parse();
+          read.complete = result?.session?.id === file.sessionId && !result.hasMore && !result.pendingBytes;
+          unavailable = !result?.session;
           parsed = true;
         } catch { unavailable = true; }
         deferred = false;
@@ -229,8 +241,7 @@ export class OverviewCollector {
       });
     }
     const activePaths = new Set(files.map(file => file.path));
-    for (const file of this.checkedAt.keys()) if (!activePaths.has(file)) this.checkedAt.delete(file);
-    for (const file of this.checkedVersions.keys()) if (!activePaths.has(file)) this.checkedVersions.delete(file);
+    for (const file of this.fileChecks.keys()) if (!activePaths.has(file)) this.fileChecks.delete(file);
     for (const file of this.parsers.keys()) if (!activePaths.has(file)) this.parsers.delete(file);
     sessions.sort(compareOverviewSessions);
     // A binding changed while tmux/parsers were awaited. That result belongs

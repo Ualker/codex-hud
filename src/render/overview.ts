@@ -1,5 +1,5 @@
 /** Overview rows, column budgets and selection visibility. */
-import type { HudData, LayoutConfig, SessionOverviewItem } from '../types.js';
+import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
 import { filteredSessions, needsAttention, selectedSession } from '../ui/state.js';
 import { colors, theme, remainingBar, getContextColor, padEnd,
   sanitizeTerminalText, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
@@ -7,42 +7,28 @@ import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle } from './session-title.js';
 import { formatCompactAge } from '../utils/format-age.js';
+import { markHiddenRows } from './viewport.js';
 
-/**
- * Render the overview layout (active sessions only)
- * Each line: project | phase | Ctx ... % left | age | short session ID
- */
-/**
- * Keep the row this HUD is bound to inside the visible slice.
- *
- * The viewport keeps the first `maxLines` rows and stamps "+N hidden" onto the
- * last of them. With enough open sessions the bound row fell off the end, so
- * the dashboard listed every session except the one you were looking at.
- */
-function orderForViewport(
+/** Scroll a contiguous slice of the same ordered sessions used by j/k. If
+ * the current HUD is outside it, show it separately as a pinned footer. */
+function overviewViewport(
   sessions: readonly SessionOverviewItem[],
+  focusId: string | undefined,
   selfSessionId: string | undefined,
-  maxLines: number
-): readonly SessionOverviewItem[] {
-  if (
-    selfSessionId === undefined ||
-    !Number.isFinite(maxLines) ||
-    sessions.length <= maxLines
-  ) {
-    return sessions;
+  capacity: number
+): { sessions: readonly SessionOverviewItem[]; pinned?: SessionOverviewItem } {
+  if (sessions.length <= capacity) return { sessions };
+  const focus = Math.max(0, sessions.findIndex(row => row.id === focusId));
+  const window = (size: number) => {
+    const start = Math.max(0, focus - size + 1);
+    return sessions.slice(start, start + size);
+  };
+  const visible = window(capacity);
+  const self = sessions.find(row => row.id === selfSessionId);
+  if (capacity > 1 && self && !visible.includes(self)) {
+    return { sessions: [...window(capacity - 1), self], pinned: self };
   }
-  const selfIndex = sessions.findIndex(
-    (session) => session.id === selfSessionId
-  );
-  // The last visible row carries the indicator and gets truncated to make
-  // room, so "safely visible" stops one row short of the budget.
-  if (selfIndex < 0 || selfIndex <= maxLines - 2) {
-    return sessions;
-  }
-  const reordered = [...sessions];
-  const [self] = reordered.splice(selfIndex, 1);
-  reordered.splice(Math.max(0, maxLines - 2), 0, self);
-  return reordered;
+  return { sessions: visible };
 }
 
 /**
@@ -91,8 +77,13 @@ export function renderOverviewLayout(
   layout: LayoutConfig,
   width: number,
   maxLines: number,
-  headingWidth: number = width
+  headingWidth: number = width,
+  measure?: RenderOptions['measure']
 ): string[] {
+  const finish = (rows: string[], wanted = rows.length): string[] => {
+    if (measure) measure.wantedRows = wanted;
+    return rows;
+  };
   const scanned = (data.overview?.updatedAt?.getTime() ?? 0) > 0;
   const sessions = data.overview?.sessions ?? [];
   const attentionCount = sessions.filter(needsAttention).length;
@@ -132,18 +123,18 @@ export function renderOverviewLayout(
       allSessions = [self];
       scanning = true;
     } else {
-      return [
+      return finish([
         ...emptyStateWarnings,
         ...(!healthLine ? [colors.dim(scanned ? 'No active sessions' : 'Looking for sessions…')] : []),
-      ];
+      ]);
     }
   }
 
   allSessions = allSessions === sessions ? matching : filteredSessions(allSessions, data.overviewFilter ?? 'all');
-  if (!allSessions.length) return [
+  if (!allSessions.length) return finish([
     ...emptyStateWarnings,
     colors.dim(healthLine ? 'No matching cached sessions · f: show all' : 'No sessions need attention · f: show all'),
-  ];
+  ]);
 
   // The weekly quota is the one number that describes the whole fleet rather
   // than any single row, and the overview is where the fleet is. Pressure
@@ -159,18 +150,13 @@ export function renderOverviewLayout(
   const overviewWarning = healthLine ?? (unavailableCount > 0
     ? theme.warning(`${unavailableCount} session log${unavailableCount === 1 ? '' : 's'} unavailable · retrying`)
     : null);
-  // The rows are clipped by the viewport, not here, so that its "+N hidden"
-  // stamp keeps counting what it actually dropped. Reserving a line therefore
-  // means telling orderForViewport that the budget is one smaller.
-  const reserved = (quotaAlert ? 1 : 0) + (scanningNote ? 1 : 0) + (overviewWarning ? 1 : 0) + (summaryLine ? 1 : 0);
+  const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(overviewWarning));
+  const showSummary = Boolean(summaryLine) && maxLines > warnings + 1;
+  const reserved = warnings + Number(Boolean(scanningNote)) + Number(showSummary);
+  const capacity = Math.max(1, maxLines - reserved);
   const selected = selectedSession(allSessions, data.overviewSelectionId, data.overviewSelfSessionId);
-  const overview = {
-    sessions: orderForViewport(
-      allSessions,
-      selected?.id ?? data.overviewSelfSessionId,
-      Math.max(1, maxLines - reserved)
-    ),
-  };
+  const focus = data.overviewSelectionId ?? (capacity === 1 ? selected?.id ?? data.overviewSelfSessionId : undefined);
+  const overview = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity);
 
   const formatAge = (timestamp: Date | undefined): string =>
     timestamp ? formatCompactAge(now - timestamp.getTime()) : '--';
@@ -217,7 +203,7 @@ export function renderOverviewLayout(
 
   // Pad the leading columns to shared widths so the overview scans as a table.
   const projectNames = overview.sessions.map((session) => {
-    if (sharedProject) return session.id === data.overviewSelfSessionId ? '[me]' : '';
+    if (sharedProject && showSummary) return session.id === data.overviewSelfSessionId ? '[me]' : '';
     const shortId = session.id.length > 8 ? session.id.slice(0, 8) : session.id;
     const project =
       sanitizeTerminalText(
@@ -261,7 +247,7 @@ export function renderOverviewLayout(
   // Only worth a column when it separates rows; with one model in play it is
   // the same word repeated down the pane.
   const models = new Set(
-    overview.sessions
+    allSessions
       .map((session) => session.model)
       .filter((model): model is string => Boolean(model))
   );
@@ -340,24 +326,29 @@ export function renderOverviewLayout(
     ];
     const isSelected = session === selected;
     const marker = isSelected ? theme.info('> ') : '  ';
-    const row = truncateAnsi(marker + parts.join(columnSeparator), width);
+    const pinned = session === overview.pinned ? colors.dim('Current HUD: ') : '';
+    const row = truncateAnsi(pinned + marker + parts.join(columnSeparator), width);
     return isSelected ? theme.selection(row) : row;
   });
 
+  const hidden = allSessions.length - overview.sessions.length;
+  if (hidden) {
+    const last = rows.length - (overview.pinned ? 2 : 1);
+    rows[last] = markHiddenRows(rows[last], hidden, width);
+  }
   if (scanningNote) {
     rows.push(scanningNote);
   }
   if (overviewWarning) rows.unshift(truncateAnsi(overviewWarning, width));
-  if (summaryLine) rows.unshift(truncateAnsi(summaryLine, width));
+  if (summaryLine && showSummary) rows.unshift(truncateAnsi(summaryLine, width));
   if (quotaAlert) {
     // A quota this high outlives the sessions it would be listed under, and
     // the bottom of an overflowing list is exactly where the viewport clips.
-    return [quotaAlert, ...rows];
-  }
-  if (quotaCalm && rows.length < maxLines) {
+    rows.unshift(quotaAlert);
+  } else if (quotaCalm && rows.length < maxLines) {
     rows.push(quotaCalm);
   }
-  return rows;
+  return finish(rows, rows.length + hidden + Number(Boolean(summaryLine) && !showSummary));
 }
 
 /**

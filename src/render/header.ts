@@ -1,6 +1,6 @@
 import { runtimePermissions } from '../utils/runtime-permissions.js';
 import { renderOverviewLayout } from './overview.js';
-import { rateLimitAlertKind } from './lines/activity-line.js';
+import { rateLimitAlertKind, renderCompactAlerts } from './lines/activity-line.js';
 /**
  * Header line renderer
  * 
@@ -53,6 +53,7 @@ import { compactSessionTitle } from './session-title.js';
 import { renderHelp } from './help.js';
 import { renderInspection } from './inspection.js';
 import { renderLabelEditor } from './label-editor.js';
+import { headingContentWidth, renderPagedRows } from './viewport.js';
 
 export function renderCompactAgentSummary(agentActivity: AgentActivity | undefined): string | null {
   if (!agentActivity) {
@@ -72,6 +73,12 @@ export function renderCompactAgentSummary(agentActivity: AgentActivity | undefin
  * Format: [Model] █████ 45% | project git:(branch *) | 2 MCPs | ⏱️ 10m
  */
 function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number): string[] {
+  const alerts = renderCompactAlerts(data, width);
+  if (alerts) {
+    const title = compactSessionTitle(data.sessionLabel || data.session?.title, data.project.cwd);
+    const budget = width - visualLength(alerts) - 2;
+    return [title && budget >= 8 ? `${alerts}  ${colors.bold(truncate(title, budget))}` : alerts];
+  }
   const parts: string[] = [];
   
   // Identity (model + context bar)
@@ -167,7 +174,7 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   const identity = parts[0] ?? '';
   const availableForProject = Math.max(0, width - visualLength(identity) - visualLength(separator));
   const project = renderProjectLine(data, { includeFileStats: false, maxWidth: availableForProject });
-  return [identity + separator + project];
+  return [truncateAnsi(identity + separator + project, width)];
 }
 
 /**
@@ -208,7 +215,7 @@ function renderExpandedLayout(
   const separator = layout.showSeparators ? inlineSeparator() : '  ';
   // The small view button stays reachable even with a long project/model.
   // The longer teaching hint uses spare space without evicting the title.
-  const headingWidth = Math.max(1, width - Math.min(7, reservedRow1Width));
+  const headingWidth = headingContentWidth(width, reservedRow1Width);
 
   const fullDetails = hudDetailsExpanded();
   // Retain useful title text before uptime or a long branch. Variable cells
@@ -574,9 +581,9 @@ function renderExpandedLayout(
  * Render the full HUD output (all lines)
  */
 /** A companion to Codex's native status line: activity first, calm capacity in details. */
-function renderCoexistLayout(data: HudData, layout: LayoutConfig, width: number, maxLines: number, reservedRow1Width: number): string[] {
+function renderCoexistLayout(data: HudData, width: number, maxLines: number, reservedRow1Width: number, measure?: RenderOptions['measure']): string[] {
   const title = sanitizeTerminalText(data.sessionLabel || data.session?.title || data.project.projectName);
-  const headingWidth = Math.max(1, width - Math.min(7, reservedRow1Width));
+  const headingWidth = headingContentWidth(width, reservedRow1Width);
   let label = colors.bold(truncate(title, Math.max(1, Math.min(headingWidth, Math.floor(width * .5)))));
   let environment = renderEnvironmentLine(data, Math.max(0, headingWidth - visualLength(label) - 2), { compact: true });
   if (!environment) {
@@ -613,17 +620,18 @@ function renderCoexistLayout(data: HudData, layout: LayoutConfig, width: number,
   }
   rows.push(renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', data.project.cwd));
   const agents = renderAgentLines(data.agentActivity, width);
+  const tail = [renderTodosLine(data.planProgress, width)];
+  if (hudDetailsExpanded()) tail.push(renderSessionDetailLine(data, width), renderNoteLine(data, width));
+  if (measure) measure.wantedRows = rows.filter(Boolean).length + agents.length + tail.filter(Boolean).length;
+  if (maxLines === 1) return [renderCompactAlerts(data, headingWidth, now) ?? truncateAnsi(identity, headingWidth)];
   const remaining = Math.max(0, maxLines - rows.filter(Boolean).length);
   if (agents.length > remaining && remaining > 0) {
     rows.push(...agents.slice(0, remaining - 1),
-      colors.dim(`Agents: ${data.agentActivity?.visibleAgentCount ?? agents.length} active · d details`));
+      colors.dim(`Agents: ${data.agentActivity?.visibleAgentCount ?? agents.length} active · a list`));
   } else {
     rows.push(...agents);
   }
-  rows.push(renderTodosLine(data.planProgress, width));
-  if (hudDetailsExpanded()) {
-    rows.push(renderSessionDetailLine(data, width), renderNoteLine(data, width));
-  }
+  rows.push(...tail);
   return rows.filter((row): row is string => Boolean(row)).map(row => truncateAnsi(row, width));
 }
 
@@ -648,21 +656,28 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
     data = { ...data, paneFreshSession: false };
   }
   const width = options.width;
+  const height = options.maxLines ?? Infinity;
+  const headingWidth = headingContentWidth(width, options.reservedRow1Width);
+  const pageWidth = height === 1 ? headingWidth : width;
   let rows: string[];
   if (data.labelDraft !== undefined) {
     rows = renderLabelEditor(data.labelDraft, width);
+    if (height === 1) rows = [rows[1]];
   } else if (data.helpVisible) {
-    rows = renderHelp(data, width, options.maxLines);
+    rows = renderHelp(data, pageWidth, options.maxLines);
   } else if (data.inspectionVisible) {
-    rows = renderInspection(data, width, options.maxLines);
+    rows = renderInspection(data, pageWidth, options.maxLines);
+  } else if (data.agentPage !== undefined) {
+    const agents = renderAgentLines(data.agentActivity, pageWidth);
+    rows = renderPagedRows('Active agents', 'a', agents.length ? agents : ['No active agents'], data.agentPage, pageWidth, height);
   } else if (data.displayMode === 'overview') {
-    const headingWidth = Math.max(1, width - Math.min(7, options.reservedRow1Width ?? 0));
-    rows = renderOverviewLayout(data, layout, width, options.maxLines ?? Infinity, headingWidth);
+    rows = renderOverviewLayout(data, layout, width, height, headingWidth, options.measure);
     if (rows.length && headingWidth < width) rows[0] = truncateAnsi(rows[0], headingWidth);
+    return rows;
   } else if (data.layoutPreset === 'coexist') {
-    rows = renderCoexistLayout(data,layout,width,options.maxLines ?? Infinity,options.reservedRow1Width ?? 0);
-  } else if (layout.mode === 'compact') {
-    rows = renderCompactLayout(data,layout,width);
+    return renderCoexistLayout(data, width, height, options.reservedRow1Width ?? 0, options.measure);
+  } else if (layout.mode === 'compact' || (!options.layout && height === 1)) {
+    rows = renderCompactLayout(data, layout, headingWidth);
   } else {
     return renderExpandedLayout(data,layout,width,options.maxLines ?? Infinity,options.reservedRow1Width ?? 0,options.measure);
   }

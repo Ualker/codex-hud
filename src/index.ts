@@ -32,13 +32,8 @@ import {
   hudBindingRowId,
   publishHudBinding,
 } from './collectors/open-huds.js';
-import {
-  findLatestAccountRateLimits,
-  selectRateLimits,
-  type AccountRateLimits,
-} from './collectors/account-limits.js';
+import { AccountQuota, ACCOUNT_LIMITS_INTERVAL_MS } from './collectors/account-quota.js';
 import { OverviewCollector } from './collectors/overview.js';
-import { QuotaTrendTracker } from './collectors/quota-trend.js';
 import { ApprovalDetector } from './collectors/approval-detector.js';
 import { StallDetector } from './collectors/stall-detector.js';
 import { CodexLivenessProbe, isLivenessProbeCandidate } from './collectors/codex-liveness.js';
@@ -73,7 +68,7 @@ import {
   invalidateRenderedFrame,
   renderFallbackFrame,
   revealStatusHint,
-  isViewToggleClick,
+  headerControlAt,
 } from './render/index.js';
 import {
   cycleToolDetailsMode,
@@ -85,7 +80,6 @@ import { toggleHudDetails, setHudDetails, hudDetailsExpanded } from './render/de
 import { HudNotifier, isCompletedTurnNotifiable, rateLimitNotificationScope, stopNotifications } from './notify.js';
 import { logHudError } from './utils/hud-log.js';
 import { recordCollectorFailure } from './utils/collector-health.js';
-import { resolveHudStateFile } from './utils/state-dir.js';
 import { buildContextUsage } from './context-usage.js';
 import type {
   HudData,
@@ -140,8 +134,6 @@ const RENDER_ERROR_RETRY_INTERVAL = 1500;
 const GIT_CACHE_TTL_MS = 5000;
 // Account-wide rate limits change only when some session on this machine
 // completes a turn, so a slow poll is enough; deep idle stretches it further.
-const ACCOUNT_LIMITS_TTL_MS = 60_000;
-const ACCOUNT_LIMITS_INTERVAL_MS = 60_000;
 const ACCOUNT_LIMITS_DEEP_IDLE_INTERVAL_MS = 5 * 60_000;
 const PROJECT_CACHE_TTL_MS = 60_000;
 const OVERVIEW_CACHE_TTL_MS = 5000;
@@ -223,11 +215,9 @@ function noteWakeSignal(): void {
 }
 
 let uiPreferences = normalizePreferences({});
-let helpVisible = false;
-let inspectionVisible = false;
-let inspectionPage = 0;
+let overlay: 'help' | 'inspection' | 'agents' | undefined;
+let overlayPage = 0;
 let labelEditor: LabelEditor | undefined;
-let helpPage = 0;
 let overviewSelectionId: string | undefined;
 let uiNotice: string | undefined;
 let uiNoticeUntil = 0;
@@ -244,8 +234,7 @@ function showUiNotice(message: string): void {
 function toggleDisplayMode(): void {
   noteWakeSignal();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
-  helpVisible = false;
-  inspectionVisible = false;
+  overlay = undefined;
   persistUi();
   showUiNotice(`View: ${displayMode}`);
   if (displayMode === 'overview') {
@@ -435,60 +424,9 @@ const slowProjectCache = new AsyncSnapshotCache<SlowProjectSnapshot>(
     staleAfterMs: PROJECT_CACHE_TTL_MS * 2,
   }
 );
-/**
- * Newest rate-limit snapshot written by any session on this machine.
- *
- * Deliberately not wired into collectorHealth: when this scan fails the HUD
- * falls back to the bound session's own snapshot, which is a well-defined
- * degradation rather than a fault worth spending a warning row on.
- */
-// Several HUDs scanning the same account is the same answer found several
-// times; whichever scans first shares it (utils/shared-snapshot.ts).
 const CODEX_DATA_NAMESPACE = getCodexDataNamespace();
-const ACCOUNT_LIMITS_SHARE = `account-limits-${CODEX_DATA_NAMESPACE}`;
-function reviveAccountLimits(raw: unknown): AccountRateLimits | null {
-  if (typeof raw !== 'object' || raw === null) {
-    return null;
-  }
-  const { limits, observedAt } = raw as Record<string, unknown>;
-  if (typeof limits !== 'object' || limits === null || typeof observedAt !== 'string') {
-    return null;
-  }
-  const at = new Date(observedAt);
-  return Number.isFinite(at.getTime())
-    ? { limits: limits as AccountRateLimits['limits'], observedAt: at }
-    : null;
-}
-const accountLimitsCache = new AsyncSnapshotCache<AccountRateLimits | null>(
-  null,
-  async () => {
-    const shared = readSharedSnapshot(
-      ACCOUNT_LIMITS_SHARE,
-      ACCOUNT_LIMITS_TTL_MS,
-      reviveAccountLimits
-    );
-    if (shared) {
-      return shared;
-    }
-    const boundPath = sessionFinder.getCurrentSession()?.path;
-    const fresh = await findLatestAccountRateLimits(boundPath ? [boundPath] : []);
-    if (fresh) {
-      writeSharedSnapshot(ACCOUNT_LIMITS_SHARE, {
-        limits: fresh.limits,
-        observedAt: fresh.observedAt.toISOString(),
-      });
-    }
-    return fresh;
-  },
-  { ttlMs: ACCOUNT_LIMITS_TTL_MS, staleAfterMs: ACCOUNT_LIMITS_TTL_MS * 10 }
-);
-// Two observed readings of the current quota window; the burn-rate slope
-// between them projects the exhaustion the level alone cannot warn about.
-// The baseline is shared through a state file so every HUD forecasts the
-// account the same way and a --reload does not restart the clock.
-const quotaTrend = new QuotaTrendTracker({
-  stateFilePath: resolveHudStateFile(`quota-trend-${CODEX_DATA_NAMESPACE}.json`),
-});
+const accountQuota = new AccountQuota(CODEX_DATA_NAMESPACE, () => sessionFinder.getCurrentSession()?.path);
+
 // One `git status` per repository per cadence across HUDs, not per HUD.
 function gitShareKey(cwd: string): string {
   return `git-${crypto.createHash('md5').update(cwd).digest('hex').slice(0, 12)}`;
@@ -781,10 +719,11 @@ function collectData(): HudData {
     layoutPreset: uiPreferences.layout,
     sessionLabel: uiPreferences.label,
     labelDraft: labelEditor?.value,
-    helpVisible,
-    helpPage,
-    inspectionVisible,
-    inspectionPage,
+    helpVisible: overlay === 'help',
+    helpPage: overlayPage,
+    inspectionVisible: overlay === 'inspection',
+    inspectionPage: overlayPage,
+    agentPage: overlay === 'agents' ? overlayPage : undefined,
     hudSession: HUD_TMUX_SESSION,
     bindingInfo: sessionFinder.getDiagnostics(),
     uiNotice: Date.now() < uiNoticeUntil ? uiNotice : undefined,
@@ -814,18 +753,10 @@ function collectData(): HudData {
     rolloutData?.compactCount,
     rolloutData?.lastCompactTime
   );
-  const accountLimits = accountLimitsCache.get();
-  const quotaReading = selectRateLimits(
-    rolloutData?.rateLimits,
-    rolloutData?.rateLimitsAt,
-    accountLimits
+  const { reading: quotaReading, projections: quotaProjections } = accountQuota.read(
+    rolloutData?.rateLimits, rolloutData?.rateLimitsAt
   );
   const rateLimits = quotaReading?.limits;
-  // Pure memory: both sources feed the trend so the baseline builds from
-  // every dated reading, not just whichever snapshot wins the display.
-  quotaTrend.observe(rolloutData?.rateLimits, rolloutData?.rateLimitsAt);
-  quotaTrend.observe(accountLimits?.limits, accountLimits?.observedAt);
-  const quotaProjections = quotaTrend.projectAll(rateLimits) ?? undefined;
   const boundSession = rolloutData?.session ?? session?.metadata ?? undefined;
   const freshness = { rateLimitsSource: quotaReading?.source ?? 'unavailable',
     rateLimitsObservedAt: quotaReading?.observedAt,
@@ -1192,7 +1123,7 @@ function startCollectorTimers(): void {
       return;
     }
     lastAccountLimitsRefreshMs = now;
-    void accountLimitsCache.refresh().catch(() => {
+    void accountQuota.refresh().catch(() => {
       // Falls back to the bound session's own snapshot.
     });
   }, 5000);
@@ -1254,7 +1185,7 @@ function setupKeyListener(): void {
   // With reporting on, tmux hands the wheel to this pane instead of entering
   // copy-mode over it, which froze the frame on screen.
   enableMouseReporting();
-  const parseInput = createMouseInputParser(isViewToggleClick);
+  const parseInput = createMouseInputParser(headerControlAt);
   const decoder = new StringDecoder('utf8');
   const editLabel = (input: string): void => {
     const action = labelEditor?.input(input);
@@ -1284,31 +1215,24 @@ function setupKeyListener(): void {
     }
     if (input === '\u001b[O') return;
     if (input === 'r' || input === 'R') {
-      helpVisible = false;
-      inspectionVisible = false;
+      overlay = undefined;
       uiNoticeUntil = 0;
       labelEditor = new LabelEditor(uiPreferences.label);
       renderNow();
       return;
     }
-    if (input === 'i' || input === 'I') {
-      inspectionVisible = !inspectionVisible;
-      inspectionPage = 0;
-      helpVisible = false;
-      renderNow();
-      return;
-    }
-    if (input === '?') {
-      inspectionVisible = false;
-      helpVisible = !helpVisible;
-      helpPage = 0;
+    const page = input === '?' ? 'help' : input.toLowerCase() === 'i' ? 'inspection'
+      : input.toLowerCase() === 'a' && displayMode === 'single' ? 'agents' : undefined;
+    if (page) {
+      overlay = overlay === page ? undefined : page;
+      overlayPage = 0;
+      uiNoticeUntil = 0;
       renderNow();
       return;
     }
     if (input === '\u001b') {
-      if (helpVisible || inspectionVisible) {
-        helpVisible = false;
-        inspectionVisible = false;
+      if (overlay) {
+        overlay = undefined;
         renderNow();
       } else {
         void focusSession(HUD_TMUX_SESSION).then(ok => {
@@ -1323,10 +1247,9 @@ function setupKeyListener(): void {
       toggleDisplayMode();
       return;
     }
-    if (helpVisible || inspectionVisible) {
+    if (overlay) {
       if (navigation) {
-        if (inspectionVisible) inspectionPage += direction;
-        else helpPage += direction;
+        overlayPage += direction;
         renderNow();
       }
       return;
@@ -1384,14 +1307,15 @@ function setupKeyListener(): void {
       return;
     }
     if (mouse.handled) {
-      if (mouse.click) toggleDisplayMode();
-      else if (mouse.wheel && (helpVisible || inspectionVisible || displayMode === 'overview')) handleKey(mouse.wheel > 0 ? 'j' : 'k');
+      if (mouse.click === 'view') toggleDisplayMode();
+      else if (mouse.click === 'help') handleKey('?');
+      else if (mouse.wheel && (overlay || displayMode === 'overview')) handleKey(mouse.wheel > 0 ? 'j' : 'k');
       else renderNow();
     }
     // Once r opens the editor, the rest of this same read is label text.
     const renameAt = keys.search(/[rR]/);
     const commands = renameAt < 0 ? keys : keys.slice(0, renameAt + 1);
-    const tokens = commands.match(/\u001b\[[ABIO]|[?cdtfjkriCDTFJKRI\r\n\u0003\u0014]/g) ?? [];
+    const tokens = commands.match(/\u001b\[[ABIO]|[?acdtfjkriACDTFJKRI\r\n\u0003\u0014]/g) ?? [];
     if (tokens.join('') !== commands) return;
     for (const token of tokens) handleKey(token);
     if (labelEditor && commands.length < keys.length) editLabel(keys.slice(commands.length));
@@ -1544,7 +1468,7 @@ async function main(): Promise<void> {
   // git and the project scan, so a session bound in the meantime stayed off
   // the pane until both finished — seconds under load. Each paints on its
   // own when it lands; the health row stays silent while they are pending.
-  void accountLimitsCache.refresh(true).catch(() => {
+  void accountQuota.refresh(true).catch(() => {
     // Falls back to the bound session's own snapshot.
   });
   void Promise.allSettled([

@@ -1,4 +1,5 @@
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
+import { visualLength } from '../../dist/render/colors.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,6 +33,17 @@ try {
    await delay(75);
    assert.ok(capture().split('\n')[0].includes('Runtime label'), 'focusing the HUD preserves the title');
  }
+ const heading = capture().split('\n')[0];
+ assert.ok(heading.includes('[?]'), 'narrow HUD has a visible help button');
+ const helpColumn = visualLength(heading.split('[?]')[0]) + 2;
+ tmux(['send-keys', '-l', '-t', hud, `\x1b[<0;${helpColumn};1M`]);
+ await waitFor(() => capture().includes('HUD help'), 'click opens help without switching view');
+ tmux(['send-keys', '-t', hud, 'Escape']);
+ await waitFor(() => !capture().includes('HUD help'), 'close clicked help');
+ tmux(['send-keys', '-t', hud, 'a']);
+ await waitFor(() => capture().includes('Active agents') && capture().includes('No active agents'), 'single view opens the agent list');
+ tmux(['send-keys', '-t', hud, 'Escape']);
+ await waitFor(() => capture().includes('Runtime label'), 'return to single view');
  tmux(['resize-window', '-t', 'hud-one', '-x', '150', '-y', '35']);
  tmux(['set-buffer', '-b', 'hud-paste', 'r临时文本']);
  tmux(['paste-buffer', '-p', '-d', '-b', 'hud-paste', '-t', hud]);

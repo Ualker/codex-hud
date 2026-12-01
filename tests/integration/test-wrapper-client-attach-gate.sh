@@ -2,19 +2,8 @@
 set -euo pipefail
 export HUD_TEST_REAL_NODE="$(command -v node)"
 
-# Verifies the PR#8 client-attach launch gate at two levels:
-#   1. Structural semantics of what the wrapper emits into tmux (gate is
-#      initialized closed, the client-attached hook opens it, a plain non-append
-#      set-hook is used, the wait is bounded, and the gate is armed before the
-#      launch is sent).
-#   2. Runtime behavior of the *actual* wait-loop string the wrapper produces,
-#      executed against a stateful fake tmux: it must block while closed,
-#      release when the gate opens, and fail open at the iteration cap.
-#
-# The fake tmux used for the wrapper run (level 1) is a stateless logger, so it
-# cannot prove runtime behavior on its own. Level 2 extracts the real command
-# and runs it directly, which is what makes this test resistant to mutations
-# that delete the gate while leaving the surrounding commands in place.
+# Exercise the launch gate emitted by the wrapper against a changing attachment
+# count and a permanently detached session. The user owns tmux's attach hooks.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -102,31 +91,16 @@ export TMUX_PANE_HEIGHT="5"
 # Level 1: structural semantics of the emitted tmux commands.
 # ---------------------------------------------------------------------------
 
-# The gate must be initialized to the closed state (0) before anything waits.
-if ! grep -q '@codex_hud_client_attached 0' "$log_file"; then
-  fail "gate was not initialized to the closed state (@codex_hud_client_attached 0)"
-fi
-
-# The client-attached hook must open the gate (set it to 1).
-hook_line="$(grep -m1 '^set-hook .*client-attached' "$log_file" || true)"
-if [[ -z "$hook_line" ]]; then
-  fail "no client-attached hook was registered"
-fi
-if ! grep -q '@codex_hud_client_attached 1' <<<"$hook_line"; then
-  fail "client-attached hook does not open the gate (@codex_hud_client_attached 1)"
-fi
-
-# A plain (non-append) set-hook must be used so tmux >= 3.2 is not required.
-if grep -q 'set-hook[[:space:]].*-a[[:space:]]' <<<"$hook_line"; then
-  fail "client-attached hook uses 'set-hook -a' (append); a plain set-hook is required"
+if grep -q '^set-hook .*client-attached' "$log_file"; then
+  fail "the launch gate overrides user client-attached hooks"
 fi
 
 # The launch must be gated and started as the pane process so its command is
 # not typed into and echoed by the interactive shell.
-if grep -q '^send-keys .*@codex_hud_client_attached' "$log_file"; then
+if grep -q '^send-keys .*#{session_attached}' "$log_file"; then
   fail "codex launch is still injected with send-keys"
 fi
-launch_line="$(grep -m1 '^respawn-pane .*@codex_hud_client_attached' "$log_file" || true)"
+launch_line="$(grep -m1 '^respawn-pane .*#{session_attached}' "$log_file" || true)"
 if [[ -z "$launch_line" ]]; then
   fail "codex launch was respawned without waiting on the attach gate"
 fi
@@ -150,17 +124,6 @@ if ! grep -Eq '^[[:space:]]*trap cleanup_incomplete_session EXIT' "$ROOT_DIR/bin
   fail "wrapper must retain the startup-failure-only cleanup trap"
 fi
 
-# Ordering: gate init and hook registration must precede the gated launch.
-init_ln="$(grep -n '@codex_hud_client_attached 0' "$log_file" | head -n1 | cut -d: -f1)"
-hook_ln="$(grep -n '^set-hook .*client-attached' "$log_file" | head -n1 | cut -d: -f1)"
-launch_ln="$(grep -n '^respawn-pane .*@codex_hud_client_attached' "$log_file" | head -n1 | cut -d: -f1)"
-if (( init_ln >= launch_ln )); then
-  fail "gate was initialized at/after the pane launch (init=$init_ln launch=$launch_ln)"
-fi
-if (( hook_ln >= launch_ln )); then
-  fail "attach hook was armed at/after the pane launch (hook=$hook_ln launch=$launch_ln)"
-fi
-
 # ---------------------------------------------------------------------------
 # Level 2: runtime behavior of the real wait-loop string.
 # Extract the wait loop emitted by the wrapper (everything from `i=0;` up to the
@@ -175,16 +138,16 @@ wait_body="${wait_body%%; cd *}"     # drop the '; cd ... && codex ...' tail
 wait_cmd="i=0; ${wait_body}"
 
 # Sanity: the extracted loop must actually poll the gate and be bounded.
-if [[ "$wait_cmd" != *"@codex_hud_client_attached"* || "$wait_cmd" != *"-lt 200"* || "$wait_cmd" != *"done"* ]]; then
+if [[ "$wait_cmd" != *"#{session_attached}"* || "$wait_cmd" != *"-lt 200"* || "$wait_cmd" != *"done"* ]]; then
   fail "extracted wait loop is malformed: $wait_cmd"
 fi
 
-# Stateful fake tmux: `show-option` echoes the gate state file; else no-op.
+# Model the native session attachment count.
 STATE_TMUX_DIR="$STATE_DIR/tmuxbin"
 mkdir -p "$STATE_TMUX_DIR"
 cat > "$STATE_TMUX_DIR/tmux" <<'SH'
 #!/usr/bin/env bash
-if [[ "$1" == "show-option" ]]; then
+if [[ "$1" == "display-message" && "$5" == '#{session_attached}' ]]; then
   state=$(<"${GATE_STATE_FILE:?}")
   echo "$state" >> "$GATE_STATE_FILE.polls"
   echo "$state"
@@ -205,15 +168,15 @@ echo 0 > "$GATE_STATE_FILE"
     (( SECONDS < deadline )) || exit 1
     sleep 0.02
   done
-  echo 1 > "$GATE_STATE_FILE.next"
+  echo 2 > "$GATE_STATE_FILE.next"
   mv "$GATE_STATE_FILE.next" "$GATE_STATE_FILE"
 ) &
 flip_pid=$!
 PATH="$STATE_TMUX_DIR:$PATH" GATE_STATE_FILE="$GATE_STATE_FILE" bash -c "$wait_cmd"
 wait "$flip_pid" || fail "the wait loop did not poll the closed gate"
 [[ "$(head -n 1 "$GATE_STATE_FILE.polls")" == 0 &&
-   "$(tail -n 1 "$GATE_STATE_FILE.polls")" == 1 &&
-   "$(grep -c '^1$' "$GATE_STATE_FILE.polls")" == 1 ]] || fail "the wait loop did not release upon attachment"
+   "$(tail -n 1 "$GATE_STATE_FILE.polls")" == 2 &&
+   "$(grep -c '^2$' "$GATE_STATE_FILE.polls")" == 1 ]] || fail "the wait loop did not release upon attachment"
 echo "  level2a gate-block-and-release: PASS"
 
 # 2b) Count polling intervals with a permanently closed gate. Shell functions

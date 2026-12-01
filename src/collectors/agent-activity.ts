@@ -11,7 +11,7 @@ import {
   findRolloutByThreadId,
   type SessionFile,
 } from './session-finder.js';
-import { scanCompleteJsonl } from '../utils/jsonl-tail.js';
+import { InvalidJsonlRecord, scanCompleteJsonl } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
 
@@ -497,6 +497,7 @@ interface RootTracker {
   forkedFromId: string | null;
   trackingError: string | null;
   needsReplay: boolean;
+  invalidRecord?: InvalidJsonlRecord;
 }
 
 interface TrackedAgentNode extends AgentState {
@@ -813,8 +814,11 @@ export class AgentActivityCollector {
       return false;
     }
 
-    const observedVersion = readFileVersion(root.session.path, root.lastObservedVersion);
+    const invalid = root.invalidRecord;
+    const stillInvalid = invalid && await invalid.stillPresent();
     if (generation !== this.generation) return false;
+    if (stillInvalid) throw invalid;
+    const observedVersion = readFileVersion(root.session.path, root.lastObservedVersion);
     if (
       root.canonicalValidated &&
       !root.needsReplay &&
@@ -834,6 +838,7 @@ export class AgentActivityCollector {
     const candidate: RootTracker = {
       ...root,
       needsReplay: false,
+      invalidRecord: undefined,
       ...(replaced ? { offset: 0, canonicalValidated: false, forkedFromId: null } : {}),
       physicalTurnIds: new Set(replaced ? [] : root.physicalTurnIds),
     };
@@ -877,6 +882,7 @@ export class AgentActivityCollector {
         this.setRootTrackingError(forkError);
         return false;
       }
+      root.invalidRecord = error instanceof InvalidJsonlRecord ? error : undefined;
       throw error;
     }
     if (generation !== this.generation) return false;

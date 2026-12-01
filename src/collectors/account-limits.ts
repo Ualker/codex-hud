@@ -10,9 +10,8 @@
  * three readings of one number, not three different limits.
  *
  * Because the display threshold is 70%, a stale low reading does not merely
- * look wrong: it withholds the warning entirely. So the newest snapshot any
- * session on this machine wrote is read directly and preferred whenever it is
- * newer than the bound session's own.
+ * look wrong: it withholds the warning entirely. The newest compatible
+ * reading for the bound session's quota pool can come from another rollout.
  */
 
 import { promises as fs } from 'node:fs';
@@ -25,8 +24,9 @@ import { recentIndexedRolloutPaths } from './state-databases.js';
 import { listOpenHudBindings } from './open-huds.js';
 import { getSessionsDir } from '../utils/codex-path.js';
 import { validRateLimits } from '../protocol/rollout-record.js';
-import { retainRateLimitWindows } from './rate-limit-windows.js';
+import { retainRateLimitWindows, statesRateLimitWindow } from './rate-limit-windows.js';
 import { readCompleteJsonl } from '../utils/jsonl-tail.js';
+import { sameFileVersion, type FileVersion } from '../utils/file-version.js';
 
 /**
  * How far back to look for a snapshot. The primary window Codex reports is
@@ -50,8 +50,8 @@ const LOOKBACK_MS = LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
 const SCAN_BATCH_FILES = 6;
 
 /**
- * Hard cap on tail reads in one scan. Only reached when many consecutive
- * rollouts carry no informative snapshot; each costs one bounded tail read.
+ * Budget for a scan with no known pool. A named pool can be hidden behind
+ * any number of unrelated files, so its scans reuse per-file results instead.
  */
 const MAX_FILES_SEARCHED = 24;
 
@@ -97,23 +97,17 @@ function parseTimestamp(raw: string | undefined): Date | null {
  * one that has them.
  */
 export function hasRateLimitSignal(limits: RateLimitSnapshot): boolean {
-  if (
-    limits.primary?.used_percent !== undefined ||
-    limits.secondary?.used_percent !== undefined
-  ) {
-    return true;
-  }
-  return (
+  return statesRateLimitWindow(limits) ||
     Boolean(limits.rate_limit_reached_type) ||
-    limits.spend_control_reached === true
-  );
+    limits.spend_control_reached === true;
 }
 
-/** The last rate-limit snapshot in one rollout's tail, if it has one. */
+/** Latest compatible reading, including a credit-only event after its windows. */
 async function readTailSnapshot(
   rolloutPath: string,
-  size: number
-): Promise<AccountRateLimits | null> {
+  size: number,
+  pool: string | undefined
+): Promise<AccountRateLimits | null | undefined> {
   let records: RolloutRecord[];
   try {
     const batch = await readCompleteJsonl<RolloutRecord>(
@@ -123,7 +117,7 @@ async function readTailSnapshot(
     );
     records = batch.records;
   } catch {
-    return null;
+    return undefined;
   }
 
   // Walk backwards: the last snapshot in the file is the newest one it has.
@@ -149,6 +143,8 @@ async function readTailSnapshot(
       newestWindowless ??= { limits: payload.rate_limits, observedAt };
       continue;
     }
+    const id = payload.rate_limits.limit_id;
+    if (pool !== undefined && id != null && id !== pool) continue;
     if (newestWindowless) {
       return {
         limits: retainRateLimitWindows(
@@ -166,8 +162,23 @@ async function readTailSnapshot(
 
 interface QuotaCandidate {
   file: string;
-  size: number;
   mtimeMs: number;
+}
+
+type RolloutMetadata = NonNullable<ReturnType<typeof peekRolloutMetadata>>;
+// The discovery cache owns the metadata lifetime. Keep one last lookup per
+// file, including misses, so static logs for other pools cost no tail rereads.
+const pooledTails = new WeakMap<RolloutMetadata, {
+  pool: string; version: FileVersion; reading: AccountRateLimits | null;
+}>();
+
+async function readCandidateTail(file: string, metadata: RolloutMetadata, pool?: string) {
+  const version = metadata.version;
+  const cached = pooledTails.get(metadata);
+  if (cached && cached.pool === pool && sameFileVersion(cached.version, version)) return cached.reading;
+  const reading = await readTailSnapshot(file, version.size, pool);
+  if (pool !== undefined && reading !== undefined) pooledTails.set(metadata, { pool, version, reading });
+  return reading;
 }
 
 async function quotaCandidates(activePaths: readonly string[], now: number): Promise<QuotaCandidate[]> {
@@ -204,15 +215,18 @@ async function quotaCandidates(activePaths: readonly string[], now: number): Pro
     await Promise.all(files.slice(start, start + 32).map(async file => {
       try {
         const stat = await fs.lstat(file);
-        if (stat.isFile() && stat.mtimeMs >= since) candidates.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
+        if (stat.isFile() && stat.mtimeMs >= since) candidates.push({ file, mtimeMs: stat.mtimeMs });
       } catch { /* Files may disappear between listing and stat. */ }
     }));
   }
   return candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file));
 }
 
-/** The newest rate-limit snapshot written by any session in this namespace. */
-export async function findLatestAccountRateLimits(activePaths: readonly string[] = []): Promise<AccountRateLimits | null> {
+/** Without a bound pool, use the newest informative reading in the namespace. */
+export async function findLatestAccountRateLimits(
+  activePaths: readonly string[] = [],
+  pool?: string
+): Promise<AccountRateLimits | null> {
   let candidates: QuotaCandidate[];
   try {
     candidates = await quotaCandidates(activePaths, Date.now());
@@ -222,8 +236,9 @@ export async function findLatestAccountRateLimits(activePaths: readonly string[]
 
   let newest: AccountRateLimits | null = null;
   let newestWindowless: AccountRateLimits | null = null;
+  const budget = pool === undefined ? MAX_FILES_SEARCHED : candidates.length;
   let opened = 0;
-  for (let start = 0; start < candidates.length && opened < MAX_FILES_SEARCHED;) {
+  for (let start = 0; start < candidates.length && opened < budget;) {
     // Candidates are mtime-descending and a record cannot be newer than its
     // file's mtime, so once the snapshot in hand outdates every remaining
     // file, no further read can improve on it. In the common case the newest
@@ -234,19 +249,18 @@ export async function findLatestAccountRateLimits(activePaths: readonly string[]
     ) {
       break;
     }
-    const batch = candidates.slice(start, start + Math.min(SCAN_BATCH_FILES, MAX_FILES_SEARCHED - opened));
+    const batch = candidates.slice(start, start + Math.min(SCAN_BATCH_FILES, budget - opened));
     start += batch.length;
-    const valid = batch.filter(({ file }) => {
-      const id = peekRolloutMetadata(file)?.sessionId;
+    const reads = [];
+    for (const { file } of batch) {
+      const metadata = peekRolloutMetadata(file);
       const expected = parseRolloutFilename(path.basename(file))?.sessionId;
-      return id && (!expected || expected === id);
-    });
-    if (!valid.length) {
-      await yieldToEventLoop();
-      continue;
+      if (metadata?.sessionId && (!expected || expected === metadata.sessionId)) {
+        reads.push(readCandidateTail(file, metadata, pool));
+      }
     }
-    opened += valid.length;
-    const snapshots = await Promise.all(valid.map(({ file, size }) => readTailSnapshot(file, size)));
+    opened += reads.length;
+    const snapshots = await Promise.all(reads);
     for (const snapshot of snapshots) {
       if (!snapshot) {
         continue;
@@ -264,6 +278,8 @@ export async function findLatestAccountRateLimits(activePaths: readonly string[]
         newest = snapshot;
       }
     }
+    // Even a fully cached batch samples small synchronous version guards.
+    if (start < candidates.length) await yieldToEventLoop();
   }
   if (newestWindowless && (!newest || newestWindowless.observedAt > newest.observedAt)) {
     return {
@@ -305,7 +321,7 @@ export function selectRateLimits(
     const older = newerAccount ? session : accountReading;
     return { ...newest, limits: retainRateLimitWindows(older.limits, newest.limits, newest.observedAt?.getTime() ?? 0) };
   }
-  if (session.limits.limit_id !== undefined && account.limits.limit_id !== undefined &&
+  if (session.limits.limit_id != null && account.limits.limit_id != null &&
       session.limits.limit_id !== account.limits.limit_id) return session;
   return newerAccount ? accountReading : session;
 }

@@ -143,6 +143,35 @@ try {
     assert.equal(recovered.toolActivity.runningCalls.length, 0);
   }
 
+  // A quota-only token_count can be the last entry after megabytes of tool output.
+  // Compare the same log before and after reopening, including a later window change.
+  const quotaOnly = rolloutPath('quota-only-tail');
+  const attached = new RolloutParser();
+  attached.setRolloutPath(quotaOnly);
+  const latestUsage = tokenCount(25000);
+  const quotaWindow = { used_percent: 100, window_minutes: 300, resets_at: start / 1000 + 18000 };
+  latestUsage.payload.rate_limits = { limit_id: 'codex', primary: quotaWindow, secondary: null };
+  write(quotaOnly, [sessionMeta('quota-only-tail'), tokenCount(10), filler(0), filler(1), latestUsage,
+    at(2, 'event_msg', { type: 'task_started', model_context_window: 100000, turn_id: 'new' })]);
+  await attached.parse();
+  const quota = { limit_id: 'premium', primary: null, secondary: null, credits: { has_credits: false } };
+  fs.appendFileSync(quotaOnly, [filler(5), at(3, 'response_item', { type: 'function_call_output',
+    output: 'x'.repeat(5 * 1024 * 1024), call_id: 'large' }),
+    at(4, 'event_msg', { type: 'token_count', info: null, rate_limits: quota })]
+    .map(row => JSON.stringify(row) + '\n').join(''));
+  let liveUsage;
+  do { liveUsage = await attached.parse(); } while (liveUsage.hasMore);
+  const reopened = new RolloutParser();
+  reopened.setRolloutPath(quotaOnly);
+  const reopenedUsage = await reopened.parse();
+  assert.equal(reopenedUsage.partialHistory, true);
+  assert.equal(reopenedUsage.tokenUsage?.last_token_usage?.total_tokens, 25000);
+  assert.equal(reopenedUsage.tokenUsage?.model_context_window, 100000);
+  assert.deepEqual(reopenedUsage.tokenUsage, liveUsage.tokenUsage);
+  assert.deepEqual(reopenedUsage.rateLimits?.primary, quotaWindow);
+  assert.deepEqual(reopenedUsage.rateLimits, liveUsage.rateLimits);
+  assert.deepEqual(reopenedUsage.rateLimitsAt, liveUsage.rateLimitsAt);
+
   // ---- a large rollout reads a bounded head and tail -----------------------
   const big = rolloutPath('019f1111-a111-7111-8111-111111111111');
   const midCalls = [];

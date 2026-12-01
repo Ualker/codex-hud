@@ -50,6 +50,13 @@ try {
   assert.equal((await collector.refresh()).sessions[0].unavailable, true, 'failed rows retry promptly');
   assert.equal(collector.getDiagnostics().parsedLastRefresh, 1);
   fs.rmdirSync(file);
+  fs.writeFileSync(file, '');
+  now += 5001;
+  assert.equal((await collector.refresh()).sessions[0].unavailable, true, 'an empty replacement has not supplied a session');
+  now += 5001;
+  assert.equal((await collector.refresh()).sessions[0].unavailable, true, 'unresolved rows remain retryable');
+  assert.equal(collector.getDiagnostics().parsedLastRefresh, 1);
+  fs.unlinkSync(file);
   fs.renameSync(`${file}.saved`, file);
   now += 5001;
   assert.equal((await collector.refresh()).sessions[0].unavailable, false, 'successful reading clears the failure');

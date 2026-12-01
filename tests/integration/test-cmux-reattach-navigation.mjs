@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { focusSession } from '../../dist/ui/state.js';
+
+const repo = fileURLToPath(new URL('../..', import.meta.url));
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-attach-')));
+const bin = path.join(root, 'bin');
+for (const name of ['bin', 'tmux', 'home', 'source', 'target']) fs.mkdirSync(path.join(root, name));
+for (const key of Object.keys(process.env)) {
+  if (/^(TMUX|CMUX_|CODEX_|XDG_)/.test(key)) delete process.env[key];
+}
+Object.assign(process.env, {
+  HOME: path.join(root, 'home'), TMUX_TMPDIR: path.join(root, 'tmux'), PATH: bin + path.delimiter + process.env.PATH,
+  TERM: 'xterm-256color', SHELL: '/bin/sh', LC_ALL: 'C', LANG: 'C', CODEX_HUD_BIND_TOGGLE: '0',
+  CODEX_HUD_HEIGHT_AUTO: '0', CODEX_HUD_HEIGHT: '5',
+  TERMINALS_FILE: path.join(root, 'terminals.json'), FOCUS_LOG: path.join(root, 'focus.log'),
+});
+const env = { ...process.env };
+const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+for (const [name, script] of Object.entries({
+  codex: 'touch "$PWD/started"; exec sleep 120',
+  node: 'if [ "$1" = ' + quote(path.join(repo, 'dist/index.js')) + ' ]; then exec sleep 120; fi\nexec ' + quote(process.execPath) + ' "$@"',
+  cmux: 'case "$1" in rpc) cat "$TERMINALS_FILE";; focus-panel) echo "$*" >> "$FOCUS_LOG";; *) exit 1;; esac',
+})) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + script + '\n', { mode: 0o755 });
+
+const children = [];
+const tmux = (...args) => execFileSync('tmux', args, { env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const format = (target, fmt) => tmux('display-message', '-p', '-t', target, fmt);
+const option = (session, name) => tmux('show-option', '-qv', '-t', session, name);
+async function until(check, message) {
+  const deadline = Date.now() + 20000;
+  do {
+    const value = check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  } while (Date.now() < deadline);
+  assert.fail(message + '\n' + children.map(child => child.output).join('\n'));
+}
+
+// script(1) allocates a real outer PTY for each tab; tmux control clients have no client_tty.
+function attach(command, cwd, identity = {}) {
+  const args = process.platform === 'darwin'
+    ? ['-q', '/dev/null', ...command]
+    : ['-q', '-e', '-c', command.map(quote).join(' '), '/dev/null'];
+  const child = spawn('script', args, { cwd, env: { ...env, ...identity }, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.output = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { child.output = (child.output + data).slice(-3000); });
+  children.push(child);
+}
+async function launch(name, surface) {
+  const cwd = path.join(root, name);
+  attach([path.join(repo, 'bin/codex-hud'), '--new-session'], cwd, { CMUX_SURFACE_ID: surface, CMUX_WORKSPACE_ID: 'workspace' });
+  const session = await until(() => tmux('list-sessions', '-F', '#{session_name}').split('\n')
+    .find(s => s.startsWith('codex-hud-' + name + '-') && format(s + ':', '#{session_attached}') === '1'), name + ' attach');
+  await until(() => fs.existsSync(path.join(cwd, 'started')), name + ' Codex launch');
+  assert.equal(option(session, '@fixture_attached'), '1', 'global client-attached hook fires on a new HUD');
+  return session;
+}
+async function reattach(session, identity = {}, projectDirectory) {
+  tmux('detach-client', '-s', '=' + session);
+  await until(() => format(session + ':', '#{session_attached}') === '0', 'detach ' + session);
+  const command = projectDirectory ? [path.join(repo, 'bin/codex-hud')] : ['tmux', 'attach-session', '-t', '=' + session];
+  attach(command, projectDirectory || root, identity);
+  await until(() => format(session + ':', '#{session_attached}') === '1', 'reattach ' + session);
+}
+const terminals = rows => fs.writeFileSync(env.TERMINALS_FILE, JSON.stringify({ terminals: rows }));
+const tty = session => tmux('list-clients', '-t', session, '-F', '#{client_tty}').replace(/^\/dev\//, '');
+try {
+  tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120');
+  tmux('set-option', '-g', 'update-environment', 'DISPLAY ATTACH_TEST');
+  tmux('set-hook', '-g', 'client-attached', 'set-option -q @fixture_attached 1');
+  const source = await launch('source', 'source-surface');
+  const target = await launch('target', 'old-surface');
+  const main = option(target, '@codex_hud_main_pane');
+  const hud = option(target, '@codex_hud_pane');
+  const sourceHud = option(source, '@codex_hud_pane');
+  const originalPid = format(main, '#{pane_pid}');
+  const namespace = option(target, '@codex_hud_namespace');
+  function bind(fields = {}) {
+    const value = { sessionId: 'target-thread', tmuxSession: target, namespace, ...fields };
+    tmux('set-option', '-t', target, '@codex_hud_bound', Buffer.from(JSON.stringify(value)).toString('base64'));
+  }
+  bind();
+  Object.assign(process.env, { CODEX_HUD_TMUX_SESSION: source, TMUX_PANE: sourceHud, CMUX_SURFACE_ID: 'source-surface' });
+  await reattach(target, { CMUX_SURFACE_ID: 'new-surface', CMUX_WORKSPACE_ID: 'new-workspace', ATTACH_TEST: 'preserved' });
+  assert.equal(format(main, '#{CMUX_SURFACE_ID}|#{ATTACH_TEST}'), 'new-surface|preserved', 'raw tmux attach refreshes the tab and keeps user environment settings');
+  const terminal = { tty: tty(target), surface_id: 'new-surface', workspace_id: 'new-workspace', runtime_surface_ready: true };
+  assert.notEqual(terminal.tty, tty(source));
+  const clients = () => tmux('list-clients', '-F', '#{client_tty}|#{session_name}').split('\n').sort();
+  const originalClients = clients();
+  tmux('select-pane', '-t', hud);
+  terminals([terminal]);
+  assert.equal(await focusSession(target, 'target-thread'), true, 'Enter reaches the reattached tab in the C locale');
+  const action = 'focus-panel --panel new-surface --workspace new-workspace\n';
+  assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
+  assert.deepEqual(clients(), originalClients);
+  assert.equal(format(main, '#{pane_active}'), '1');
+  for (const rows of [[{ ...terminal, surface_id: 'unrelated' }], [terminal, { ...terminal, surface_id: 'ambiguous' }]]) {
+    terminals(rows);
+    assert.equal(await focusSession(target, 'target-thread'), false, 'a reused or ambiguous TTY cannot receive focus');
+  }
+  terminals([terminal]);
+  bind({ namespace: 'foreign' });
+  assert.equal(await focusSession(target, 'target-thread'), false);
+  bind();
+  assert.equal(await focusSession(target, 'old-thread'), false);
+  assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
+  assert.deepEqual(clients(), originalClients);
+
+  // Both old tmux panes survive a move to ordinary terminals. Their renderer
+  // environment still names cmux, but the live clients now use plain tmux.
+  // Reusing older sessions removes only the old HUD-installed hook. A
+  // personal extra entry in the same hook array remains active afterwards.
+  for (const session of [target, source]) {
+    tmux('set-option', '-t', session, '@codex_hud_client_attached', '1');
+    tmux('set-option', '-u', '-t', session, '@fixture_attached');
+    tmux('set-hook', '-t', session, 'client-attached', "set-option -t '" + session + "' -q @codex_hud_client_attached 1");
+  }
+  tmux('set-hook', '-t', source, 'client-attached[1]', 'set-option -q @fixture_local 1');
+  await reattach(target, {}, path.join(root, 'target'));
+  assert.equal(option(target, '@fixture_attached'), '1', 'an upgraded session inherits the global hook again');
+  await reattach(source, {}, path.join(root, 'source'));
+  assert.equal(option(source, '@fixture_local'), '1', 'an existing user hook in the same array still runs');
+  assert.doesNotMatch(tmux('show-hooks', '-t', source, 'client-attached'), /codex_hud_client_attached/);
+  assert.equal(await focusSession(target, 'target-thread'), true, 'plain tmux switches its client under LANG=C');
+  assert.equal(format(main, '#{session_attached}'), '2');
+  process.env.CODEX_HUD_TMUX_SESSION = target;
+  process.env.TMUX_PANE = hud;
+  tmux('select-pane', '-t', hud);
+  assert.equal(await focusSession(target), true, 'Esc returns focus to the main pane under LANG=C');
+  assert.equal(format(main, '#{pane_active}'), '1');
+  assert.equal(format(main, '#{pane_pid}'), originalPid);
+  assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
+  console.log('test-cmux-reattach-navigation: PASS');
+} finally {
+  try { tmux('kill-server'); } finally {
+    for (const child of children) child.kill();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}

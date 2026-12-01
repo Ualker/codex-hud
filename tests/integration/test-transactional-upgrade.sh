@@ -94,6 +94,7 @@ case "${1:-}" in
       printf 'build-mutated-tracked-file\n' > version.txt
     fi
     mkdir -p dist
+    touch dist/index.js dist/namespace.js
     git rev-parse HEAD > dist/commit
     ;;
   *)
@@ -432,6 +433,11 @@ done
 [[ ! -e "$checkout/dist" && "$(wc -l < "$gate/npm.log")" -eq 2 ]]
 touch "$gate/release"
 for writer in "$first_writer" "$second_writer" "$sync_writer"; do wait "$writer"; done
+git -C "$checkout" diff --quiet HEAD -- dist node_modules || {
+  echo "Concurrent sync and upgrade modified tracked runtime files" >&2
+  git -C "$checkout" diff --name-status HEAD -- dist node_modules >&2
+  exit 1
+}
 newest=$(git -C "$PUBLISHER" rev-parse HEAD)
 [[ "$(git -C "$checkout" rev-parse HEAD)" == "$newest" ]]
 [[ "$(cat "$checkout/dist/commit")" == "$newest" && "$(cat "$checkout/node_modules/commit")" == "$newest" ]]

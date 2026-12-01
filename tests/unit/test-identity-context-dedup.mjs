@@ -79,15 +79,13 @@ const kept = stripAnsi(renderIdentityLine(baseData, layout));
 assert.match(kept, BAR_CHARS, 'identity line keeps the context bar by default (compact callers rely on it)');
 assert.match(kept, /55% left/, 'identity line keeps actionable remaining context by default');
 
-// --- Mechanism: the gate also covers the legacy tokenUsage fallback branch ---
-// When only tokenUsage (no contextUsage) is available, renderIdentityLine takes
-// the fallback branch; showContext must gate that branch too so the expanded
-// layout cannot leak the duplicate bar through the legacy path.
+// Legacy logs with a cumulative total and no last call cannot report context
+// fullness. The expanded layout keeps their total on the separate token row.
 const fallbackData = {
   ...baseData,
   contextUsage: undefined,
   tokenUsage: {
-    total_token_usage: { total_tokens: 50000, input_tokens: 48000, cached_input_tokens: 12000, output_tokens: 2000 },
+    total_token_usage: { total_tokens: 400000, input_tokens: 398000, cached_input_tokens: 12000, output_tokens: 2000 },
     model_context_window: 128000,
   },
 };
@@ -98,8 +96,15 @@ assert.doesNotMatch(fallbackSuppressed, BAR_CHARS, 'showContext:false must also 
 assert.doesNotMatch(fallbackSuppressed, /\d+%/, 'showContext:false must also drop the tokenUsage-fallback percentage');
 
 const fallbackKept = stripAnsi(renderIdentityLine(fallbackData, layout));
-assert.match(fallbackKept, BAR_CHARS, 'tokenUsage fallback keeps the bar by default');
-assert.match(fallbackKept, /\d+%/, 'tokenUsage fallback keeps the percentage by default');
+assert.match(fallbackKept, /Total: 400\.0K/, 'historical cumulative spend remains available');
+assert.doesNotMatch(fallbackKept, /% left|[█▁]/, 'capacity is unknown without last-call usage');
+const fallbackRows = renderHud(fallbackData, { width: 120, showDetails: true, layout }).map(stripAnsi);
+assert.ok(fallbackRows.some(line => line.includes('Total: 400.0K')));
+assert.doesNotMatch(fallbackRows.join('\n'), /Ctx:|% left/);
+const nullLastCall = { ...fallbackData, tokenUsage: { ...fallbackData.tokenUsage, last_token_usage: { total_tokens: null } } };
+const nullRows = renderHud(nullLastCall, { width: 120, showDetails: true, layout }).map(stripAnsi).join('\n');
+assert.match(nullRows, /Total: 400\.0K/);
+assert.doesNotMatch(nullRows + stripAnsi(renderIdentityLine(nullLastCall, layout)), /Last call: 0|% left/);
 
 // --- End to end: expanded suppresses on Row 1 but still shows Ctx on Row 3 ----
 

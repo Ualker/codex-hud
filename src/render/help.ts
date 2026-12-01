@@ -2,6 +2,7 @@ import type { HudData } from '../types.js';
 import { sanitizeTerminalText, theme, truncateAnsi } from './colors.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { toolDetailsMode } from './lines/activity-line.js';
+import { renderPagedRows } from './viewport.js';
 
 /** Short entries and pages keep every command discoverable in a narrow pane. */
 export function renderHelp(data: HudData, width: number, maxLines = 5): string[] {
@@ -12,7 +13,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
       theme.info('HUD help · ? close · Esc: close / return to Codex'),
       `${toggle}: switch view · t: tool text (${toolDetailsMode()}) · d: history/info (${details})`,
       'Overview: j/k, arrows or wheel select · Enter: open · f filter · [me] current',
-      `c: native-status companion (${data.layoutPreset ?? 'standard'}) · i: target / diagnostics`,
+      `c: native-status companion (${data.layoutPreset ?? 'standard'}) · i: target / diagnostics · a: agents`,
       'r: rename this HUD · Enter save · Esc cancel · Ctrl+U clear',
     ].map(row => truncateAnsi(row, width));
   }
@@ -26,6 +27,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
     'Overview: j/k, arrows or wheel select',
     '[me]: current session',
     'i: target / diagnostics',
+    'a: active agents in single view',
     'Enter: open selected session',
     'f: all / attention filter',
     'Esc: close / return to Codex',
@@ -44,13 +46,5 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
     if (row) rows.push(row);
     return rows;
   });
-  const height = Math.max(3, Math.min(12, Number.isFinite(maxLines) ? maxLines : 5));
-  const pageSize = height - 2;
-  const pages = Math.ceil(entries.length / pageSize);
-  const page = ((data.helpPage ?? 0) % pages + pages) % pages;
-  return [
-    theme.info(`HUD help ${page + 1}/${pages} · ? close`),
-    ...entries.slice(page * pageSize, (page + 1) * pageSize),
-    theme.dim('j/k or wheel: pages · Esc close'),
-  ].map(row => truncateAnsi(row, width));
+  return renderPagedRows('HUD help', '?', entries, data.helpPage ?? 0, width, maxLines);
 }

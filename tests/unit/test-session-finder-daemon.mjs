@@ -190,6 +190,8 @@ for (const body of [
   assert.equal(merged.lastMs, now - 60_000);
   assert.equal(connectionThreads(merged).current, 'bbbb');
   assert.equal(fresh.lastRowId, 7);
+  fresh.merge({ ...saved, lastRowId: 1000 });
+  assert.equal(fresh.lastRowId, 7, 'sharing facts does not skip unread rows');
 
   // Another daemon process (same pid, new uuid) shares nothing.
   const other = new DaemonLedger('49747');
@@ -618,6 +620,18 @@ async function resolve(pane, finder = new SessionFinder(cwd, undefined, new Date
 }
 
 try {
+  const otherDaemon = `${fixturePid(703)} 1 ${DAEMON} app-server --listen unix:// --managed-daemon`;
+  const tablePath = path.join(root, 'table');
+  for (const arranged of [[otherDaemon, table], [table, otherDaemon]]) {
+    fs.writeFileSync(tablePath, arranged.join('\n') + '\n');
+    assert.equal((await resolve('%1')).session?.path, rolloutA,
+      'another CODEX_HOME daemon cannot hide this pane regardless of ps order');
+  }
+  log(T0 + 4_850, 703, span('thread/start', 2), THREAD_X);
+  assert.equal((await resolve('%1')).session, null, 'two plausible daemon connections cannot prove ownership');
+  fs.writeFileSync(tablePath, table + '\n');
+  executeSql(dbPath, `DELETE FROM logs WHERE process_uuid = 'pid:${fixturePid(703)}:uuid-${fixturePid(703)}'`);
+
   const a = await resolve('%1');
   assert.equal(
     a.session?.path, rolloutA,

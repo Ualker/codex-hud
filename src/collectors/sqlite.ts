@@ -117,36 +117,49 @@ function reviveQueries(raw: unknown): CachedQuery[] | null {
   return Array.isArray(raw) && raw.length <= 32 && raw.every(entry => entry &&
     typeof entry.key === 'string' && typeof entry.value === 'string' && Number.isFinite(entry.at)) ? raw : null;
 }
-function readHeader(file: string, size: number): { version: string; bytes: Buffer } | null {
+function readHeader(file: string, size: number) {
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, 'r');
     const stat = fs.fstatSync(fd, { bigint: true });
     const bytes = Buffer.alloc(size);
-    if (fs.readSync(fd, bytes, 0, size, 0) !== size) return null;
-    return { version: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`, bytes };
+    const count = fs.readSync(fd, bytes, 0, size, 0);
+    const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+    return {
+      identity,
+      version: `${identity}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+      bytes: bytes.subarray(0, count),
+    };
   } catch { return null; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-function databaseVersion(file: string): string | null {
+/** Identity survives commits; version is present only with reliable commit evidence. */
+export function readSqliteRevision(file: string): { identity: string; version: string | null } | null {
   // Rapid commits on overlayfs can have identical size and timestamps.
   // SQLite's header includes the rollback-journal change counter (offset 24).
   const database = readHeader(file, 32);
   if (!database) return null;
+  const identity = database.identity;
+  if (database.bytes.length !== 32) return { identity, version: null };
   const version = `${database.version}:${database.bytes.toString('hex')}`;
   try {
     fs.statSync(`${file}-wal`);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? version : null;
+    return { identity, version: (error as NodeJS.ErrnoException).code === 'ENOENT' ? version : null };
   }
   const wal = readHeader(`${file}-wal`, 32);
+  // SQLite can keep a zero-length WAL after a checkpoint. No frame is committed.
+  if (wal?.bytes.length === 0) return { identity, version: `${version}|${wal.version}:empty` };
   // The first two 48-byte wal-index headers contain the transaction counter,
   // committed frame and generation salts. Readers' locks follow these headers.
   // A missing or partially updated index is safe to query, but not to cache.
   const index = readHeader(`${file}-shm`, 96);
-  if (!wal || !index || !index.bytes.subarray(0, 48).equals(index.bytes.subarray(48))) return null;
-  return `${version}|${wal.version}:${wal.bytes.toString('hex')}|${index.bytes.toString('hex')}`;
+  if (wal?.bytes.length !== 32 || index?.bytes.length !== 96 ||
+    !index.bytes.subarray(0, 48).equals(index.bytes.subarray(48))) {
+    return { identity, version: null };
+  }
+  return { identity, version: `${version}|${wal.version}:${wal.bytes.toString('hex')}|${index.bytes.toString('hex')}` };
 }
 
 interface QueryCache {
@@ -207,7 +220,7 @@ export async function querySqlite(file: string, statements: string[]): Promise<s
   const finish = startProbe('sqlite');
   try {
     const now = Date.now();
-    const version = databaseVersion(file);
+    const version = readSqliteRevision(file)?.version ?? null;
     if (version === null) return await execute(file, statements);
     const key = digest(JSON.stringify([version, statements]));
     const cache = cacheFor(file);
@@ -223,7 +236,7 @@ export async function querySqlite(file: string, statements: string[]): Promise<s
     if (active) return await active;
     const request = execute(file, statements).then(value => {
       // Never cache failures, large ledger answers or reads spanning a write.
-      if (value !== null && value.length < 32_000 && databaseVersion(file) === version) {
+      if (value !== null && value.length < 32_000 && readSqliteRevision(file)?.version === version) {
         const at = Date.now();
         cache.entries.delete(key);
         cache.entries.set(key, { key, at, value });

@@ -50,7 +50,7 @@ function validSettings(value: unknown): boolean {
   const settings = asRecord(value);
   if (!settings || !stringFields(settings, [
     'model', 'model_provider_id', 'reasoning_effort', 'effort',
-    'approval_policy', 'sandbox_mode', 'service_tier',
+    'sandbox_mode', 'service_tier',
   ])) return false;
   for (const key of ['sandbox_policy', 'permission_profile']) {
     if (settings[key] != null) {

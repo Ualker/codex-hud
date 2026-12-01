@@ -409,6 +409,8 @@ try {
 
   const { selectRateLimits } = await import('../../dist/collectors/account-limits.js');
   assert.equal(selectRateLimits(null, null, null), undefined);
+  assert.equal(selectRateLimits({ ...sessionLimits, limit_id: null }, new Date(0), account).limits, account.limits,
+    'a legacy null pool ID can use the newer informative reading');
   const oldReading = new Date('2026-08-11T03:36:00Z');
   const liveWindow = { primary: { ...window(9), resets_at: emptyAccount.observedAt.getTime() / 1000 + 300 } };
   const retained = selectRateLimits(liveWindow, oldReading, emptyAccount);

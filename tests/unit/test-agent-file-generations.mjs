@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { AgentActivityCollector } from '../../dist/collectors/agent-activity.js';
 import { makeAgentTestRoot, cleanupAgentTestRoot, canonicalSessionMeta, taskStarted, taskComplete,
   legacyAgentStart, rolloutSessionFile } from '../helpers/agent-rollout-fixture.mjs';
@@ -94,5 +96,48 @@ try {
     assert.equal((await frozenRoot.collect(now + 44000)).visibleAgentCount, 0,
       'unchanged root stat metadata cannot retain removed agents');
   } finally { restoreRoot(); }
+
+  // A rejected append must not turn every poll into a replay of the valid
+  // 8 MiB prefix. Place the broken line outside both file-version samples.
+  const filler = encode([{ type: 'padding', payload: 'x'.repeat(8192) }]);
+  fs.writeFileSync(main, encode(rootRecords.slice(0, 2)) + filler.repeat(1024));
+  const healthyBytes = fs.statSync(main).size;
+  const afterError = create();
+  await afterError.collect();
+  fs.appendFileSync(main, '{bad}\n' + encode([rootRecords[2]]) + filler);
+  const restoreFailure = freezeFileRevision(main);
+  const originalOpen = fsp.open;
+  let historyBytes = 0;
+  try {
+    fsp.open = async (...args) => {
+      const handle = await originalOpen(...args);
+      if (args[0] === main) {
+        const read = handle.read.bind(handle);
+        handle.read = async (...parameters) => {
+          const result = await read(...parameters);
+          historyBytes += result.bytesRead;
+          return result;
+        };
+      }
+      return handle;
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(afterError.collect(), { code: 'JSONL_INVALID' });
+    historyBytes = 0;
+    for (let retry = 0; retry < 3; retry++) {
+      await assert.rejects(afterError.collect(), { code: 'JSONL_INVALID' });
+    }
+    assert.equal(historyBytes, 3 * Buffer.byteLength('\n{bad}\n'),
+      'three retries only read the broken record and its delimiters');
+    const handle = fs.openSync(main, 'r+');
+    try { fs.writeSync(handle, Buffer.from('{   }\n'), 0, 6, healthyBytes); }
+    finally { fs.closeSync(handle); }
+    assert.equal((await afterError.collect(now + 45000)).visibleAgentCount, 1,
+      'an equal-length repair in the middle of a frozen revision commits the previously rejected batch');
+  } finally {
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+    restoreFailure();
+  }
   console.log('test-agent-file-generations: PASS');
 } finally { cleanupAgentTestRoot(root); }

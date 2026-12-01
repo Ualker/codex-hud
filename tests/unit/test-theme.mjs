@@ -14,6 +14,18 @@ assert.match(themed[1], /38;2;146;180;255m/);
 assert.match(themed[2], /\x1b\[33m/);
 assert.match(themed[3], /\x1b\[31m/);
 assert.deepEqual(render({ CODEX_HUD_TMUX_STYLE: 'blue-purple' }), themed);
+const light = render({ CODEX_HUD_TMUX_STYLE: 'blue-purple-light' });
+assert.deepEqual(light, render({ CODEX_HUD_THEME: 'blue-purple-light' }));
+assert.deepEqual(light.slice(2), themed.slice(2), 'warnings and errors keep their semantic colors');
+for (const text of light.slice(0, 2)) {
+  const [, r, g, b] = text.match(/38;2;(\d+);(\d+);(\d+)m/);
+  const rgb = [r, g, b].map(value => {
+    const s = Number(value) / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  assert.ok(1.05 / (luminance + 0.05) >= 4.5, 'light accents must remain legible on white');
+}
 assert.deepEqual(render({ CODEX_HUD_THEME: 'blue-purple', NO_COLOR: '1' }), ['model', 'info', 'warning', 'error']);
 assert.match(render({ CODEX_HUD_THEME: 'default' })[0], /\x1b\[36m/);
 console.log('test-theme: PASS');

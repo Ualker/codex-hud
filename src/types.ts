@@ -3,6 +3,8 @@
  * Phase 3: Redesigned to match claude-hud structure
  */
 
+import type { ApprovalPolicy } from './protocol/approval-policy.js';
+
 // ============================================================================
 // Constants (matching openai/codex protocol)
 // ============================================================================
@@ -23,14 +25,14 @@ export interface CodexConfig {
   model_provider?: string;
   service_tier?: string;
   hooks?: boolean;
-  approval_policy?: string;
+  approval_policy?: ApprovalPolicy;
   sandbox_mode?: string;
   mcp_servers?: Record<string, McpServerConfig>;
   skills?: { config: { path: string; enabled: boolean }[] };
 }
 
 export interface PermissionState {
-  approvalPolicy?: string;
+  approvalPolicy?: ApprovalPolicy;
   sandboxMode?: string;
 }
 
@@ -308,7 +310,7 @@ export interface EventMsgPayload {
     | (string & {});
   explanation?: string;
   plan?: PlanStep[];
-  info?: TokenUsageInfo;
+  info?: TokenUsageInfo | null;
   rate_limits?: RateLimitSnapshot;
   turn_id?: string;
   started_at?: string;
@@ -331,15 +333,13 @@ export interface EventMsgPayload {
     model_provider_id?: string;
     service_tier?: string | null;
     reasoning_effort?: string;
-    approval_policy?: string;
+    approval_policy?: unknown;
     sandbox_mode?: string;
     sandbox_policy?: {
       type?: string;
     };
     /** codex-cli 0.149 vocabulary; `disabled` means no restrictions. */
-    permission_profile?: {
-      type?: string;
-    };
+    permission_profile?: PermissionProfilePayload;
     collaboration_mode?: {
       settings?: {
         model?: string;
@@ -361,16 +361,20 @@ export interface EventMsgPayload {
   result?: Record<string, unknown>;
 }
 
+export interface PermissionProfilePayload {
+  type?: string;
+  file_system?: unknown;
+  network?: unknown;
+}
+
 export interface TurnContextPayload {
   cwd?: string;
-  approval_policy?: string;
+  approval_policy?: unknown;
   sandbox_policy?: {
     type?: string;
   };
   /** codex-cli 0.149 vocabulary; `disabled` means no restrictions. */
-  permission_profile?: {
-    type?: string;
-  };
+  permission_profile?: PermissionProfilePayload;
   model?: string;
   reasoning_effort?: string;
   /** codex-cli 0.147 writes the effective effort under this top-level key. */
@@ -631,7 +635,7 @@ export interface SessionInfo {
   title?: string;
   model?: string;
   reasoningEffort?: string;
-  approvalPolicy?: string;
+  approvalPolicy?: ApprovalPolicy;
   sandboxMode?: string;
   serviceTier?: string | null;
   modelProvider?: string;
@@ -658,6 +662,8 @@ export interface HudData {
   helpPage?: number;
   inspectionVisible?: boolean;
   inspectionPage?: number;
+  /** Page of the active-agent list while its overlay is open. */
+  agentPage?: number;
   hudSession?: string;
   bindingInfo?: { source: string; error: string | null };
   uiNotice?: string;
@@ -720,7 +726,7 @@ export interface HudData {
    * what they replaced.
    */
   paneCliPolicy?: {
-    approvalPolicy?: string;
+    approvalPolicy?: ApprovalPolicy;
     sandboxMode?: string;
     /**
      * The argv walk reached the end of the command line with no bare

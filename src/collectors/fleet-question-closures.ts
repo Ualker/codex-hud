@@ -11,11 +11,12 @@ interface VerifiedCursor {
   ledgerKey: string;
   stamp: number[];
   closedAt: Map<string, number>;
+  revision: symbol;
 }
 
 // Fleet checks durable receipts against question fingerprints before publishing
 // this cursor. A receipt can coexist with a new, still-open item of the same ID.
-function readCursor(value: unknown): VerifiedCursor | undefined {
+function readCursor(value: unknown, previous?: VerifiedCursor): VerifiedCursor | undefined {
   const cursor = asRecord(value);
   const open = asRecord(cursor?.requests);
   const closed = asRecord(cursor?.closed);
@@ -32,7 +33,12 @@ function readCursor(value: unknown): VerifiedCursor | undefined {
         typeof receipt.at !== 'number' || !Number.isFinite(receipt.at)) continue;
     closedAt.set(id, receipt.at * 1000);
   }
-  if (closedAt.size) return { ledgerKey: cursor.ledger_key, stamp, closedAt };
+  if (!closedAt.size) return;
+  if (previous?.ledgerKey === cursor.ledger_key && stamp.every((value, i) => value === previous.stamp[i]) &&
+      previous.closedAt.size === closedAt.size && [...closedAt].every(([id, at]) => previous.closedAt.get(id) === at)) {
+    return previous;
+  }
+  return { ledgerKey: cursor.ledger_key, stamp, closedAt, revision: Symbol() };
 }
 
 let cached: { file: string; stat: fs.Stats; cursors: Map<string, VerifiedCursor> } | undefined;
@@ -51,7 +57,7 @@ function fleetCursors(): Map<string, VerifiedCursor> | undefined {
   try {
     const entries = asRecord(JSON.parse(fs.readFileSync(file, 'utf8')));
     for (const [rollout, value] of Object.entries(entries ?? {})) {
-      const cursor = readCursor(value);
+      const cursor = readCursor(value, cached?.file === file ? cached.cursors.get(rollout) : undefined);
       if (cursor) cursors.set(rollout, cursor);
     }
   } catch {
@@ -60,6 +66,23 @@ function fleetCursors(): Map<string, VerifiedCursor> | undefined {
   }
   cached = { file, stat, cursors };
   return cursors;
+}
+
+/** Positive receipts can settle questions; absence supplies no new evidence. */
+export function fleetQuestionRevisions(rollouts: readonly string[]): Map<string, symbol> {
+  const revisions = new Map<string, symbol>();
+  if (!rollouts.length) return revisions;
+  let cursors: Map<string, VerifiedCursor> | undefined;
+  try { cursors = fleetCursors(); } catch { return revisions; }
+  if (!cursors?.size) return revisions;
+  for (const rollout of rollouts) {
+    let cursor = cursors.get(rollout);
+    if (!cursor) {
+      try { cursor = cursors.get(fs.realpathSync(rollout)); } catch { continue; }
+    }
+    if (cursor) revisions.set(rollout, cursor.revision);
+  }
+  return revisions;
 }
 
 function belongsToSession(key: string, rollout: string, id: string): boolean {

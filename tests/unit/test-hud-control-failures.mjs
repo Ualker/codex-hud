@@ -31,12 +31,14 @@ tmux() {
         @codex_hud_cwd) [[ "$STORED" == yes ]] && pwd || true ;;
         @codex_hud_session_start) [[ "$STORED" == yes ]] && echo 100 || true ;;
       esac ;;
+    display-message) [[ "$FAILURE" != attachment ]] || return 1; echo DISPLAY ;;
     display) echo 80 ;;
     respawn-pane)
       echo "RESPAWN $session_name" >&2
       [[ "$FAILURE" != respawn && !( "$FAILURE" == partial && "$session_name" == second ) ]] ;;
   esac
 }
+${definition('configure_session_attachments')}
 ${definition('reload_hud_pane_for_session')}
 ${definition('reload_hud_all')}
 if [[ "$SCOPE" == all ]]; then
@@ -46,12 +48,12 @@ else
 fi
 `;
 for (const stored of ['yes', 'no']) {
-  for (const failure of ['none', 'respawn', 'startup', 'height', ...(stored === 'yes' ? ['command'] : [])]) {
+  for (const failure of ['none', 'respawn', 'startup', 'height', 'attachment', ...(stored === 'yes' ? ['command'] : [])]) {
     const result = spawnSync('bash', ['-c', script], { encoding: 'utf8',
       env: { ...process.env, STORED: stored, FAILURE: failure, SCOPE: 'one' } });
     assert.equal(result.status, failure === 'none' ? 0 : 1, `${stored}/${failure}: ${result.stderr}`);
     assert.equal(result.stdout.includes('Reloaded HUD pane'), failure === 'none', 'failure never reports success');
-    if (failure === 'height' || failure === 'command') {
+    if (['height', 'command', 'attachment'].includes(failure)) {
       assert.doesNotMatch(result.stderr, /RESPAWN/, 'preparation failure must not kill the old HUD');
     }
   }

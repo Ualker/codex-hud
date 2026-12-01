@@ -38,6 +38,7 @@ import {
   formatCompoundDuration,
 } from '../../utils/format-age.js';
 import { osc8Link, fileUrl } from '../../utils/hyperlinks.js';
+import { buildContextUsage } from '../../context-usage.js';
 
 const DESCENDANT_PREFIX = '↳';
 
@@ -600,6 +601,34 @@ function formatExhaustionEta(exhaustsAtMs: number, nowMs: number): string {
     month: '2-digit',
     day: '2-digit',
   })}`;
+}
+
+/** A single-row pane needs the action and exhausted quota before optional detail. */
+export function renderCompactAlerts(data: HudData, width: number, now = Date.now()): string | null {
+  const cells: Array<[string, string]> = [];
+  const phase = data.paneFreshSession ? undefined : data.turnActivity?.phase;
+  if (phase === 'awaiting-approval') cells.push([theme.warning('Approval needed'), theme.warning('Approval')]);
+  if (phase === 'failed' || phase === 'interrupted' || phase === 'aborted') {
+    cells.push([theme.error(`Turn ${phase}`), theme.error(phase)]);
+  }
+  const count = data.paneFreshSession ? 0 : data.pendingQuestionCount ?? 0;
+  if (count) cells.push([theme.warning(`${count} to answer`), theme.warning(`Q${count}`)]);
+
+  const limits = data.rateLimits;
+  const exhausted = [limits?.primary, limits?.secondary].filter((window): window is RateLimitWindow =>
+    window != null && (window.used_percent ?? 0) >= 100 && !isExpiredWindow(window, now));
+  for (const window of exhausted) {
+    const label = formatRateWindow(window.window_minutes);
+    cells.push([theme.error(`${label} 0% left`), theme.error(`${label} 0%`)]);
+  }
+  const kind = rateLimitAlertKind(limits, now);
+  if (limits?.spend_control_reached) cells.push([theme.error('spend limit reached'), theme.error('spend limit')]);
+  else if (kind === 'credits-exhausted') cells.push([theme.error('credits: 0'), theme.error('credits: 0')]);
+  else if (kind && !exhausted.length) cells.push([theme.error('limit reached'), theme.error('limit')]);
+
+  if (!cells.length) return null;
+  const full = cells.map(([long]) => long).join(inlineSeparator());
+  return visualLength(full) <= width ? full : truncateAnsi(cells.map(([, short]) => short).join(' '), width);
 }
 
 export function renderRateLimitLine(
@@ -1407,7 +1436,7 @@ export function renderTokenLine(
   let tokensPart: string | null = null;
   let breakdownPart: string | null = null;
   let totalPart: string | null = null;
-  const ctx = data.contextUsage;
+  const ctx = data.contextUsage ?? buildContextUsage(data.tokenUsage, undefined, undefined);
   const compactPart = ctx?.compactCount && ctx.compactCount > 0
     ? colors.bold(`${icons.refresh}${atLeast}${ctx.compactCount}`)
     : null;
@@ -1437,11 +1466,6 @@ export function renderTokenLine(
 
   if (ctx) {
     parts.unshift(contextCell(ctx.percent, Math.max(0, ctx.total - ctx.used)));
-  } else if (data.tokenUsage?.model_context_window && usage) {
-    const total = data.tokenUsage.model_context_window;
-    const totalTokens = usage.total_tokens ?? 0;
-    const percent = total > 0 ? Math.round((totalTokens / total) * 100) : 0;
-    parts.unshift(contextCell(percent, Math.max(0, total - totalTokens)));
   }
 
   // A compact HUD keeps capacity; full details expose per-call and total spend.
@@ -1452,9 +1476,11 @@ export function renderTokenLine(
 
     // A user turn can contain many model requests. last_token_usage is only
     // the latest request, never the aggregate spend of that user turn.
-    tokensPart = colors.dim(`${data.tokenUsage?.last_token_usage ? 'Last call' : 'Total'}: `) +
-      theme.tokenCount(formatTokenCount(usage.total_tokens ?? 0));
-    parts.push(tokensPart);
+    if (usage.total_tokens != null) {
+      tokensPart = colors.dim(`${data.tokenUsage?.last_token_usage ? 'Last call' : 'Total'}: `) +
+        theme.tokenCount(formatTokenCount(usage.total_tokens));
+      parts.push(tokensPart);
+    }
 
     const breakdown: string[] = [];
     if (nonCachedInput > 0) {
