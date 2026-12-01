@@ -90,6 +90,37 @@ export function selectedSession(
   if (selected !== undefined) return rows.find(row => row.tmuxSession && row.id === selected);
   return rows.find(row => row.tmuxSession && row.id === current) ?? rows.find(row => row.tmuxSession);
 }
+
+interface CmuxTerminal {
+  tty: string;
+  workspace_id: string;
+  surface_id: string;
+  window_id?: string;
+  runtime_surface_ready: boolean;
+}
+
+/** A tmux client belongs to the outer terminal's TTY, not the HUD pane's PTY. */
+async function focusCmuxTerminal(pane: string, workspace: string, surface: string): Promise<boolean> {
+  const { stdout } = await exec('tmux', ['list-clients', '-t', pane, '-F', '#{client_name}\t#{client_tty}'], { timeout: 1500 });
+  const clients = stdout.trimEnd().split('\n');
+  const tty = clients[0].split('\t')[1];
+  if (clients.length !== 1 || !tty?.startsWith('/dev/')) return false;
+
+  const cmux = process.env.CMUX_LIVE_TMUX_CONTEXT_REAL_CLI || process.env.CMUX_BUNDLED_CLI_PATH || 'cmux';
+  const result = await exec(cmux, ['rpc', 'debug.terminals', '{}'], { timeout: 2000, maxBuffer: 4 * 1024 * 1024 });
+  const { terminals }: { terminals: CmuxTerminal[] } = JSON.parse(result.stdout);
+  // Moving a tab to another workspace preserves its surface ID and client TTY.
+  const matches = terminals.filter(terminal =>
+    terminal.runtime_surface_ready === true && terminal.tty === tty.slice('/dev/'.length) &&
+    (surface ? terminal.surface_id === surface : !workspace || terminal.workspace_id === workspace));
+  if (matches.length !== 1) return false;
+  const target = matches[0];
+  const args = ['focus-panel', '--panel', target.surface_id, '--workspace', target.workspace_id];
+  if (target.window_id) args.push('--window', target.window_id);
+  await exec(cmux, args, { timeout: 2000 });
+  return true;
+}
+
 /** Validate the advertised binding again at activation time; never jump on a stale row. */
 export async function focusSession(tmuxSession: string | undefined, expectedSessionId?: string): Promise<boolean> {
   if (!tmuxSession)
@@ -108,11 +139,27 @@ export async function focusSession(tmuxSession: string | undefined, expectedSess
         value.namespace !== getCodexDataNamespace() || !await isHudBindingOwnerAlive(value))
         return false;
     }
-    const target = await exec('tmux', ['display-message', '-p', '-t', pane, '#{session_name}|#{pane_dead}'], { timeout: 1500 });
-    if (target.stdout.trim() !== `${tmuxSession}|0`)
-      return false;
-    // -t accepts a pane ID and switches the client to that pane's session/window.
-    await exec('tmux', ['switch-client', '-t', pane], { timeout: 1500 });
+    const format = '#{session_name}\t#{pane_dead}\t#{window_active}\t#{CMUX_WORKSPACE_ID}\t#{CMUX_SURFACE_ID}';
+    const target = await exec('tmux', ['display-message', '-p', '-t', pane, format], { timeout: 1500 });
+    const [owner, dead, windowActive, workspace = '', surface = ''] = target.stdout.trimEnd().split('\t');
+    if (owner !== tmuxSession || dead !== '0') return false;
+
+    if (tmuxSession !== process.env.CODEX_HUD_TMUX_SESSION) {
+      // A renderer can outlive a reattach. Read the current client of its own
+      // pane before considering a tmux switch, even when it started outside cmux.
+      const source = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
+      const sourceTarget = source ? ['-t', source] : [];
+      const listing = await exec('tmux', ['list-clients', ...sourceTarget, '-F', '#{client_name}\t#{CMUX_SURFACE_ID}'], { timeout: 1500 });
+      const clients = listing.stdout.trimEnd().split('\n');
+      if (clients.length !== 1 || !clients[0]) return false;
+      const [client, sourceSurface] = clients[0].split('\t');
+      if (surface || workspace || sourceSurface || process.env.CMUX_SURFACE_ID || process.env.CMUX_WORKSPACE_ID) {
+        if (!await focusCmuxTerminal(pane, workspace, surface)) return false;
+      } else {
+        await exec('tmux', ['switch-client', '-c', client, '-t', pane], { timeout: 1500 });
+      }
+    }
+    if (windowActive === '0') await exec('tmux', ['select-window', '-t', pane], { timeout: 1500 });
     await exec('tmux', ['select-pane', '-t', pane], { timeout: 1500 });
     return true;
   }

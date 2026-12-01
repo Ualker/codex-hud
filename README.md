@@ -65,7 +65,7 @@ HUD keys work while the HUD pane has focus. `Prefix+H` still switches views from
 | `t` / `d` | Cycle tool detail / toggle full HUD detail |
 | `c` | Switch `standard` / `coexist` layout |
 | `j` / `k`, arrows | Select a navigable overview row; selection is underlined, retains status colors and stays visible |
-| `Enter` | Open the selected session's main pane after revalidating its binding |
+| `Enter` | Open the selected session's Codex pane. In cmux, focus its existing terminal tab. Stay in the current session if the target tab cannot be uniquely identified |
 | `f` | Filter overview to sessions needing attention, or show all |
 
 View, detail level, tool detail, layout, label and filter are saved per tmux session and survive HUD reloads. Changed explicit environment settings override saved defaults. A short label replaces the long prompt title in both views:
