@@ -11,6 +11,7 @@ import { getCodexDataNamespace, getCodexHome, getSessionsDir } from '../utils/co
 import { startProbe } from '../utils/probe-latency.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
+import { verifyLegacyDaemonLedger } from './legacy-daemon-ledger.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import {
   extractCodexRuntimeHookState,
@@ -538,7 +539,9 @@ interface SharedDaemonLedger {
   ledger: LedgerSnapshot;
 }
 
-function mergeSharedDaemonLedger(ledger: DatabaseLedger, watermark: number, nowMs: number): void {
+async function mergeSharedDaemonLedger(
+  ledger: DatabaseLedger, watermark: number, nowMs: number, clients?: readonly DaemonClient[]
+): Promise<void> {
   if (!ledger.processUuid || nowMs - ledger.sharedReadAt < LEDGER_SHARE_INTERVAL_MS) {
     return;
   }
@@ -549,18 +552,22 @@ function mergeSharedDaemonLedger(ledger: DatabaseLedger, watermark: number, nowM
       LEDGER_SHARE_MAX_AGE_MS,
       (raw) => {
         const value = (raw ?? {}) as Partial<SharedDaemonLedger>;
-        if (value.dbPath !== ledger.dbPath || value.dbIdentity !== ledger.dbIdentity) return null;
+        if (value.dbPath !== ledger.dbPath) return null;
+        const legacy = !Object.hasOwn(value, 'dbIdentity');
+        if (!legacy && value.dbIdentity !== ledger.dbIdentity) return null;
         const snapshot = reviveLedgerSnapshot(value.ledger);
-        return snapshot && snapshot.lastRowId <= watermark ? snapshot : null;
+        return snapshot && snapshot.processUuid === ledger.processUuid && snapshot.lastRowId <= watermark
+          ? { snapshot, legacy } : null;
       },
       nowMs
     );
-    // A file left by an earlier daemon process is simply overwritten.
-    if (shared && shared.processUuid === ledger.processUuid) {
-      const before = ledger.snapshot();
-      ledger.merge(shared);
-      if (!isDeepStrictEqual(before, ledger.snapshot())) ledger.revision = null;
-    }
+    if (!shared) return;
+    const facts = shared.legacy ? await verifyLegacyDaemonLedger(ledger.dbPath, shared.snapshot,
+      ledger.scope === 'daemon' ? clients : []) : shared.snapshot;
+    if (!facts || (shared.legacy && readSqliteRevision(ledger.dbPath)?.identity !== ledger.dbIdentity)) return;
+    const before = ledger.snapshot();
+    ledger.merge(facts);
+    if (!isDeepStrictEqual(before, ledger.snapshot())) ledger.revision = null;
   } catch {
     // Sharing is an aid; binding must never depend on it.
   }
@@ -657,7 +664,8 @@ async function refreshDaemonLedger(
   sinceMs: number,
   nowMs: number,
   scope: string,
-  previous?: DatabaseLedger
+  previous?: DatabaseLedger,
+  clients?: readonly DaemonClient[]
 ): Promise<DatabaseLedger | null> {
   const before = readSqliteRevision(dbPath);
   if (!before || !/^\d+$/.test(daemonPid)) {
@@ -673,7 +681,7 @@ async function refreshDaemonLedger(
     ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope);
   }
   if (before.version !== null && before.version === ledger.revision) {
-    mergeSharedDaemonLedger(ledger, ledger.lastRowId, nowMs);
+    await mergeSharedDaemonLedger(ledger, ledger.lastRowId, nowMs, clients);
     return ledger;
   }
   ledger.revision = null;
@@ -756,7 +764,7 @@ LIMIT ${DAEMON_LEDGER_BATCH}
     daemonLedgers.set(key, ledger);
   }
   if (ledger.lastRowId === watermark && after.version === before.version) ledger.revision = after.version;
-  mergeSharedDaemonLedger(ledger, watermark, nowMs);
+  await mergeSharedDaemonLedger(ledger, watermark, nowMs, clients);
   return ledger;
 }
 
@@ -1670,7 +1678,7 @@ export class SessionFinder {
     for (const daemonPid of tree.daemonPids) {
       const daemonStartedAtMs = starts.get(daemonPid);
       const sinceMs = (daemonStartedAtMs ?? now - DEFAULT_LOOKBACK_DAYS * THREAD_CANDIDATE_WINDOW_MS) - 60_000;
-      const ledger = await refreshDaemonLedger(dbPath, daemonPid, sinceMs, now, 'daemon', this.daemonLink?.ledger);
+      const ledger = await refreshDaemonLedger(dbPath, daemonPid, sinceMs, now, 'daemon', this.daemonLink?.ledger, clients);
       if (!ledger) {
         incomplete = true;
         continue;
