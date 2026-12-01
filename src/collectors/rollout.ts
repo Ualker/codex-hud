@@ -1080,8 +1080,13 @@ export async function parseRolloutFile(
     }
   };
 
+  const applyQuestion = (event: QuestionEvent): void => {
+    // Only closures already effective when the user replied can disambiguate identical titles.
+    if (event.kind === 'quotedReply') reconcilePendingQuestions(executionState.questions, session, event.repliedAtMs);
+    executionState.questions.apply(event);
+  };
   for (const raw of batch.records) {
-    if (historyQuestion in raw) { executionState.questions.apply(raw[historyQuestion]); continue; }
+    if (historyQuestion in raw) { applyQuestion(raw[historyQuestion]); continue; }
     const entry = normalizeRolloutRecord(raw);
     if (!entry) { protocolHealth.malformedLines++; continue; }
     const timestamp = new Date(entry.timestamp);
@@ -1090,7 +1095,7 @@ export async function parseRolloutFile(
     }
 
     const question = questionEvent(entry, call => executionState.questions.has(call));
-    if (question) executionState.questions.apply(question);
+    if (question) applyQuestion(question);
     lastEventTime = timestamp;
     toolActivity.lastUpdateTime = timestamp;
     if (!KNOWN_TOP_LEVEL_TYPES.has(entry.type)) {
