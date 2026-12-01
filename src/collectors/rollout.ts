@@ -1,4 +1,5 @@
 import { PendingQuestions, questionEvent, type QuestionEvent } from './async-questions.js';
+import { reconcilePendingQuestions } from './fleet-question-closures.js';
 /**
  * Rollout file parser for extracting tool activity and plan updates
  * Parses ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl files
@@ -421,7 +422,7 @@ const HISTORY_STATE_MARKERS = [
   '"type":"context_compacted"',
   '"type":"thread_settings_applied"',
   '"type":"configuration_update"',
-  '"role":"user"',
+  '"role":"user"', '"role": "user"', '"user_message"',
   '"name":"update_plan"',
   'tools.update_plan',
   'request_user_input_async', 'send_user_message_question_reply', '"accepted',
@@ -460,7 +461,7 @@ function hasTokenCount(records: readonly RolloutLine[]): boolean {
  * be outside the bounded windows. `update_plan` is converted to a synthetic
  * plan event so its latest state survives without creating an orphaned call.
  */
-function recoverHistoryStateRecord(record: RolloutLine): BatchRecord | undefined {
+function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[]): RolloutLine | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
   if (
     record.type === 'session_meta' ||
@@ -495,6 +496,11 @@ function recoverHistoryStateRecord(record: RolloutLine): BatchRecord | undefined
       }
       case 'turn_aborted':
         return { ...record, payload: { type: payload.type, turn_id: payload.turn_id } };
+      case 'user_message': {
+        const question = questionEvent(record);
+        if (question) history.push({ [historyQuestion]: question });
+        return;
+      }
     }
     return RECOVERABLE_EVENT_TYPES.has(payload.type) ? record : undefined;
   }
@@ -503,7 +509,11 @@ function recoverHistoryStateRecord(record: RolloutLine): BatchRecord | undefined
     return undefined;
   }
   const question = questionEvent(record);
-  if (question) return { [historyQuestion]: question };
+  if (question) {
+    history.push({ [historyQuestion]: question });
+    // A quoted answer may also be the first substantive prompt in a resumed session.
+    if (question.kind !== 'quotedReply') return;
+  }
   const payload = record.payload as ResponseItemPayload;
   if (payload.type === 'configuration_update') {
     return {
@@ -638,7 +648,7 @@ async function readSkippedHistoryState(
           ? lineFragments[0]
           : Buffer.concat(lineFragments, lineBytes);
         const recovered = recoverHistoryStateRecord(
-          JSON.parse(line.toString('utf8')) as RolloutLine
+          JSON.parse(line.toString('utf8')) as RolloutLine, records
         );
         if (recovered) {
           const isTitle = isTitleMessageRecord(recovered);
@@ -740,9 +750,11 @@ async function readRolloutBatch(
     return readWholeSpan(0);
   }
 
-  const headState = head.records
-    .map(recoverHistoryStateRecord)
-    .filter((record): record is BatchRecord => record !== undefined);
+  const headState: BatchRecord[] = [];
+  for (const record of head.records) {
+    const recovered = recoverHistoryStateRecord(record, headState);
+    if (recovered) headState.push(recovered);
+  }
   // Both the head and the skipped-state scan recover the first prompt; a
   // large injected preamble must not turn a follow-up into the title.
   const middleState = await readSkippedHistoryState(
@@ -825,7 +837,7 @@ export async function parseRolloutFile(
   };
 
   const buildResult = (): RolloutParseResult => ({
-    pendingQuestionCount: executionState.questions.count(),
+    pendingQuestionCount: reconcilePendingQuestions(executionState.questions, session),
     session,
     toolActivity: { ...toolActivity, runningCalls: [...runningCalls.values()] },
     planProgress,
@@ -1558,7 +1570,13 @@ export class RolloutParser {
       this.executionState = emptyExecutionState();
     } else if (this.cachedResult && this.fileVersion &&
       sameFileVersion(this.fileVersion, version) && !this.cachedResult.hasMore) {
-      // This also caches an unfinished last line: retry only when it changes.
+      // Fleet can close a question without appending anything to the rollout.
+      if (this.cachedResult.pendingQuestionCount) {
+        const count = reconcilePendingQuestions(this.executionState.questions, this.cachedResult.session);
+        if (count !== this.cachedResult.pendingQuestionCount) {
+          this.cachedResult = { ...this.cachedResult, pendingQuestionCount: count };
+        }
+      }
       return this.cachedResult;
     }
 
