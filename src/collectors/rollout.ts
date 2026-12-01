@@ -425,7 +425,7 @@ const HISTORY_STATE_MARKERS = [
   '"name":"update_plan"',
   'tools.update_plan',
   'request_user_input_async', 'send_user_message_question_reply', '"accepted',
-  'turn_started', 'task_started', 'turn_aborted',
+  '"turn_started"', '"task_started"', '"turn_aborted"', '"task_complete"',
 ].map((marker) => Buffer.from(marker));
 const HISTORY_MARKER_OVERLAP = Math.max(
   ...HISTORY_STATE_MARKERS.map((marker) => marker.length - 1)
@@ -462,8 +462,6 @@ function hasTokenCount(records: readonly RolloutLine[]): boolean {
  */
 function recoverHistoryStateRecord(record: RolloutLine): BatchRecord | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
-  const question = questionEvent(record);
-  if (question) return { [historyQuestion]: question };
   if (
     record.type === 'session_meta' ||
     record.type === 'turn_context' ||
@@ -474,12 +472,38 @@ function recoverHistoryStateRecord(record: RolloutLine): BatchRecord | undefined
 
   if (record.type === 'event_msg') {
     const payload = record.payload as EventMsgPayload;
+    switch (payload.type) {
+      case 'turn_started':
+      case 'task_started':
+        return { ...record, payload: {
+          type: payload.type,
+          turn_id: payload.turn_id,
+          started_at: payload.started_at,
+          model_context_window: payload.model_context_window,
+        } };
+      case 'task_complete': {
+        // Keep the verdict and timing, without retaining the final answer in memory.
+        const error = parseTurnError(payload.error);
+        return { ...record, payload: {
+          type: payload.type,
+          turn_id: payload.turn_id,
+          completed_at: payload.completed_at,
+          duration_ms: payload.duration_ms,
+          time_to_first_token_ms: payload.time_to_first_token_ms,
+          error: error && { codex_error_info: error.code, message: error.message },
+        } };
+      }
+      case 'turn_aborted':
+        return { ...record, payload: { type: payload.type, turn_id: payload.turn_id } };
+    }
     return RECOVERABLE_EVENT_TYPES.has(payload.type) ? record : undefined;
   }
 
   if (record.type !== 'response_item') {
     return undefined;
   }
+  const question = questionEvent(record);
+  if (question) return { [historyQuestion]: question };
   const payload = record.payload as ResponseItemPayload;
   if (payload.type === 'configuration_update') {
     return {

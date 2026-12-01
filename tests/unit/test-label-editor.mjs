@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { LabelEditor } from '../../dist/ui/label-editor.js';
+import { createPasteReader, LabelEditor } from '../../dist/ui/label-editor.js';
 import { renderLabelEditor } from '../../dist/render/label-editor.js';
 import { visualLength } from '../../dist/render/colors.js';
 
@@ -8,10 +8,11 @@ editor.input('\x15');
 editor.input('任务 👨‍👩‍👧‍👦');
 editor.input('\x7f');
 assert.equal(editor.value, '任务 ', 'backspace removes one whole grapheme');
-editor.input('\x1b[20');
-editor.input('0~jkt\n\x1b[31m新名称\x1b[0m\x1b[20');
+const paste = createPasteReader(keys => editor.input(keys), text => editor.paste(text));
+paste.write('\x1b[20');
+paste.write('0~jkt\n\x1b[31m新名称\x1b[0m\x1b[20');
 assert.equal(editor.value, '任务 ', 'partial paste is not a command');
-editor.input('1~');
+paste.write('1~');
 assert.equal(editor.value, '任务 jkt 新名称');
 assert.equal(editor.input('\r'), 'save');
 const cancelled = new LabelEditor('kept');

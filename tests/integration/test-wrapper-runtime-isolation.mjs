@@ -30,7 +30,8 @@ fs.mkdirSync(path.join(fixture, 'dist/utils'), { recursive: true });
 fs.copyFileSync(path.join(repo, 'dist/namespace.js'), path.join(fixture, 'dist/namespace.js'));
 fs.copyFileSync(path.join(repo, 'dist/utils/codex-path.js'), path.join(fixture, 'dist/utils/codex-path.js'));
 const recorder = `import fs from 'node:fs';
-const names = ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_DETAILS', 'NO_COLOR', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES'];
+const names = ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_DETAILS', 'NO_COLOR', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES',
+  'CMUX_SURFACE_ID', 'CMUX_WORKSPACE_ID', 'CMUX_AGENT_LAUNCH_TEST'];
 fs.writeFileSync(process.env.HUD_TEST_ROOT + '/' + process.env.TMUX_PANE + '.json',
   JSON.stringify({pid: process.pid, ...Object.fromEntries(names.map(k => [k, process.env[k] ?? null]))}));
 setInterval(() => {}, 1000);
@@ -81,16 +82,25 @@ async function launch(caller) {
 try {
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'unrelated', 'exec sleep 120');
   tmux('set-option', '-s', 'escape-time', '321');
+  tmux('set-environment', '-g', 'CMUX_SURFACE_ID', 'server-surface');
+  tmux('set-environment', '-g', 'CMUX_WORKSPACE_ID', 'server-workspace');
+  tmux('set-environment', '-g', 'CMUX_AGENT_LAUNCH_TEST', 'server-launch');
+  const resizeHooks = ['client-resized', 'after-resize-pane'];
+  for (const hook of resizeHooks) tmux('set-hook', '-g', hook + '[7]', 'set-option -q @user_global_hook yes');
   const unrelated = paneValue('unrelated', '#{pane_pid}');
   const caller = { ...env, CODEX_HOME: path.join(root, "caller home'one"),
     CODEX_SESSIONS_PATH: path.join(root, 'caller-sessions'), CODEX_HUD_BIND_TOGGLE: '0',
-    CODEX_HUD_TMUX_STYLE: 'blue-purple', CODEX_HUD_HIDE_TITLES: '1' };
+    CODEX_HUD_TMUX_STYLE: 'blue-purple', CODEX_HUD_HIDE_TITLES: '1',
+    CMUX_SURFACE_ID: 'caller-surface', CMUX_AGENT_LAUNCH_TEST: 'caller-launch' };
   delete caller.CODEX_HUD_DETAILS;
   delete caller.NO_COLOR;
   const first = await launch(caller);
   for (const pane of [first.main, first.hud]) {
     assert.equal(readPane(pane).CODEX_HOME, caller.CODEX_HOME);
     assert.equal(readPane(pane).CODEX_SESSIONS_PATH, caller.CODEX_SESSIONS_PATH);
+    assert.equal(readPane(pane).CMUX_SURFACE_ID, 'caller-surface');
+    assert.equal(readPane(pane).CMUX_WORKSPACE_ID, null);
+    assert.equal(readPane(pane).CMUX_AGENT_LAUNCH_TEST, null);
   }
   assert.equal(readPane(first.hud).CODEX_HUD_DETAILS, null);
   assert.equal(readPane(first.hud).NO_COLOR, null);
@@ -100,6 +110,7 @@ try {
 
   const mainPid = paneValue(first.main, '#{pane_pid}');
   const oldHudPid = readPane(first.hud).pid;
+  for (const hook of resizeHooks) tmux('set-hook', '-t', first.session, hook + '[42]', 'set-option -q @user_local_hook yes');
   execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session], {
     cwd: fixture, env: { ...caller, CODEX_HOME: path.join(root, 'different-reload-home'),
       CODEX_SESSIONS_PATH: path.join(root, 'different-reload-sessions'), CODEX_HUD_DETAILS: 'full', NO_COLOR: '1',
@@ -119,6 +130,12 @@ try {
     cwd: fixture, env: { ...caller, CODEX_HUD_HIDE_TITLES: '0' }, stdio: 'pipe', timeout: 15_000,
   });
   await until(() => readPane(first.hud).pid !== themedPid, 'explicit default theme reload');
+  for (const hook of resizeHooks) {
+    const hooks = tmux('show-hooks', '-t', first.session, hook);
+    assert.match(hooks, /\[7\].*@user_global_hook/);
+    assert.match(hooks, /\[42\].*@user_local_hook/);
+    assert.equal(hooks.split('codex-hud-resize').length - 1, 1, 'reloading twice installs one resize handler');
+  }
   assert.equal(readPane(first.hud).CODEX_HUD_TMUX_STYLE, 'default');
   assert.equal(option(first.session, '@codex_hud_tmux_style'), 'default');
   assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '0', 'explicit 0 disables title privacy');
@@ -126,12 +143,15 @@ try {
 
   const noRoots = { ...caller };
   delete noRoots.CODEX_HOME;
+  delete noRoots.CMUX_SURFACE_ID;
   noRoots.CODEX_SESSIONS_PATH = '';
   const second = await launch(noRoots);
   for (const pane of [second.main, second.hud]) {
     assert.equal(readPane(pane).CODEX_HOME, null, 'unset roots do not inherit the server');
     assert.equal(readPane(pane).CODEX_SESSIONS_PATH, null, 'empty roots mean unset');
+    assert.equal(readPane(pane).CMUX_SURFACE_ID, null, 'ordinary shells do not inherit a cmux surface');
   }
+  assert.equal(tmux('show-environment', '-g', 'CMUX_SURFACE_ID'), 'CMUX_SURFACE_ID=server-surface');
   assert.equal(tmux('show-environment', '-g', 'CODEX_HOME'), `CODEX_HOME=${env.CODEX_HOME}`);
 
   // The real helper hooks run on the private server. Program resizes publish

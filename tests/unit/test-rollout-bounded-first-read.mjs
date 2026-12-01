@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { RolloutParser } from '../../dist/collectors/rollout.js';
+import { isCompletedTurnNotifiable } from '../../dist/notify.js';
 
 const tempRoot = fs.mkdtempSync(
   path.join(os.tmpdir(), 'codex-hud-bounded-read-')
@@ -97,6 +98,51 @@ function write(file, records) {
 }
 
 try {
+  // Reload after a single large tool result has pushed the start of this
+  // turn outside the tail. Compare with a HUD that stayed attached.
+  const longTurn = rolloutPath('large-turn');
+  const start = Date.parse('2026-08-12T00:00:00Z');
+  const at = (seconds, type, payload) => ({
+    timestamp: new Date(start + seconds * 1000).toISOString(), type, payload,
+  });
+  const warm = new RolloutParser(10);
+  const cold = new RolloutParser(10);
+  for (const parser of [warm, cold]) parser.setRolloutPath(longTurn);
+  write(longTurn, [
+    sessionMeta('large-turn'), filler(0), filler(1),
+    at(0, 'event_msg', { type: 'task_started', turn_id: 'long', model_context_window: 128000 }),
+  ]);
+  await warm.parse();
+  const append = record => fs.appendFileSync(longTurn, JSON.stringify(record) + '\n');
+  append(at(150, 'response_item', { type: 'function_call_output', call_id: 'large', output: 'x'.repeat(2_400_000) }));
+  append(at(155, 'event_msg', { type: 'token_count', info: { last_token_usage: { total_tokens: 12000 } } }));
+  const running = await cold.parse();
+  assert.equal(running.partialHistory, true);
+  assert.equal(running.tokenUsage.model_context_window, 128000);
+  assert.equal(running.turnActivity.phase, 'thinking');
+  assert.deepEqual(running.turnActivity, (await warm.parse()).turnActivity);
+  append(at(190, 'event_msg', { type: 'task_complete', turn_id: 'other' }));
+  append(at(210, 'event_msg', { type: 'task_complete', turn_id: 'long' }));
+  const completed = (await cold.parse()).turnActivity;
+  assert.deepEqual(completed, (await warm.parse()).turnActivity);
+  assert.equal(completed.lastTurnDurationMs, 210000);
+  assert.equal(isCompletedTurnNotifiable(completed.phase, completed.lastTurnDurationMs), true);
+  // Terminal events themselves may also be outside the tail on a later reload.
+  for (const [payload, expected] of [
+    [{ type: 'task_complete', turn_id: 'long', error: { message: 'over quota', codex_error_info: 'limit' } }, 'failed'],
+    [{ type: 'turn_aborted', turn_id: 'long' }, 'aborted'],
+  ]) {
+    append(at(220, 'event_msg', payload));
+    append(at(225, 'response_item', { type: 'function_call_output', call_id: 'late', output: 'x'.repeat(2_400_000) }));
+    append(at(230, 'event_msg', { type: 'token_count', info: { last_token_usage: { total_tokens: 12345 } } }));
+    const reload = new RolloutParser(10);
+    reload.setRolloutPath(longTurn);
+    const recovered = await reload.parse();
+    assert.equal(recovered.turnActivity.phase, expected);
+    if (expected === 'failed') assert.deepEqual(recovered.turnActivity.lastTurnError, { code: 'limit', message: 'over quota' });
+    assert.equal(recovered.toolActivity.runningCalls.length, 0);
+  }
+
   // ---- a large rollout reads a bounded head and tail -----------------------
   const big = rolloutPath('019f1111-a111-7111-8111-111111111111');
   const midCalls = [];

@@ -26,7 +26,7 @@ const SHOW_CURSOR = '\x1b[?25h';
 // to the pane (`send-keys -M`) instead of entering copy-mode — which froze
 // the view on its last frame, indistinguishable from a dead HUD. The events
 // let [view] toggle the view; wheel reports are consumed without changing modes.
-const MOUSE_ON = '\x1b[?1000h\x1b[?1006h\x1b[?1004h';
+const MOUSE_ON = '\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1004h';
 const MOUSE_OFF = '\x1b[?2004l\x1b[?1004l\x1b[?1006l\x1b[?1000l';
 
 let lastStdoutFrame: string | null = null;
@@ -109,7 +109,7 @@ export function renderFallbackFrame(summary: string): void {
 
 function applyStatusHint(lines: string[], width: number, hint: string, notice: string | null = null): string[] {
   viewHotspot = undefined;
-  if (lines.length === 0 || width <= 0) {
+  if (!hint || lines.length === 0 || width <= 0) {
     return lines;
   }
 
@@ -263,7 +263,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
   
   const maxLines = Math.max(1, height);
   const hintVisible = statusHintVisible();
-  const hint = hintVisible ? STATUS_HINT : '[view]';
+  const hint = data.labelDraft !== undefined ? '' : hintVisible ? STATUS_HINT : '[view]';
   const options: RenderOptions = {
     measure: { wantedRows: 0 },
     width,
@@ -274,7 +274,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
     maxLines,
     // The hint is appended to row 1 below; the layout must not fill those
     // columns while it is on screen.
-    reservedRow1Width: visualLength(hint) + 1,
+    reservedRow1Width: hint ? visualLength(hint) + 1 : 0,
   };
 
   // One spinner step per painted frame, whatever the render cadence.

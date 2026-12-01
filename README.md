@@ -31,7 +31,7 @@ This fork is maintained on `main` for macOS/Linux. Use `74server` when container
 
 For an existing checkout, `codex-hud-upgrade` updates its current tracking branch; `codex-hud-sync` only builds the current source and refreshes aliases. Install/sync preserves RC symlinks, file modes and user overrides after the managed block; repeated runs do not accumulate blank lines. After building, use `codex-hud --reload --target EXACT_SESSION_NAME` for one HUD, or `--reload --all` for every HUD in the current directory. If the saved project directory is inaccessible, reload reports its path and keeps the original HUD running. Reload checks that the HUD Node process starts and stays alive; any failure, including partial failure, returns nonzero. Main Codex panes are preserved.
 
-If runtime activation fails after the source fast-forward, upgrade attempts to restore the old dependencies and build. If recovery also fails, it retains the staging directory and backups, reports their paths and prints guarded restore commands. Resolve the filesystem error and recover the missing directories before running `codex-hud-sync`.
+Install, sync, upgrade and automatic rebuilds take turns writing to the same checkout. Upgrade verifies that the active revision, dependencies and renderer match its staged build. If runtime activation fails after the source fast-forward, upgrade attempts to restore the old dependencies and build. If recovery also fails, it retains the staging directory and backups, reports their paths and prints guarded restore commands. Resolve the filesystem error and recover the missing directories before running `codex-hud-sync`.
 
 ### Management Commands
 
@@ -114,9 +114,7 @@ binding whenever the key is unbound (`CODEX_HUD_BIND_TOGGLE=0` skips it, `1`
 forces it), and the hint line names what this session actually has. The HUD
 reports mouse events itself: the wheel selects rows in overview and turns help pages,
 without changing display modes or entering tmux copy-mode. Overview lists sessions worked
-in the last 30 minutes — not only those mid-turn at that instant — sorted by
-live phase, then by how recently each was touched, with context remaining as the
-tiebreak. It marks the session this HUD is bound to with `[me]`, and keeps that row
+in the last 30 minutes — not only those mid-turn at that instant — with approval requests and unanswered questions shown first. Within each phase, recent activity takes priority, then context remaining breaks ties. It marks the session this HUD is bound to with `[me]`, and keeps that row
 visible even when there are more sessions than rows. Pane findings the owning
 HUD confirms — an approval wait, a stream-error-interrupted turn, an exited
 Codex — travel with its published binding, so every dashboard shows
@@ -129,6 +127,8 @@ row you want to reach is one you can address; sessions found by the rollout scan
 alone fall back to their session ID. A model column appears when the listed sessions use different models. Both views title a session from its first substantive prompt and give manual labels priority. A narrow overview shows a shared project name once when the rows have the same working directory.
 
 Delivered async questions appear alongside the live phase as `1 to answer` (`Q1` in narrow overview) and qualify for the `f` attention filter. A structured reply settles its exact call and question index. Aborting the originating turn clears its outstanding questions. The count survives continued work and turn completion. Enter is scoped to the active view while help or diagnostics is open.
+
+An account spending limit stays visible after the quota windows reset. The HUD adds `awaiting refresh` when the latest reading is at least five minutes old.
 
 The account's quota window is
 listed below the sessions, because it is the one number that applies to every
@@ -284,7 +284,7 @@ documents the wrapper.
 
 ```bash
 codex-hud --kill             # Kill the current/unique session (--all: every session here)
-codex-hud --list             # List all HUD sessions
+codex-hud --list             # List HUD sessions and their saved working directories
 codex-hud --attach           # Reuse oldest detached session here, otherwise create
 codex-hud --new-session      # Force a new session
 codex-hud --doctor           # Run diagnostics (--self-check alias)

@@ -656,7 +656,9 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
   } else if (data.inspectionVisible) {
     rows = renderInspection(data, width, options.maxLines);
   } else if (data.displayMode === 'overview') {
-    rows = renderOverviewLayout(data,layout,Math.max(1,width-Math.min(7,options.reservedRow1Width ?? 0)),options.maxLines ?? Infinity);
+    const headingWidth = Math.max(1, width - Math.min(7, options.reservedRow1Width ?? 0));
+    rows = renderOverviewLayout(data, layout, width, options.maxLines ?? Infinity, headingWidth);
+    if (rows.length && headingWidth < width) rows[0] = truncateAnsi(rows[0], headingWidth);
   } else if (data.layoutPreset === 'coexist') {
     rows = renderCoexistLayout(data,layout,width,options.maxLines ?? Infinity,options.reservedRow1Width ?? 0);
   } else if (layout.mode === 'compact') {

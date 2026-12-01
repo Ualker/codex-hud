@@ -12,7 +12,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import * as crypto from 'crypto';
 import { StringDecoder } from 'node:string_decoder';
-import { LabelEditor } from './ui/label-editor.js';
+import { createPasteReader, LabelEditor } from './ui/label-editor.js';
 import {
   collectGitStatusAsync,
   emptyGitStatus,
@@ -1046,7 +1046,7 @@ function observeNotifications(data: HudData): void {
       sessionId: sessionFinder.getCurrentSession()?.sessionId,
       turnId: data.turnActivity?.turnId,
       approvalId: approvalDetector.getApprovalId(),
-      quotaScope: rateLimitNotificationScope(CODEX_DATA_NAMESPACE, data.rateLimits),
+      quotaScope: rateLimitNotificationScope(CODEX_DATA_NAMESPACE, data.rateLimits, data.rateLimitsObservedAt?.getTime()),
       tmuxSession: HUD_TMUX_SESSION,
       cwd: HUD_CWD,
       lastTurnDurationMs: lastTurnMs,
@@ -1266,7 +1266,6 @@ function setupKeyListener(): void {
         void publishCurrentHudBinding().catch(() => undefined);
       }
       labelEditor = undefined;
-      process.stdout.write('\x1b[?2004l');
       showUiNotice(action === 'save' ? 'Label saved · current HUD' : 'Rename cancelled');
     } else renderNow();
   };
@@ -1289,7 +1288,6 @@ function setupKeyListener(): void {
       inspectionVisible = false;
       uiNoticeUntil = 0;
       labelEditor = new LabelEditor(uiPreferences.label);
-      process.stdout.write('\x1b[?2004h');
       renderNow();
       return;
     }
@@ -1378,30 +1376,38 @@ function setupKeyListener(): void {
     persistUi();
     showUiNotice(notice);
   };
-  let escapeTimer: NodeJS.Timeout | undefined;
-  process.stdin.on('data', (data: Buffer) => {
-    noteWakeSignal();
-    if (escapeTimer) clearTimeout(escapeTimer);
-    const { mouse, keys } = parseInput(decoder.write(data));
+  const input = createPasteReader(chunk => {
+    const { mouse, keys } = parseInput(chunk);
     revealStatusHint();
-    const editing = labelEditor !== undefined;
-    if (editing) {
+    if (labelEditor) {
       editLabel(keys);
-    } else if (mouse.handled) {
+      return;
+    }
+    if (mouse.handled) {
       if (mouse.click) toggleDisplayMode();
       else if (mouse.wheel && (helpVisible || inspectionVisible || displayMode === 'overview')) handleKey(mouse.wheel > 0 ? 'j' : 'k');
       else renderNow();
     }
-    // A transport read can contain several key presses. Only recognize a
-    // complete stream of HUD keys; arbitrary pasted text is never a command.
-    const tokens = keys.match(/\u001b\[[ABIO]|[?cdtfjkriCDTFJKRI\r\n\u0003\u0014]/g) ?? [];
-    if (!editing && tokens.join('') === keys) {
-      for (let index = 0; index < tokens.length; index++) {
-        if (labelEditor) { editLabel(tokens.slice(index).join('')); break; }
-        handleKey(tokens[index]);
-      }
+    // Once r opens the editor, the rest of this same read is label text.
+    const renameAt = keys.search(/[rR]/);
+    const commands = renameAt < 0 ? keys : keys.slice(0, renameAt + 1);
+    const tokens = commands.match(/\u001b\[[ABIO]|[?cdtfjkriCDTFJKRI\r\n\u0003\u0014]/g) ?? [];
+    if (tokens.join('') !== commands) return;
+    for (const token of tokens) handleKey(token);
+    if (labelEditor && commands.length < keys.length) editLabel(keys.slice(commands.length));
+  }, text => {
+    if (labelEditor) {
+      labelEditor.paste(text);
+      renderNow();
     }
+  });
+  let escapeTimer: NodeJS.Timeout | undefined;
+  process.stdin.on('data', (data: Buffer) => {
+    noteWakeSignal();
+    if (escapeTimer) clearTimeout(escapeTimer);
+    input.write(decoder.write(data));
     escapeTimer = setTimeout(() => {
+      input.flushEscape();
       if (parseInput.flush() === '\u001b') {
         if (labelEditor) editLabel('\u001b');
         else handleKey('\u001b');

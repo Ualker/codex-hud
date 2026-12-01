@@ -93,6 +93,13 @@ try {
   assert.equal(rateLimitAlertKind(credits, reset), null, 'the known spent window releases the retained credit warning');
   assert.equal(rateLimitAlertKind({ ...rolled, spend_control_reached: true }, reset), 'reached');
   assert.equal(scope({ ...weekly, spend_control_reached: true }), scope({ ...rolled, spend_control_reached: true }));
+  const spend = { ...weekly, spend_control_reached: true };
+  const expired = (clock + 3601) * 1000;
+  assert.equal(rateLimitAlertKind(spend, expired), 'reached', 'an account spending limit has no window reset');
+  const spendLine = observedAt => renderRateLimitLine({ rateLimits: spend, rateLimitsObservedAt: new Date(observedAt) }, 90, expired);
+  assert.match(spendLine(clock * 1000), /spend limit reached.*awaiting refresh/);
+  assert.doesNotMatch(spendLine(expired), /awaiting refresh|% left/);
+  assert.equal(rateLimitAlertKind({ ...spend, spend_control_reached: false }, expired), null);
   console.log('test-review-state-boundaries: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

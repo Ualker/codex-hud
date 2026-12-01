@@ -8,10 +8,10 @@
 
 import type { SessionOverviewItem } from '../types.js';
 
-function phaseRank(activity: SessionOverviewItem['turnActivity']): number {
-  switch (activity?.phase) {
-    case 'awaiting-approval':
-      return -1;
+function phaseRank(session: SessionOverviewItem): number {
+  if (session.turnActivity?.phase === 'awaiting-approval') return -2;
+  if (!session.freshPrompt && (session.pendingQuestionCount ?? 0) > 0) return -1;
+  switch (session.turnActivity?.phase) {
     case 'running-tool':
     case 'thinking':
       return 0;
@@ -35,7 +35,7 @@ function phaseRank(activity: SessionOverviewItem['turnActivity']): number {
 }
 
 /**
- * Working sessions first, then the most recently touched.
+ * Sessions waiting for input first, then working sessions, then recency.
  *
  * Context fullness used to outrank recency, which pushed the session you left
  * a minute ago below an older one that had merely spent more of its window —
@@ -47,7 +47,7 @@ export function compareOverviewSessions(
   left: SessionOverviewItem,
   right: SessionOverviewItem
 ): number {
-  const phaseDelta = phaseRank(left.turnActivity) - phaseRank(right.turnActivity);
+  const phaseDelta = phaseRank(left) - phaseRank(right);
   if (phaseDelta !== 0) {
     return phaseDelta;
   }

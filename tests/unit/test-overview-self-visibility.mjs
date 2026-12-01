@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { renderHud } from '../../dist/render/header.js';
 import { fitLinesToViewport } from '../../dist/render/index.js';
 import { stripAnsi } from '../../dist/render/colors.js';
+import { compareOverviewSessions } from '../../dist/collectors/overview-order.js';
 
 const WIDTH = 146;
 const HEIGHT = 7;
@@ -32,7 +33,7 @@ function session(index, { phase = 'idle', ageMinutes = index + 1 } = {}) {
   };
 }
 
-function view(sessions, selfSessionId) {
+function view(sessions, selfSessionId, height = HEIGHT) {
   const data = {
     config: {},
     git: { isGitRepo: false },
@@ -46,9 +47,19 @@ function view(sessions, selfSessionId) {
     width: WIDTH,
     showDetails: true,
     layout,
-    maxLines: HEIGHT,
+    maxLines: height,
   });
-  return fitLinesToViewport(rendered, HEIGHT, WIDTH).map(stripAnsi);
+  return fitLinesToViewport(rendered, height, WIDTH).map(stripAnsi);
+}
+
+{
+  const sessions = Array.from({ length: 6 }, (_, i) => session(i, { phase: 'thinking' }));
+  const pending = { ...session(8), pendingQuestionCount: 1 };
+  const self = session(9);
+  const rows = view([...sessions, self, pending].sort(compareOverviewSessions), self.id, 5);
+  assert.match(rows[0], /proj-8.*1 to answer/, 'an older question stays visible above busy peers');
+  assert.ok(rows.some(row => row.includes('[me]') && row.includes('proj-9')));
+  assert.match(rows.at(-1), /\+3 hidden/);
 }
 
 // The viewport keeps the first `maxLines` rows and stamps "+N hidden" onto the
