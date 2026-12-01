@@ -33,8 +33,15 @@ try {
    assert.ok(capture().split('\n')[0].includes('Runtime label'), 'focusing the HUD preserves the title');
  }
  tmux(['resize-window', '-t', 'hud-one', '-x', '150', '-y', '35']);
+ tmux(['set-buffer', '-b', 'hud-paste', 'r临时文本']);
+ tmux(['paste-buffer', '-p', '-d', '-b', 'hud-paste', '-t', hud]);
+ tmux(['send-keys', '-t', hud, '?']);
+ await waitFor(() => capture().includes('HUD help'), 'pasted text outside the editor cannot open rename');
+ tmux(['send-keys', '-t', hud, 'Escape']);
+ await waitFor(() => !capture().includes('HUD help'), 'return from help after paste');
  tmux(['send-keys','-t',hud,'r']);
  await waitFor(()=>capture().includes('Rename this HUD'),'inline rename opens');
+ assert.doesNotMatch(capture().split('\n')[0], /\[view\]/, 'rename has no view switch');
  tmux(['send-keys','-t',hud,'C-u']);
  tmux(['send-keys','-l','-t',hud,'交互修复']);
  tmux(['send-keys','-t',hud,'Enter']);
@@ -43,6 +50,10 @@ try {
  tmux(['send-keys','-t',hud,'C-u']);tmux(['send-keys','-l','-t',hud,'discarded']);tmux(['send-keys','-t',hud,'Escape']);
  await waitFor(()=>!capture().includes('Rename this HUD'),'Escape cancels rename');
  assert.ok(capture().includes('交互修复')&&!capture().includes('discarded'),'cancel preserves saved label');
+ // The PTY may deliver the opener, pasted UTF-8 and Enter in one read.
+ const rename = Buffer.from('r\x15合并输入\r').toString('hex').match(/../g);
+ tmux(['send-keys', '-H', '-t', hud, ...rename]);
+ await waitFor(() => capture().includes('合并输入') && capture().includes('[view]'), 'coalesced rename saves and restores switch');
  tmux(['send-keys','-t',hud,'?']);await waitFor(()=>capture().includes('HUD help'),'help opens');
  tmux(['send-keys','-t',hud,'Escape']);await waitFor(()=>!capture().includes('HUD help'),'Escape closes help');
  tmux(['send-keys','-t',hud,'i']);await waitFor(()=>capture().includes('HUD info'),'info opens');
@@ -59,7 +70,7 @@ try {
  await waitFor(()=>capture().includes('No active sessions'),'overview survives renderer reload');
  const saved=JSON.parse(Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_ui']),'base64'));
  assert.equal(saved.preferences.details,'full');assert.equal(saved.preferences.tools,'full');assert.equal(saved.preferences.layout,'coexist');
- assert.equal(saved.preferences.label,'交互修复','inline label survives reload without changing the launch seed');
+ assert.equal(saved.preferences.label,'合并输入','inline label survives reload without changing the launch seed');
  assert.equal(tmux(['display-message','-p','-t',main,'#{pane_pid}']),mainPid,'main process unchanged');
  // A real client is needed for switch-client. It only attaches to this private server.
  client=spawn('tmux',['-C','attach-session','-t','hud-one'],{env,stdio:['pipe','pipe','pipe']});client.stdout.on('data',()=>{});client.stderr.on('data',()=>{});

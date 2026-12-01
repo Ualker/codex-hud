@@ -90,12 +90,14 @@ export function isCompletedTurnNotifiable(
 /** A state that clears and trips again within this window fires once. */
 const REFIRE_COOLDOWN_MS = 5 * 60_000;
 
-export function rateLimitNotificationScope(account: string, limits?: RateLimitSnapshot, nowMs: number = Date.now()): string {
+export function rateLimitNotificationScope(account: string, limits?: RateLimitSnapshot, observedAtMs?: number): string {
   const window = alertWindow(limits);
   const reason = limits?.spend_control_reached ? 'spend-control' : limits?.rate_limit_reached_type ?? 'quota';
   const scope = window ? window.window_minutes ?? (window === limits?.primary ? 'primary' : 'secondary') : reason;
-  // A windowless exhaustion cannot leave a permanent account-wide claim.
-  return JSON.stringify([account, limits?.limit_id, scope, window?.resets_at ?? `day-${Math.floor(nowMs / 86_400_000)}`]);
+  // A new day's reading can re-arm a windowless alert. Repainting yesterday's
+  // snapshot after midnight must not send another notification.
+  const readingDay = observedAtMs === undefined ? 'undated' : `day-${Math.floor(observedAtMs / 86_400_000)}`;
+  return JSON.stringify([account, limits?.limit_id, scope, window?.resets_at ?? readingDay]);
 }
 
 function eventScope(event: HudNotifyEvent, context: NotifyContext): string {

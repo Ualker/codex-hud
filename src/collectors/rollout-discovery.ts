@@ -151,6 +151,33 @@ export function parseRolloutFilename(filename: string): { timestamp: Date; sessi
   };
 }
 
+async function entries(dir: string) {
+  try {
+    return await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+export function dateDirectory(root: string, date: Date): string {
+  return path.join(root, String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0'));
+}
+
+export async function addDirectoryFiles(dir: string, paths: Set<string>, depth = 0): Promise<void> {
+  for (const entry of await entries(dir)) {
+    if (depth > 0) {
+      const datePart = depth === 3 ? /^\d{4}$/ : /^\d{2}$/;
+      if (entry.isDirectory() && datePart.test(entry.name)) {
+        await addDirectoryFiles(path.join(dir, entry.name), paths, depth - 1);
+      }
+    } else if (entry.isFile() && parseRolloutFilename(entry.name)) {
+      paths.add(path.join(dir, entry.name));
+    }
+  }
+}
+
 /**
  * Find all rollout files in a date directory
  */

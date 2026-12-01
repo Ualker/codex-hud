@@ -90,7 +90,8 @@ export function renderOverviewLayout(
   data: HudData,
   layout: LayoutConfig,
   width: number,
-  maxLines: number
+  maxLines: number,
+  headingWidth: number = width
 ): string[] {
   const scanned = (data.overview?.updatedAt?.getTime() ?? 0) > 0;
   const sessions = data.overview?.sessions ?? [];
@@ -101,7 +102,10 @@ export function renderOverviewLayout(
   const compactColumns = width < 72;
   const matching = filteredSessions(sessions, data.overviewFilter ?? 'all');
   const first = matching[0];
-  const groupWidth = Math.min(18, width - visualLength(summary) - 3);
+  const now = Date.now();
+  const quotaAlert = renderRateLimitLine(data, width, now);
+  const summaryWidth = quotaAlert ? width : headingWidth;
+  const groupWidth = Math.min(18, summaryWidth - visualLength(summary) - 3);
   const sharedProject = compactColumns && matching.length > 1 && data.overview?.namespace && groupWidth >= 4 &&
     first.cwd && first.projectName && matching.every(row => row.cwd === first.cwd) && matching.some(row => row.title)
       ? truncate(sanitizeTerminalText(first.projectName), groupWidth) : '';
@@ -111,8 +115,6 @@ export function renderOverviewLayout(
     protocolHealth: undefined,
     collectorHealth: { overview: data.collectorHealth?.overview },
   }, width);
-  const now = Date.now();
-  const quotaAlert = renderRateLimitLine(data, width, now);
   const emptyStateWarnings = [
     ...(quotaAlert ? [quotaAlert] : []),
     ...(summaryLine ? [truncateAnsi(summaryLine, width)] : []),

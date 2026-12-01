@@ -17,6 +17,7 @@ NC=$'\033[0m'
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/scripts/shell-rc.sh"
+source "$SCRIPT_DIR/scripts/build-lock.sh"
 WRAPPER_PATH="$SCRIPT_DIR/bin/codex-hud"
 INSTALL_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-install"
 SYNC_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-sync"
@@ -521,10 +522,17 @@ cleanup_upgrade_transaction() {
     UPGRADE_BACKUP_ROOT=""
 }
 
+directory_identity() {
+    stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
+}
+
 stage_upgrade_artifacts() {
+    local target_commit="$1" deps_id dist_id
     if [[ ! -d "$UPGRADE_WORKTREE/node_modules" || ! -d "$UPGRADE_WORKTREE/dist" ]]; then
         return 1
     fi
+    deps_id=$(directory_identity "$UPGRADE_WORKTREE/node_modules") || return 1
+    dist_id=$(directory_identity "$UPGRADE_WORKTREE/dist") || return 1
 
     mkdir -p "$UPGRADE_BACKUP_ROOT" || return 1
     if [[ -e "$SCRIPT_DIR/node_modules" ]]; then
@@ -549,6 +557,9 @@ stage_upgrade_artifacts() {
         return 1
     fi
     UPGRADE_NEW_DIST="1"
+    [[ "$(git -C "$SCRIPT_DIR" rev-parse HEAD)" == "$target_commit" &&
+       "$(directory_identity "$SCRIPT_DIR/node_modules")" == "$deps_id" &&
+       "$(directory_identity "$SCRIPT_DIR/dist")" == "$dist_id" ]]
 }
 
 upgrade_checkout_transactionally() {
@@ -627,7 +638,7 @@ upgrade_checkout_transactionally() {
     fi
 
     step "Activating the verified build..."
-    if ! stage_upgrade_artifacts; then
+    if ! stage_upgrade_artifacts "$target_commit"; then
         if rollback_upgrade_artifacts; then
             error "Repository was updated, but runtime activation failed. Previous runtime artifacts were restored. Run codex-hud-sync after resolving the filesystem error."
         fi
@@ -759,4 +770,4 @@ case "${1:-}" in
 esac
 
 # Run main
-main "$@"
+with_build_lock "$SCRIPT_DIR" main "$@"

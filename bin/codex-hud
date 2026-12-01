@@ -311,6 +311,13 @@ Install Codex CLI from: https://github.com/openai/codex"
     CODEX_CLI_PATH="$path"
 }
 
+cmux_session_variable() {
+    case "$1" in
+        CMUX_CODEX_PID|CMUX_CODEX_HOOK_CMUX_BIN|CMUX_AGENT_LAUNCH_*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 # Bind cmux's per-surface context and Codex data roots to this tmux session.
 # Existing servers otherwise reuse their own stale global environment.
 build_cmux_tmux_environment_args() {
@@ -319,11 +326,7 @@ build_cmux_tmux_environment_args() {
 
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
-        case "$name" in
-            CMUX_CODEX_PID|CMUX_CODEX_HOOK_CMUX_BIN|CMUX_AGENT_LAUNCH_*)
-                continue
-                ;;
-        esac
+        cmux_session_variable "$name" || continue
         CMUX_TMUX_ENV_ARGS+=("-e" "${name}=${!name}")
     done < <(env | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort -u)
     for name in "${CODEX_DATA_ENV_VARS[@]}"; do
@@ -490,27 +493,28 @@ Install Node.js 20.19+ from: https://nodejs.org/"
     fi
 }
 
-# Build the HUD renderer if needed
-build_hud() {
+hud_needs_build() {
     local dist_file="$HUD_DIR/dist/index.js"
-    local needs_build="0"
-    
-    # Check if node_modules exists
+    [[ ! -f "$dist_file" || ! -f "$HUD_DIR/dist/namespace.js" ]] ||
+        find "$HUD_DIR/src" -type f \( -name '*.ts' -o -name '*.tsx' \) -newer "$dist_file" -print -quit | grep -q .
+}
+
+build_hud_if_needed() {
     if [[ ! -d "$HUD_DIR/node_modules" ]]; then
         step "Installing dependencies..."
         (cd "$HUD_DIR" && npm ci) || error "Failed to install dependencies"
     fi
     
-    # Check if we need to build
-    if [[ ! -f "$dist_file" || ! -f "$HUD_DIR/dist/namespace.js" ]]; then
-        needs_build="1"
-    elif find "$HUD_DIR/src" -type f \( -name '*.ts' -o -name '*.tsx' \) -newer "$dist_file" -print -quit | grep -q .; then
-        needs_build="1"
-    fi
-
-    if [[ "$needs_build" == "1" ]]; then
+    if hud_needs_build; then
         step "Building HUD renderer..."
         (cd "$HUD_DIR" && npm run build) || error "Failed to build HUD renderer"
+    fi
+}
+
+build_hud() {
+    if [[ ! -d "$HUD_DIR/node_modules" ]] || hud_needs_build; then
+        source "$HUD_DIR/scripts/build-lock.sh"
+        with_build_lock "$HUD_DIR" build_hud_if_needed
     fi
 }
 
@@ -764,6 +768,42 @@ parse_control_args() {
     return 0
 }
 
+install_resize_hook() {
+    local session="$1" hook="$2" command="$3"
+    local hooks inherited=0 slot previous index next=0 installed=0
+    hooks=$(tmux show-hooks -t "$session" "$hook" 2>/dev/null) || return 1
+    if [[ -z "$hooks" ]]; then
+        # Creating a local hook array shadows the global array in tmux.
+        hooks=$(tmux show-hooks -g "$hook" 2>/dev/null) || return 1
+        inherited=1
+    fi
+    while read -r slot previous; do
+        [[ "$slot" =~ \[([0-9]+)\]$ ]] || continue
+        index="${BASH_REMATCH[1]}"
+        if [[ "$inherited" == 1 ]]; then
+            tmux set-hook -t "$session" "$slot" "$previous" || return 1
+        fi
+        # Includes slot zero installed by older wrappers. A user's command
+        # that only mentions the same helper remains an independent hook.
+        [[ "$previous" != "$command" ]] || installed=1
+        (( next > index )) || next=$((index + 1))
+    done <<< "$hooks"
+    [[ "$installed" == 0 ]] || return 0
+    local target="$hook[$next]" canonical
+    tmux set-hook -t "$session" "$target" "$command" || return 1
+    # tmux can spell non-ASCII path bytes differently when listing commands.
+    # Compare its own representation before leaving a second equivalent entry.
+    canonical=$(tmux show-options -qv -t "$session" "$target") || return 0
+    if [[ -n "$canonical" && "$canonical" != "$command" ]]; then
+        while read -r slot previous; do
+            if [[ "$previous" == "$canonical" ]]; then
+                tmux set-hook -u -t "$session" "$target"
+                return
+            fi
+        done <<< "$hooks"
+    fi
+}
+
 set_fixed_hud_height() {
     local session_name="$1"
     local hud_pane_id="$2"
@@ -870,7 +910,7 @@ set_fixed_hud_height() {
             shell_cmd="${shell_cmd//\"/\\\"}"
             shell_cmd="${shell_cmd//\$/\\\$}"
             hook_cmd="run-shell \"$shell_cmd\""
-            tmux set-hook -t "$session_name" "$hook" "$hook_cmd" || true
+            install_resize_hook "$session_name" "$hook" "$hook_cmd" || true
         done
     fi
 }
@@ -1117,6 +1157,13 @@ create_session() {
     SESSION_CREATED="true"
     tmux set-option -q -t "$SESSION_NAME" @codex_hud_namespace "$DATA_NAMESPACE"
     local data_var
+    # A server first launched inside cmux may still carry that surface's
+    # identity globally. Mask it here before launching either process.
+    while IFS= read -r data_var; do
+        if [[ -z "${!data_var+x}" ]] || ! cmux_session_variable "$data_var"; then
+            tmux set-environment -r -t "$SESSION_NAME" "$data_var"
+        fi
+    done < <(tmux show-environment -g | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p')
     for data_var in "${CODEX_DATA_ENV_VARS[@]}"; do
         if [[ -z "${!data_var:-}" ]]; then
             # -r marks the variable removed for child processes. -u would
@@ -1611,11 +1658,14 @@ list_sessions() {
         [[ -n "$name" ]] || continue
         # The path is the last field and may itself contain the separator, so
         # take everything after the first three fields rather than field four.
-        cwd=$(printf '%s\n' "$panes" | awk -F'|' -v p="$main_pane" \
-            '$1 == p { sub(/^[^|]*\|[^|]*\|[^|]*\|/, ""); print; exit }')
+        cwd="$stored"
+        if [[ -z "$cwd" ]]; then
+            cwd=$(printf '%s\n' "$panes" | awk -F'|' -v p="$main_pane" \
+                '$1 == p { sub(/^[^|]*\|[^|]*\|[^|]*\|/, ""); print; exit }')
+        fi
         if [[ -z "$cwd" ]]; then
             cwd="?"
-        elif [[ "$cwd" == "$HOME"* ]]; then
+        elif [[ "$cwd" == "$HOME" || "$cwd" == "$HOME/"* ]]; then
             cwd="~${cwd#"$HOME"}"
         fi
         hud_state=$(printf '%s\n' "$panes" | awk -F'|' -v p="$hud_pane" '$1 == p { print $2; exit }')

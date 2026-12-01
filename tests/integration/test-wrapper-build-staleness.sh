@@ -15,6 +15,8 @@ trap cleanup EXIT
 
 mkdir -p "$TEMP_ROOT/bin" "$TEMP_ROOT/src/collectors" "$TEMP_ROOT/dist" "$TEMP_ROOT/node_modules"
 cp "$ROOT_DIR/bin/codex-hud" "$TEMP_ROOT/bin/codex-hud"
+mkdir -p "$TEMP_ROOT/scripts"
+cp "$ROOT_DIR/scripts/build-lock.sh" "$TEMP_ROOT/scripts/"
 cp "$ROOT_DIR/package.json" "$TEMP_ROOT/package.json"
 mkdir -p "$TEMP_ROOT/dist/utils"
 cp "$ROOT_DIR/dist/namespace.js" "$TEMP_ROOT/dist/namespace.js"

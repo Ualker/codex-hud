@@ -121,6 +121,10 @@ assert_contains "$out" "codex-hud-api-9f3c1a20-20260812151832-33905  /srv/api  [
   "a path outside HOME is left absolute"
 assert_missing "$out" "work" "sessions that are not codex-hud stay out"
 
+out="$(run_list 'codex-hud-resumed|%1|%2|detached|100|$1|ns|/srv/restored|project' "$panes")"
+assert_contains "$out" 'codex-hud-resumed  /srv/restored|project  [detached]' \
+  'list shows the recorded runtime directory even when the main shell is elsewhere'
+
 # Recency is informational: automatic attachment chooses detached sessions,
 # and control commands resolve their own explicit/current/unique target.
 hash_cwd() {
@@ -215,7 +219,8 @@ mkdir -p "$TEST_HOME/a|b"
   out=$(STUB_QUERY_LOG="$query_log" run_list "codex-hud-z|%1|%2|attached|101|\$5|$namespace|$PWD
 codex-hud-a|%3|%4|detached|102|\$6|$namespace|$PWD
 codex-hud-other|%5|%6|attached|103|\$7|0000000000000000|$PWD" "")
-  assert_contains "$out" "codex-hud-a  ?  [detached]  HUD: missing  (newest here)" "creation time selects the newest matching session"
+  assert_contains "$out" "codex-hud-a  ~/a|b  [detached]  HUD: missing  (newest here)" \
+    "creation time selects the newest match and its saved directory survives a missing pane"
   [[ "$(grep -c '^tmux ' "$query_log")" == 2 ]]
 )
 

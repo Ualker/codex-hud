@@ -15,11 +15,12 @@
  * newer than the bound session's own.
  */
 
-import * as fs from 'fs';
+import { promises as fs } from 'node:fs';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import * as path from 'node:path';
 
 import type { RateLimitSnapshot } from '../types.js';
-import { findActiveRollouts, peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
+import { addDirectoryFiles, dateDirectory, parseRolloutFilename, peekRolloutMetadata } from './rollout-discovery.js';
 import { recentIndexedRolloutPaths } from './state-databases.js';
 import { listOpenHudBindings } from './open-huds.js';
 import { getSessionsDir } from '../utils/codex-path.js';
@@ -33,7 +34,7 @@ import { readCompleteJsonl } from '../utils/jsonl-tail.js';
  * reset and is worthless; scanning further back only costs I/O.
  */
 const LOOKBACK_DAYS = 8;
-const LOOKBACK_SECONDS = LOOKBACK_DAYS * 24 * 60 * 60;
+const LOOKBACK_MS = LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
 
 /**
  * Rollouts to open per batch, newest first. Rate limits are rewritten on
@@ -49,7 +50,7 @@ const LOOKBACK_SECONDS = LOOKBACK_DAYS * 24 * 60 * 60;
 const SCAN_BATCH_FILES = 6;
 
 /**
- * Hard cap on files opened in one scan. Only reached when many consecutive
+ * Hard cap on tail reads in one scan. Only reached when many consecutive
  * rollouts carry no informative snapshot; each costs one bounded tail read.
  */
 const MAX_FILES_SEARCHED = 24;
@@ -110,21 +111,15 @@ export function hasRateLimitSignal(limits: RateLimitSnapshot): boolean {
 
 /** The last rate-limit snapshot in one rollout's tail, if it has one. */
 async function readTailSnapshot(
-  rolloutPath: string
+  rolloutPath: string,
+  size: number
 ): Promise<AccountRateLimits | null> {
-  let size: number;
-  try {
-    ({ size } = fs.statSync(rolloutPath));
-  } catch {
-    return null;
-  }
-
   let records: RolloutRecord[];
   try {
     const batch = await readCompleteJsonl<RolloutRecord>(
       rolloutPath,
       Math.max(0, size - TAIL_BYTES),
-      { skipMalformed: true, alignToLineStart: size > TAIL_BYTES }
+      { skipMalformed: true, alignToLineStart: size > TAIL_BYTES, toOffset: size }
     );
     records = batch.records;
   } catch {
@@ -169,64 +164,89 @@ async function readTailSnapshot(
   return newestWindowless;
 }
 
-/**
- * The newest rate-limit snapshot written by any Codex session on this machine.
- */
-export async function findLatestAccountRateLimits(activePaths: readonly string[] = []): Promise<AccountRateLimits | null> {
-  let candidates;
-  try {
-    candidates = findActiveRollouts(
-      LOOKBACK_SECONDS,
-      undefined,
-      LOOKBACK_DAYS
-    );
-    // A resumed rollout stays in its creation-date directory. The state index
-    // supplies paths, never rendered quota values. Bound paths also work while
-    // Codex is still updating that index or on versions without updated_at.
-    const paths = new Set(activePaths);
-    for (const binding of process.env.TMUX ? await listOpenHudBindings() : []) {
-      if (binding.rolloutPath) paths.add(binding.rolloutPath);
-    }
-    const indexed = await recentIndexedRolloutPaths(Date.now() - LOOKBACK_SECONDS * 1000, 96);
-    for (const file of indexed ?? []) paths.add(file);
-    const sessionsRoot = fs.realpathSync(getSessionsDir()) + path.sep;
-    const known = new Set(candidates.map(candidate => candidate.path));
-    for (const file of [...paths].slice(0, 192)) {
+interface QuotaCandidate {
+  file: string;
+  size: number;
+  mtimeMs: number;
+}
+
+async function quotaCandidates(activePaths: readonly string[], now: number): Promise<QuotaCandidate[]> {
+  const root = getSessionsDir();
+  const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
+  const since = now - LOOKBACK_MS;
+  const paths = new Set<string>();
+  const days = Array.from({ length: LOOKBACK_DAYS + 1 }, async (_, daysAgo) => {
+    const date = new Date(now);
+    date.setDate(date.getDate() - daysAgo);
+    try {
+      const dir = await fs.realpath(dateDirectory(root, date));
+      if (dir.startsWith(rootPrefix)) await addDirectoryFiles(dir, paths);
+    } catch { /* Missing or unreadable date directories contribute no snapshots. */ }
+  });
+  const [bindings, indexed] = await Promise.all([
+    process.env.TMUX ? listOpenHudBindings() : [],
+    recentIndexedRolloutPaths(since, 96),
+    Promise.all(days),
+  ]);
+  // A resumed thread can still live in its original, much older directory.
+  const extra = new Set([...activePaths, ...bindings.map(b => b.rolloutPath), ...(indexed ?? [])]);
+  await Promise.all([...extra].slice(0, 192).map(async file => {
+    if (!file || paths.has(file)) return;
+    try {
+      const canonical = await fs.realpath(file);
+      if (canonical.startsWith(rootPrefix)) paths.add(canonical);
+    } catch { /* The rollout may have been archived since the index was read. */ }
+  }));
+
+  const files = [...paths];
+  const candidates: QuotaCandidate[] = [];
+  for (let start = 0; start < files.length; start += 32) {
+    await Promise.all(files.slice(start, start + 32).map(async file => {
       try {
-        const canonical = fs.realpathSync(file);
-        if (!canonical.startsWith(sessionsRoot) || known.has(canonical)) continue;
-        const stat = fs.statSync(canonical);
-        if (!stat.isFile() || Date.now() - stat.mtimeMs > LOOKBACK_SECONDS * 1000) continue;
-        const meta = peekRolloutMetadata(canonical);
-        if (!meta?.sessionId) continue;
-        candidates.push({ path: canonical, sessionId: meta.sessionId, timestamp: stat.birthtime,
-          size: stat.size, modifiedAt: stat.mtime } satisfies SessionFile);
-        known.add(canonical);
-      } catch { /* A session may disappear between index lookup and read. */ }
-    }
-    candidates.sort((a, b) => b.modifiedAt.getTime() - a.modifiedAt.getTime());
-    candidates = candidates.slice(0, MAX_FILES_SEARCHED);
+        const stat = await fs.lstat(file);
+        if (stat.isFile() && stat.mtimeMs >= since) candidates.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch { /* Files may disappear between listing and stat. */ }
+    }));
+  }
+  return candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file));
+}
+
+/** The newest rate-limit snapshot written by any session in this namespace. */
+export async function findLatestAccountRateLimits(activePaths: readonly string[] = []): Promise<AccountRateLimits | null> {
+  let candidates: QuotaCandidate[];
+  try {
+    candidates = await quotaCandidates(activePaths, Date.now());
   } catch {
     return null;
   }
 
   let newest: AccountRateLimits | null = null;
   let newestWindowless: AccountRateLimits | null = null;
-  for (let start = 0; start < candidates.length; start += SCAN_BATCH_FILES) {
+  let opened = 0;
+  for (let start = 0; start < candidates.length && opened < MAX_FILES_SEARCHED;) {
     // Candidates are mtime-descending and a record cannot be newer than its
     // file's mtime, so once the snapshot in hand outdates every remaining
     // file, no further read can improve on it. In the common case the newest
     // file holds the newest reading and the scan still stops after one batch.
     if (
       newest &&
-      candidates[start].modifiedAt.getTime() <= newest.observedAt.getTime()
+      candidates[start].mtimeMs <= newest.observedAt.getTime()
     ) {
       break;
     }
-    const batch = candidates.slice(start, start + SCAN_BATCH_FILES);
-    const snapshots = await Promise.all(
-      batch.map((candidate) => readTailSnapshot(candidate.path))
-    );
+    const batch = candidates.slice(start, start + Math.min(SCAN_BATCH_FILES, MAX_FILES_SEARCHED - opened));
+    start += batch.length;
+    const valid = batch.filter(({ file }) => {
+      const id = peekRolloutMetadata(file)?.sessionId;
+      const expected = parseRolloutFilename(path.basename(file))?.sessionId;
+      return id && (!expected || expected === id);
+    });
+    if (!valid.length) {
+      await yieldToEventLoop();
+      continue;
+    }
+    opened += valid.length;
+    const snapshots = await Promise.all(valid.map(({ file, size }) => readTailSnapshot(file, size)));
     for (const snapshot of snapshots) {
       if (!snapshot) {
         continue;

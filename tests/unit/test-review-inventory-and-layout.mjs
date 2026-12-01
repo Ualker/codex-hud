@@ -73,6 +73,13 @@ try {
   ] } }, { width: 80, maxLines: 5 }).map(stripAnsi).join('\n');
   assert.match(overview, /All 2.*1 need attention/);
   assert.doesNotMatch(overview, /private|scope/);
+  const titles = ['同步训练服务配置到开发容器', '同步训练服务配置到验证容器'];
+  const chineseOverview = { ...data, displayMode: 'overview', overview: { namespace: 'test', sessions:
+    titles.map((title, index) => ({ id: String(index), title, projectName: 'review', cwd: '/work/review',
+      tmuxPane: '%' + index, turnActivity: { phase: 'idle' } })) } };
+  const headings = renderHud(chineseOverview, { width: 50, maxLines: 5, reservedRow1Width: 7 }).map(stripAnsi);
+  assert.ok(visualLength(headings[0]) <= 43, 'the view button has room on row one');
+  for (const title of titles) assert.ok(headings.some(row => row.includes(title)), 'data rows keep the full title: ' + title);
   const help = Array.from({ length: 30 }, (_, helpPage) => renderHelp({ ...data, helpPage }, 32, 5).map(stripAnsi).join(' ')).join(' ');
   assert.match(help, /r: rename this HUD/);
   assert.match(help, /Enter: save/);

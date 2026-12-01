@@ -526,7 +526,7 @@ const RATE_LIMIT_PRESSURE_PERCENT = 70;
  * degenerate post-exhaustion shape (no windows at all, a zeroed credit pool).
  * One predicate shared by the quota row and the notify hook, so "what counts
  * as hitting the wall" cannot drift between the pane and the notification.
- * An expired snapshot alerts on nothing — it describes a finished window.
+ * Window alerts expire at reset. Account spending controls have no such reset.
  */
 export function rateLimitAlertKind(
   limits: HudData['rateLimits'],
@@ -535,6 +535,7 @@ export function rateLimitAlertKind(
   if (!limits) {
     return null;
   }
+  if (limits.spend_control_reached) return 'reached';
   const knownWindows = [limits.primary, limits.secondary].filter(
     (window): window is RateLimitWindow => Boolean(window)
   );
@@ -550,7 +551,7 @@ export function rateLimitAlertKind(
   }
   const spent = alertWindow(limits);
   if (spent && isExpiredWindow(spent, nowMs)) return null;
-  if (limits.rate_limit_reached_type || limits.spend_control_reached) {
+  if (limits.rate_limit_reached_type) {
     return 'reached';
   }
   const liveWindows = knownWindows.filter(
@@ -611,17 +612,6 @@ export function renderRateLimitLine(
   const knownWindows = [limits?.primary, limits?.secondary].filter(
     (window): window is RateLimitWindow => Boolean(window)
   );
-  // "Reached" is part of the same snapshot, so it expires with it.
-  const datedWindows = knownWindows.filter(
-    (window) => window.resets_at !== undefined && Number.isFinite(window.resets_at)
-  );
-  const snapshotExpired =
-    datedWindows.length > 0 &&
-    datedWindows.every((window) => isExpiredWindow(window, nowMs));
-  if (snapshotExpired) {
-    return null;
-  }
-
   // Last-resort signal for the degenerate snapshot codex writes once the
   // weekly window is spent: no windows, no reached flag, a zeroed credit
   // pool. Gated (inside the shared predicate) on the snapshot carrying no
@@ -653,6 +643,12 @@ export function renderRateLimitLine(
   }
 
   const parts: string[] = [];
+  if (limits.spend_control_reached) {
+    parts.push(theme.error('spend limit reached'));
+    if (data.rateLimitsObservedAt && nowMs - data.rateLimitsObservedAt.getTime() >= 5 * 60_000) {
+      parts.push(colors.dim('awaiting refresh'));
+    }
+  }
   for (const window of shownWindows) {
     const usedPercent = window.used_percent ?? 0;
     const color =
@@ -679,7 +675,7 @@ export function renderRateLimitLine(
       parts.push(colors.dim(`resets ${reset}`));
     }
   }
-  if (reached) {
+  if (reached && !limits.spend_control_reached) {
     parts.push(theme.error('limit reached'));
   }
   if (creditsExhausted) {

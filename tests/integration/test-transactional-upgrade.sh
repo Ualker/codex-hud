@@ -27,6 +27,7 @@ git -C "$SEED" config user.name 'Codex HUD Transaction Test'
 cp "$ROOT_DIR/install.sh" "$SEED/install.sh"
 mkdir -p "$SEED/scripts"
 cp "$ROOT_DIR/scripts/shell-rc.sh" "$SEED/scripts/shell-rc.sh"
+cp "$ROOT_DIR/scripts/build-lock.sh" "$SEED/scripts/"
 for name in codex-hud codex-hud-install codex-hud-sync codex-hud-upgrade codex-hud-uninstall; do
   printf '#!/usr/bin/env bash\nexit 0\n' > "$SEED/bin/$name"
 done
@@ -115,6 +116,13 @@ chmod +x "$FAKE_BIN/node" "$FAKE_BIN/npm" "$FAKE_BIN/tmux"
 
 cat > "$FAKE_BIN/mv" <<'EOF_MV'
 #!/usr/bin/env bash
+if [[ -n "${PAUSE_ACTIVATION:-}" && "$1" == */candidate/dist ]]; then
+  touch "$PAUSE_ACTIVATION/ready"
+  until [[ -e "$PAUSE_ACTIVATION/release" ]]; do
+    (( SECONDS < 30 )) || exit 45
+    sleep 0.05
+  done
+fi
 if [[ -n "${FAKE_MV_FAIL:-}" && "$1" == */candidate/dist ]]; then
   echo 'simulated activation failure' >&2
   exit 43
@@ -388,4 +396,45 @@ if [[ "$install_runs" -ne 8 || "$build_runs" -ne 7 ]]; then
   exit 1
 fi
 
-echo "test-transactional-upgrade: PASS tracking_branch=$TRACKING_BRANCH activation_rollback=1 failed_recovery_retains_backup=1 success_target=1 tracked_target=1 untracked_collision_head_unchanged=1 install_runs=$install_runs build_runs=$build_runs"
+# Pause A between swapping its dependencies and activating dist. A second
+# upgrade sees a newer upstream. A sync must also wait for that same checkout.
+checkout="$TEST_ROOT/concurrent"
+git clone --quiet "$REMOTE" "$checkout"
+prepare_checkout "$checkout"
+gate="$TEST_ROOT/activation"
+mkdir "$gate"
+run_writer() (
+  cd "$checkout"
+  export HOME="$HOME_DIR/concurrent" ZDOTDIR="$HOME_DIR/concurrent" SHELL=/bin/bash
+  export PATH="$FAKE_BIN:$PATH" NPM_LOG="$gate/npm.log"
+  bash -x ./install.sh "$1"
+)
+wait_for_writer() {
+  local deadline=$((SECONDS + 20))
+  until "$@"; do
+    (( SECONDS < deadline )) || { echo "Timed out waiting for $*" >&2; return 1; }
+    sleep 0.05
+  done
+}
+PAUSE_ACTIVATION="$gate" run_writer --upgrade > "$gate/a.log" 2>&1 &
+first_writer=$!
+wait_for_writer test -f "$gate/ready"
+printf 'newer concurrent target\n' > "$PUBLISHER/version.txt"
+git -C "$PUBLISHER" commit --quiet -am newer
+git -C "$PUBLISHER" push --quiet origin "$TRACKING_BRANCH"
+run_writer --upgrade > "$gate/b.log" 2>&1 &
+second_writer=$!
+run_writer --sync > "$gate/sync.log" 2>&1 &
+sync_writer=$!
+for log in "$gate/b.log" "$gate/sync.log"; do
+  wait_for_writer grep -Eq '^\++ (flock -x 9|perl -MFcntl=:flock)' "$log"
+done
+[[ ! -e "$checkout/dist" && "$(wc -l < "$gate/npm.log")" -eq 2 ]]
+touch "$gate/release"
+for writer in "$first_writer" "$second_writer" "$sync_writer"; do wait "$writer"; done
+newest=$(git -C "$PUBLISHER" rev-parse HEAD)
+[[ "$(git -C "$checkout" rev-parse HEAD)" == "$newest" ]]
+[[ "$(cat "$checkout/dist/commit")" == "$newest" && "$(cat "$checkout/node_modules/commit")" == "$newest" ]]
+[[ ! -e "$checkout/node_modules/node_modules" && ! -e "$checkout/dist/dist" ]]
+
+echo "test-transactional-upgrade: PASS tracking_branch=$TRACKING_BRANCH concurrent_writers=3 activation_rollback=1 failed_recovery_retains_backup=1 success_target=1 tracked_target=1 untracked_collision_head_unchanged=1 install_runs=$install_runs build_runs=$build_runs"

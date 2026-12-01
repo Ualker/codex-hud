@@ -185,7 +185,9 @@ mkdir -p "$STATE_TMUX_DIR"
 cat > "$STATE_TMUX_DIR/tmux" <<'SH'
 #!/usr/bin/env bash
 if [[ "$1" == "show-option" ]]; then
-  cat "${GATE_STATE_FILE:?}" 2>/dev/null || echo 0
+  state=$(<"${GATE_STATE_FILE:?}")
+  echo "$state" >> "$GATE_STATE_FILE.polls"
+  echo "$state"
   exit 0
 fi
 exit 0
@@ -194,39 +196,42 @@ chmod +x "$STATE_TMUX_DIR/tmux"
 
 GATE_STATE_FILE="$STATE_DIR/gate"
 
-# 2a) Gating + release: gate starts closed, opens after ~0.3s; the loop must
-# wait until it opens (not return early) and then release promptly.
+# 2a) Open only after a real closed poll. The loop must observe the open
+# state exactly once and release, regardless of the runner's scheduling.
 echo 0 > "$GATE_STATE_FILE"
-( sleep 0.3; echo 1 > "$GATE_STATE_FILE" ) &
+(
+  deadline=$((SECONDS + 20))
+  until [[ -s "$GATE_STATE_FILE.polls" ]]; do
+    (( SECONDS < deadline )) || exit 1
+    sleep 0.02
+  done
+  echo 1 > "$GATE_STATE_FILE.next"
+  mv "$GATE_STATE_FILE.next" "$GATE_STATE_FILE"
+) &
 flip_pid=$!
-start_ns="$(date +%s%N)"
 PATH="$STATE_TMUX_DIR:$PATH" GATE_STATE_FILE="$GATE_STATE_FILE" bash -c "$wait_cmd"
-end_ns="$(date +%s%N)"
-wait "$flip_pid" 2>/dev/null || true
-elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
-if (( elapsed_ms < 250 )); then
-  fail "gate did not block: loop returned after ${elapsed_ms}ms, before the gate opened (expected >= 250ms)"
-fi
-if (( elapsed_ms > 3000 )); then
-  fail "gate did not release promptly after attach: ${elapsed_ms}ms"
-fi
-echo "  level2a gate-block-and-release: PASS (${elapsed_ms}ms)"
+wait "$flip_pid" || fail "the wait loop did not poll the closed gate"
+[[ "$(head -n 1 "$GATE_STATE_FILE.polls")" == 0 &&
+   "$(tail -n 1 "$GATE_STATE_FILE.polls")" == 1 &&
+   "$(grep -c '^1$' "$GATE_STATE_FILE.polls")" == 1 ]] || fail "the wait loop did not release upon attachment"
+echo "  level2a gate-block-and-release: PASS"
 
-# 2b) Fail-open cap: gate never opens; with sleep stubbed out the bounded loop
-# must still terminate (the cap prevents an infinite hang). A mutation that
-# removes the cap would spin forever and be killed by `timeout`.
-echo 0 > "$GATE_STATE_FILE"
-NOSLEEP_DIR="$STATE_DIR/nosleep"
-mkdir -p "$NOSLEEP_DIR"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$NOSLEEP_DIR/sleep"
-chmod +x "$NOSLEEP_DIR/sleep"
-
-cap_runner=(bash -c "$wait_cmd")
-if command -v timeout >/dev/null 2>&1; then
-  cap_runner=(timeout 5 bash -c "$wait_cmd")
-fi
-if ! PATH="$NOSLEEP_DIR:$STATE_TMUX_DIR:$PATH" GATE_STATE_FILE="$GATE_STATE_FILE" "${cap_runner[@]}"; then
-  fail "fail-open cap missing: wait loop did not terminate when the gate never opened"
+# 2b) Count polling intervals with a permanently closed gate. Shell functions
+# avoid spawning hundreds of interpreters on a loaded macOS runner.
+cap_probe='
+  polls=0
+  tmux() { echo 0; }
+  sleep() {
+    [[ "$1" == 0.05 ]] || exit 1
+    polls=$((polls + 1))
+    [[ "$polls" -le 200 ]] || exit 1
+  }
+'
+if ! "$HUD_TEST_REAL_NODE" -e '
+  const { status } = require("node:child_process").spawnSync("bash", ["-c", process.argv[1]], { timeout: 15000 });
+  process.exit(status ?? 1);
+' "$cap_probe $wait_cmd; test \"\$polls\" -eq 200"; then
+  fail "the closed attach gate must release after exactly 200 polling intervals"
 fi
 echo "  level2b fail-open-cap: PASS"
 

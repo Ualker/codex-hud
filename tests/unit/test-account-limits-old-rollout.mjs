@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { executeSql } from '../helpers/sqlite.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-quota-old-'));
 process.env.HOME = root;
@@ -35,5 +36,34 @@ try {
   assert.equal((await findLatestAccountRateLimits()).limits.primary.used_percent, 95, 'recent index activity outranks creation dates');
   executeSql(db, 'UPDATE threads SET archived = 1;');
   assert.equal((await findLatestAccountRateLimits()).limits.primary.used_percent, 10, 'archive rows do not enter active discovery');
+  process.env.CODEX_HOME = path.join(root, 'busy-home');
+  for (let i = 0; i < 128; i++) {
+    rollout(i.toString(16).padStart(8, '0'), 0, i === 0 ? 87 : 25, (i + 1) * 1000);
+  }
+  const headers = new Set();
+  const openSync = fs.openSync;
+  fs.openSync = function(file, ...args) {
+    if (typeof file === 'string' && file.endsWith('.jsonl')) headers.add(file);
+    return openSync.call(this, file, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await findLatestAccountRateLimits()).limits.primary.used_percent, 87);
+    assert.ok(headers.size > 0 && headers.size <= 6, 'only the newest batch needs identity checks in a busy directory');
+  } finally {
+    fs.openSync = openSync;
+    syncBuiltinESMExports();
+  }
+  // Invalid files with newer mtimes cannot occupy the 24 real-rollout slots,
+  // even if stale index entries explicitly nominate them.
+  const mismatches = [];
+  for (let i = 0; i < 30; i++) {
+    const file = rollout((128 + i).toString(16), 0, 99, 0);
+    const mismatch = file.replace(/-[a-f0-9]+\.jsonl$/, '-ffff' + i + '.jsonl');
+    fs.renameSync(file, mismatch);
+    mismatches.push(mismatch);
+  }
+  assert.equal((await findLatestAccountRateLimits(mismatches)).limits.primary.used_percent, 87);
+  console.log('quota discovery: ' + headers.size + ' of 128 rollout headers opened');
   console.log('test-account-limits-old-rollout: PASS');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
