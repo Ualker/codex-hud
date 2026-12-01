@@ -562,8 +562,12 @@ async function mergeSharedDaemonLedger(
       nowMs
     );
     if (!shared) return;
+    // An in-process TUI requires a single connection even when a second
+    // one has lost every request row used to check the old snapshot.
+    if (shared.legacy && ledger.scope !== 'daemon' &&
+      shared.snapshot.connections.filter(([, c]) => c.client === 'codex-tui').length !== 1) return;
     const facts = shared.legacy ? await verifyLegacyDaemonLedger(ledger.dbPath, shared.snapshot,
-      ledger.scope === 'daemon' ? clients : []) : shared.snapshot;
+      ledger.scope === 'daemon' ? clients : [], ledger.connectedAtMs) : shared.snapshot;
     if (!facts || (shared.legacy && readSqliteRevision(ledger.dbPath)?.identity !== ledger.dbIdentity)) return;
     const before = ledger.snapshot();
     ledger.merge(facts);
