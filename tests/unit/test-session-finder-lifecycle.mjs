@@ -2,8 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { SessionFinder } from '../../dist/collectors/session-finder.js';
+import { getSqliteWorkerResources, releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
+import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
+import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
+import { resolveHudStateFile } from '../../dist/utils/state-dir.js';
 import { executeSql } from '../helpers/sqlite.mjs';
+import { freezeFileRevision } from '../helpers/frozen-file-revision.mjs';
 
 // Codex 0.170: /clear starts a thread before its first rollout exists. Its
 // old thread can log teardown a minute later. Neither mtime nor persistence
@@ -22,8 +28,9 @@ process.env.HOME = root;
 process.env.XDG_STATE_HOME = path.join(root, 'state');
 delete process.env.CODEX_SESSIONS_PATH;
 const db = path.join(home, 'logs_2.sqlite');
-executeSql(db, `CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER,
-  level TEXT, target TEXT, feedback_log_body TEXT, thread_id TEXT, process_uuid TEXT);`);
+const schema = `CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER,
+  level TEXT, target TEXT, feedback_log_body TEXT, thread_id TEXT, process_uuid TEXT);`;
+executeSql(db, schema);
 const quote = value => `'${String(value).replaceAll("'", "''")}'`;
 let sequence = 0;
 function log(request, threadId, { method = 'thread/start', client = 'codex-tui',
@@ -56,8 +63,8 @@ function rollout(id) {
   return fs.realpathSync(file);
 }
 const changes = [];
-function finder() {
-  const value = new SessionFinder(cwd, session => changes.push(session?.sessionId ?? null), new Date());
+function finder(Finder = SessionFinder) {
+  const value = new Finder(cwd, session => changes.push(session?.sessionId ?? null), new Date());
   // Only OS ownership discovery is faked. Ledger SQL, ordering, metadata,
   // binding callbacks and rollout discovery use the real implementation.
   value.getPanePid = async () => String(process.pid);
@@ -71,6 +78,19 @@ try {
   log(26, oldId);
   const live = finder();
   assert.equal((await live.check(true))?.path, oldPath);
+  const shared = resolveHudStateFile(`shared-in-process-${process.pid}-ledger-${getCodexDataNamespace()}.json`);
+  const firstSnapshot = fs.readFileSync(shared);
+  const sqlCount = () => getProbeDiagnostics().sqlite?.count ?? 0;
+  live.setDeepIdle(true);
+  await releaseIdleSqliteWorker();
+  const idleQueries = sqlCount();
+  // Exercise both the frequent poll and the expensive cadence becoming due.
+  await live.check();
+  live.lastFullResolveAt = 0;
+  assert.equal((await live.check())?.path, oldPath);
+  assert.equal(sqlCount(), idleQueries, 'unchanged deep-idle binding issues no SQLite query');
+  assert.equal(getSqliteWorkerResources().active, false, 'a retired worker stays retired');
+  live.setDeepIdle(false);
   log(41, null, { target: 'codex_app_server::outgoing_message', notification: true });
   log(41, newId);
   // Delayed output on an old request must not move the UI backwards.
@@ -142,6 +162,100 @@ try {
   turnOutput(sideId, pendingAt + 1);
   assert.equal(await live.check(), null,
     'after another clear, late old output and newer /side output both leave the fresh prompt intact');
+
+  // After a repair the database name, daemon PID, log UUID and connection
+  // number can all match the previous epoch. A cold HUD sees its shared cache.
+  const recovered = finder();
+  log(90, oldId);
+  assert.equal((await recovered.check(true))?.path, oldPath);
+  const oldInode = fs.statSync(db).ino;
+  fs.renameSync(db, db + '.old');
+  executeSql(db, schema);
+  assert.notEqual(fs.statSync(db).ino, oldInode);
+  const newPath = rollout(newId);
+  sequence = 0;
+  log(1, newId);
+  log(2, newId);
+  fs.writeFileSync(shared, firstSnapshot);
+  const coldModule = new URL('../../dist/collectors/session-finder.js?after-replacement', import.meta.url);
+  const cold = finder((await import(coldModule.href)).SessionFinder);
+  assert.equal((await cold.check(true))?.path, newPath, 'old snapshot cannot restore a higher-priority selection across inodes');
+  assert.equal((await recovered.check(true))?.path, newPath, 'a warm forced check restarts its cursor in the new database');
+
+  sequence = 1000;
+  log(999, newId);
+  await recovered.check(true);
+  const beforeRewind = new URL('../../dist/collectors/session-finder.js?before-rewind', import.meta.url);
+  await finder((await import(beforeRewind.href)).SessionFinder).check(true);
+  const highSnapshot = fs.readFileSync(shared);
+  executeSql(db, 'DELETE FROM logs');
+  assert.equal(await recovered.check(), null, 'a verified empty database cannot retain the old binding');
+  sequence = 0;
+  log(1, oldId);
+  fs.writeFileSync(shared, highSnapshot);
+  const afterRewind = new URL('../../dist/collectors/session-finder.js?after-rewind', import.meta.url);
+  assert.equal((await finder((await import(afterRewind.href)).SessionFinder).check(true))?.path, oldPath,
+    'same-inode snapshots beyond the current watermark cannot restore old facts');
+  assert.equal((await recovered.check(true))?.path, oldPath);
+
+  recovered.setDeepIdle(true);
+  executeSql(db, 'ALTER TABLE logs RENAME TO saving_logs');
+  await recovered.check();
+  const failedQueries = sqlCount();
+  assert.equal((await recovered.check())?.path, oldPath);
+  assert.ok(sqlCount() > failedQueries, 'a failed watermark probe never certifies an unchanged database');
+  executeSql(db, 'ALTER TABLE saving_logs RENAME TO logs');
+
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch (error) { if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error; }
+  if (DatabaseSync) {
+    const writer = new DatabaseSync(db);
+    const restore = [];
+    try {
+      writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE logs SET level='DEBUG';");
+      log(2, oldId);
+      for (const suffix of ['', '-wal', '-shm']) restore.push(freezeFileRevision(db + suffix));
+      await recovered.check();
+      await releaseIdleSqliteWorker();
+      assert.equal((await recovered.check())?.path, oldPath);
+      assert.equal(getSqliteWorkerResources().active, false);
+      const open = fs.openSync;
+      const indexPath = fs.realpathSync(db + '-shm');
+      fs.openSync = (file, ...args) => {
+        if (file === indexPath) throw Object.assign(new Error('unreadable WAL index'), { code: 'EACCES' });
+        return open(file, ...args);
+      };
+      syncBuiltinESMExports();
+      try {
+        await recovered.check();
+        const uncertainQueries = sqlCount();
+        await recovered.check();
+        assert.ok(sqlCount() > uncertainQueries, 'an unreadable WAL index cannot suppress the next probe');
+      } finally {
+        fs.openSync = open;
+        syncBuiltinESMExports();
+      }
+      const header = fs.readFileSync(db).subarray(0, 32);
+      log(3, null, success);
+      assert.deepEqual(fs.readFileSync(db).subarray(0, 32), header);
+      assert.equal(await recovered.check(), null, 'a WAL-only /clear is detected even with frozen file metadata');
+      assert.equal(recovered.isAwaitingSessionId(), true);
+    } finally {
+      for (const reset of restore.reverse()) reset();
+      writer.close();
+    }
+  }
+  log(4, oldId);
+  assert.equal((await recovered.check(true))?.path, oldPath);
+  const movedPath = path.join(path.dirname(oldPath), `rollout-2026-11-18T17-30-00-${oldId}.jsonl`);
+  fs.copyFileSync(oldPath, movedPath);
+  executeSql(path.join(home, 'state_5.sqlite'), `
+    CREATE TABLE threads(id TEXT, rollout_path TEXT, thread_source TEXT, archived INTEGER);
+    CREATE TABLE thread_spawn_edges(child_thread_id TEXT);
+    INSERT INTO threads VALUES (${quote(oldId)}, ${quote(movedPath)}, 'cli', 0);`);
+  recovered.lastFullResolveAt = 0;
+  assert.equal((await recovered.check())?.path, movedPath, 'an unchanged logs DB cannot hide a new authoritative rollout path');
 } finally {
   for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
   Object.assign(process.env, saved);

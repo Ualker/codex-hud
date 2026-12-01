@@ -27,9 +27,8 @@ export type FileChangeCallback = (
  * New rollouts only ever appear under the current date directory, so date
  * directories that ended before this window are pruned from the watch tree
  * (an ignored directory is never descended into). The window covers today
- * and yesterday including timezone slack; the predicate re-evaluates against
- * the current clock, so the directory of a new day is admitted when it
- * appears.
+ * and yesterday including timezone slack. Discovery renews at local midnight
+ * so an old month can release its handles even if that directory stays quiet.
  */
 const SESSION_DATE_ACTIVE_WINDOW_MS = 48 * 60 * 60 * 1000;
 
@@ -83,6 +82,8 @@ export function isStaleSessionDatePath(
  */
 export class FileWatcher {
   private watcher: FSWatcher | null = null;
+  private retiringWatcher: FSWatcher | null = null;
+  private rolloverTimer: NodeJS.Timeout | null = null;
   private missingParentTimer: NodeJS.Timeout | null = null;
   private callbacks: FileChangeCallback[] = [];
 
@@ -94,6 +95,8 @@ export class FileWatcher {
       filter?: (filePath: string) => boolean;
       /** Paths (including directories) chokidar must not watch or descend into. */
       ignored?: (filePath: string) => boolean;
+      /** Reapply date-based exclusions even when a previous month's parent never changes again. */
+      renewAtMidnight?: boolean;
       /**
        * Debounce events until the file stops growing. Rollout JSONL is
        * appended continuously and every consumer tolerates a partial last
@@ -110,17 +113,28 @@ export class FileWatcher {
    * Start watching files
    */
   start(): void {
-    if (this.watcher) {
-      return;
-    }
+    if (!this.watcher) this.arm();
+  }
 
+  private arm(): void {
+    const previous = this.watcher;
+    let previouslyWatched: Set<string> | undefined;
+    if (previous) {
+      previouslyWatched = new Set(Object.entries(previous.getWatched()).flatMap(
+        ([directory, names]) => names.map(name => path.join(directory, name))
+      ));
+    }
+    if (this.missingParentTimer) {
+      clearInterval(this.missingParentTimer);
+      this.missingParentTimer = null;
+    }
     // Chokidar handles a missing child, but can miss creation when several
     // parent directories were absent at startup. Rearm only those paths once
     // their parent exists; never watch the whole HOME as a workaround.
     const missingParents = new Set(this.paths.filter(file => !fs.existsSync(path.dirname(file))));
-    this.watcher = watch(this.paths, {
+    const watcher = watch(this.paths, {
       persistent: true,
-      ignoreInitial: missingParents.size === 0,
+      ignoreInitial: !previous && missingParents.size === 0,
       usePolling: this.options.usePolling ?? false,
       interval: 1000,
       ...(this.options.ignored ? { ignored: this.options.ignored } : {}),
@@ -134,16 +148,43 @@ export class FileWatcher {
         : {}),
     });
 
-    this.watcher.on('error', (error) => {
+    this.watcher = watcher;
+    // Overlap the subscriptions through ready, including if midnight arrived
+    // while the filesystem was busy or the machine was asleep.
+    if (previous) {
+      if (this.retiringWatcher) void this.retiringWatcher.close().catch(error => reportWatcherError('File watcher close', error));
+      this.retiringWatcher = previous;
+      watcher.once('ready', () => {
+        previouslyWatched = undefined;
+        if (this.retiringWatcher !== previous) return;
+        this.retiringWatcher = null;
+        void previous.close().catch(error => reportWatcherError('File watcher close', error));
+      });
+    }
+    if (this.options.renewAtMidnight) {
+      const now = Date.now();
+      const midnight = new Date(now);
+      midnight.setHours(24, 0, 0, 1);
+      this.rolloverTimer = setTimeout(() => this.arm(), midnight.getTime() - now);
+      this.rolloverTimer.unref();
+    }
+    watcher.on('error', (error) => {
       reportWatcherError('File watcher error', error);
     });
-    this.watcher.on('add', (filePath) => this.notifyCallbacks(filePath, 'add'));
-    this.watcher.on('change', (filePath) => this.notifyCallbacks(filePath, 'change'));
-    this.watcher.on('unlink', (filePath) => this.notifyCallbacks(filePath, 'unlink'));
+    watcher.on('add', filePath => {
+      // On renewal, also deliver files first discovered while the machine
+      // slept, without announcing every unchanged rollout again.
+      if (!previouslyWatched?.has(filePath)) this.notifyCallbacks(filePath, 'add');
+    });
+    watcher.on('change', (filePath) => this.notifyCallbacks(filePath, 'change'));
+    watcher.on('unlink', (filePath) => this.notifyCallbacks(filePath, 'unlink'));
     if (missingParents.size > 0) {
-      const watcher = this.watcher;
       this.missingParentTimer = setInterval(() => {
         for (const file of missingParents) {
+          if (!this.paths.includes(file)) {
+            missingParents.delete(file);
+            continue;
+          }
           if (!fs.existsSync(path.dirname(file))) continue;
           missingParents.delete(file);
           try {
@@ -167,14 +208,17 @@ export class FileWatcher {
    * Stop watching
    */
   async stop(): Promise<void> {
+    if (this.rolloverTimer) {
+      clearTimeout(this.rolloverTimer);
+      this.rolloverTimer = null;
+    }
     if (this.missingParentTimer) {
       clearInterval(this.missingParentTimer);
       this.missingParentTimer = null;
     }
-    if (this.watcher) {
-      await this.watcher.close();
-      this.watcher = null;
-    }
+    const closing = [this.watcher, this.retiringWatcher];
+    this.watcher = this.retiringWatcher = null;
+    await Promise.all(closing.map(watcher => watcher?.close()));
   }
 
   /**
@@ -184,22 +228,22 @@ export class FileWatcher {
     this.callbacks.push(callback);
   }
 
-  /**
-   * Add a new path to watch
-   */
-  add(filePath: string): void {
-    if (this.watcher) {
-      this.watcher.add(filePath);
+  /** Change an exact subscription set without reopening the paths it retains. */
+  setPaths(next: ReadonlySet<string>): void {
+    if ((this.watcher || !next.size) && next.size === this.paths.length &&
+        this.paths.every(file => next.has(file))) return;
+    const previous = new Set(this.paths);
+    this.paths = [...next];
+    if (!next.size) {
+      if (this.watcher) void this.stop().catch(error => reportWatcherError('File watcher close', error));
+      return;
     }
-  }
-
-  /**
-   * Remove a path from watching
-   */
-  unwatch(filePath: string): void {
-    if (this.watcher) {
-      this.watcher.unwatch(filePath);
+    if (!this.watcher) {
+      this.start();
+      return;
     }
+    for (const file of previous) if (!next.has(file)) this.watcher.unwatch(file);
+    for (const file of next) if (!previous.has(file)) this.watcher.add(file);
   }
 
   private notifyCallbacks(filePath: string, event: 'add' | 'change' | 'unlink'): void {
@@ -242,6 +286,7 @@ export function createSessionWatcher(): FileWatcher {
   return new FileWatcher([sessionsDir], {
     filter: (filePath) => ROLLOUT_FILE_PATTERN.test(path.basename(filePath)),
     ignored: (filePath) => isStaleSessionDatePath(sessionsDir, filePath),
+    renewAtMidnight: true,
   });
 }
 
@@ -262,16 +307,16 @@ export class HudFileWatcher {
   private configWatcher: FileWatcher;
   private sessionWatcher: FileWatcher | null = null;
   private shellSnapshotWatcher: FileWatcher | null = null;
-  private rolloutWatcher: FileWatcher | null = null;
+  private rolloutWatcher = new FileWatcher([]);
   private currentRolloutPath: string | null = null;
   private overviewWatcher = new FileWatcher([]);
-  private overviewPaths = new Set<string>();
   private agentRolloutPaths = new Set<string>();
 
   private onConfigChangeCallbacks: (() => void | Promise<void>)[] = [];
   private onRolloutChangeCallbacks: FileChangeCallback[] = [];
 
   constructor() {
+    this.rolloutWatcher.onChange((filePath, event) => this.notifyRolloutChange(filePath, event));
     this.configWatcher = createConfigWatcher();
     this.configWatcher.onChange(() => {
       this.notifyConfigChange();
@@ -293,7 +338,7 @@ export class HudFileWatcher {
     await this.configWatcher.stop();
     await this.sessionWatcher?.stop();
     await this.shellSnapshotWatcher?.stop();
-    await this.rolloutWatcher?.stop();
+    await this.rolloutWatcher.stop();
     await this.overviewWatcher.stop();
   }
 
@@ -305,30 +350,8 @@ export class HudFileWatcher {
       return;
     }
 
-    // Stop existing rollout watcher
-    if (this.rolloutWatcher) {
-      void this.rolloutWatcher.stop().catch((error) => {
-        reportWatcherError('HUD rollout watcher stop failed', error);
-      });
-      this.rolloutWatcher = null;
-    }
-
     this.currentRolloutPath = rolloutPath;
-
-    if (!rolloutPath) {
-      return;
-    }
-
-    // Create new watcher for this specific file. fs.watch (kqueue on macOS)
-    // reports an append the moment it lands; the previous one-second stat
-    // poll put up to a second between Codex writing a record and the HUD
-    // learning of it, on top of the render tick. The two-second stat sweep
-    // in index.ts remains the safety net for the mounts fs.watch cannot see.
-    this.rolloutWatcher = new FileWatcher([rolloutPath], { usePolling: false });
-    this.rolloutWatcher.onChange((filePath, event) => {
-      this.notifyRolloutChange(filePath, event);
-    });
-    this.rolloutWatcher.start();
+    this.watchTrackedRollouts();
   }
 
   /**
@@ -347,6 +370,13 @@ export class HudFileWatcher {
 
   setAgentRolloutPaths(paths: readonly string[]): void {
     this.agentRolloutPaths = new Set(paths);
+    this.watchTrackedRollouts();
+  }
+
+  private watchTrackedRollouts(): void {
+    const paths = new Set(this.agentRolloutPaths);
+    if (this.currentRolloutPath) paths.add(this.currentRolloutPath);
+    this.rolloutWatcher.setPaths(paths);
   }
 
   // Exact subscriptions include resumed files outside the date-limited tree.
@@ -356,17 +386,14 @@ export class HudFileWatcher {
 
   setOverviewRolloutPaths(paths: readonly string[]): void {
     const next = new Set(paths.filter(file => file !== this.currentRolloutPath));
-    if (next.size) this.overviewWatcher.start();
-    for (const file of this.overviewPaths) if (!next.has(file)) this.overviewWatcher.unwatch(file);
-    for (const file of next) if (!this.overviewPaths.has(file)) this.overviewWatcher.add(file);
-    this.overviewPaths = next;
+    this.overviewWatcher.setPaths(next);
   }
 
   private startSessionWatcher(): void {
     this.sessionWatcher = createSessionWatcher();
     this.sessionWatcher.onChange((filePath, event) => {
       // New rollout file added - could be a new session starting
-      if ((event === 'add' && filePath.includes('rollout-')) || this.agentRolloutPaths.has(filePath)) {
+      if (event === 'add' && filePath !== this.currentRolloutPath && !this.agentRolloutPaths.has(filePath)) {
         // Notify so the main app can check if this is a more recent session
         this.notifyRolloutChange(filePath, event);
       }

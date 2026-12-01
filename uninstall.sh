@@ -17,6 +17,7 @@ NC='\033[0m'
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/scripts/shell-rc.sh"
+source "$SCRIPT_DIR/scripts/build-lock.sh"
 WRAPPER_PATH="$SCRIPT_DIR/bin/codex-hud"
 INSTALL_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-install"
 SYNC_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-sync"
@@ -24,7 +25,6 @@ UPGRADE_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-upgrade"
 UNINSTALL_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-uninstall"
 BACKUP_FILE="$HOME/.codex-hud-backup-aliases"
 MARKER="# codex-hud alias"
-SOURCE_MARKER="# codex-hud: load bashrc"
 
 # Print functions
 error() { echo -e "${RED}Error:${NC} $1" >&2; exit 1; }
@@ -94,79 +94,11 @@ get_rc_file() {
     esac
 }
 
-strip_managed_aliases() {
-    local rc_file
-    rc_file=$(resolve_rc_path "$1") || return 1
-    local temp_file
-    temp_file=$(prepare_rc_temp "$rc_file") || return 1
-
-    awk \
-        -v marker="$MARKER" \
-        -v wrapper="$WRAPPER_PATH" \
-        -v install_cmd="$INSTALL_CMD_PATH" \
-        -v sync_cmd="$SYNC_CMD_PATH" \
-        -v upgrade_cmd="$UPGRADE_CMD_PATH" \
-        -v uninstall_cmd="$UNINSTALL_CMD_PATH" '
-        function managed_alias(line) {
-            return line ~ /^alias (codex-hud|codex|cx|codex-resume|codex-hud-install|codex-hud-sync|codex-hud-upgrade|codex-hud-uninstall)(=| )/
-        }
-        function current_managed_alias(line) {
-            return line == "alias codex-hud=\047" wrapper "\047" ||
-                line == "alias codex=\047" wrapper "\047" ||
-                line == "alias cx=\047" wrapper "\047" ||
-                line == "alias codex-resume=\047" wrapper " resume\047" ||
-                line == "alias codex-hud-install=\047" install_cmd "\047" ||
-                line == "alias codex-hud-sync=\047" sync_cmd "\047" ||
-                line == "alias codex-hud-upgrade=\047" upgrade_cmd "\047" ||
-                line == "alias codex-hud-uninstall=\047" uninstall_cmd "\047" ||
-                line == "alias codex-hud \047" wrapper "\047" ||
-                line == "alias codex \047" wrapper "\047" ||
-                line == "alias cx \047" wrapper "\047" ||
-                line == "alias codex-resume \047" wrapper " resume\047" ||
-                line == "alias codex-hud-install \047" install_cmd "\047" ||
-                line == "alias codex-hud-sync \047" sync_cmd "\047" ||
-                line == "alias codex-hud-upgrade \047" upgrade_cmd "\047" ||
-                line == "alias codex-hud-uninstall \047" uninstall_cmd "\047"
-        }
-        index($0, marker) {
-            if ($0 ~ "^[[:space:]]*" marker "[[:space:]]*$") {
-                legacy_block = 1
-            }
-            next
-        }
-        legacy_block && managed_alias($0) {
-            next
-        }
-        legacy_block {
-            legacy_block = 0
-        }
-        current_managed_alias($0) {
-            next
-        }
-        {
-            print
-        }
-    ' "$rc_file" > "$temp_file" || { rm -f "$temp_file"; return 1; }
-    replace_rc_file "$rc_file" "$temp_file"
-}
-
-# Remove our alias from RC file
 remove_alias() {
-    local rc_file="$1"
-    
-    if [[ ! -f "$rc_file" ]]; then
-        warn "RC file not found: $rc_file"
-        return 0
-    fi
-    
-    if ! grep -q "$MARKER" "$rc_file" 2>/dev/null; then
-        info "No codex-hud alias found in $rc_file"
-        return 0
-    fi
-    
-    strip_managed_aliases "$rc_file"
-    
-    info "Removed codex-hud alias from $rc_file"
+    local path="$1" shell_name="$2" rc
+    [[ -f "$path" ]] || return 0
+    rc=$(resolve_rc_path "$path") || return 1
+    rewrite_managed_aliases "$rc" "$shell_name"
 }
 
 # Stop only this checkout's registered HUD panes, leaving main panes alive.
@@ -208,36 +140,20 @@ restore_backup() {
     fi
 }
 
-# Clean up any fish-specific configuration
-cleanup_fish() {
-    local fish_config="$HOME/.config/fish/config.fish"
-    if [[ -f "$fish_config" ]]; then
-        if grep -q "$MARKER" "$fish_config" 2>/dev/null; then
-            step "Cleaning up fish configuration..."
-            remove_alias "$fish_config"
-        fi
+unconfigure_shells() {
+    local zsh_rc path
+    zsh_rc=$(get_zsh_rc_file)
+    remove_alias "$HOME/.bashrc" bash
+    # A later user change may have selected a different login file.
+    for path in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        remove_alias "$path" bash-login
+    done
+    if [[ -f "$HOME/.bash_profile" ]] && ! grep -Eq '^alias .*  # codex-hud alias$' "$HOME/.bash_profile"; then
+        migrate_bash_login
     fi
-}
-
-# Clean up bash_profile load block
-cleanup_bash_loader() {
-    local bash_profile
-    bash_profile=$(resolve_rc_path "$HOME/.bash_profile") || return 1
-    if [[ -f "$bash_profile" ]]; then
-        if grep -q "$SOURCE_MARKER" "$bash_profile" 2>/dev/null; then
-            step "Cleaning up bash profile configuration..."
-            local temp_file
-            temp_file=$(prepare_rc_temp "$bash_profile") || return 1
-            awk -v marker="$SOURCE_MARKER" '
-                BEGIN { skip_lines = 0 }
-                $0 ~ marker { skip_lines = 4 }
-                skip_lines > 0 { skip_lines--; next }
-                { print }
-            ' "$bash_profile" > "$temp_file" || { rm -f "$temp_file"; return 1; }
-            replace_rc_file "$bash_profile" "$temp_file" || return 1
-            info "Removed bashrc loader block from $bash_profile"
-        fi
-    fi
+    remove_alias "$zsh_rc" zsh
+    remove_alias "$HOME/.config/fish/config.fish" fish
+    restore_backup
 }
 
 # Main uninstall
@@ -256,37 +172,8 @@ main() {
     # Kill existing sessions first (before removing aliases)
     kill_sessions
     
-    # Remove alias from main RC file
-    if [[ -n "$rc_file" ]]; then
-        step "Removing alias from $rc_file..."
-        remove_alias "$rc_file"
-    fi
-    
-    # Also check other common RC files
-    local bash_rc="$HOME/.bashrc"
-    local bash_profile="$HOME/.bash_profile"
-    local zsh_rc
-    zsh_rc=$(get_zsh_rc_file)
-    
-    local other_files=("$bash_rc" "$bash_profile" "$zsh_rc")
-    for file in "${other_files[@]}"; do
-        if [[ "$file" != "$rc_file" ]] && [[ -f "$file" ]]; then
-            if grep -q "$MARKER" "$file" 2>/dev/null; then
-                step "Also removing from $file..."
-                remove_alias "$file"
-            fi
-        fi
-    done
-    
-    # Clean up fish configuration if exists
-    cleanup_fish
-    
-    # Clean up bash profile configuration if exists
-    cleanup_bash_loader
-    
-    # Restore original codex alias from backup
-    restore_backup
-    
+    with_shell_config_lock unconfigure_shells
+
     header "Uninstall Complete! 🧹"
     echo "The codex-hud alias has been removed."
     echo ""

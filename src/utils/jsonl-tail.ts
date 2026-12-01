@@ -1,4 +1,5 @@
 import { open } from 'fs/promises';
+import { createHash } from 'node:crypto';
 
 export const MAX_JSONL_RECORD_BYTES = 64 * 1024 * 1024;
 
@@ -8,6 +9,34 @@ export class JsonlReadError extends Error {
     this.name = 'JsonlReadError';
   }
 }
+
+/** A complete invalid line can prove the same failure without replaying the history before it. */
+export class InvalidJsonlRecord extends JsonlReadError {
+  private readonly start: number;
+  private readonly end: number;
+  private readonly digest: string;
+
+  constructor(private readonly file: string, offset: number, bytes: Buffer, cause: unknown) {
+    super('JSONL_INVALID', `Invalid JSONL record at byte ${offset}: ${file}`, { cause });
+    this.start = Math.max(0, offset - 1);
+    this.end = offset + bytes.length;
+    const hash = createHash('sha256');
+    if (offset > 0) hash.update('\n');
+    this.digest = hash.update(bytes).update('\n').digest('hex');
+  }
+
+  async stillPresent(): Promise<boolean> {
+    // Include both line boundaries so a repaired or joined line cannot
+    // inherit the old error, even if the filesystem timestamps are unchanged.
+    const hash = createHash('sha256');
+    const handle = await open(this.file, 'r');
+    for await (const chunk of handle.createReadStream({ start: this.start, end: this.end })) {
+      hash.update(chunk);
+    }
+    return hash.digest('hex') === this.digest;
+  }
+}
+
 /**
  * Replay complete records without retaining the whole history. The EOF is
  * captured once, so a busy writer cannot extend a scan forever. Callers stage
@@ -54,8 +83,8 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
           break;
         }
         append(bytes.subarray(start, newline));
-        const line = (fragments.length === 1
-          ? fragments[0] : Buffer.concat(fragments, lineBytes)).toString('utf8');
+        const lineBuffer = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, lineBytes);
+        const line = lineBuffer.toString('utf8');
         fragments = [];
         lineBytes = 0;
         if (line.trim().length > 0) {
@@ -64,7 +93,7 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
             record = JSON.parse(line);
           }
           catch (error) {
-            throw new JsonlReadError('JSONL_INVALID', `Invalid JSONL record at byte ${nextOffset}: ${filePath}`, { cause: error });
+            throw new InvalidJsonlRecord(filePath, nextOffset, lineBuffer, error);
           }
           await consume(record);
         }

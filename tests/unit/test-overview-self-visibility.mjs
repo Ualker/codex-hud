@@ -59,12 +59,12 @@ function view(sessions, selfSessionId, height = HEIGHT) {
   const rows = view([...sessions, self, pending].sort(compareOverviewSessions), self.id, 5);
   assert.match(rows[0], /proj-8.*1 to answer/, 'an older question stays visible above busy peers');
   assert.ok(rows.some(row => row.includes('[me]') && row.includes('proj-9')));
-  assert.match(rows.at(-1), /\+3 hidden/);
+  assert.match(rows.at(-2), /\+3 hidden/, 'the window count stays with its final peer');
+  assert.match(rows.at(-1), /Current HUD:.*\[me\]/, 'the pinned current HUD is separate from navigation');
 }
 
-// The viewport keeps the first `maxLines` rows and stamps "+N hidden" onto the
-// last of them. With enough sessions open the bound row fell off the end, so
-// the dashboard listed every session except the one you were looking at.
+// The current HUD stays in its own footer when it falls outside the window.
+// Keep the hidden-count stamp with the scrolling rows so it never clips that footer.
 {
   const sessions = Array.from({ length: 12 }, (_, index) => session(index));
   const self = sessions[11].id;
@@ -80,8 +80,8 @@ function view(sessions, selfSessionId, height = HEIGHT) {
     'the rescued row is not the one the indicator truncates'
   );
   assert.match(
-    lines[lines.length - 1],
-    /\+\d+ hidden/,
+    lines[lines.length - 2],
+    /\+5 hidden/,
     'the count of what is still hidden stays honest'
   );
 }

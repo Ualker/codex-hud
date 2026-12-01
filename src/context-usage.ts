@@ -82,8 +82,8 @@ export function buildContextUsage(
   const contextWindow = tokenUsage.model_context_window ?? 0;
   const lastUsage = tokenUsage.last_token_usage;
 
-  if (contextWindow > 0 && lastUsage) {
-    const tokensInContext = lastUsage.total_tokens ?? 0;
+  if (contextWindow > 0 && lastUsage?.total_tokens != null) {
+    const tokensInContext = lastUsage.total_tokens;
     const { used, total, percent } = calculateContextUsage(tokensInContext, contextWindow);
 
     return {

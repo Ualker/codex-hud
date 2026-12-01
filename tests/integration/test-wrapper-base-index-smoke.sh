@@ -87,7 +87,7 @@ if [[ "$status" -eq 0 ]]; then
 fi
 
 # The failed non-interactive attach leaves the isolated HUD session running.
-# Open its launch gate manually, then prove the real tmux pane does not contain
+# Attach a client, then prove the real tmux pane does not contain
 # the injected launch command and becomes an interactive shell after Codex exits.
 hud_session=$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux list-sessions -F '#{session_name}' \
   | grep '^codex-hud-' | tail -n1 || true)
@@ -102,7 +102,10 @@ if [[ -z "$main_pane" ]]; then
   exit 1
 fi
 
-env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-option -t "$hud_session" -q @codex_hud_client_attached 1
+# Keep control-mode stdin open for the lifetime of the isolated client.
+mkfifo "$TMUX_DIR/client-input"
+exec 8<>"$TMUX_DIR/client-input"
+env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux -C attach-session -t "$hud_session" <&8 >/dev/null &
 
 pane_output=""
 for _ in $(seq 1 100); do
@@ -118,7 +121,7 @@ if ! grep -q 'fake-codex' <<<"$pane_output"; then
   echo "$pane_output" >&2
   exit 1
 fi
-if grep -q '@codex_hud_client_attached' <<<"$pane_output"; then
+if grep -q '#{session_attached}' <<<"$pane_output"; then
   echo "Codex launch command was echoed into the real tmux pane" >&2
   echo "$pane_output" >&2
   exit 1

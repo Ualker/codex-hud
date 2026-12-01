@@ -3,10 +3,15 @@ import * as path from 'node:path';
 import { getCodexHome, getSessionsDir } from '../utils/codex-path.js';
 import { addDirectoryFiles, dateDirectory, normalizePath, parseRolloutFilename, peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
 import { recentIndexedRolloutPaths } from './state-databases.js';
+import type { FileVersion } from '../utils/file-version.js';
 
 const ACTIVE_MS = 30 * 60_000;
 
-async function readRecentFile(file: string, sinceMs: number): Promise<SessionFile | null> {
+export interface OverviewFile extends SessionFile {
+  version: FileVersion;
+}
+
+async function readRecentFile(file: string, sinceMs: number): Promise<OverviewFile | null> {
   const parsed = parseRolloutFilename(path.basename(file));
   if (!parsed) return null;
   try {
@@ -14,7 +19,7 @@ async function readRecentFile(file: string, sinceMs: number): Promise<SessionFil
     if (!stat.isFile() || stat.mtimeMs < sinceMs) return null;
     const metadata = peekRolloutMetadata(file);
     if (metadata?.sessionId !== parsed.sessionId) return null;
-    return { ...parsed, path: file, source: metadata.source, size: stat.size, modifiedAt: stat.mtime };
+    return { ...parsed, path: file, source: metadata.source, size: stat.size, modifiedAt: stat.mtime, version: metadata.version };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
@@ -27,7 +32,7 @@ export class OverviewRollouts {
   private historyRoot = '';
   private recentPaths: string[] = [];
 
-  async find(now: number): Promise<SessionFile[]> {
+  async find(now: number): Promise<OverviewFile[]> {
     const root = getSessionsDir();
     const since = now - ACTIVE_MS;
     const paths = new Set<string>();
@@ -53,7 +58,7 @@ export class OverviewRollouts {
       } catch { /* A thread may have been archived after the index query. */ }
     }
 
-    const files: SessionFile[] = [];
+    const files: OverviewFile[] = [];
     const candidates = [...paths];
     for (let i = 0; i < candidates.length; i += 32) {
       const batch = await Promise.all(candidates.slice(i, i + 32).map(file => readRecentFile(file, since)));

@@ -13,6 +13,7 @@ import type {
   PermissionState,
 } from '../types.js';
 import { getCodexHome } from '../utils/codex-path.js';
+import { readApprovalPolicy } from '../protocol/approval-policy.js';
 
 /**
  * Get the path to config.toml
@@ -63,7 +64,7 @@ function parseCodexConfig(content: string): CodexConfig {
       typeof parsed.hooks === 'boolean'
         ? parsed.hooks
         : undefined,
-    approval_policy: optionalString(parsed, 'approval_policy'),
+    approval_policy: readApprovalPolicy(parsed.approval_policy),
     sandbox_mode: optionalString(parsed, 'sandbox_mode'),
     mcp_servers: parseMcpServers(parsed.mcp_servers),
     skills: parseSkillsConfig(parsed.skills),
@@ -158,6 +159,7 @@ export function getApprovalPolicyDisplay(
   const approvalPolicy = runtime?.approvalPolicy ?? config.approval_policy;
   const sandboxMode = runtime?.sandboxMode ?? config.sandbox_mode;
 
+  if (typeof approvalPolicy === 'object') return 'granular';
   if (!approvalPolicy || approvalPolicy === 'untrusted' || approvalPolicy === 'on-request') {
     return 'ask for approval';
   }

@@ -48,8 +48,8 @@ function isLiveDatedWindow(
 /** Whether a snapshot states any window level of its own. */
 export function statesRateLimitWindow(snapshot: RateLimitSnapshot): boolean {
   return (
-    snapshot.primary?.used_percent !== undefined ||
-    snapshot.secondary?.used_percent !== undefined
+    snapshot.primary?.used_percent != null ||
+    snapshot.secondary?.used_percent != null
   );
 }
 

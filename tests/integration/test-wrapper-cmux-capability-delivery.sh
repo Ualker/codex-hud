@@ -115,8 +115,10 @@ if [[ "$start_commands" == *"$CAPABILITY_VALUE"* ]]; then
   exit 1
 fi
 
-env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
-  tmux set-option -t "$hud_session" -q @codex_hud_client_attached 1
+# Keep control-mode stdin open for the lifetime of the isolated client.
+mkfifo "$TMUX_DIR/client-input"
+exec 8<>"$TMUX_DIR/client-input"
+env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux -C attach-session -t "$hud_session" <&8 >/dev/null &
 for _ in $(seq 1 200); do
   [[ -s "$RESULT_FILE" ]] && break
   sleep 0.05

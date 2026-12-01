@@ -31,7 +31,9 @@ codex
 
 已有 checkout：`codex-hud-upgrade` 更新当前跟踪分支；`codex-hud-sync` 只构建当前源码并刷新别名。安装/同步会保留 shell 配置的符号链接、文件权限与托管段后面的用户覆盖，重复执行不会累积空行。构建完成后，用 `codex-hud --reload --target 完整会话名` 重启指定 HUD；同目录全部 HUD 使用 `--reload --all`。保存的项目目录无法进入时，重载会指出路径并保留原 HUD。重启会检查 HUD Node 进程是否启动并保持存活，任何失败（含部分失败）均返回非零；主 Codex pane 保留。
 
-如果安装、同步、升级和启动时的自动构建会依次写入同一份 checkout。升级会核对当前提交、依赖目录和渲染器是否与已构建的版本一致。源码快进后的运行产物切换失败，升级会尝试恢复旧依赖和构建；恢复也失败时会保留暂存目录与备份，报告路径并打印带目标检查的恢复命令。先解决文件系统错误、恢复缺失目录，再运行 `codex-hud-sync`。
+安装和同步会在暂存目录内安装依赖、编译当前工作树，包含本地未提交的源码。启动时自动重建可复用健康依赖。下载或编译失败会保留之前的依赖和渲染器。原构建已是最新时，即使离线同步失败，仍可新开或重载 HUD。Bash 接入沿用 Bash 实际读取的第一个登录配置，并保留原有启动顺序。另一个 checkout 接管别名时，也会接管对应的原始别名备份。
+
+安装、同步、升级和自动构建共用一把构建锁。升级会核对当前提交、依赖目录和渲染器是否与已构建的版本一致。源码快进后的运行产物切换失败，升级会尝试恢复旧依赖和构建；恢复也失败时会保留暂存目录与备份，报告路径并打印带目标检查的恢复命令。先解决文件系统错误、恢复缺失目录，再运行 `codex-hud-sync`。
 
 ### 管理命令
 
@@ -41,7 +43,7 @@ codex
 |------|------|
 | `codex-hud-sync` | 重新构建并刷新当前 checkout 的别名 |
 | `codex-hud-upgrade` | 隔离构建当前跟踪分支的更新，通过后再快进并刷新别名 |
-| `codex-hud-uninstall` | 移除别名并停止 HUD 会话 |
+| `codex-hud-uninstall` | 移除该 checkout 管理的别名，恢复原始别名，关闭它的 HUD pane |
 | `codex-hud --doctor` | 检查 Codex、Node、tmux、构建产物和 alias，并打印最近的 HUD 诊断日志 |
 | `codex-hud --kill` | 终止当前/唯一会话（`--all`：本目录全部会话） |
 | `codex-hud --reload` | 必要时先重建，再重启当前/唯一会话的 HUD pane；支持 `--target` 明确指定 |
@@ -62,12 +64,13 @@ codex
 | `?` | 打开／关闭帮助；窄屏时用 `j/k` 翻页 |
 | `i` | 打开／关闭完整目标与诊断详情；`j/k` 或滚轮翻页 |
 | `r` | 修改当前 HUD 短标签；`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空 |
-| `Esc` | 关闭帮助或信息页；否则返回 Codex 主 pane |
+| `a` | 在单会话视图打开活跃子代理列表，用 `j/k`、方向键或滚轮翻页 |
+| `Esc` | 关闭当前打开的面板，或返回 Codex 主 pane |
 | `Ctrl+T` | 切换单会话／overview |
 | `t` / `d` | 循环工具详情／切换 HUD 完整详情 |
 | `c` | 切换 `standard`／`coexist` 布局 |
 | `j` / `k`、方向键 | 选择可跳转的 overview 行；选中行带下划线、保留状态颜色并保持可见 |
-| `Enter` | 进入选中会话的 Codex 主 pane。在 cmux 中聚焦该会话已有的终端标签。目标没有唯一可定位的标签时，停在当前会话 |
+| `Enter` | 进入选中会话的 Codex 主 pane。在 cmux 中聚焦该会话当前连接的终端标签，从另一标签重连后同步更新目标。目标没有唯一可定位的标签时，停在当前会话 |
 | `f` | 筛选等待审批、失败、中断或日志不可用的会话；再次按下显示全部 |
 
 视图、详情、工具信息、布局、短标签和筛选条件按 tmux session 保存，重载 HUD 后继续使用。显式环境设置发生变化时优先采用新设置。短标签可替代长提示词标题，并同步到 overview：
@@ -81,15 +84,15 @@ npm run bench
 
 `--cd DIR` / `-C DIR` 同时决定 HUD 的项目、Git 状态和会话目录，Codex 原始参数中的相对路径含义保持不变。会话记录确认目录变化（包括进入托管 worktree）后，HUD 会刷新项目和 Git 数据，并更新重载时使用的目录。同一 tmux session 切到其他窗口后，控制命令仍能定位原 HUD。
 
-HUD 参数放在 Codex 参数或控制命令前。`standard` 保留常规布局；`coexist` 适合与 Codex 原生底栏共存，优先显示任务、子代理与告警，平静时的 Context 放进完整详情，高占用时仍显示。常驻权限标识改用信息强调色，与黄色即时告警区分。可选的 `blue-purple` 配色同步作用于 HUD 的蓝紫强调色和目标 tmux session；黄色告警、红色错误保持语义。`--tmux-style default` 恢复默认配色和局部 tmux 样式。`CODEX_HUD_THEME=blue-purple` 可单独设置 HUD 配色，优先于 tmux 样式；未设置样式变量的 shell 重载时，沿用该 session 的 tmux 配色。对应环境变量为 `CODEX_HUD_LABEL`、`CODEX_HUD_LAYOUT`、`CODEX_HUD_TMUX_STYLE`。
+HUD 参数放在 Codex 参数或控制命令前。`standard` 保留常规布局；`coexist` 适合与 Codex 原生底栏共存，优先显示任务、子代理与告警，平静时的 Context 放进完整详情，高占用时仍显示。常驻权限标识改用信息强调色，与黄色即时告警区分。深色终端可用 `--tmux-style blue-purple`，浅色终端可用 `--tmux-style blue-purple-light`。两者同时调整 HUD 和当前 tmux 会话的强调色，黄色仍表示告警，红色仍表示错误。`--tmux-style default` 恢复默认配色和局部 tmux 样式。`CODEX_HUD_THEME=blue-purple` 可单独设置 HUD 配色，优先于 tmux 样式；未设置样式变量的 shell 重载时，沿用该 session 的 tmux 配色。对应环境变量为 `CODEX_HUD_LABEL`、`CODEX_HUD_LAYOUT`、`CODEX_HUD_TMUX_STYLE`。
 
-日常权限行使用 `Approval: ask · [workspace-write]` 等短标识，`d` 保留完整权限与环境清单。切换模式、详情、工具或布局后会短暂显示变更内容。重新聚焦 HUD 时，任务标题保留在首行，空间足够时显示快捷键。帮助使用实际安装的切换快捷键，窄屏分页后所有命令仍可访问。
+日常权限行使用 `Approval: ask · [workspace-write]` 等短标识，`d` 保留完整权限与环境清单。切换模式、详情、工具或布局后会短暂显示变更内容。重新聚焦 HUD 时，任务标题保留在首行，空间足够时显示快捷键。帮助使用实际安装的切换快捷键。固定为一行时，主画面优先显示告警，帮助和诊断可逐条翻页。宽度达到 25 列时，标题栏为可点击的 `[view]` 和 `[?]` 预留空间。
 
 任务标题使用加粗文字，项目与地址作为辅助信息；5／8／12 行布局都优先保留审批、失败和额度耗尽，环境清单与历史随后显示。`t` 只调整工具文本，`d` 展开历史与环境信息，`c` 切换常规／原生底栏共存布局，偏好只作用于当前 HUD。按 `r` 可直接修改当前 HUD 的标签：`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空；空标签恢复任务标题。也可以使用上面的 `--label NAME --reload --target SESSION_NAME`，单独 `--label` 是启动参数。
 
 紧凑详情将协议警告按类型汇总；`d` 展示类型名称及异常记录数量，完整详情也显示额度来源和观测时间。`--doctor --json` 提供绑定依据、CLI/Node 版本、读取位置／积压、采集器健康状态和偏好。运行时快照最多每 10 秒刷新，进程已退出或快照过旧时标记为不新鲜；不包含提示词正文或认证信息。
 
-额度采集结合最近活跃的状态索引和现有绑定，因此很早创建、今天仍在写入的会话也会参与比较。额度通知按数据范围、额度窗口和通知命令在多个 HUD 进程之间去重；没有重置时间的额度按天划分范围。首次观察仍只建立基线。通知执行失败会写入诊断日志，不会自动重复同一个已领取窗口。
+额度采集结合最近活跃的状态索引和现有绑定，因此很早创建、今天仍在写入的会话也会参与比较。会话报告额度池 `limit_id` 后，HUD 从使用同一额度池的会话中取最新读数。共享缓存和预测基线均按池保存，同一窗口积累两次有效观测后可开始预测。额度通知按数据范围、额度窗口和通知命令在多个 HUD 进程之间去重；没有重置时间的额度按天划分范围。首次观察仍只建立基线。通知执行失败会写入诊断日志，不会自动重复同一个已领取窗口。
 
 自动重连及按目录执行的管理命令跟随已保存的当前工作目录和数据范围；旧会话没有目录记录时继续兼容启动名称。`--target` 可精确选择会话或 pane。
 
@@ -115,7 +118,7 @@ HUD 参数放在 Codex 参数或控制命令前。`standard` 保留常规布局�
 （`CODEX_HUD_BIND_TOGGLE=0` 跳过，`1` 强制），提示行会显示当前会话实际拥有的那一种。
 HUD 自己接收鼠标事件；滚轮在概览中选择会话、在帮助页中翻页，不改变显示模式，也不会进入 tmux copy-mode 让画面冻结。概览列出最近
 30 分钟内有活动的 session——不只是恰好正在执行回合的那些——优先显示等待审批和有待回答问题的会话。阶段相同时，先看最近活动时间，再看 Context 剩余量。概览用 `[me]` 标出当前 HUD 绑定的
-session，并保证该行在 session 数超过可显示行数时仍然可见。各 HUD 在自己主 pane 上
+session。方向键和滚轮按连续会话顺序移动。自身会话滚出窗口时，只要能同时容纳两行，就会固定显示在列表底部。各 HUD 在自己主 pane 上
 确认到的状态——等待审批、被 stream error 打断的回合、Codex 已退出——会随其发布的绑定
 一起传播，所以任何一块面板上都显示 `Approval`/`Interrupted`/`Exited`，而不是陈旧的
 `Thinking` 或 `Idle`；已退出的 session 排在空闲的之后。确认到的 `/clear` 或 `/new` 新会话
@@ -138,7 +141,7 @@ session 名——即 `tmux ls` 和 session 选择器里显示的那个名字，�
 
 不需要。Codex HUD 自动激活 tmux。只需输入 `codex`，HUD 就会出现。如果没装 tmux，安装程序也会搞定。
 
-默认布局保留上下文余量、compact 次数、额度、当前活动，以及需要人工处理的审批/失败/中断状态。完整 token 明细、会话 ID、环境清单和历史工具记录由 `d` 展开，也可用 `CODEX_HUD_DETAILS=full` 设置初始模式。`Last call` 对应单次模型请求，`Total` 表示会话累计用量；`t` 只改变工具命令详情，不影响其他信息。多个工具并发时显示完整运行数量，历史列表裁剪不会丢掉仍在运行的调用。
+默认布局保留上下文余量、compact 次数、额度、当前活动，以及需要人工处理的审批/失败/中断状态。完整 token 明细、会话 ID、环境清单和历史工具记录由 `d` 展开，也可用 `CODEX_HUD_DETAILS=full` 设置初始模式。`Last call` 对应单次模型请求，`Total` 表示会话累计用量。仅有累计量时，HUD 暂不显示上下文余量，直到出现单次请求的用量。`t` 只改变工具命令详情，不影响其他信息。多个工具并发时显示完整运行数量，历史列表裁剪不会丢掉仍在运行的调用。
 
 控制命令优先选择当前 tmux pane 所属会话；在 tmux 外仅自动选择当前目录的唯一候选，多个候选时列出列表并要求 `--target 完整会话名` 或 `--target %pane编号`。`--all` 只适用于 `--kill` / `--reload`，作用于当前目录。点击正文仅聚焦，不再切换视图；切换使用可见的 `[view]` 按钮或已有快捷键。
 
@@ -168,7 +171,7 @@ Ctx: ███████▁▁▁▁▁ 55% left (70.4K) · ↻3
 |----|------|
 | **标题** | 项目名、git 分支、模型 + effort，以及绑定的 Codex 会话已运行多久。首轮采集完成前模型显示为 `…`、不显示时长，因为此时两者都还不知道 |
 | **安全与环境** | `[FULL ACCESS]`、审批、Sandbox 与 Fast 优先；MCP、skill、hook、AGENTS.md 与配置来源放在 `full` 详情中。审批与沙箱只来自当前会话日志或明确的 CLI 覆盖参数；没有证据就显示 `?` / `[ACCESS ?]`。完整的普通 argv、完整日志扫描和 Codex 退出都不能证明全局配置就是生效配置，项目、profile、系统策略仍可能覆盖它。新会话提示出现后，不复用上一会话的权限。 |
-| **容量** | 默认显示 Context 剩余百分比/剩余 token 与 compact 次数；输入/cache/输出拆分和累计消耗在完整详情中显示；只要版面还有空行就显示限额窗口及其 reset 时刻——以剩余量表述（`5h 6% left`），与上方的 Context 仪表、下方 Codex 自己的底栏方向一致——使用率达到 70% 后转为高亮告警；reset 时刻已过的限额快照直接不显示，不再重放。限额是账号级状态，取本机任一 Codex 会话写下的、**确实报出了读数的**最新快照，而不是绑定会话碰巧最后看到的那一份——窗口耗尽后 Codex 会写出不含任何窗口的快照，直接取最新的那份会让配额行在 100% 时反而消失。若快照没有任何窗口但信用额度为空，则显示 `credits: 0`；处于这种耗尽期时，扫描会继续向更旧的文件走，直到找到仍然写明 reset 时刻的读数，而不是数满固定文件数就停。找到的那份读数的窗口会被保留到耗尽快照本身上，因此配额行仍然给出「什么时候能继续干活」这一个数字：`5h 0% left · resets in 3h47m · credits: 0`——2026-08-31 实测，5h 窗口的 reset 时刻（Codex pane 自己写着 "try again at 9:18 PM"）此前会在整整 3h47m 里从 HUD 上消失。reset 距今不足一天时改为倒计时（`resets in 2h13m`）；窗口用掉一半之后——或者基线已有整整一天的读数，两者先到为准——两份带时间戳的读数即可算出该窗口的燃速，若按此速率会在其 reset 之前耗尽，则在行上标出并注明窗口（`→ 7d empty ~08/22`、`→ 5h empty in 40m`）。Codex 0.150 把单一 weekly 窗口换成了 5h primary、weekly 降为 secondary；追踪器按窗口长度各存一条基线，weekly 预测因此在换位后仍然成立——单序列追踪器会把每份 5h 快照误判为 weekly 的陈旧重放，从此静默停止学习。燃速基线通过一个小的每用户状态文件共享，因此每块 HUD 对同一账号给出同一预测——此前两块面板曾相差约一天——`--reload` 也不再把基线清零重来 |
+| **容量** | 默认显示 Context 剩余百分比/剩余 token 与 compact 次数；输入/cache/输出拆分和累计消耗在完整详情中显示；只要版面还有空行就显示限额窗口及其 reset 时刻——以剩余量表述（`5h 6% left`），与上方的 Context 仪表、下方 Codex 自己的底栏方向一致——使用率达到 70% 后转为高亮告警；reset 时刻已过的限额快照直接不显示，不再重放。使用同一额度池的会话共享限额，HUD 取同池会话中**确实报出了读数的**最新快照——窗口耗尽后 Codex 会写出不含任何窗口的快照，直接取最新的那份会让配额行在 100% 时反而消失。若快照没有任何窗口但信用额度为空，则显示 `credits: 0`；处于这种耗尽期时，扫描会继续向更旧的文件走，直到找到仍然写明 reset 时刻的读数，而不是数满固定文件数就停。找到的那份读数的窗口会被保留到耗尽快照本身上，因此配额行仍然给出「什么时候能继续干活」这一个数字：`5h 0% left · resets in 3h47m · credits: 0`——2026-08-31 实测，5h 窗口的 reset 时刻（Codex pane 自己写着 "try again at 9:18 PM"）此前会在整整 3h47m 里从 HUD 上消失。reset 距今不足一天时改为倒计时（`resets in 2h13m`）；窗口用掉一半之后——或者基线已有整整一天的读数，两者先到为准——两份带时间戳的读数即可算出该窗口的燃速，若按此速率会在其 reset 之前耗尽，则在行上标出并注明窗口（`→ 7d empty ~08/22`、`→ 5h empty in 40m`）。Codex 0.150 把单一 weekly 窗口换成了 5h primary、weekly 降为 secondary；追踪器按窗口长度各存一条基线，weekly 预测因此在换位后仍然成立——单序列追踪器会把每份 5h 快照误判为 weekly 的陈旧重放，从此静默停止学习。每个额度池用单独的状态文件共享燃速基线，各块 HUD 对同一额度池给出一致预测——此前两块面板曾相差约一天——`--reload` 也不再把基线清零重来 |
 | **健康** | Git、会话日志、agent、项目扫描、配置、概览采集以及 HUD 自身显示的状态（自然语言描述），以及本版本无法识别的 Codex 响应/事件记录条数与类型名（`2 unrecognized Codex records: item_started`）。未知的**顶层**记录类型（Codex 几乎每次发版都会新增一种，0.153 是 `token_usage_record`）单独放在一条暗色备注里、写明类型名，是最先让位的行，不算告警；同一条备注在 tmux/ps/git 探测超过两秒时写 `probes slow · tmux 5.4s`，让"机器太忙导致面板陈旧"与"面板死了"区分开。尚未完成首轮的采集器保持沉默，只有跑过又停了才算告警。HUD 运行期间 `dist/` 被重新构建时，这里会出现一条暗色的 `HUD updated on disk · codex-hud --reload`——pane 里跑的永远是它启动那一刻的构建 |
 | **活动** | Thinking/Running tool/Responding/Idle、工具耗时/结果、计划进度和活跃 subagent；空闲会话还会显示上一轮耗时。被 Codex 自己以错误结束的回合（`task_complete.error`：撞上用量限额、模型满载、流中途断开）显示为 `✗ Turn failed · usage limit · after 16m17s`——给出提供方的裁决和被浪费掉的时长，绝不当作完成：2026-08-31 实测，两个活跃会话 12 个回合里有 4 个以这种方式结束（其中一个跑了 35 分钟），此前每一个都显示为 `✓ Idle · waiting for you` 并按「跑完了」发了通知。所有被包装的 shell 命令统一显示为 `exec`——同一类活动只有一个名字，无论 Codex 发来的是单条命令还是一段跑多条的脚本（包装的非 shell 工具如 `web_search`、`update_plan` 仍显示各自的名字）。`@目录` 标记只出现在跑在会话目录之外的命令上；Codex 每次调用都携带 workdir，给会话 cwd 本身打标记说不出任何信息。命令非零退出会标记为 `✗` 并显示退出码——包括 Codex 把它放在一段自身执行成功的脚本里运行的情况。stream error 只画在 Codex TUI 上、不写入会话日志，被它打断的回合会永远停在 `Thinking`；静默数分钟后 HUD 会去主 pane 查错误横幅，只有确认存在才显示 `✗ Turn likely interrupted`。Codex 自身退出（quit、崩溃或拒绝信任提示）时，wrapper 会把 pane 交还给你的 shell，而磁盘上没有任何记录说明这件事；对安静的会话，HUD 会探测主 pane 进程树里是否还有活着的 Codex（Codex 以孙进程形态运行，tmux 自己的 pane 命令始终显示为 shell），没有则显示 `○ Codex exited · run codex to restart`，不再假装在等待一个没人会输入的回合。`/clear` 或 `/new` 后，HUD 根据当前 pane 对应进程和连接的成功会话创建记录切换；新会话 ID 或 rollout 尚未到达时也显示 `Session ready · no turns yet`，不依赖自定义状态栏是否包含 Context。生命周期记录每两秒增量检查，旧请求的迟到日志不能恢复上一任务；旧标题、Context/Token、工具、子代理、计划和时长一起清空，保留目录与账号配额。普通任务完成和 `Ctrl+L` 保留当前任务；缺少生命周期证据的旧版 CLI 继续使用保守的 `Context 100% left · Ready` 底栏回退检测 |
 | **Session** | 工作目录、Session ID、CLI 版本；排在计划和工具历史之后，小 pane 优先保留动态信息。Session ID 在行宽允许时完整显示——`codex resume`、`fork`、`archive`、`delete` 接受的正是它；pane 更窄时才回退为缩写形式 |
@@ -263,7 +266,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 |------|--------|------|
 | `CODEX_HUD_POSITION` | `bottom` | HUD 面板位置（`top` / `bottom`） |
 | `CODEX_HUD_HEIGHT` | 自适应 `5–12` | 默认取终端高度的六分之一，也可显式指定固定行数 |
-| `CODEX_HUD_MOUSE` | `1` | 为会话启用 tmux 鼠标模式；点击 `[view]` 切换视图；滚轮选择概览会话或翻阅帮助页，不改变显示模式 |
+| `CODEX_HUD_MOUSE` | `1` | 为会话启用 tmux 鼠标模式；点击 `[view]` 切换视图，点击 `[?]` 打开帮助。滚轮选择概览会话，或翻阅帮助、诊断和子代理列表，不改变显示模式 |
 | `CODEX_HUD_TOOL_DETAILS` | `targets` | 工具详情：`off` / `targets` / `full`，聚焦后按 `t` 切换 |
 | `CODEX_HUD_DETAILS` | `compact` | HUD 信息量：`compact` / `full`，聚焦后按 `d` 切换 |
 
@@ -284,7 +287,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | `CODEX_HUD_TOOL_DETAILS` | `targets` | 执行类默认显示命令头部（如 `npm test`）；`full` 显示脱敏摘要，`off` 隐藏目标细节，仍保留运行数量与失败结果（运行时可用 `t` 键或 `codex-hud --cycle-details` 循环切换）。shell 内建命令不算命令：`ffmpeg … ; echo ; exit` 显示为 `ffmpeg` |
 | `CODEX_HUD_ANIMATION` | `1` | 设为 `0` 固定活动图标，保留文字状态变化 |
 | `CODEX_HUD_MODE` | `single` | 初始显示模式：`single` 或 `overview` |
-| `CODEX_HUD_THEME` | 跟随 `CODEX_HUD_TMUX_STYLE` | HUD 强调色：`default` / `blue-purple`（深色终端）；尊重 `NO_COLOR` |
+| `CODEX_HUD_THEME` | 跟随 `CODEX_HUD_TMUX_STYLE` | HUD 强调色可选 `default`、深色终端用的 `blue-purple` 和浅色终端用的 `blue-purple-light`，支持 `NO_COLOR` |
 | `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` 用终端前景色显示活动、模型和辅助文字，取消淡化；概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
 | `CODEX_HUD_HIDE_TITLES` | `0` | `1` 隐藏提示词生成的会话标题，使用不含这些标题的独立总览缓存；手动 `--label` 保留。重载沿用，显式设为 `0` 关闭 |
 | `CODEX_HUD_LOG_FILE` | 每用户默认路径 | 将 HUD 诊断信息（watcher/渲染/追踪错误）追加写入该文件。macOS 默认 `~/Library/Logs/codex-hud/hud.log`，其他平台为 `$XDG_STATE_HOME/codex-hud/hud.log`；设为 `off` 则丢弃 |

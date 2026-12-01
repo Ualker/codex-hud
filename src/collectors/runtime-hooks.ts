@@ -7,6 +7,9 @@
  * contain spaces or flag-like text inside one override.
  */
 
+import * as TOML from '@iarna/toml';
+import { readApprovalPolicy, type ApprovalPolicy } from '../protocol/approval-policy.js';
+
 const CODEX_BINARY_PATTERN = String.raw`(?:[^"\s]*/)?codex(?:\.exe)?`;
 const NODE_BINARY_PATTERN = String.raw`(?:[^"\s]*/)?node(?:\.exe)?`;
 const CODEX_SCRIPT_PATTERN = String.raw`(?:[^"\s]*/)?codex(?:\.(?:js|mjs|cjs))?`;
@@ -122,7 +125,10 @@ function readProcessArgument(command: string, start: number): ProcessArgument | 
     return null;
   }
 
-  const end = scanArgumentEnd(command, argumentStart);
+  // ps prints a TOML override as one string without the shell's outer quotes.
+  // Keep whitespace around its equals sign with the value.
+  const assignment = /^(?:(?:-c|--config)=)?(?:approval_policy(?:\.[\w-]+)*|sandbox_mode)\s*=\s*/.exec(command.slice(argumentStart));
+  const end = scanArgumentEnd(command, argumentStart + (assignment?.[0].length ?? 0));
   return {
     value: command.slice(argumentStart, end),
     end,
@@ -308,7 +314,7 @@ export function extractCodexRuntimeHookOverrides(commands: readonly string[]): s
  * the exact opposite of what the process would do.
  */
 export interface CodexCliPolicy {
-  approvalPolicy?: string;
+  approvalPolicy?: ApprovalPolicy;
   sandboxMode?: string;
   /**
    * True when the walk consumed every argument to the end of the command
@@ -325,12 +331,6 @@ export interface CodexCliPolicy {
 
 // Only vocabulary Codex itself accepts may reach the security cells: a
 // mis-parsed token must degrade to "unknown", never to a wrong claim.
-const APPROVAL_POLICY_VALUES = new Set([
-  'untrusted',
-  'on-failure',
-  'on-request',
-  'never',
-]);
 const SANDBOX_MODE_VALUES = new Set([
   'read-only',
   'workspace-write',
@@ -348,17 +348,23 @@ function tomlStringValue(raw: string): string {
 function assignPolicyValue(
   policy: CodexCliPolicy,
   kind: 'approval' | 'sandbox',
-  raw: string
+  value: unknown
 ): boolean {
-  const value = tomlStringValue(raw);
-  if (kind === 'approval' && APPROVAL_POLICY_VALUES.has(value)) {
-    policy.approvalPolicy = value;
-    return true;
+  if (typeof value === 'string') value = tomlStringValue(value);
+  if (kind === 'approval') {
+    const approval = readApprovalPolicy(value);
+    if (approval !== undefined && approval !== 'unknown') {
+      policy.approvalPolicy = approval;
+      return true;
+    }
+    delete policy.approvalPolicy;
+    return false;
   }
-  if (kind === 'sandbox' && SANDBOX_MODE_VALUES.has(value)) {
+  if (typeof value === 'string' && SANDBOX_MODE_VALUES.has(value)) {
     policy.sandboxMode = value;
     return true;
   }
+  delete policy.sandboxMode;
   return false;
 }
 
@@ -371,15 +377,17 @@ function assignConfigOverride(
   policy: CodexCliPolicy,
   override: string
 ): boolean {
-  const match = /^(approval_policy|sandbox_mode)\s*=\s*(.*)$/.exec(override);
+  const match = /^(approval_policy(?:\.[\w-]+)*|sandbox_mode)\s*=\s*([\s\S]*)$/.exec(override);
   if (!match) {
     return true;
   }
-  return assignPolicyValue(
-    policy,
-    match[1] === 'approval_policy' ? 'approval' : 'sandbox',
-    match[2]
-  );
+  if (match[1] === 'sandbox_mode') return assignPolicyValue(policy, 'sandbox', match[2]);
+  let value: unknown = match[2];
+  if (match[1] !== 'approval_policy' || match[2].trimStart().startsWith('{')) {
+    try { value = TOML.parse(override).approval_policy; }
+    catch { value = undefined; }
+  }
+  return assignPolicyValue(policy, 'approval', value);
 }
 
 /**

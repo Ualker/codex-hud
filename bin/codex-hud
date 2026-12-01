@@ -493,28 +493,10 @@ Install Node.js 20.19+ from: https://nodejs.org/"
     fi
 }
 
-hud_needs_build() {
-    local dist_file="$HUD_DIR/dist/index.js"
-    [[ ! -f "$dist_file" || ! -f "$HUD_DIR/dist/namespace.js" ]] ||
-        find "$HUD_DIR/src" -type f \( -name '*.ts' -o -name '*.tsx' \) -newer "$dist_file" -print -quit | grep -q .
-}
-
-build_hud_if_needed() {
-    if [[ ! -d "$HUD_DIR/node_modules" ]]; then
-        step "Installing dependencies..."
-        (cd "$HUD_DIR" && npm ci) || error "Failed to install dependencies"
-    fi
-    
-    if hud_needs_build; then
-        step "Building HUD renderer..."
-        (cd "$HUD_DIR" && npm run build) || error "Failed to build HUD renderer"
-    fi
-}
-
 build_hud() {
-    if [[ ! -d "$HUD_DIR/node_modules" ]] || hud_needs_build; then
-        source "$HUD_DIR/scripts/build-lock.sh"
-        with_build_lock "$HUD_DIR" build_hud_if_needed
+    source "$HUD_DIR/scripts/build-lock.sh"
+    if ! runtime_dependencies_present "$HUD_DIR" || runtime_needs_build "$HUD_DIR"; then
+        "$HUD_DIR/install.sh" --ensure-runtime
     fi
 }
 
@@ -699,7 +681,36 @@ claim_detached_session() {
     done
 }
 
+configure_session_attachments() {
+    local session="$1" current updated name hooks old_hook
+    # Let tmux refresh the outer terminal's identity on every attach, including
+    # a plain 'tmux attach' after the original cmux tab has been closed.
+    current=$(tmux display-message -p -t "$session:" '#{update-environment}') || return 1
+    updated="$current"
+    for name in CMUX_WORKSPACE_ID CMUX_SURFACE_ID; do
+        case " $updated " in
+            *" $name "*) ;;
+            *) updated="${updated:+$updated }$name" ;;
+        esac
+    done
+    if [[ "$updated" != "$current" ]]; then
+        tmux set-option -t "$session" update-environment "$updated" || return 1
+    fi
+
+    # Release the old launcher's completed gate without removing user hooks.
+    if [[ "$(tmux show-option -qv -t "$session" @codex_hud_client_attached)" == 1 ]]; then
+        hooks=$(tmux show-hooks -t "$session" client-attached) || return 1
+        old_hook="client-attached[0] set-option -q -t $session @codex_hud_client_attached 1"
+        if [[ "$hooks" == "$old_hook" ]]; then
+            tmux set-hook -u -t "$session" client-attached || return 1
+        elif [[ "$hooks" == "$old_hook"$'\n'* ]]; then
+            tmux set-hook -u -t "$session" 'client-attached[0]' || return 1
+        fi
+    fi
+}
+
 attach_claimed_session() {
+    configure_session_attachments "$SESSION_NAME" || return 1
     # tmux executes the unset immediately after attaching, not when the user
     # eventually detaches. EXIT cleanup covers failed attaches and signals.
     tmux attach-session -t "$SESSION_NAME" \; \
@@ -872,11 +883,17 @@ set_fixed_hud_height() {
         0|1) tmux set-option -t "$session_name" @codex_hud_hide_titles "$CODEX_HUD_HIDE_TITLES" || return 1 ;;
     esac
     case "${CODEX_HUD_TMUX_STYLE:-}" in
-        blue-purple)
-            tmux set-option -t "$session_name" @codex_hud_tmux_style blue-purple || return 1
-            tmux set-option -t "$session_name" status-style 'bg=#20202e,fg=#b8b8df' || return 1
-            tmux set-option -t "$session_name" status-left-style 'fg=#92b4ff,bold' || return 1
-            tmux set-option -t "$session_name" status-right-style 'fg=#b9a3e3' || return 1 ;;
+        blue-purple|blue-purple-light)
+            local bar='bg=#20202e,fg=#b8b8df' left='fg=#92b4ff,bold' right='fg=#b9a3e3'
+            if [[ "$CODEX_HUD_TMUX_STYLE" == blue-purple-light ]]; then
+                bar='bg=#f2f3fa,fg=#323647'
+                left='fg=#244f99,bold'
+                right='fg=#68438b'
+            fi
+            tmux set-option -t "$session_name" @codex_hud_tmux_style "$CODEX_HUD_TMUX_STYLE" || return 1
+            tmux set-option -t "$session_name" status-style "$bar" || return 1
+            tmux set-option -t "$session_name" status-left-style "$left" || return 1
+            tmux set-option -t "$session_name" status-right-style "$right" || return 1 ;;
         default)
             tmux set-option -t "$session_name" @codex_hud_tmux_style default || return 1
             tmux set-option -u -t "$session_name" status-style || true
@@ -1216,15 +1233,10 @@ create_session() {
     
     # Codex probes the terminal during startup. Prefer starting it only after a
     # tmux client attaches so terminal replies are not delivered to the shell.
-    # The gate is bounded (~10 seconds) and fails open. Gate setup itself is
-    # noncritical: older/unusual tmux builds still launch Codex immediately.
-    local attach_gate_cmd=""
-    if tmux set-option -t "$SESSION_NAME" -q @codex_hud_client_attached 0 && \
-       tmux set-hook -t "$SESSION_NAME" client-attached "set-option -t '$SESSION_NAME' -q @codex_hud_client_attached 1"; then
-        attach_gate_cmd="i=0; while [ \"\$(tmux show-option -t '$SESSION_NAME' -qv @codex_hud_client_attached)\" != \"1\" ] && [ \"\$i\" -lt 200 ]; do sleep 0.05; i=\$((i+1)); done; "
-    else
-        warn "Unable to install tmux client-attach gate; starting Codex without it."
-    fi
+    # Poll the server's own count. This leaves user attach hooks in effect and
+    # fails open after 200 intervals (~10 seconds) or an unavailable count.
+    local attach_gate_cmd
+    attach_gate_cmd="i=0; while [ \"\$(tmux display-message -p -t '$main_pane_id' '#{session_attached}')\" = 0 ] && [ \"\$i\" -lt 200 ]; do sleep 0.05; i=\$((i+1)); done; "
 
     # Start Codex as the pane process instead of injecting the launch command
     # into an interactive shell with send-keys, which would echo it before the
@@ -1449,9 +1461,9 @@ Usage: codex-hud [options] [codex options...]
 
   --label NAME         Short session title (also in overview)
   --layout PRESET      standard or coexist (press c to switch)
-  --tmux-style STYLE   blue-purple or default; this session only
+  --tmux-style STYLE   default, blue-purple, or blue-purple-light for this session
   --doctor --json      Structured live diagnostics
-  HUD keys: ? help, Esc return, j/k/arrows select, Enter open, f filter
+  HUD keys: ? help, i diagnostics, a agents, Esc return, j/k/arrows select, Enter open, f filter
 
 This wrapper launches Codex in a tmux session with a real-time status bar
 showing model info, git status, project info, token usage, and more.
@@ -1716,6 +1728,7 @@ reload_hud_pane_for_session() {
         return 1
     fi
     resolve_hud_height_for_tmux_target "$hud_pane" || return 1
+    configure_session_attachments "$session_name" || return 1
     set_fixed_hud_height "$session_name" "$hud_pane" "$HUD_HEIGHT" "$main_pane" || return 1
     stored_start=$(tmux show-option -t "$session_name" -qv @codex_hud_session_start)
     stored_toggle=$(tmux show-option -t "$session_name" -qv @codex_hud_toggle_key)
@@ -1904,7 +1917,10 @@ while [[ "$#" -gt 0 ]]; do
             [[ "$2" == standard || "$2" == coexist ]] || error "--layout must be standard or coexist"
             export CODEX_HUD_LAYOUT="$2" ;;
         --tmux-style)
-            [[ "$2" == blue-purple || "$2" == default ]] || error "--tmux-style must be blue-purple or default"
+            case "$2" in
+                default|blue-purple|blue-purple-light) ;;
+                *) error "--tmux-style must be default, blue-purple, or blue-purple-light" ;;
+            esac
             export CODEX_HUD_TMUX_STYLE="$2" ;;
     esac
     shift 2

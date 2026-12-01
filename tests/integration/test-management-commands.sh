@@ -3,7 +3,7 @@ set -euo pipefail
 export HUD_TEST_REAL_NODE="$(command -v node)"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+SOURCE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 FAKE_BIN_DIR="$(mktemp -d)"
 TEST_HOME="$(mktemp -d)"
 LOG_DIR="$(mktemp -d)"
@@ -18,6 +18,12 @@ cleanup() {
   rm -rf "$FAKE_BIN_DIR" "$TEST_HOME" "$LOG_DIR"
 }
 trap cleanup EXIT
+
+# Installation activates generated artifacts. Keep this test off the checkout
+# that supplied the suite and its active HUDs.
+ROOT_DIR="$LOG_DIR/codex-hud"
+mkdir -p "$ROOT_DIR"
+cp -R "$SOURCE_DIR/bin" "$SOURCE_DIR/scripts" "$SOURCE_DIR/install.sh" "$SOURCE_DIR/uninstall.sh" "$ROOT_DIR/"
 
 mkdir -p "$ZDOTDIR_DIR" "$FISH_CONFIG_DIR"
 touch "$TEST_HOME/.bashrc"
@@ -82,6 +88,10 @@ FAKE
 cat > "$FAKE_BIN_DIR/npm" <<FAKE
 #!/usr/bin/env bash
 echo "npm \$*" >> "$LOG_DIR/npm.log"
+case "\$*" in
+  ci) mkdir -p node_modules; touch node_modules/.package-lock.json ;;
+  "run build") mkdir -p dist; touch dist/index.js dist/namespace.js ;;
+esac
 exit 0
 FAKE
 
@@ -207,7 +217,7 @@ assert_fish_proxy_overrides() {
   fi
 }
 
-"$ROOT_DIR/bin/codex-hud-install" >/tmp/codex-hud-manage-install.log 2>&1
+"$ROOT_DIR/bin/codex-hud-install" >"$LOG_DIR/install.log" 2>&1
 assert_fish_proxy_overrides
 
 for file in "$HOME/.bashrc" "$HOME/.bash_profile" "$ZDOTDIR/.zshrc" "$FISH_CONFIG"; do
@@ -245,7 +255,7 @@ alias codex='$ROOT_DIR/bin/codex-hud'  $MARKER
 alias codex-resume='$ROOT_DIR/bin/codex-hud resume'  $MARKER
 EOF
 
-"$ROOT_DIR/bin/codex-hud-sync" >/tmp/codex-hud-manage-sync.log 2>&1
+"$ROOT_DIR/bin/codex-hud-sync" >"$LOG_DIR/sync.log" 2>&1
 assert_fish_proxy_overrides
 cmp "$TEST_HOME/installed.fish" "$FISH_CONFIG"
 
@@ -255,13 +265,13 @@ assert_alias_present "$HOME/.bashrc" "codex-hud-uninstall"
 assert_alias_present "$HOME/.bashrc" "codex-hud"
 assert_alias_present "$HOME/.bashrc" "cx"
 
-if FAKE_GIT_DIRTY=1 "$ROOT_DIR/bin/codex-hud-upgrade" >/tmp/codex-hud-manage-upgrade.log 2>&1; then
+if FAKE_GIT_DIRTY=1 "$ROOT_DIR/bin/codex-hud-upgrade" >"$LOG_DIR/upgrade.log" 2>&1; then
   echo "expected upgrade wrapper to reject a dirty tracked worktree" >&2
   exit 1
 fi
-if ! grep -Fq "Upgrade requires a clean tracked worktree" /tmp/codex-hud-manage-upgrade.log; then
+if ! grep -Fq "Upgrade requires a clean tracked worktree" "$LOG_DIR/upgrade.log"; then
   echo "expected upgrade wrapper to delegate to the transactional preflight" >&2
-  cat /tmp/codex-hud-manage-upgrade.log >&2
+  cat "$LOG_DIR/upgrade.log" >&2
   exit 1
 fi
 if ! grep -q '^git status --short --untracked-files=no$' "$LOG_DIR/git.log"; then
@@ -270,7 +280,7 @@ if ! grep -q '^git status --short --untracked-files=no$' "$LOG_DIR/git.log"; the
   exit 1
 fi
 
-"$ROOT_DIR/bin/codex-hud-uninstall" >/tmp/codex-hud-manage-uninstall.log 2>&1
+"$ROOT_DIR/bin/codex-hud-uninstall" >"$LOG_DIR/uninstall.log" 2>&1
 
 for file in "$HOME/.bashrc" "$HOME/.bash_profile" "$ZDOTDIR/.zshrc" "$FISH_CONFIG"; do
   assert_alias_absent "$file" "codex-hud"

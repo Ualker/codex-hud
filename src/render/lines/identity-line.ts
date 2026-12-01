@@ -7,6 +7,7 @@
 import type { HudData, ContextUsage, LayoutConfig } from '../../types.js';
 import { theme, colors, remainingBar, getContextColor, icons, sanitizeTerminalText, truncate, truncateAnsi, visualLength } from '../colors.js';
 import { getModelDisplayName } from '../../collectors/codex-config.js';
+import { buildContextUsage } from '../../context-usage.js';
 
 /**
  * Format token count for display (e.g., 12500 -> "12.5K")
@@ -100,8 +101,8 @@ export function renderIdentityLine(
   // Expanded mode suppresses this because its token line already renders the
   // same context information with a used/total breakdown. Compact mode keeps it.
   const showContext = options.showContext !== false;
-  if (showContext && data.contextUsage) {
-    const ctx = data.contextUsage;
+  const ctx = showContext ? data.contextUsage ?? buildContextUsage(data.tokenUsage, undefined, undefined) : undefined;
+  if (ctx) {
     const bar = remainingBar(ctx.percent, layout.barWidth);
     const percentStr = getContextColor(ctx.percent)(
       `${Math.max(0, 100 - ctx.percent)}% left`
@@ -115,22 +116,9 @@ export function renderIdentityLine(
     }
     
   } else if (showContext && data.tokenUsage?.total_token_usage) {
-    // Fallback to old token usage format
-    const usage = data.tokenUsage.total_token_usage;
-    const total = usage.total_tokens ?? 0;
-    const contextWindow = data.tokenUsage.model_context_window;
-    
-    if (contextWindow && contextWindow > 0) {
-      const percent = Math.round((total / contextWindow) * 100);
-      const bar = remainingBar(percent, layout.barWidth);
-      const percentStr = getContextColor(percent)(
-        `${Math.max(0, 100 - percent)}% left`
-      );
-      contextDisplay = `${bar} ${percentStr}`;
-    } else {
-      // Just show token count without bar
-      contextDisplay = colors.dim(`Tokens: ${formatTokenCount(total)}`);
-    }
+    // Older logs may have only cumulative spend, even when they name the window.
+    const total = data.tokenUsage.total_token_usage.total_tokens;
+    if (total != null) contextDisplay = colors.dim(`Total: ${formatTokenCount(total)}`);
   }
 
   const maxWidth = options.maxWidth;

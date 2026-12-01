@@ -21,10 +21,12 @@ async function until(predicate, message) {
   } while (Date.now() < deadline);
   assert.fail(message);
 }
-for (const dir of ['home', 'tmux', 'bin', 'codex-hud/src', 'codex-hud/dist', 'codex-hud/node_modules']) {
+for (const dir of ['home', 'tmux', 'bin', 'codex-hud/src', 'codex-hud/dist', 'codex-hud/scripts']) {
   fs.mkdirSync(path.join(root, dir), { recursive: true, mode: 0o700 });
 }
 fs.cpSync(path.join(repo, 'bin'), path.join(fixture, 'bin'), { recursive: true });
+fs.copyFileSync(path.join(repo, 'scripts/build-lock.sh'), path.join(fixture, 'scripts/build-lock.sh'));
+fs.symlinkSync(path.join(repo, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
 fs.copyFileSync(path.join(repo, 'package.json'), path.join(fixture, 'package.json'));
 fs.mkdirSync(path.join(fixture, 'dist/utils'), { recursive: true });
 fs.copyFileSync(path.join(repo, 'dist/namespace.js'), path.join(fixture, 'dist/namespace.js'));
@@ -68,8 +70,8 @@ async function launch(caller) {
       .find((name) => !prior.has(name));
     return session;
   }, 'wrapper did not create a session');
+  children.push(spawn('tmux', ['-C', 'attach-session', '-t', session], { env: caller, stdio: ['pipe', 'ignore', 'ignore'] }));
   await until(() => {
-    tmux('set-option', '-t', session, '@codex_hud_client_attached', '1');
     const hud = option(session, '@codex_hud_pane');
     const main = option(session, '@codex_hud_main_pane');
     return hud && main && [hud, main].every((pane) => fs.existsSync(path.join(root, `${pane}.json`)));
@@ -124,6 +126,15 @@ try {
   assert.equal(readPane(first.hud).NO_COLOR, '1', 'an explicit no-color reload reaches the renderer');
   assert.equal(readPane(first.hud).CODEX_HUD_TMUX_STYLE, 'blue-purple', 'theme survives reload from an unstyled shell');
   assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '1', 'a plain reload must not reveal private titles');
+  assert.equal(paneValue(first.main, '#{pane_pid}'), mainPid);
+  const darkPid = readPane(first.hud).pid;
+  execFileSync(path.join(fixture, 'bin/codex-hud'), ['--tmux-style', 'blue-purple-light', '--reload', '--target', first.session], {
+    cwd: fixture, env: caller, stdio: 'pipe', timeout: 15_000,
+  });
+  await until(() => readPane(first.hud).pid !== darkPid, 'light theme reload');
+  assert.equal(readPane(first.hud).CODEX_HUD_TMUX_STYLE, 'blue-purple-light');
+  assert.equal(option(first.session, '@codex_hud_tmux_style'), 'blue-purple-light');
+  assert.match(option(first.session, 'status-style'), /bg=#f2f3fa/i);
   assert.equal(paneValue(first.main, '#{pane_pid}'), mainPid);
   const themedPid = readPane(first.hud).pid;
   execFileSync(path.join(fixture, 'bin/codex-hud'), ['--tmux-style', 'default', '--reload', '--target', first.session], {

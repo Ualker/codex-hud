@@ -160,10 +160,11 @@ const hintBody = `
     process.stdout.write = originalWrite;
     const row = painted.replace(/\\x1b\\[[0-?]*[ -/]*[@-~]/g, '').split('\\n')[0];
     const start = row.indexOf('[view]') + 1;
-    if (start < 1 || !render.isViewToggleClick(start, 1) || !render.isViewToggleClick(start + 5, 1)
-      || render.isViewToggleClick(start - 1, 1) || render.isViewToggleClick(start, 2)) process.exit(2);
+    if (start < 1 || render.headerControlAt(start, 1) !== 'view' || render.headerControlAt(start + 5, 1) !== 'view'
+      || render.headerControlAt(start + 7, 1) !== 'help' || render.headerControlAt(start + 9, 1) !== 'help'
+      || render.headerControlAt(start + 6, 1) || render.headerControlAt(start - 1, 1) || render.headerControlAt(start, 2)) process.exit(2);
     render.invalidateRenderedFrame();
-    if (render.isViewToggleClick(start, 1)) process.exit(3);
+    if (render.headerControlAt(start, 1)) process.exit(3);
   `;
   renderInChild(body);
 }
@@ -190,7 +191,7 @@ for (const width of [40, 60, 80]) {
       render.renderToStdout(data);
       const text = stripAnsi(painted);
       const start = text.split('\\n')[0].indexOf('[view]') + 1;
-      frames.push({ text, clickable: render.isViewToggleClick(start, 1) && render.isViewToggleClick(start + 5, 1) });
+      frames.push({ text, clickable: render.headerControlAt(start, 1) === 'view' && render.headerControlAt(start + 5, 1) === 'view' });
     }
     process.stdout.write = originalWrite;
     console.log(JSON.stringify(frames));

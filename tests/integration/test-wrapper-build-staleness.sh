@@ -16,7 +16,9 @@ trap cleanup EXIT
 mkdir -p "$TEMP_ROOT/bin" "$TEMP_ROOT/src/collectors" "$TEMP_ROOT/dist" "$TEMP_ROOT/node_modules"
 cp "$ROOT_DIR/bin/codex-hud" "$TEMP_ROOT/bin/codex-hud"
 mkdir -p "$TEMP_ROOT/scripts"
-cp "$ROOT_DIR/scripts/build-lock.sh" "$TEMP_ROOT/scripts/"
+cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/shell-rc.sh" "$TEMP_ROOT/scripts/"
+cp "$ROOT_DIR/install.sh" "$TEMP_ROOT/"
+touch "$TEMP_ROOT/node_modules/.package-lock.json"
 cp "$ROOT_DIR/package.json" "$TEMP_ROOT/package.json"
 mkdir -p "$TEMP_ROOT/dist/utils"
 cp "$ROOT_DIR/dist/namespace.js" "$TEMP_ROOT/dist/namespace.js"
@@ -44,10 +46,11 @@ fi
 exit 0
 FAKE
 
-npm_log="$(mktemp)"
+npm_log="$TEMP_ROOT/npm.log"
 cat > "$FAKE_BIN_DIR/npm" <<FAKE
 #!/usr/bin/env bash
 echo "npm \$*" >> "$npm_log"
+if [[ "\$*" == "run build" ]]; then mkdir -p dist; cp -R "$TEMP_ROOT/dist/." dist/; fi
 exit 0
 FAKE
 
@@ -69,7 +72,7 @@ chmod +x "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_B
 export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
 export CODEX_HUD_HEIGHT="5"
 export CODEX_HUD_HEIGHT_AUTO="0"
-export TMUX_LOG_FILE="$(mktemp)"
+export TMUX_LOG_FILE="$TEMP_ROOT/tmux.log"
 export TMUX_MAIN_PANE_ID="%1"
 export TMUX_PANE_ID="%2"
 export TMUX_PANES=$'%1\n%2'
@@ -84,14 +87,14 @@ export TMUX_PANE_HEIGHT="5"
 export TMUX_MAIN_PANE_IN_MODE="0"
 export TMUX_REJECT_TARGET_0="1"
 
-"$TEMP_ROOT/bin/codex-hud" >/tmp/codex-hud-build-staleness.log 2>&1
+"$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
 
 if ! grep -q '^npm run build$' "$npm_log"; then
   echo "expected wrapper to rebuild when any src TypeScript file is newer than dist/index.js" >&2
   echo "npm log:" >&2
   cat "$npm_log" >&2
   echo "wrapper output:" >&2
-  cat /tmp/codex-hud-build-staleness.log >&2
+  cat "$TEMP_ROOT/wrapper.log" >&2
   exit 1
 fi
 

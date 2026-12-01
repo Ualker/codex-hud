@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { stripAnsi } from '../render/colors.js';
 
 import { startProbe } from '../utils/probe-latency.js';
+import type { ApprovalPolicy } from '../protocol/approval-policy.js';
 
 import type { ToolActivity, TurnActivity } from '../types.js';
 
@@ -26,7 +27,7 @@ export interface ApprovalProbeInput {
   turnActivity?: TurnActivity | null;
   toolActivity?: ToolActivity | null;
   lastEventAt?: Date | null;
-  approvalPolicy?: string;
+  approvalPolicy?: ApprovalPolicy;
 }
 
 type CapturePane = (pane: string) => Promise<string | null>;
@@ -79,7 +80,7 @@ export function isApprovalProbeCandidate(
     !Number.isFinite(stallMs) ||
     stallMs < 0 ||
     input.turnActivity?.phase !== 'running-tool' ||
-    input.approvalPolicy?.toLowerCase() === 'never'
+    input.approvalPolicy === 'never'
   ) {
     return false;
   }

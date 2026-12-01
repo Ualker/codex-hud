@@ -7,7 +7,9 @@ import { reconcilePendingQuestions } from './fleet-question-closures.js';
 
 import * as fs from 'fs';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES, normalizeRolloutRecord } from '../protocol/rollout-record.js';
+import { readApprovalPolicy } from '../protocol/approval-policy.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
 import type {
   RolloutLine,
@@ -15,6 +17,7 @@ import type {
   EventMsgPayload,
   SessionMetaPayload,
   TurnContextPayload,
+  PermissionProfilePayload,
   ToolCall,
   ToolActivity,
   PlanProgress,
@@ -35,7 +38,7 @@ import {
   analyzeToolCall, isToolCallPayload, isToolCallOutputPayload, parseToolCompletion,
 } from '../protocol/tool-call.js';
 export { normalizeCustomToolName } from '../protocol/tool-call.js';
-import { retainRateLimitWindows } from './rate-limit-windows.js';
+import { retainRateLimitWindows, statesRateLimitWindow } from './rate-limit-windows.js';
 
 /**
  * Result of parsing a rollout file
@@ -101,6 +104,7 @@ interface ExecutionState {
   questions: PendingQuestions;
   openCallId: string | null;
   failures: Map<string, number>;
+  namedSandbox?: { mode: string; profile: PermissionProfilePayload };
 }
 
 function emptyExecutionState(): ExecutionState {
@@ -160,22 +164,22 @@ function isTitleMessageRecord(record: BatchRecord): boolean {
   );
 }
 
-/**
- * codex-cli 0.149.1 dropped the sandbox keys from `thread_settings_applied`
- * in favor of `permission_profile` (measured live: the payload carries
- * neither `sandbox_mode` nor `sandbox_policy`), so a mid-session `/approvals`
- * switch went dark until the next turn_context. `disabled` is the profile
- * word for "no restrictions" — turn_context pairs it with
- * `sandbox_policy: danger-full-access`; any other profile type is shown in
- * codex's own words rather than kept stale.
- */
-function sandboxModeFromPermissionProfile(
-  profile: { type?: string } | undefined
+/** Codex repeats the detailed profile in settings after naming the sandbox in turn_context. */
+function readSandboxMode(
+  state: ExecutionState,
+  mode: string | undefined,
+  profile: PermissionProfilePayload | undefined
 ): string | undefined {
-  const type = stringValue(profile?.type);
-  if (!type) {
-    return undefined;
+  if (mode) {
+    state.namedSandbox = profile?.type === 'managed' && isRecord(profile.file_system) &&
+      typeof profile.network === 'string' && (mode === 'read-only' || mode === 'workspace-write')
+      ? { mode, profile } : undefined;
+    return mode;
   }
+  const type = stringValue(profile?.type);
+  if (!type) return undefined;
+  if (state.namedSandbox && isDeepStrictEqual(profile, state.namedSandbox.profile)) return state.namedSandbox.mode;
+  state.namedSandbox = undefined;
   return type === 'disabled' ? 'danger-full-access' : type;
 }
 
@@ -428,9 +432,8 @@ const HISTORY_STATE_MARKERS = [
   'request_user_input_async', 'send_user_message_question_reply', '"accepted',
   '"turn_started"', '"task_started"', '"turn_aborted"', '"task_complete"',
 ].map((marker) => Buffer.from(marker));
-const HISTORY_MARKER_OVERLAP = Math.max(
-  ...HISTORY_STATE_MARKERS.map((marker) => marker.length - 1)
-);
+const HISTORY_WITH_TOKENS = [...HISTORY_STATE_MARKERS, Buffer.from('"token_count"'), Buffer.from('"rate_limit"')];
+const HISTORY_MARKER_OVERLAP = Math.max(...HISTORY_WITH_TOKENS.map(marker => marker.length - 1));
 
 // Historical tool calls are replayed only as question state, never as running tools.
 const historyQuestion = Symbol('question');
@@ -446,12 +449,27 @@ interface RolloutBatch {
   partialHistory: boolean;
 }
 
-function hasTokenCount(records: readonly RolloutLine[]): boolean {
-  return records.some(
-    (record) =>
-      record?.type === 'event_msg' &&
-      (record.payload as EventMsgPayload | undefined)?.type === 'token_count'
-  );
+function tokenUsageUpdate(payload: EventMsgPayload): TokenUsageInfo | undefined {
+  if (payload.type === 'token_count') return payload.info ?? undefined;
+  if ((payload.type === 'turn_started' || payload.type === 'task_started') && payload.model_context_window) {
+    return { model_context_window: payload.model_context_window };
+  }
+}
+
+/** Context capacity and the last/total usage counters can be reported independently. */
+function mergeTokenUsage(previous: TokenUsageInfo | null, update: TokenUsageInfo | null | undefined): TokenUsageInfo | null {
+  if (!update) return previous;
+  const merged = { ...previous };
+  if (update.last_token_usage != null) merged.last_token_usage = update.last_token_usage;
+  if (update.total_token_usage != null) merged.total_token_usage = update.total_token_usage;
+  if (update.model_context_window != null) merged.model_context_window = update.model_context_window;
+  return merged;
+}
+
+interface HistoricalUsage {
+  info: TokenUsageInfo | null;
+  timestamp: string;
+  quota?: { limits: RateLimitSnapshot; timestamp: string };
 }
 
 /**
@@ -461,7 +479,7 @@ function hasTokenCount(records: readonly RolloutLine[]): boolean {
  * be outside the bounded windows. `update_plan` is converted to a synthetic
  * plan event so its latest state survives without creating an orphaned call.
  */
-function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[]): RolloutLine | undefined {
+function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], usage?: HistoricalUsage): RolloutLine | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
   if (
     record.type === 'session_meta' ||
@@ -473,6 +491,17 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[]):
 
   if (record.type === 'event_msg') {
     const payload = record.payload as EventMsgPayload;
+    const update = usage && tokenUsageUpdate(payload);
+    if (usage && update) {
+      usage.info = mergeTokenUsage(usage.info, update);
+      usage.timestamp = record.timestamp;
+    }
+    if (usage && (payload.type === 'token_count' || payload.type === 'rate_limit') && payload.rate_limits) {
+      usage.quota = {
+        limits: retainRateLimitWindows(usage.quota?.limits, payload.rate_limits, Date.parse(record.timestamp)),
+        timestamp: record.timestamp,
+      };
+    }
     switch (payload.type) {
       case 'turn_started':
       case 'task_started':
@@ -567,7 +596,8 @@ interface HistoryStateScan {
 async function readSkippedHistoryState(
   rolloutPath: string,
   fromOffset: number,
-  toOffset: number
+  toOffset: number,
+  usage?: HistoricalUsage
 ): Promise<HistoryStateScan> {
   if (toOffset <= fromOffset) {
     return { records: [], malformedLines: 0 };
@@ -582,6 +612,7 @@ async function readSkippedHistoryState(
   let rejected = false;
   let scannedBytes = 0;
   let recoveredTitle = false;
+  const markers = usage ? HISTORY_WITH_TOKENS : HISTORY_STATE_MARKERS;
 
   const resetLine = (): void => {
     lineFragments = [];
@@ -612,7 +643,7 @@ async function readSkippedHistoryState(
     }
 
     if (!candidate) {
-      candidate = HISTORY_STATE_MARKERS.some(
+      candidate = markers.some(
         (marker) => fragment.indexOf(marker) >= 0
       );
       if (!candidate && markerTail.length > 0) {
@@ -620,7 +651,7 @@ async function readSkippedHistoryState(
           markerTail,
           fragment.subarray(0, HISTORY_MARKER_OVERLAP),
         ]);
-        candidate = HISTORY_STATE_MARKERS.some(
+        candidate = markers.some(
           (marker) => boundaryProbe.indexOf(marker) >= 0
         );
       }
@@ -648,7 +679,7 @@ async function readSkippedHistoryState(
           ? lineFragments[0]
           : Buffer.concat(lineFragments, lineBytes);
         const recovered = recoverHistoryStateRecord(
-          JSON.parse(line.toString('utf8')) as RolloutLine, records
+          JSON.parse(line.toString('utf8')) as RolloutLine, records, usage
         );
         if (recovered) {
           const isTitle = isTitleMessageRecord(recovered);
@@ -746,13 +777,34 @@ async function readRolloutBatch(
   // enormous tool output can fill it alone and leave no token_count behind.
   // Context capacity is the HUD's most-read cell, so pay for the whole file
   // rather than render a bound session with no capacity information.
-  if (!hasTokenCount(tail.records)) {
+  let hasTokenCount = false;
+  let tailHasUsage = false;
+  let tailHasQuota = false;
+  let tailHasWindow = false;
+  for (const record of tail.records) {
+    const event = record.payload as EventMsgPayload;
+    if (record.type !== 'event_msg' || (event.type !== 'token_count' && event.type !== 'rate_limit')) continue;
+    if (event.rate_limits) {
+      tailHasQuota = true;
+      tailHasWindow ||= statesRateLimitWindow(event.rate_limits);
+    }
+    if (event.type === 'token_count') {
+      hasTokenCount = true;
+      tailHasUsage ||= Boolean(event.info?.last_token_usage && event.info.total_token_usage && event.info.model_context_window != null);
+    }
+    if (tailHasUsage && tailHasWindow) break;
+  }
+  if (!hasTokenCount) {
     return readWholeSpan(0);
   }
 
+  // Some token_count events update quota only. Recover a single accumulated
+  // usage snapshot when the tail cannot supply all counters and the window.
+  const needsEarlierUsage = !tailHasUsage || (tailHasQuota && !tailHasWindow);
+  const usage: HistoricalUsage | undefined = needsEarlierUsage ? { info: null, timestamp: '' } : undefined;
   const headState: BatchRecord[] = [];
   for (const record of head.records) {
-    const recovered = recoverHistoryStateRecord(record, headState);
+    const recovered = recoverHistoryStateRecord(record, headState, usage);
     if (recovered) headState.push(recovered);
   }
   // Both the head and the skipped-state scan recover the first prompt; a
@@ -760,8 +812,17 @@ async function readRolloutBatch(
   const middleState = await readSkippedHistoryState(
     rolloutPath,
     head.nextOffset,
-    tail.recordsStartOffset
+    tail.recordsStartOffset,
+    usage
   );
+  if (usage?.info) {
+    middleState.records.push({ timestamp: usage.timestamp, type: 'event_msg',
+      payload: { type: 'token_count', info: usage.info } });
+  }
+  if (usage?.quota) {
+    middleState.records.push({ timestamp: usage.quota.timestamp, type: 'event_msg',
+      payload: { type: 'rate_limit', rate_limits: usage.quota.limits } });
+  }
 
   return {
     records: [
@@ -804,16 +865,11 @@ export async function parseRolloutFile(
   let session: SessionInfo | null = existingSession ? { ...existingSession } : null;
   let sessionModel: string | undefined = existingSession?.model;
   let sessionReasoningEffort: string | undefined = existingSession?.reasoningEffort;
-  let sessionApprovalPolicy: string | undefined = existingSession?.approvalPolicy;
+  let sessionApprovalPolicy = existingSession?.approvalPolicy;
   let sessionSandboxMode: string | undefined = existingSession?.sandboxMode;
   let sessionServiceTier: string | null | undefined = existingSession?.serviceTier;
   let planProgress: PlanProgress | null = null;
   let tokenUsage: TokenUsageInfo | null = null;
-  // Window announced by this batch's turn_started/task_started, handed to a
-  // later token_count whose info does not restate it. A separate variable so
-  // the token_count branch never reads the loop-carried tokenUsage back
-  // (tsc's flow analysis rejects that self-reference).
-  let capturedContextWindow: number | undefined;
   let rateLimits: RateLimitSnapshot | null = null;
   let rateLimitsAt: Date | null = null;
   let turnActivity: TurnActivity | null = existingTurnActivity
@@ -1141,15 +1197,14 @@ export async function parseRolloutFile(
         payload.reasoning_effort ??
         payload.collaboration_mode?.settings?.reasoning_effort;
 
-      if (payload.approval_policy !== undefined) {
-        sessionApprovalPolicy = payload.approval_policy;
+      const approvalPolicy = readApprovalPolicy(payload.approval_policy);
+      if (approvalPolicy !== undefined) {
+        sessionApprovalPolicy = approvalPolicy;
         if (session) {
-          session.approvalPolicy = payload.approval_policy;
+          session.approvalPolicy = approvalPolicy;
         }
       }
-      const sandboxMode =
-        payload.sandbox_policy?.type ??
-        sandboxModeFromPermissionProfile(payload.permission_profile);
+      const sandboxMode = readSandboxMode(executionState, payload.sandbox_policy?.type, payload.permission_profile);
       if (sandboxMode !== undefined) {
         sessionSandboxMode = sandboxMode;
         if (session) {
@@ -1266,6 +1321,7 @@ export async function parseRolloutFile(
       continue;
     }
 
+    tokenUsage = mergeTokenUsage(tokenUsage, tokenUsageUpdate(payload));
     if (payload.type === 'plan_update' && payload.plan) {
       const plan = parsePlanSteps({ plan: payload.plan });
       if (plan) {
@@ -1283,16 +1339,6 @@ export async function parseRolloutFile(
         }
       }
     } else if (payload.type === 'token_count') {
-      if (payload.info) {
-        // info replaces the usage wholesale, but a context window captured
-        // from task_started earlier in this batch must survive an info that
-        // does not restate it.
-        tokenUsage = {
-          ...payload.info,
-          model_context_window:
-            payload.info.model_context_window ?? capturedContextWindow,
-        };
-      }
       if (payload.rate_limits) {
         rateLimits = retainRateLimitWindows(
           rateLimits ?? existingRateLimits,
@@ -1315,11 +1361,6 @@ export async function parseRolloutFile(
       payload.type === 'turn_started' ||
       payload.type === 'task_started'
     ) {
-      if (payload.model_context_window) {
-        capturedContextWindow = payload.model_context_window;
-        tokenUsage ??= {};
-        tokenUsage.model_context_window = payload.model_context_window;
-      }
       const startedAt = asValidDate(payload.started_at, timestamp);
       turnActivity = transitionTurn(
         turnActivity,
@@ -1391,13 +1432,10 @@ export async function parseRolloutFile(
         stringValue(
           threadSettings?.collaboration_mode?.settings?.reasoning_effort
         );
-      const settingsApprovalPolicy = stringValue(
-        threadSettings?.approval_policy
-      );
-      const settingsSandboxMode =
-        stringValue(threadSettings?.sandbox_mode) ??
-        stringValue(threadSettings?.sandbox_policy?.type) ??
-        sandboxModeFromPermissionProfile(threadSettings?.permission_profile);
+      const settingsApprovalPolicy = readApprovalPolicy(threadSettings?.approval_policy);
+      const settingsSandboxMode = readSandboxMode(executionState,
+        stringValue(threadSettings?.sandbox_mode) ?? stringValue(threadSettings?.sandbox_policy?.type),
+        threadSettings?.permission_profile);
 
       if (settingsModel) {
         sessionModel = settingsModel;
@@ -1601,7 +1639,7 @@ export class RolloutParser {
       this.cachedResult?.session ?? null,
       this.cachedResult?.turnActivity ?? null,
       this.cachedResult?.rateLimits ?? null,
-      { openCallId: this.executionState.openCallId, failures: new Map(this.executionState.failures),
+      { ...this.executionState, failures: new Map(this.executionState.failures),
         questions: new PendingQuestions(this.executionState.questions) }
     );
 
@@ -1714,37 +1752,7 @@ export class RolloutParser {
         result.lastCompactTime = this.cachedResult.lastCompactTime;
       }
 
-      // A batch whose only token fact was a task_started context window built a
-      // window-only skeleton, and "latest parse wins" adopted it wholesale —
-      // measured live as the context gauge vanishing at 85% used the moment a
-      // turn started, permanently when that turn was aborted before its first
-      // token_count. The skeleton only ever refreshes the window; the cached
-      // cumulative usage survives underneath it.
-      if (
-        result.tokenUsage &&
-        !result.tokenUsage.last_token_usage &&
-        !result.tokenUsage.total_token_usage &&
-        this.cachedResult.tokenUsage
-      ) {
-        result.tokenUsage = {
-          ...this.cachedResult.tokenUsage,
-          model_context_window:
-            result.tokenUsage.model_context_window ??
-            this.cachedResult.tokenUsage.model_context_window,
-        };
-      }
-
-      // Keep tokenUsage from latest parse (it contains cumulative data from API)
-      // but preserve model_context_window if not in new result
-      if (this.cachedResult.tokenUsage?.model_context_window && result.tokenUsage) {
-        result.tokenUsage.model_context_window =
-          result.tokenUsage.model_context_window ?? this.cachedResult.tokenUsage.model_context_window;
-      }
-
-      // Keep tokenUsage from latest parse if available, otherwise use cached
-      if (!result.tokenUsage && this.cachedResult.tokenUsage) {
-        result.tokenUsage = this.cachedResult.tokenUsage;
-      }
+      result.tokenUsage = mergeTokenUsage(this.cachedResult.tokenUsage, result.tokenUsage);
 
       // Plans, limits and lifecycle snapshots are state, not per-batch events.
       // Preserve the previous value until a later record explicitly supersedes it.

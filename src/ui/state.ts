@@ -100,21 +100,23 @@ interface CmuxTerminal {
 }
 
 /** A tmux client belongs to the outer terminal's TTY, not the HUD pane's PTY. */
-async function focusCmuxTerminal(pane: string, workspace: string, surface: string): Promise<boolean> {
-  const { stdout } = await exec('tmux', ['list-clients', '-t', pane, '-F', '#{client_name}\t#{client_tty}'], { timeout: 1500 });
-  const clients = stdout.trimEnd().split('\n');
-  const tty = clients[0].split('\t')[1];
-  if (clients.length !== 1 || !tty?.startsWith('/dev/')) return false;
+async function focusCmuxTerminal(pane: string): Promise<boolean> {
+  const clientArgs = ['-u', 'list-clients', '-t', pane, '-F', '#{client_pid}\t#{client_tty}\t#{CMUX_SURFACE_ID}'];
+  const client = await exec('tmux', clientArgs, { timeout: 1500 });
+  const clients = client.stdout.trimEnd().split('\n');
+  const [pid, tty, surface] = clients[0].split('\t');
+  if (clients.length !== 1 || !pid || !tty?.startsWith('/dev/') || !surface) return false;
 
   const cmux = process.env.CMUX_LIVE_TMUX_CONTEXT_REAL_CLI || process.env.CMUX_BUNDLED_CLI_PATH || 'cmux';
   const result = await exec(cmux, ['rpc', 'debug.terminals', '{}'], { timeout: 2000, maxBuffer: 4 * 1024 * 1024 });
   const { terminals }: { terminals: CmuxTerminal[] } = JSON.parse(result.stdout);
   // Moving a tab to another workspace preserves its surface ID and client TTY.
-  const matches = terminals.filter(terminal =>
-    terminal.runtime_surface_ready === true && terminal.tty === tty.slice('/dev/'.length) &&
-    (surface ? terminal.surface_id === surface : !workspace || terminal.workspace_id === workspace));
+  const matches = terminals.filter(terminal => terminal.runtime_surface_ready === true && terminal.tty === tty.slice('/dev/'.length));
   if (matches.length !== 1) return false;
   const target = matches[0];
+  if (target.surface_id !== surface || !target.workspace_id) return false;
+  // The RPC may have overlapped another detach/attach, including TTY reuse.
+  if ((await exec('tmux', clientArgs, { timeout: 1500 })).stdout !== client.stdout) return false;
   const args = ['focus-panel', '--panel', target.surface_id, '--workspace', target.workspace_id];
   if (target.window_id) args.push('--window', target.window_id);
   await exec(cmux, args, { timeout: 2000 });
@@ -140,7 +142,8 @@ export async function focusSession(tmuxSession: string | undefined, expectedSess
         return false;
     }
     const format = '#{session_name}\t#{pane_dead}\t#{window_active}\t#{CMUX_WORKSPACE_ID}\t#{CMUX_SURFACE_ID}';
-    const target = await exec('tmux', ['display-message', '-p', '-t', pane, format], { timeout: 1500 });
+    // Non-UTF-8 tmux command clients sanitize field separators into underscores.
+    const target = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
     const [owner, dead, windowActive, workspace = '', surface = ''] = target.stdout.trimEnd().split('\t');
     if (owner !== tmuxSession || dead !== '0') return false;
 
@@ -149,12 +152,12 @@ export async function focusSession(tmuxSession: string | undefined, expectedSess
       // pane before considering a tmux switch, even when it started outside cmux.
       const source = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
       const sourceTarget = source ? ['-t', source] : [];
-      const listing = await exec('tmux', ['list-clients', ...sourceTarget, '-F', '#{client_name}\t#{CMUX_SURFACE_ID}'], { timeout: 1500 });
+      const listing = await exec('tmux', ['-u', 'list-clients', ...sourceTarget, '-F', '#{client_name}\t#{CMUX_SURFACE_ID}\t#{CMUX_WORKSPACE_ID}'], { timeout: 1500 });
       const clients = listing.stdout.trimEnd().split('\n');
       if (clients.length !== 1 || !clients[0]) return false;
-      const [client, sourceSurface] = clients[0].split('\t');
-      if (surface || workspace || sourceSurface || process.env.CMUX_SURFACE_ID || process.env.CMUX_WORKSPACE_ID) {
-        if (!await focusCmuxTerminal(pane, workspace, surface)) return false;
+      const [client, sourceSurface, sourceWorkspace] = clients[0].split('\t');
+      if (surface || workspace || sourceSurface || sourceWorkspace) {
+        if (!await focusCmuxTerminal(pane)) return false;
       } else {
         await exec('tmux', ['switch-client', '-c', client, '-t', pane], { timeout: 1500 });
       }

@@ -10,7 +10,7 @@ try {
  const backup=path.join(dir,'backup'),bash=path.join(dir,'bashrc'),zsh=path.join(dir,'zshrc'),fish=path.join(dir,'config.fish');
  const originals=["alias codex='bash-old'\n","alias codex='zsh-old'\n","alias codex 'fish-old'\n"];
  [bash,zsh,fish].forEach((f,i)=>fs.writeFileSync(f,originals[i]));
- const common=`set -eu\nsource ${quote(path.join(repo,'scripts/shell-rc.sh'))}\nBACKUP_FILE=${quote(backup)}\nMARKER='# codex-hud alias'\nwarn(){ :; }\ninfo(){ :; }\nstep(){ :; }\n`;
+ const common=`set -eu\nsource ${quote(path.join(repo,'scripts/shell-rc.sh'))}\nWRAPPER_PATH=${quote(path.join(repo,'bin/codex-hud'))}\nBACKUP_FILE=${quote(backup)}\nMARKER='# codex-hud alias'\nwarn(){ :; }\ninfo(){ :; }\nstep(){ :; }\n`;
  const result=spawnSync('bash',['-c',common+extract('install.sh','backup_existing_aliases')+'\n'+[bash,zsh,fish].map(f=>`backup_existing_aliases ${quote(f)}`).join('\n')+'\nrestore_rc_aliases'],{encoding:'utf8'});
  assert.equal(result.status,0,result.stderr);
  [bash,zsh,fish].forEach((f,i)=>assert.equal(fs.readFileSync(f,'utf8').trim(),originals[i].trim()));

@@ -2,29 +2,31 @@
  * SGR mouse reports from the HUD pane: ESC [ < button ; column ; row M
  * (press) or m (release).
  *
- * A click on the displayed [view] button toggles the view. The caller maps
+ * A press is matched against the displayed [view] and [?] buttons. The caller maps
  * the wheel to overview selection or help paging. Motion, releases and
  * other buttons are ignored; several wheel reports in one read (terminals
  * scale a notch) count once.
  */
 
 const MOUSE_EVENT_PATTERN = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
+export type MouseControl = 'view' | 'help';
+type HitTest = (column: number, row: number) => MouseControl | null;
 
 export interface MouseIntent {
   /** The input carried at least one mouse report. */
   handled: boolean;
-  /** A left-button press. */
-  click: boolean;
+  /** The visible header control receiving a left-button press. */
+  click: MouseControl | null;
   /** 1 wheel down, -1 wheel up, 0 none. */
   wheel: 0 | 1 | -1;
 }
 
 export function interpretMouseInput(
   input: string,
-  hitTest: (column: number, row: number) => boolean = () => true
+  hitTest: HitTest
 ): MouseIntent {
   let handled = false;
-  let click = false;
+  let click: MouseControl | null = null;
   let wheel: 0 | 1 | -1 = 0;
   for (const match of input.matchAll(MOUSE_EVENT_PATTERN)) {
     handled = true;
@@ -45,7 +47,7 @@ export function interpretMouseInput(
 }
 
 /** Stdin chunks can split a mouse report at any byte boundary. */
-export function createMouseInputParser(hitTest: (column: number, row: number) => boolean) {
+export function createMouseInputParser(hitTest: HitTest) {
   let pending = '';
   const parse = (chunk: string): { mouse: MouseIntent; keys: string } => {
     let input = pending + chunk;

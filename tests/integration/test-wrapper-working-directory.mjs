@@ -11,8 +11,10 @@ const fixture = path.join(root, 'codex-hud');
 const projectA = path.join(root, 'project-a'), projectB = path.join(root, 'project b');
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-for (const dir of ['home', 'bin', 'tmux', 'project-a', 'project b', 'codex-hud/src', 'codex-hud/dist/utils', 'codex-hud/node_modules']) fs.mkdirSync(path.join(root, dir), { recursive: true });
+for (const dir of ['home', 'bin', 'tmux', 'project-a', 'project b', 'codex-hud/src', 'codex-hud/dist/utils', 'codex-hud/scripts']) fs.mkdirSync(path.join(root, dir), { recursive: true });
 fs.cpSync(path.join(source, 'bin'), path.join(fixture, 'bin'), { recursive: true });
+fs.copyFileSync(path.join(source, 'scripts/build-lock.sh'), path.join(fixture, 'scripts/build-lock.sh'));
+fs.symlinkSync(path.join(source, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
 fs.copyFileSync(path.join(source, 'package.json'), path.join(fixture, 'package.json'));
 for (const file of ['namespace.js', 'utils/codex-path.js']) fs.copyFileSync(path.join(source, 'dist', file), path.join(fixture, 'dist', file));
 // The parent polls these files while the fixture processes are running.
@@ -66,8 +68,8 @@ try {
     const closed = new Promise(resolve => child.once('close', resolve));
     let session;
     await until(() => { session = tmux('list-sessions', '-F', '#{session_name}').split('\n').find(name => name.startsWith('codex-hud-')); return session; }, 'session creation');
+    children.push(spawn('tmux', ['-C', 'attach-session', '-t', session], { env, stdio: ['pipe', 'ignore', 'ignore'] }));
     await until(() => {
-      tmux('set-option', '-t', session, '@codex_hud_client_attached', '1');
       return fs.existsSync(path.join(root, 'main.json')) && fs.existsSync(path.join(root, 'hud.json'));
     }, `wrapper startup: ${output}`);
     await closed; // A non-TTY attach may fail after both panes have launched.

@@ -6,10 +6,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { execFile } from 'child_process';
-import { promisify } from 'util';
+import { isDeepStrictEqual, promisify } from 'util';
 import { getCodexDataNamespace, getCodexHome, getSessionsDir } from '../utils/codex-path.js';
 import { startProbe } from '../utils/probe-latency.js';
-import { querySqlite } from './sqlite.js';
+import { querySqlite, readSqliteRevision } from './sqlite.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import {
@@ -504,8 +504,24 @@ async function getProcessTreeSnapshot(
 // long-lived daemon catches up in bounded steps, later ones read only new rows.
 const DAEMON_LEDGER_BATCH = 2000;
 const DAEMON_LEDGER_MAX_BATCHES = 20;
-// Keyed by logs database and daemon pid; logs rotation or a new daemon starts over.
-const daemonLedgers = new Map<string, DaemonLedger>();
+class DatabaseLedger extends DaemonLedger {
+  /** A complete, successful scan through the watermark of this exact revision. */
+  revision: string | null = null;
+  sharedReadAt = Number.NEGATIVE_INFINITY;
+  sharedWriteAt = Number.NEGATIVE_INFINITY;
+  readonly sharedName: string;
+
+  constructor(
+    daemonPid: string,
+    readonly dbPath: string,
+    readonly dbIdentity: string,
+    readonly scope: string
+  ) {
+    super(daemonPid);
+    this.sharedName = `${scope}-ledger-${getCodexDataNamespace()}`;
+  }
+}
+const daemonLedgers = new Map<string, DatabaseLedger>();
 
 // Codex keeps the newest 1000 thread-less rows per process and 1000 rows per
 // thread, so a HUD started (or reloaded) late reads a pruned history: old
@@ -516,34 +532,34 @@ const daemonLedgers = new Map<string, DaemonLedger>();
 // process, and writes the union back at most every LEDGER_SHARE_INTERVAL_MS.
 const LEDGER_SHARE_INTERVAL_MS = 30_000;
 const LEDGER_SHARE_MAX_AGE_MS = DEFAULT_LOOKBACK_DAYS * THREAD_CANDIDATE_WINDOW_MS;
-const ledgerSharedAt = new WeakMap<DaemonLedger, number>();
-
 interface SharedDaemonLedger {
   dbPath: string;
+  dbIdentity: string;
   ledger: LedgerSnapshot;
 }
 
-function mergeSharedDaemonLedger(ledger: DaemonLedger, dbPath: string, nowMs: number, scope = 'daemon'): void {
-  if (
-    !ledger.processUuid ||
-    nowMs - (ledgerSharedAt.get(ledger) ?? Number.NEGATIVE_INFINITY) < LEDGER_SHARE_INTERVAL_MS
-  ) {
+function mergeSharedDaemonLedger(ledger: DatabaseLedger, watermark: number, nowMs: number): void {
+  if (!ledger.processUuid || nowMs - ledger.sharedReadAt < LEDGER_SHARE_INTERVAL_MS) {
     return;
   }
+  ledger.sharedReadAt = nowMs;
   try {
-    const name = `${scope}-ledger-${getCodexDataNamespace()}`;
     const shared = readSharedSnapshot(
-      name,
+      ledger.sharedName,
       LEDGER_SHARE_MAX_AGE_MS,
       (raw) => {
         const value = (raw ?? {}) as Partial<SharedDaemonLedger>;
-        return value.dbPath === dbPath ? reviveLedgerSnapshot(value.ledger) : null;
+        if (value.dbPath !== ledger.dbPath || value.dbIdentity !== ledger.dbIdentity) return null;
+        const snapshot = reviveLedgerSnapshot(value.ledger);
+        return snapshot && snapshot.lastRowId <= watermark ? snapshot : null;
       },
       nowMs
     );
     // A file left by an earlier daemon process is simply overwritten.
-    if (shared) {
+    if (shared && shared.processUuid === ledger.processUuid) {
+      const before = ledger.snapshot();
       ledger.merge(shared);
+      if (!isDeepStrictEqual(before, ledger.snapshot())) ledger.revision = null;
     }
   } catch {
     // Sharing is an aid; binding must never depend on it.
@@ -551,23 +567,20 @@ function mergeSharedDaemonLedger(ledger: DaemonLedger, dbPath: string, nowMs: nu
 }
 
 function shareDaemonLedger(
-  ledger: DaemonLedger,
-  dbPath: string,
+  ledger: DatabaseLedger,
   nowMs: number,
-  retainedConnections: ReadonlySet<number>,
-  scope = 'daemon'
+  retainedConnections: ReadonlySet<number>
 ): void {
-  if (!ledger.processUuid ||
-    nowMs - (ledgerSharedAt.get(ledger) ?? Number.NEGATIVE_INFINITY) < LEDGER_SHARE_INTERVAL_MS) {
+  if (!ledger.processUuid || nowMs - ledger.sharedWriteAt < LEDGER_SHARE_INTERVAL_MS) {
     return;
   }
-  ledgerSharedAt.set(ledger, nowMs);
+  ledger.sharedWriteAt = nowMs;
   try {
     ledger.prune(nowMs, retainedConnections);
     const snapshot = ledger.snapshot();
     if (snapshot) {
-      writeSharedSnapshot(`${scope}-ledger-${getCodexDataNamespace()}`,
-        { dbPath, ledger: snapshot } satisfies SharedDaemonLedger, nowMs);
+      writeSharedSnapshot(ledger.sharedName,
+        { dbPath: ledger.dbPath, dbIdentity: ledger.dbIdentity, ledger: snapshot } satisfies SharedDaemonLedger, nowMs);
     }
   } catch {
     // Sharing is an aid; binding must never depend on it.
@@ -583,20 +596,19 @@ function shareDaemonLedger(
 // mode, so a positive answer is kept while the pid lives.
 const inProcessTuis = new Set<string>();
 
-async function findInProcessTuis(pids: readonly string[]): Promise<Set<string>> {
+async function findInProcessTuis(pids: readonly string[], dbPath: string): Promise<Set<string>> {
   for (const pid of [...inProcessTuis]) {
     if (!pids.includes(pid)) {
       inProcessTuis.delete(pid);
     }
   }
-  const dbPath = getLogDatabaseCandidates()[0];
   // Long turns can prune every connection span. These server-only module
   // targets still prove ownership when logged by the TUI's own process;
   // client-side targets and body text mentioning another server do not.
   const serverEvidence = `(feedback_log_body LIKE '%app_server.connection_id=%' OR ` +
     `target IN ('codex_app_server::message_processor', 'codex_app_server::outgoing_message'))`;
   for (const pid of pids) {
-    if (!dbPath || !/^\d+$/.test(pid) || inProcessTuis.has(pid)) {
+    if (!/^\d+$/.test(pid) || inProcessTuis.has(pid)) {
       continue;
     }
     const where =
@@ -617,7 +629,7 @@ async function findInProcessTuis(pids: readonly string[]): Promise<Set<string>> 
   // app-server. Check unresolved PIDs together over the bounded recent window;
   // ordinary TUI thread mentions are not evidence of an in-process server.
   const unresolved = pids.filter(pid => /^\d+$/.test(pid) && !inProcessTuis.has(pid));
-  if (dbPath && unresolved.length > 0) {
+  if (unresolved.length > 0) {
     const processFilter = unresolved.map(pid =>
       `(process_uuid >= 'pid:${pid}:' AND process_uuid < 'pid:${pid};')`).join(' OR ');
     const since = Math.floor((Date.now() - THREAD_CANDIDATE_WINDOW_MS) / 1000);
@@ -640,32 +652,47 @@ async function findInProcessTuis(pids: readonly string[]): Promise<Set<string>> 
  * when no logs database is readable.
  */
 async function refreshDaemonLedger(
+  dbPath: string,
   daemonPid: string,
   sinceMs: number,
-  nowMs: number = Date.now(),
-  scope = 'daemon'
-): Promise<DaemonLedger | null> {
-  const dbPath = getLogDatabaseCandidates()[0];
-  if (!dbPath || !/^\d+$/.test(daemonPid)) {
+  nowMs: number,
+  scope: string,
+  previous?: DatabaseLedger
+): Promise<DatabaseLedger | null> {
+  const before = readSqliteRevision(dbPath);
+  if (!before || !/^\d+$/.test(daemonPid)) {
     return null;
   }
 
-  const key = `${dbPath}\n${daemonPid}`;
-  let ledger = daemonLedgers.get(key);
-  if (!ledger) {
-    if (daemonLedgers.size >= 4) {
-      daemonLedgers.clear();
-    }
-    ledger = new DaemonLedger(daemonPid);
-    daemonLedgers.set(key, ledger);
+  const key = `${dbPath}\n${daemonPid}\n${scope}`;
+  const pinned = previous?.dbPath === dbPath && previous.scope === scope && previous.daemonPid === daemonPid
+    ? previous : undefined;
+  let ledger = daemonLedgers.get(key) ?? pinned;
+  if (!ledger || ledger.dbIdentity !== before.identity) {
+    daemonLedgers.delete(key);
+    ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope);
   }
+  if (before.version !== null && before.version === ledger.revision) {
+    mergeSharedDaemonLedger(ledger, ledger.lastRowId, nowMs);
+    return ledger;
+  }
+  ledger.revision = null;
 
   const sinceSeconds = Math.max(0, Math.floor(sinceMs / 1000));
   // Advance across unrelated rows too. Otherwise a quiet TUI rereads all
   // traffic from busy neighbours on every poll. Bound the scan to this
   // watermark so writes during the read are picked up next time.
-  const watermark = Number(await querySqlite(dbPath, ['SELECT COALESCE(MAX(id), 0) FROM logs']));
-  if (!Number.isSafeInteger(watermark) || watermark <= 0) return ledger.lastRowId > 0 ? ledger : null;
+  const output = await querySqlite(dbPath, ['SELECT COALESCE(MAX(id), 0) FROM logs']);
+  if (output === null || !/^\d+$/.test(output)) return null;
+  const watermark = Number(output);
+  if (!Number.isSafeInteger(watermark)) return null;
+  if (watermark < ledger.lastRowId) {
+    // A restore or row-id reset can reuse this inode and the same process UUID.
+    // Retire its shared evidence before a smaller new watermark can grow past it.
+    writeSharedSnapshot(ledger.sharedName, null, nowMs);
+    daemonLedgers.delete(key);
+    ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope);
+  }
   for (let batch = 0; batch < DAEMON_LEDGER_MAX_BATCHES && ledger.lastRowId < watermark; batch++) {
     // Newlines and the column separator are flattened so each row stays one
     // line; the span header sits at the start of the body.
@@ -688,7 +715,7 @@ LIMIT ${DAEMON_LEDGER_BATCH}
 `.trim();
     const output = await querySqlite(dbPath, [sql]);
     if (output === null) {
-      return ledger.lastRowId > 0 ? ledger : null;
+      return null;
     }
 
     const rows: LedgerRow[] = [];
@@ -720,25 +747,34 @@ LIMIT ${DAEMON_LEDGER_BATCH}
   }
   // Recover shared identity before pairing; prune only after identifying
   // the connections of surviving clients, including long-idle ones.
-  mergeSharedDaemonLedger(ledger, dbPath, nowMs, scope);
+  const after = readSqliteRevision(dbPath);
+  if (!after || after.identity !== before.identity) return null;
+  // A machine-wide process table can contain many daemons belonging to
+  // other accounts. Only a proven daemon or an unfinished scan uses a slot.
+  if (!daemonLedgers.has(key) && (ledger.processUuid || ledger.lastRowId < watermark)) {
+    if (daemonLedgers.size >= 4) daemonLedgers.delete(daemonLedgers.keys().next().value!);
+    daemonLedgers.set(key, ledger);
+  }
+  if (ledger.lastRowId === watermark && after.version === before.version) ledger.revision = after.version;
+  mergeSharedDaemonLedger(ledger, watermark, nowMs);
   return ledger;
 }
 
-const reconnectCache = new Map<string, { atMs: number; pairs: Map<string, number> }>();
+const reconnectCache = new WeakMap<DatabaseLedger, { key: string; atMs: number; pairs: Map<string, number> }>();
 
 async function recoverDaemonConnections(
   daemonPid: string,
   daemonStartedAtMs: number,
   clients: DaemonClient[],
-  ledger: DaemonLedger,
+  ledger: DatabaseLedger,
   now: number
 ): Promise<Map<string, number>> {
-  const dbPath = getLogDatabaseCandidates()[0];
+  const dbPath = ledger.dbPath;
   const oldClients = clients.filter(c => c.startMs < daemonStartedAtMs - 2000);
-  if (!dbPath || oldClients.length === 0) return new Map();
-  const key = `${dbPath}\n${ledger.processUuid}\n${oldClients.map(c => `${c.pid}:${c.startMs}`).join(',')}`;
-  const cached = reconnectCache.get(key);
-  if (cached && now - cached.atMs < 60_000) return cached.pairs;
+  if (oldClients.length === 0) return new Map();
+  const key = `${ledger.processUuid}\n${oldClients.map(c => `${c.pid}:${c.startMs}`).join(',')}`;
+  const cached = reconnectCache.get(ledger);
+  if (cached?.key === key && now - cached.atMs < 60_000) return cached.pairs;
   const since = Math.floor(Math.max(daemonStartedAtMs - THREAD_CANDIDATE_WINDOW_MS,
     Math.min(...oldClients.map(c => c.startMs)) - 60_000) / 1000);
   // Cold reloads can recover after the old daemon disappeared. Bound both
@@ -771,8 +807,7 @@ async function recoverDaemonConnections(
     }
   }
   const pairs = mapReconnectedClients(clients, ledger.connections, [...previous.values()], daemonStartedAtMs);
-  if (reconnectCache.size >= 8) reconnectCache.clear();
-  reconnectCache.set(key, { atMs: now, pairs });
+  reconnectCache.set(ledger, { key, atMs: now, pairs });
   return pairs;
 }
 
@@ -967,15 +1002,25 @@ interface ThreadFacts {
   fetchedAt: number;
 }
 
+function stateDatabaseRevision(files: readonly string[]): string | null {
+  const versions: string[] = [];
+  for (const file of files) {
+    const version = readSqliteRevision(file)?.version;
+    if (!version) return null;
+    versions.push(file, version);
+  }
+  return JSON.stringify(versions);
+}
+
 async function queryThreadFactsFromState(
-  threadIds: string[]
+  threadIds: string[],
+  stateDbs: string[]
 ): Promise<Map<string, ThreadFacts> | null> {
   const facts = new Map<string, ThreadFacts>();
   if (threadIds.length === 0) {
     return facts;
   }
 
-  const stateDbs = getStateDatabaseCandidates();
   if (stateDbs.length === 0) {
     // No state database on this install: nothing is known, but that is not a
     // transient failure — callers fall back to rollout-file ranking.
@@ -1054,13 +1099,16 @@ interface PaneThreadBinding {
 }
 
 interface DaemonLink {
-  daemonPid: string;
+  ledger: DatabaseLedger;
+  tree: ProcessTreeSnapshot;
+  /** Log revision at which this pane's ownership was last proved in full. */
+  ownershipRevision: string | null;
+  retainedConnections: ReadonlySet<number>;
   tuiPid: string;
   connectionId: number;
   threadId: string | null;
   processUuid: string | null;
   sinceMs: number;
-  scope: string;
 }
 
 export class SessionFinder {
@@ -1086,6 +1134,8 @@ export class SessionFinder {
   private runtimeHookOverrides: string[] = [];
   private runtimeHooksEnabled: boolean | null = null;
   private threadFactsCache = new Map<string, ThreadFacts>();
+  private stateRevision: string | null = null;
+  private deepIdle = false;
   private daemonLink: DaemonLink | null = null;
   private freshSessionKey: string | null = null;
   private previousSessionId: string | undefined;
@@ -1170,11 +1220,34 @@ export class SessionFinder {
     // new request rows for the already-proven process/connection, even in deep
     // idle; leave process discovery and historical scans on their slow clock.
     const link = this.daemonLink;
-    if (!force && process.env.CODEX_HUD_MAIN_PANE === this.currentPaneId && link &&
-      isProcessAlive(link.daemonPid) && isProcessAlive(link.tuiPid)) {
-      const ledger = await refreshDaemonLedger(link.daemonPid, link.sinceMs, now, link.scope);
-      if (ledger && ledger.processUuid === link.processUuid) {
-        const binding = await this.connectionBinding(ledger, link);
+    if (process.env.CODEX_HUD_MAIN_PANE === this.currentPaneId && link &&
+      isProcessAlive(link.ledger.daemonPid) && isProcessAlive(link.tuiPid)) {
+      const dbPath = getLogDatabaseCandidates()[0];
+      const ledger = dbPath && await refreshDaemonLedger(
+        dbPath, link.ledger.daemonPid, link.sinceMs, now, link.ledger.scope, link.ledger
+      );
+      if (ledger && (ledger !== link.ledger || ledger.processUuid !== link.processUuid)) {
+        // The old cursor, thread selection and connection number cannot be
+        // carried across a replaced database, a rewind or PID reuse.
+        this.daemonLink = null;
+        this.processTree = null;
+        this.boundViaProcess = false;
+        this.currentThreadId = null;
+        this.freshSessionKey = null;
+        this.threadFactsCache.clear();
+        currentExists = false;
+        force = true;
+      } else if (ledger && !force) {
+        if (this.deepIdle && this.stateRevision !== null && current && currentExists && !isLogBackedSession(current) &&
+          link.ownershipRevision !== null && link.ownershipRevision === ledger.revision) {
+          if (now - this.lastFullResolveAt < this.fullResolveIntervalMs) return current;
+          if (await this.idleBindingStillCurrent(link, now)) {
+            shareDaemonLedger(ledger, now, link.retainedConnections);
+            this.lastFullResolveAt = now;
+            return this.applyResolveBackoff(current, current.path);
+          }
+        }
+        const binding = await this.connectionBinding(link);
         if (binding.freshKey && binding.freshKey !== this.freshSessionKey) {
           return this.enterFreshSession(binding.freshKey);
         }
@@ -1182,11 +1255,6 @@ export class SessionFinder {
           this.boundViaProcess = true;
           return this.bindThread(binding.threadId, currentExists);
         }
-      } else if (ledger && ledger.processUuid !== link.processUuid) {
-        // A PID with a different log UUID must prove its pane ownership again.
-        this.daemonLink = null;
-        this.processTree = null;
-        force = true;
       }
     }
 
@@ -1292,12 +1360,28 @@ export class SessionFinder {
    * clamps an already-stretched interval back so recovery is prompt.
    */
   setDeepIdle(deepIdle: boolean): void {
+    this.deepIdle = deepIdle;
     this.fullResolveIntervalMaxMs = deepIdle
       ? FULL_RESOLVE_INTERVAL_DEEP_IDLE_MAX_MS
       : FULL_RESOLVE_INTERVAL_MAX_MS;
     if (this.fullResolveIntervalMs > this.fullResolveIntervalMaxMs) {
       this.fullResolveIntervalMs = this.fullResolveIntervalMaxMs;
     }
+  }
+
+  private async idleBindingStillCurrent(link: DaemonLink, now: number): Promise<boolean> {
+    // Even with silent logs, a resumed thread can move in the state database
+    // and the pane can acquire a different process. Keep checking both on
+    // the full-resolve clock, without starting SQLite just to reread them.
+    if (!this.stateRevision || this.stateRevision !== stateDatabaseRevision(getStateDatabaseCandidates())) {
+      this.threadFactsCache.clear();
+      return false;
+    }
+    const panePid = await this.getPanePid(this.currentPaneId!);
+    const tree = panePid ? await this.getProcessTree(panePid, now) : null;
+    return !!tree && tree.processIds.includes(link.tuiPid) &&
+      tree.daemonPids.join(',') === link.tree.daemonPids.join(',') &&
+      tree.tuiPids.join(',') === link.tree.tuiPids.join(',');
   }
 
   /**
@@ -1498,7 +1582,8 @@ export class SessionFinder {
       this.runtimeHooksEnabled = hookState.enabled;
     }
 
-    if (getLogDatabaseCandidates().length === 0) {
+    const dbPath = getLogDatabaseCandidates()[0];
+    if (!dbPath) {
       // This Codex install has no logs database; use the legacy paths.
       return { threadId: null, keepCurrent: false };
     }
@@ -1506,7 +1591,7 @@ export class SessionFinder {
     // In-process TUIs own their request spans too. Selection evidence wins
     // over persistence rank: a blank /clear thread has no rollout yet.
     if (processTree) {
-      const inProcess = await this.resolveInProcessThread(processTree, now);
+      const inProcess = await this.resolveInProcessThread(processTree, dbPath, now);
       if (inProcess) return inProcess;
     }
 
@@ -1515,7 +1600,7 @@ export class SessionFinder {
     // rows such a TUI does log can name other panes' threads.
     const viaDaemon =
       processTree && processTree.daemonPids.length > 0
-        ? await this.resolveDaemonThread(processTree, now)
+        ? await this.resolveDaemonThread(processTree, dbPath, now)
         : null;
     if (viaDaemon) {
       return viaDaemon;
@@ -1564,78 +1649,75 @@ export class SessionFinder {
   }
 
   /**
-   * Thread of a managed-daemon client pane: the one its daemon connection is
-   * on. Null when the pane has no Codex TUI or its TUI runs its own
-   * app-server; no threadId when the TUI is not paired (yet), so the caller
-   * still reads the pane's own rows. A pairing once found is kept while the
-   * daemon and the TUI live; the connect-line pass may still correct it.
+   * Each managed daemon visible to ps must prove ownership in this Codex
+   * home's logs. Only one matching daemon/connection may bind the pane.
    */
   private async resolveDaemonThread(
     tree: ProcessTreeSnapshot,
+    dbPath: string,
     now: number
   ): Promise<PaneThreadBinding | null> {
-    // One daemon serves a CODEX_HOME; the pane's TUI is its innermost Codex.
-    const daemonPid = tree.daemonPids[0];
     const tuiPid = [...tree.processIds].reverse().find((pid) => tree.tuiPids.includes(pid));
-    if (!daemonPid || !tuiPid) {
-      return null;
-    }
-    const inProcess = await findInProcessTuis(tree.tuiPids);
-    if (inProcess.has(tuiPid)) {
-      return null;
-    }
-
-    const previous =
-      this.daemonLink?.daemonPid === daemonPid && this.daemonLink.tuiPid === tuiPid
-        ? this.daemonLink
-        : null;
-    const starts = await getProcessStartTimesMs([daemonPid, ...tree.tuiPids]);
-    const daemonStartedAtMs = starts.get(daemonPid);
-    // Connections cannot predate their daemon: read its rows from its start.
-    const sinceMs = (starts.get(daemonPid) ?? now - DEFAULT_LOOKBACK_DAYS * THREAD_CANDIDATE_WINDOW_MS) - 60_000;
-    const ledger = await refreshDaemonLedger(daemonPid, sinceMs, now);
-    if (!ledger) {
-      return { threadId: previous?.threadId ?? null, keepCurrent: Boolean(previous), daemonClient: true };
-    }
-
+    if (!tuiPid) return null;
+    const inProcess = await findInProcessTuis(tree.tuiPids, dbPath);
+    if (inProcess.has(tuiPid)) return null;
+    const starts = await getProcessStartTimesMs([...tree.daemonPids, ...tree.tuiPids]);
     const clients: DaemonClient[] = tree.tuiPids
       .filter((pid) => !inProcess.has(pid))
       .map((pid) => ({ pid, startMs: starts.get(pid) ?? Number.NaN }));
-    const fixed = previous ? new Map([[tuiPid, previous.connectionId]]) :
-      daemonStartedAtMs !== undefined
-        ? await recoverDaemonConnections(daemonPid, daemonStartedAtMs, clients, ledger, now)
-        : new Map<string, number>();
-    const pairs = mapConnectionsToClients(
-      clients,
-      ledger.connections,
-      ledger.connectedAtMs,
-      now,
-      fixed,
-      { daemonStartedAtMs }
-    );
-    const dbPath = getLogDatabaseCandidates()[0];
-    if (dbPath) shareDaemonLedger(ledger, dbPath, now, new Set(pairs.values()));
-    const connectionId = pairs.get(tuiPid);
-    if (connectionId === undefined) {
+    let match: DaemonLink | null = null;
+    let incomplete = false;
+    for (const daemonPid of tree.daemonPids) {
+      const daemonStartedAtMs = starts.get(daemonPid);
+      const sinceMs = (daemonStartedAtMs ?? now - DEFAULT_LOOKBACK_DAYS * THREAD_CANDIDATE_WINDOW_MS) - 60_000;
+      const ledger = await refreshDaemonLedger(dbPath, daemonPid, sinceMs, now, 'daemon', this.daemonLink?.ledger);
+      if (!ledger) {
+        incomplete = true;
+        continue;
+      }
+      // ps is machine-wide. A daemon in another home has no request spans here.
+      if (!ledger.processUuid) continue;
+      const previous = this.daemonLink?.ledger === ledger && this.daemonLink.tuiPid === tuiPid &&
+        this.daemonLink.processUuid === ledger.processUuid ? this.daemonLink : null;
+      const fixed = previous ? new Map([[tuiPid, previous.connectionId]]) :
+        daemonStartedAtMs !== undefined
+          ? await recoverDaemonConnections(daemonPid, daemonStartedAtMs, clients, ledger, now)
+          : undefined;
+      const pairs = mapConnectionsToClients(clients, ledger.connections, ledger.connectedAtMs, now, fixed, { daemonStartedAtMs });
+      const connectionId = pairs.get(tuiPid);
+      if (connectionId === undefined) continue;
+      if (match) {
+        this.daemonLink = null;
+        return { threadId: null, keepCurrent: false, daemonClient: true };
+      }
+      match = {
+        tuiPid, connectionId, threadId: previous?.threadId ?? null,
+        sinceMs, processUuid: ledger.processUuid, ledger, tree, ownershipRevision: ledger.revision,
+        retainedConnections: new Set(pairs.values()),
+      };
+    }
+    if (incomplete) {
+      return { threadId: null, keepCurrent: !!this.daemonLink, daemonClient: true };
+    }
+    if (!match) {
       this.daemonLink = null;
       return { threadId: null, keepCurrent: false, daemonClient: true };
     }
-
-    this.daemonLink = { daemonPid, tuiPid, connectionId, threadId: previous?.threadId ?? null,
-      sinceMs, processUuid: ledger.processUuid, scope: 'daemon' };
-    return this.connectionBinding(ledger, this.daemonLink);
+    shareDaemonLedger(match.ledger, now, match.retainedConnections);
+    this.daemonLink = match;
+    return this.connectionBinding(match);
   }
 
-  private async resolveInProcessThread(tree: ProcessTreeSnapshot, now: number): Promise<PaneThreadBinding | null> {
+  private async resolveInProcessThread(tree: ProcessTreeSnapshot, dbPath: string, now: number): Promise<PaneThreadBinding | null> {
     const tuiPid = [...tree.processIds].reverse().find(pid => tree.tuiPids.includes(pid));
-    if (!tuiPid || !(await findInProcessTuis([tuiPid])).has(tuiPid)) return null;
-    const previous = this.daemonLink?.tuiPid === tuiPid && this.daemonLink.daemonPid === tuiPid
+    if (!tuiPid || !(await findInProcessTuis([tuiPid], dbPath)).has(tuiPid)) return null;
+    const previous = this.daemonLink?.tuiPid === tuiPid && this.daemonLink.ledger.daemonPid === tuiPid
       ? this.daemonLink : null;
     const starts = previous ? null : await getProcessStartTimesMs([tuiPid]);
     const sinceMs = previous?.sinceMs ?? ((starts?.get(tuiPid) ?? this.targetStartTime?.getTime() ??
       now - THREAD_CANDIDATE_WINDOW_MS) - 2000);
     const scope = `in-process-${tuiPid}`;
-    const ledger = await refreshDaemonLedger(tuiPid, sinceMs, now, scope);
+    const ledger = await refreshDaemonLedger(dbPath, tuiPid, sinceMs, now, scope, previous?.ledger);
     if (!ledger) return previous ? { threadId: previous.threadId, keepCurrent: true } : null;
     // The native TUI has one in-process client. Ambiguity cannot authorize a
     // clear: keep the existing binding until ownership can be proved.
@@ -1645,11 +1727,11 @@ export class SessionFinder {
       return connections.length > 1 ? { threadId: null, keepCurrent: true, daemonClient: true } : null;
     }
     const connectionId = connections[0][0];
-    const dbPath = getLogDatabaseCandidates()[0];
-    if (dbPath) shareDaemonLedger(ledger, dbPath, now, new Set([connectionId]), scope);
-    this.daemonLink = { daemonPid: tuiPid, tuiPid, connectionId, threadId: previous?.threadId ?? null,
-      sinceMs, processUuid: ledger.processUuid, scope };
-    const binding = await this.connectionBinding(ledger, this.daemonLink);
+    const threadId = previous?.ledger === ledger && previous.processUuid === ledger.processUuid ? previous.threadId : null;
+    this.daemonLink = { tuiPid, connectionId, threadId, sinceMs, processUuid: ledger.processUuid,
+      ledger, tree, ownershipRevision: ledger.revision, retainedConnections: new Set([connectionId]) };
+    shareDaemonLedger(ledger, now, this.daemonLink.retainedConnections);
+    const binding = await this.connectionBinding(this.daemonLink);
     // While request evidence is pruned or absent, keep the incremental watch
     // running and give legacy process discovery a chance to recover.
     return binding.threadId || binding.freshKey ? binding : null;
@@ -1668,7 +1750,8 @@ export class SessionFinder {
     return null;
   }
 
-  private async connectionBinding(ledger: DaemonLedger, link: DaemonLink): Promise<PaneThreadBinding> {
+  private async connectionBinding(link: DaemonLink): Promise<PaneThreadBinding> {
+    const ledger = link.ledger;
     const events = [...(ledger.connections.get(link.connectionId)?.events ?? [])].reverse();
     // A thread/fork request may create an in-memory side conversation while
     // the main task keeps running on this connection (Codex 0.163). Only a
@@ -1692,7 +1775,7 @@ export class SessionFinder {
     // later resume/turn request. A newer user turn in a persisted root of
     // this in-process TUI can recover that selection. Compare creation time
     // so delayed old-turn output cannot undo /clear.
-    if (link.scope !== 'daemon') {
+    if (ledger.scope !== 'daemon') {
       const selectedAt = selection?.atMs ?? 0;
       const turns = [...ledger.turns].filter(([, at]) => at > selectedAt).sort((a, b) => b[1] - a[1]);
       for (const [threadId, at] of turns) {
@@ -1756,7 +1839,10 @@ export class SessionFinder {
     }
 
     if (needsFetch.length > 0) {
-      const fetched = await queryThreadFactsFromState(needsFetch);
+      const stateDbs = getStateDatabaseCandidates();
+      const revision = stateDatabaseRevision(stateDbs);
+      const fetched = await queryThreadFactsFromState(needsFetch, stateDbs);
+      this.stateRevision = fetched !== null ? revision : null;
       if (fetched !== null) {
         for (const threadId of needsFetch) {
           const stateFacts = fetched.get(threadId);
@@ -1850,7 +1936,7 @@ export class SessionFinder {
     return {sessionId:this.currentSession?.sessionId ?? null, paneId:this.currentPaneId,
       awaitingSessionId: this.isAwaitingSessionId(),
       source: this.freshSessionKey ? 'session-ready' : !this.currentSession ? 'unbound' : this.daemonLink
-        ? (this.daemonLink.scope === 'daemon' ? 'daemon-connection' : 'in-process-connection') :
+        ? (this.daemonLink.ledger.scope === 'daemon' ? 'daemon-connection' : 'in-process-connection') :
         this.boundViaProcess ? 'process' : this.acceptedSnapshotThreadId===this.currentSession.sessionId ? 'pane-snapshot' : 'cwd-fallback',
       daemonConnectionId:this.daemonLink?.connectionId, lastCheckAt:this.lastCheckAt || null,
       lastResolveAt:this.lastFullResolveAt || null, error:this.lastCheckError};

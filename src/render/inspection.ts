@@ -1,7 +1,8 @@
 import type { HudData } from '../types.js';
 import { filteredSessions, selectedSession } from '../ui/state.js';
-import { sanitizeTerminalText, theme, truncateAnsi, visualLength } from './colors.js';
+import { sanitizeTerminalText, visualLength } from './colors.js';
 import { formatCompactAge } from '../utils/format-age.js';
+import { renderPagedRows } from './viewport.js';
 
 /** Complete targets and actionable health details stay readable in a five-row pane. */
 export function renderInspection(data: HudData, width: number, maxLines = 5): string[] {
@@ -48,12 +49,5 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
     }
     if (row) lines.push(row);
   }
-  const height = Math.max(3, Math.min(12, Number.isFinite(maxLines) ? maxLines : 5));
-  const pageSize = height - 2;
-  const pages = Math.max(1, Math.ceil(lines.length / pageSize));
-  const page = ((data.inspectionPage ?? 0) % pages + pages) % pages;
-  return [theme.info(`HUD info ${page + 1}/${pages} · i close`),
-    ...lines.slice(page * pageSize, (page + 1) * pageSize),
-    theme.dim('j/k or wheel: pages · Esc close'),
-  ].map(row => truncateAnsi(row, width));
+  return renderPagedRows('HUD info', 'i', lines, data.inspectionPage ?? 0, width, maxLines);
 }

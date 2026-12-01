@@ -13,6 +13,7 @@ try{
  for(const key of Object.keys(process.env))if(key.startsWith('CODEX_HUD_')||key.startsWith('CMUX_'))delete process.env[key];
  process.env.HUD_TEST_BOUND=Buffer.from(JSON.stringify({namespace:getCodexDataNamespace(),sessionId:'thread',tmuxSession:'target'})).toString('base64');
  fs.writeFileSync(path.join(dir,'tmux'),`#!/bin/sh
+[ "$1" != -u ] || shift
 case "$1" in
  show-option) case "$5" in
   @codex_hud_ui) cat "$HUD_TEST_UI";;
@@ -47,7 +48,7 @@ esac
  process.env.CMUX_SURFACE_ID = '33333333-3333-4333-8333-333333333333';
  process.env.HUD_TEST_TARGET_WORKSPACE = workspace;
  process.env.HUD_TEST_TARGET_SURFACE = surface;
- process.env.HUD_TEST_CLIENTS = 'client-one\t/dev/ttys007\n';
+ process.env.HUD_TEST_CLIENTS = '123\t/dev/ttys007\t' + surface + '\n';
  process.env.HUD_TEST_FOCUS_EXIT = '0';
  const terminal = {tty: 'ttys007', workspace_id: workspace, surface_id: surface, runtime_surface_ready: true};
  process.env.HUD_TEST_TERMINALS = JSON.stringify({terminals: [terminal]});
@@ -92,9 +93,11 @@ esac
  await refused('a plain tmux session later attached from cmux must preserve its tab');
  process.env.HUD_TEST_TARGET_SURFACE = surface;
  process.env.HUD_TEST_TARGET_WORKSPACE = workspace;
- process.env.HUD_TEST_CLIENTS = 'client-one\t/dev/ttys007\n';
+ process.env.HUD_TEST_CLIENTS = '123\t/dev/ttys007\t' + surface + '\n';
  process.env.HUD_TEST_TERMINALS = JSON.stringify({terminals: [{...terminal, surface_id: process.env.HUD_TEST_SOURCE_SURFACE}]});
  await refused('a reused TTY cannot select a different registered surface');
+ process.env.HUD_TEST_TERMINALS = JSON.stringify({terminals: [terminal, {...terminal, surface_id: 'other'}]});
+ await refused('duplicate ready surfaces for one TTY are ambiguous');
  process.env.HUD_TEST_TERMINALS = JSON.stringify({terminals: [{...terminal, runtime_surface_ready: false}]});
  await refused('a stale surface cannot receive focus');
  process.env.HUD_TEST_TERMINALS = JSON.stringify({terminals: [terminal]});

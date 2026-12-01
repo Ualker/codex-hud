@@ -343,6 +343,8 @@ export class DaemonLedger {
    * Fold in what another HUD process recorded of this same daemon process.
    * Rows Codex has pruned since live on only there, so facts are united:
    * the earliest first request, the latest activity, every thread switch.
+   * Only this reader can commit its cursor. A peer may have scanned a
+   * different time window or advanced beyond a subsequent row-id reset.
    * False (and nothing merged) until this ledger has seen its daemon's rows,
    * and for any other daemon process.
    */
@@ -362,7 +364,6 @@ export class DaemonLedger {
     for (const [pid, atMs] of snapshot.connectedAtMs) {
       this.connectedAtMs.set(pid, Math.max(this.connectedAtMs.get(pid) ?? atMs, atMs));
     }
-    this.lastRowId = Math.max(this.lastRowId, snapshot.lastRowId);
     for (const [threadId, startedAt] of snapshot.turns ?? []) {
       this.turns.set(threadId, Math.max(this.turns.get(threadId) ?? 0, startedAt));
     }
