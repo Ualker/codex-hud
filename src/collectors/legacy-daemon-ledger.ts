@@ -1,6 +1,6 @@
 import {
   CONNECT_TOLERANCE_MS, START_SLACK_MS, STARTUP_WINDOW_MS,
-  mapConnectionsToClients, parseConnectionSpan, type DaemonClient, type LedgerSnapshot,
+  mapConnectionsToClients, parseConnectionSpan, type DaemonClient, type DaemonConnection, type LedgerSnapshot,
 } from './codex-daemon.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { querySqlite } from './sqlite.js';
@@ -10,8 +10,21 @@ import { querySqlite } from './sqlite.js';
 const MAX_CONNECTIONS = 256;
 const MAX_PROOF_ROWS = 1024;
 
+function exactOwners(
+  connections: ReadonlyMap<number, DaemonConnection>, lines: ReadonlyMap<string, number>, clients: readonly DaemonClient[]
+): Map<string, number> {
+  // Unknown daemon birth disables the startup fallback while preserving the
+  // current TUI birth check on exact connect lines.
+  const owners = mapConnectionsToClients(clients, connections, lines, 0, undefined, { daemonStartedAtMs: undefined });
+  for (const [pid, id] of owners) {
+    const first = connections.get(id)!.firstMs;
+    if ([...lines].some(([other, at]) => other !== pid && Math.abs(at - first) <= CONNECT_TOLERANCE_MS)) owners.delete(pid);
+  }
+  return owners;
+}
+
 export async function verifyLegacyDaemonLedger(
-  dbPath: string, snapshot: LedgerSnapshot, clients?: readonly DaemonClient[]
+  dbPath: string, snapshot: LedgerSnapshot, clients?: readonly DaemonClient[], liveConnects?: ReadonlyMap<string, number>
 ): Promise<LedgerSnapshot | null> {
   if (!Number.isSafeInteger(snapshot.lastRowId) || snapshot.lastRowId <= 0 ||
     !snapshot.connections.length || snapshot.connections.length > MAX_CONNECTIONS ||
@@ -52,7 +65,7 @@ export async function verifyLegacyDaemonLedger(
   // Establish uniqueness against the whole old snapshot, including siblings
   // that lost their SQL evidence. Filtering first could invent a unique owner.
   const pids = [...connectTimes.keys()];
-  const exact = mapConnectionsToClients(pids.map(pid => ({ pid, startMs: NaN })), connections, connectTimes, 0);
+  const exact = exactOwners(connections, connectTimes, pids.map(pid => ({ pid, startMs: NaN })));
   const starts = clients ? new Map(clients.map(c => [c.pid, c.startMs])) :
     await getProcessStartTimesMs([...exact.keys()]);
   const connectedAtMs = snapshot.connectedAtMs.filter(([pid, at]) => {
@@ -60,10 +73,31 @@ export async function verifyLegacyDaemonLedger(
     const start = starts.get(pid);
     if (id === undefined || !proved.has(id) || start === undefined || !Number.isFinite(start)) return false;
     const first = connections.get(id)!.firstMs;
-    return Math.min(first, at) >= start - START_SLACK_MS && Math.max(first, at) <= start + STARTUP_WINDOW_MS &&
-      !snapshot.connectedAtMs.some(([other, time]) => other !== pid && Math.abs(time - first) <= CONNECT_TOLERANCE_MS);
+    return Math.min(first, at) >= start - START_SLACK_MS && Math.max(first, at) <= start + STARTUP_WINDOW_MS;
   });
+
+  // Dropping a pruned sibling can turn two plausible startup connections
+  // into one. Its neighbour may bring back its early firstMs and selection
+  // only when an exact owner still wins against the complete candidate set.
+  const missingStarts = snapshot.connections.filter(([id, c]) => !proved.has(id) && c.events.length > 0 &&
+    (!c.client || c.client.toLowerCase().includes('tui'))).map(([, c]) => c.firstMs);
+  if (missingStarts.length) {
+    const currentClients = clients ?? [...starts].map(([pid, startMs]) => ({ pid, startMs }));
+    const knownLines = new Map(connectedAtMs);
+    for (const { pid } of currentClients) {
+      const at = liveConnects?.get(pid);
+      if (at !== undefined) knownLines.set(pid, Math.max(knownLines.get(pid) ?? at, at));
+    }
+    const confirmedIds = new Set(exactOwners(connections, knownLines, currentClients).values());
+    for (const id of proved) {
+      const first = connections.get(id)!.firstMs;
+      if (!confirmedIds.has(id) && missingStarts.some(at => Math.abs(at - first) <= STARTUP_WINDOW_MS + START_SLACK_MS)) {
+        proved.delete(id);
+      }
+    }
+  }
   // Process-wide turns carry no connection anchor. The current database supplies them.
   return { processUuid: snapshot.processUuid, lastRowId: snapshot.lastRowId,
-    connections: snapshot.connections.filter(([id]) => proved.has(id)), connectedAtMs };
+    connections: snapshot.connections.filter(([id]) => proved.has(id)),
+    connectedAtMs: connectedAtMs.filter(([pid]) => proved.has(exact.get(pid)!)) };
 }

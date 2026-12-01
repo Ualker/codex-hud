@@ -869,6 +869,50 @@ try {
   assert.deepEqual(competing?.connectedAtMs, [],
     'a sibling without surviving requests still makes the historical client-to-connection pairing ambiguous');
 
+  // Two session connections opened 80 ms apart when this TUI started.
+  // Startup pairing needs both births. Use this runner and its parent so
+  // Linux /proc sees a live TUI born after its daemon; the fake ps mirrors it.
+  const born = Math.floor((Date.now() - process.uptime() * 1000) / 1000) * 1000;
+  const liveDaemonUuid = `pid:${process.ppid}:runner-parent`;
+  fs.writeFileSync(tablePath, [
+    `${fixturePid(200)} 1 -zsh`,
+    `${process.pid} ${fixturePid(200)} ${NATIVE} --sandbox read-only`,
+    `${process.ppid} 1 ${DAEMON} app-server --listen unix:// --managed-daemon`,
+  ].join('\n'));
+  fs.writeFileSync(path.join(root, 'starts'), [
+    `${process.pid} ${new Date(born).toISOString()}`,
+    `${process.ppid} ${new Date(born - 5000).toISOString()}`,
+  ].join('\n'));
+  executeSql(dbPath, `DELETE FROM logs;
+    DELETE FROM sqlite_sequence WHERE name = 'logs';
+    INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, process_uuid)
+    VALUES (${born / 1000 + 1}, 0, 'INFO', 't', 'connected app-server platform', 'pid:${process.pid}:runner');`);
+  function addCandidate(id, firstMs, threadId) {
+    const lastMs = firstMs + 300;
+    log(firstMs, 103, span('thread/start', id), threadId);
+    log(lastMs, 103, span('account/read', id));
+    return [id, { firstMs, lastMs, client: 'codex-tui',
+      events: [{ atMs: firstMs, method: 'thread/start', threadId, requestId: '7' }] }];
+  }
+  const overlapLedger = {
+    processUuid: liveDaemonUuid, lastRowId: 5, connectedAtMs: [[String(process.pid), born + 1000]],
+    connections: [addCandidate(7, born + 1100, THREAD_B), addCandidate(8, born + 1180, THREAD_C)],
+  };
+  const overlap = { writtenAt: Date.now(), value: { dbPath: modern.value.dbPath, ledger: overlapLedger } };
+  executeSql(dbPath, `UPDATE logs SET process_uuid = '${liveDaemonUuid}' WHERE process_uuid = '${processUuid}';`);
+  log(Date.now(), 777, 'unrelated activity beyond the snapshot cursor');
+  assert.equal(reloadFrom(overlap)['%2'], null, 'complete startup and connect evidence cannot choose between the two connections');
+  // Keep only 7's heartbeat and the unrelated watermark. Startup fallback
+  // must still account for 8 when deciding whether 7 has a unique owner.
+  executeSql(dbPath, `DELETE FROM logs WHERE id <= ${overlapLedger.lastRowId}
+    AND feedback_log_body != '${q(span('account/read', 7))}';`);
+  const unique = structuredClone(overlap);
+  unique.value.ledger.connections = unique.value.ledger.connections.filter(([id]) => id === 7);
+  unique.value.ledger.connectedAtMs = [];
+  assert.equal(reloadFrom(unique)['%2'], rolloutB, 'one verified historical candidate can still pair by the TUI startup time alone');
+  assert.equal(reloadFrom(overlap)['%2'], null,
+    'a cold HUD cannot turn an ambiguous startup into a unique pairing by dropping the unverified sibling');
+
   console.log('test-session-finder-daemon: PASS');
 } finally {
   for (const [key, value] of Object.entries(saved)) {
