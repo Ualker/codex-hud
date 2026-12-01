@@ -126,7 +126,7 @@ tmux session hosting it — the name `tmux ls` and the session chooser use, so a
 row you want to reach is one you can address; sessions found by the rollout scan
 alone fall back to their session ID. A model column appears when the listed sessions use different models. Both views title a session from its first substantive prompt and give manual labels priority. A narrow overview shows a shared project name once when the rows have the same working directory.
 
-Delivered async questions appear alongside the live phase as `1 to answer` (`Q1` in narrow overview) and qualify for the `f` attention filter. A structured reply settles its exact call and question index. Aborting the originating turn clears its outstanding questions. The count survives continued work and turn completion. Enter is scoped to the active view while help or diagnostics is open.
+Delivered async questions appear alongside the live phase as `1 to answer` (`Q1` in narrow overview) and qualify for the `f` attention filter. A structured reply settles its exact item. A reply that quotes a question's full title and adds an answer below it also settles that item when the title matches exactly one outstanding question. When Agent Fleet is installed, the HUD also honors individual questions Fleet has confirmed as answered, cancelled or superseded for the current transcript, including while the session is idle. Aborting the originating turn clears its outstanding questions. The count survives continued work and turn completion. Enter is scoped to the active view while help or diagnostics is open.
 
 An account spending limit stays visible after the quota windows reset. The HUD adds `awaiting refresh` when the latest reading is at least five minutes old.
 
