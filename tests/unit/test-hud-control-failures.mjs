@@ -31,7 +31,7 @@ tmux() {
         @codex_hud_cwd) [[ "$STORED" == yes ]] && pwd || true ;;
         @codex_hud_session_start) [[ "$STORED" == yes ]] && echo 100 || true ;;
       esac ;;
-    display-message) [[ "$FAILURE" != attachment ]] || return 1; echo DISPLAY ;;
+    show-options) [[ "$FAILURE" != attachment ]] || return 1; printf '%s\n' DISPLAY ATTACH_TEST ;;
     display) echo 80 ;;
     respawn-pane)
       echo "RESPAWN $session_name" >&2
