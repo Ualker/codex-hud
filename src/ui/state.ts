@@ -76,7 +76,6 @@ export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFi
   return filter === 'attention' ? rows.filter(needsAttention) : rows;
 }
 export function moveSelection(rows: SessionOverviewItem[], selected: string | undefined, delta: number): string | undefined {
-  rows = rows.filter(row => Boolean(row.tmuxSession));
   if (!rows.length)
     return undefined;
   const index = rows.findIndex(r => r.id === selected);
@@ -87,8 +86,8 @@ export function moveSelection(rows: SessionOverviewItem[], selected: string | un
 export function selectedSession(
   rows: SessionOverviewItem[], selected: string | undefined, current?: string
 ): SessionOverviewItem | undefined {
-  if (selected !== undefined) return rows.find(row => row.tmuxSession && row.id === selected);
-  return rows.find(row => row.tmuxSession && row.id === current) ?? rows.find(row => row.tmuxSession);
+  if (selected !== undefined) return rows.find(row => row.id === selected);
+  return rows.find(row => row.id === current) ?? rows.find(row => row.tmuxSession) ?? rows[0];
 }
 
 interface CmuxTerminal {
@@ -100,7 +99,7 @@ interface CmuxTerminal {
 }
 
 /** A tmux client belongs to the outer terminal's TTY, not the HUD pane's PTY. */
-async function focusCmuxTerminal(pane: string): Promise<boolean> {
+async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promise<boolean>): Promise<boolean> {
   const clientArgs = ['-u', 'list-clients', '-t', pane, '-F', '#{client_pid}\t#{client_tty}\t#{CMUX_SURFACE_ID}'];
   const client = await exec('tmux', clientArgs, { timeout: 1500 });
   const clients = client.stdout.trimEnd().split('\n');
@@ -115,12 +114,33 @@ async function focusCmuxTerminal(pane: string): Promise<boolean> {
   if (matches.length !== 1) return false;
   const target = matches[0];
   if (target.surface_id !== surface || !target.workspace_id) return false;
-  // The RPC may have overlapped another detach/attach, including TTY reuse.
-  if ((await exec('tmux', clientArgs, { timeout: 1500 })).stdout !== client.stdout) return false;
+  // The RPC may overlap a detach, TTY reuse, /resume or a HUD restart.
+  const [latestClient, sameBinding] = await Promise.all([exec('tmux', clientArgs, { timeout: 1500 }), bindingStillCurrent()]);
+  if (latestClient.stdout !== client.stdout || !sameBinding) return false;
   const args = ['focus-panel', '--panel', target.surface_id, '--workspace', target.workspace_id];
   if (target.window_id) args.push('--window', target.window_id);
   await exec(cmux, args, { timeout: 2000 });
   return true;
+}
+
+async function readFocusTarget(pane: string, tmuxSession: string, expected?: string) {
+  // One tmux observation ties the advertised owner, main pane and outer tab together.
+  const format = ['#{session_name}', '#{session_id}', '#{@codex_hud_main_pane}', '#{pane_dead}', '#{window_active}',
+    '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}'].join('\t');
+  const { stdout } = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
+  const [name, session, main, dead, active, workspace, surface, encoded = ''] = stdout.trimEnd().split('\t');
+  if (name !== tmuxSession || !/^\$\d+$/.test(session) || main !== pane || dead !== '0') return null;
+  let ownerPid: number | undefined, ownerStartedAt: number | undefined;
+  if (expected) {
+    if (!/^[A-Za-z0-9+/]+=*$/.test(encoded)) return null;
+    const value = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+    if (value.tmuxSession !== tmuxSession || value.namespace !== getCodexDataNamespace() ||
+      !(typeof value.sessionId === 'string' || (value.sessionId === null && value.freshPrompt === true)) ||
+      hudBindingRowId(value) !== expected || !await isHudBindingOwnerAlive(value)) return null;
+    ownerPid = value.ownerPid;
+    ownerStartedAt = value.ownerStartedAt;
+  }
+  return { session, active, workspace, surface, ownerPid, ownerStartedAt, encoded: expected ? encoded : '' };
 }
 
 /** Validate the advertised binding again at activation time; never jump on a stale row. */
@@ -132,21 +152,15 @@ export async function focusSession(tmuxSession: string | undefined, expectedSess
     const pane = stdout.trim();
     if (!/^%\d+$/.test(pane))
       return false;
-    if (expectedSessionId) {
-      const bound = await exec('tmux', ['show-option', '-qv', '-t', tmuxSession, '@codex_hud_bound'], { timeout: 1500 });
-      const value = JSON.parse(Buffer.from(bound.stdout.trim(), 'base64').toString('utf8'));
-      const rowId = typeof value.sessionId === 'string' || (value.sessionId === null && value.freshPrompt === true)
-        ? hudBindingRowId({ sessionId: value.sessionId, tmuxSession }) : null;
-      if (rowId !== expectedSessionId || value.tmuxSession !== tmuxSession ||
-        value.namespace !== getCodexDataNamespace() || !await isHudBindingOwnerAlive(value))
-        return false;
-    }
-    const format = '#{session_name}\t#{pane_dead}\t#{window_active}\t#{CMUX_WORKSPACE_ID}\t#{CMUX_SURFACE_ID}';
-    // Non-UTF-8 tmux command clients sanitize field separators into underscores.
-    const target = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
-    const [owner, dead, windowActive, workspace = '', surface = ''] = target.stdout.trimEnd().split('\t');
-    if (owner !== tmuxSession || dead !== '0') return false;
-
+    const initial = await readFocusTarget(pane, tmuxSession, expectedSessionId);
+    if (!initial) return false;
+    const verify = async () => {
+      const current = await readFocusTarget(pane, tmuxSession, expectedSessionId);
+      return current && current.session === initial.session && current.ownerPid === initial.ownerPid &&
+        current.ownerStartedAt === initial.ownerStartedAt ? current : null;
+    };
+    const commands: string[] = [];
+    let target = initial;
     if (tmuxSession !== process.env.CODEX_HUD_TMUX_SESSION) {
       // A renderer can outlive a reattach. Read the current client of its own
       // pane before considering a tmux switch, even when it started outside cmux.
@@ -156,15 +170,26 @@ export async function focusSession(tmuxSession: string | undefined, expectedSess
       const clients = listing.stdout.trimEnd().split('\n');
       if (clients.length !== 1 || !clients[0]) return false;
       const [client, sourceSurface, sourceWorkspace] = clients[0].split('\t');
-      if (surface || workspace || sourceSurface || sourceWorkspace) {
-        if (!await focusCmuxTerminal(pane)) return false;
+      if (initial.surface || initial.workspace || sourceSurface || sourceWorkspace) {
+        if (!await focusCmuxTerminal(pane, async () => (await verify()) !== null)) return false;
       } else {
-        await exec('tmux', ['switch-client', '-c', client, '-t', pane], { timeout: 1500 });
+        const quotedClient = "'" + client.replaceAll("'", "'\\''") + "'";
+        commands.push(`switch-client -c ${quotedClient} -t ${pane}`);
       }
+      const current = await verify();
+      if (!current) return false;
+      target = current;
     }
-    if (windowActive === '0') await exec('tmux', ['select-window', '-t', pane], { timeout: 1500 });
-    await exec('tmux', ['select-pane', '-t', pane], { timeout: 1500 });
-    return true;
+    if (target.active === '0') commands.push(`select-window -t ${pane}`);
+    commands.push(`select-pane -t ${pane}`);
+    // Check the exact latest publication inside the server before switching
+    // a client or handing its keyboard to this pane.
+    const checks = [`#{==:#{session_id},${target.session}}`, `#{==:#{@codex_hud_main_pane},${pane}}`, '#{==:#{pane_dead},0}'];
+    if (target.encoded) checks.push(`#{==:#{@codex_hud_bound},${target.encoded}}`);
+    const guard = checks.reduce((a, b) => `#{&&:${a},${b}}`);
+    const result = await exec('tmux', ['if-shell', '-F', '-t', pane, guard, commands.join(' ; '),
+      'display-message -p unavailable'], { timeout: 1500 });
+    return result.stdout.trim() !== 'unavailable';
   }
   catch {
     return false;

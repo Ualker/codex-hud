@@ -415,6 +415,24 @@ try {
   assert.equal(short.lastTimeToFirstTokenMs, undefined);
   const { isCompletedTurnNotifiable } = await import('../../dist/notify.js');
   assert.equal(isCompletedTurnNotifiable(short.phase, short.lastTurnDurationMs), false);
+  appendRecords([evt(base + 250000, { type: 'task_started', turn_id: 'next' }),
+    evt(base + 251000, { type: 'agent_message', message: 'untagged progress' })]);
+  const active = await parser.parse();
+  assert.equal(active.turnActivity.phase, 'responding');
+  assert.equal(active.turnActivity.turnId, 'next');
+  appendRecords([evt(base + 252000, { type: 'agent_reasoning', turn_id: 'short' }),
+    evt(base + 253000, { type: 'agent_message', turn_id: 'short', message: 'late' })]);
+  const stale = await parser.parse();
+  assert.deepEqual(stale.turnActivity, active.turnActivity);
+  assert.deepEqual(stale.lastAssistantMessageTime, active.lastAssistantMessageTime);
+  appendRecords([evt(base + 490000, { type: 'task_complete', turn_id: 'next' })]);
+  const reopened = new RolloutParser();
+  reopened.setRolloutPath(rolloutPath);
+  for (const result of [await parser.parse(), await reopened.parse()]) {
+    assert.equal(result.turnActivity.turnId, 'next');
+    assert.equal(result.turnActivity.phase, 'idle');
+    assert.equal(isCompletedTurnNotifiable(result.turnActivity.phase, result.turnActivity.lastTurnDurationMs), true);
+  }
   console.log('test-rollout-current-protocol: PASS');
 } finally {
   const resolvedRoot = fs.realpathSync(tempRoot);

@@ -25,7 +25,9 @@ for (const dir of ['home', 'tmux', 'bin', 'codex-hud/src', 'codex-hud/dist', 'co
   fs.mkdirSync(path.join(root, dir), { recursive: true, mode: 0o700 });
 }
 fs.cpSync(path.join(repo, 'bin'), path.join(fixture, 'bin'), { recursive: true });
-fs.copyFileSync(path.join(repo, 'scripts/build-lock.sh'), path.join(fixture, 'scripts/build-lock.sh'));
+for (const file of ['install.sh', 'package-lock.json', 'scripts/build-lock.sh', 'scripts/shell-rc.sh', 'scripts/runtime-dependencies.mjs']) {
+  fs.copyFileSync(path.join(repo, file), path.join(fixture, file));
+}
 fs.symlinkSync(path.join(repo, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
 fs.copyFileSync(path.join(repo, 'package.json'), path.join(fixture, 'package.json'));
 fs.mkdirSync(path.join(fixture, 'dist/utils'), { recursive: true });

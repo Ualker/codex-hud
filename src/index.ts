@@ -69,6 +69,7 @@ import {
   renderFallbackFrame,
   revealStatusHint,
   headerControlAt,
+  displayedOverviewRow,
 } from './render/index.js';
 import {
   cycleToolDetailsMode,
@@ -1272,16 +1273,31 @@ function setupKeyListener(): void {
       if (navigation) {
         const selected = selectedSession(rows, overviewSelectionId, currentOverviewRowId());
         overviewSelectionId = moveSelection(rows, selected?.id, direction);
+        uiNoticeUntil = 0;
         renderNow();
         return;
       }
       if (input === '\r' || input === '\n') {
+        const unavailable = () => {
+          showUiNotice('Session unavailable · refreshing overview');
+          void overviewCache.refresh(true).catch(() => undefined);
+        };
         const selected = selectedSession(rows, overviewSelectionId, currentOverviewRowId());
-        void focusSession(selected?.tmuxSession, selected?.id).then(ok => {
-          if (!ok) {
-            showUiNotice('Session unavailable; refreshing overview');
-            void overviewCache.refresh(true).catch(() => undefined);
-          }
+        if (!selected && overviewSelectionId !== undefined) {
+          unavailable();
+          return;
+        }
+        const visible = displayedOverviewRow();
+        if (!selected || !visible || visible.id !== selected.id || visible.tmuxSession !== selected.tmuxSession) {
+          showUiNotice('Select a visible session with j/k');
+          return;
+        }
+        if (!selected.tmuxSession) {
+          showUiNotice('Log only · no live HUD');
+          return;
+        }
+        void focusSession(selected.tmuxSession, selected.id).then(ok => {
+          if (!ok) unavailable();
         });
         return;
       }

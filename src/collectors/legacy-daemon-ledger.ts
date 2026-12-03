@@ -1,6 +1,6 @@
 import {
-  CONNECT_TOLERANCE_MS, START_SLACK_MS, STARTUP_WINDOW_MS,
-  mapConnectionsToClients, parseConnectionSpan, type DaemonClient, type DaemonConnection, type LedgerSnapshot,
+  START_SLACK_MS, STARTUP_WINDOW_MS,
+  mapConnectionsToClients, parseConnectionSpan, type DaemonClient, type LedgerSnapshot,
 } from './codex-daemon.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { querySqlite } from './sqlite.js';
@@ -9,19 +9,6 @@ import { querySqlite } from './sqlite.js';
 // proof to specific seconds and a bounded result even for malformed snapshots.
 const MAX_CONNECTIONS = 256;
 const MAX_PROOF_ROWS = 1024;
-
-function exactOwners(
-  connections: ReadonlyMap<number, DaemonConnection>, lines: ReadonlyMap<string, number>, clients: readonly DaemonClient[]
-): Map<string, number> {
-  // Unknown daemon birth disables the startup fallback while preserving the
-  // current TUI birth check on exact connect lines.
-  const owners = mapConnectionsToClients(clients, connections, lines, 0, undefined, { daemonStartedAtMs: undefined });
-  for (const [pid, id] of owners) {
-    const first = connections.get(id)!.firstMs;
-    if ([...lines].some(([other, at]) => other !== pid && Math.abs(at - first) <= CONNECT_TOLERANCE_MS)) owners.delete(pid);
-  }
-  return owners;
-}
 
 export async function verifyLegacyDaemonLedger(
   dbPath: string, snapshot: LedgerSnapshot, clients?: readonly DaemonClient[], liveConnects?: ReadonlyMap<string, number>
@@ -65,7 +52,9 @@ export async function verifyLegacyDaemonLedger(
   // Establish uniqueness against the whole old snapshot, including siblings
   // that lost their SQL evidence. Filtering first could invent a unique owner.
   const pids = [...connectTimes.keys()];
-  const exact = exactOwners(connections, connectTimes, pids.map(pid => ({ pid, startMs: NaN })));
+  // Unknown daemon birth disables startup-order guesses during proof.
+  const exactOnly = { daemonStartedAtMs: undefined };
+  const exact = mapConnectionsToClients(pids.map(pid => ({ pid, startMs: NaN })), connections, connectTimes, 0, undefined, exactOnly);
   const starts = clients ? new Map(clients.map(c => [c.pid, c.startMs])) :
     await getProcessStartTimesMs([...exact.keys()]);
   const connectedAtMs = snapshot.connectedAtMs.filter(([pid, at]) => {
@@ -88,7 +77,7 @@ export async function verifyLegacyDaemonLedger(
       const at = liveConnects?.get(pid);
       if (at !== undefined) knownLines.set(pid, Math.max(knownLines.get(pid) ?? at, at));
     }
-    const confirmedIds = new Set(exactOwners(connections, knownLines, currentClients).values());
+    const confirmedIds = new Set(mapConnectionsToClients(currentClients, connections, knownLines, 0, undefined, exactOnly).values());
     for (const id of proved) {
       const first = connections.get(id)!.firstMs;
       if (!confirmedIds.has(id) && missingStarts.some(at => Math.abs(at - first) <= STARTUP_WINDOW_MS + START_SLACK_MS)) {

@@ -24,7 +24,11 @@ const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 for (const [name, script] of Object.entries({
   codex: 'touch "$PWD/started"; exec sleep 120',
   node: 'if [ "$1" = ' + quote(path.join(repo, 'dist/index.js')) + ' ]; then exec sleep 120; fi\nexec ' + quote(process.execPath) + ' "$@"',
-  cmux: 'case "$1" in rpc) cat "$TERMINALS_FILE";; focus-panel) echo "$*" >> "$FOCUS_LOG";; *) exit 1;; esac',
+  cmux: `case "$1" in
+    rpc) if [ -n "$HUD_TEST_RPC_OPTION" ]; then tmux set-option -t "$HUD_TEST_TARGET" "$HUD_TEST_RPC_OPTION" "$HUD_TEST_RPC_VALUE"; fi
+      cat "$TERMINALS_FILE";;
+    focus-panel) echo "$*" >> "$FOCUS_LOG";;
+    *) exit 1;; esac`,
 })) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + script + '\n', { mode: 0o755 });
 
 const children = [];
@@ -111,6 +115,28 @@ try {
   assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
   assert.deepEqual(clients(), originalClients);
 
+  // /resume, a new owner of the same thread, or a replaced main pane can
+  // all land while debug.terminals is finding the outer tab.
+  process.env.HUD_TEST_TARGET = target;
+  const encoded = fields => Buffer.from(JSON.stringify({ sessionId: 'target-thread', tmuxSession: target, namespace, ...fields })).toString('base64');
+  tmux('select-pane', '-t', hud);
+  for (const [key, value] of [
+    ['@codex_hud_bound', encoded({ sessionId: 'other-thread' })],
+    ['@codex_hud_bound', encoded({ ownerPid: process.ppid })],
+    ['@codex_hud_main_pane', hud],
+  ]) {
+    bind({ ownerPid: process.pid });
+    process.env.HUD_TEST_RPC_OPTION = key;
+    process.env.HUD_TEST_RPC_VALUE = value;
+    assert.equal(await focusSession(target, 'target-thread'), false);
+    assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action, 'an invalidated target must not raise the outer tab');
+    assert.equal(format(hud, '#{pane_active}'), '1');
+    assert.deepEqual(clients(), originalClients);
+    tmux('set-option', '-t', target, '@codex_hud_main_pane', main);
+  }
+  delete process.env.HUD_TEST_RPC_OPTION;
+  bind();
+
   // Both old tmux panes survive a move to ordinary terminals. Their renderer
   // environment still names cmux, but the live clients now use plain tmux.
   // Reusing older sessions removes only the old HUD-installed hook. A
@@ -126,6 +152,18 @@ try {
   await reattach(source, {}, path.join(root, 'source'));
   assert.equal(option(source, '@fixture_local'), '1', 'an existing user hook in the same array still runs');
   assert.doesNotMatch(tmux('show-hooks', '-t', source, 'client-attached'), /codex_hud_client_attached/);
+  // Deliver a binding change between the last JS validation and the command
+  // reaching tmux. The server must reject it before switching the source client.
+  const realTmux = execFileSync('which', ['tmux'], { env, encoding: 'utf8' }).trim();
+  const interposed = path.join(bin, 'tmux');
+  fs.writeFileSync(interposed, '#!/bin/sh\nif [ "$1" = if-shell ]; then ' + quote(realTmux) +
+    ' set-option -t "$HUD_TEST_TARGET" @codex_hud_bound "$HUD_TEST_RPC_VALUE"; fi\nexec ' + quote(realTmux) + ' "$@"\n', { mode: 0o755 });
+  process.env.HUD_TEST_RPC_VALUE = encoded({ sessionId: 'other-thread' });
+  const plainClients = clients();
+  assert.equal(await focusSession(target, 'target-thread'), false);
+  assert.deepEqual(clients(), plainClients);
+  fs.unlinkSync(interposed);
+  bind();
   assert.equal(await focusSession(target, 'target-thread'), true, 'plain tmux switches its client under LANG=C');
   assert.equal(format(main, '#{session_attached}'), '2');
   process.env.CODEX_HUD_TMUX_SESSION = target;

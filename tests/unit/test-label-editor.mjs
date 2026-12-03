@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createPasteReader, LabelEditor } from '../../dist/ui/label-editor.js';
 import { renderLabelEditor } from '../../dist/render/label-editor.js';
-import { visualLength } from '../../dist/render/colors.js';
+import { stripAnsi, visualLength } from '../../dist/render/colors.js';
+import { normalizePreferences } from '../../dist/ui/state.js';
 
 const editor = new LabelEditor('old');
 editor.input('\x15');
@@ -15,6 +16,14 @@ assert.equal(editor.value, '任务 ', 'partial paste is not a command');
 paste.write('1~');
 assert.equal(editor.value, '任务 jkt 新名称');
 assert.equal(editor.input('\r'), 'save');
+const words = new LabelEditor('release');
+words.paste('  notes\x1b[31m\x1b[0m ');
+assert.equal(words.value, 'release  notes ');
+assert.equal(stripAnsi(renderLabelEditor(words.value, 40)[1]), 'Label: release  notes |');
+words.input('today');
+assert.equal(normalizePreferences({ label: words.value }).label, 'release notes today');
+words.paste('\u009b\x03\u202e');
+assert.doesNotMatch(words.value, /[\x00-\x1f\x7f-\x9f\u202e]/);
 const cancelled = new LabelEditor('kept');
 assert.equal(cancelled.input('\x1b'), 'cancel');
 const bounded = new LabelEditor('');

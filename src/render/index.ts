@@ -3,7 +3,7 @@
  * Phase 3: Updated to use new LayoutConfig system
  */
 
-import type { HudData, RenderOptions, LayoutConfig, LayoutMode } from '../types.js';
+import type { HudData, RenderOptions, LayoutConfig, LayoutMode, SessionOverviewItem } from '../types.js';
 import { renderHud } from './header.js';
 import { hudDetailsNotice } from './detail-level.js';
 import { compactHeaderControls, markHiddenRows } from './viewport.js';
@@ -12,6 +12,7 @@ import {
   advanceSpinnerFrame,
   colors,
   padEnd,
+  stripAnsi,
   visualLength,
   truncateAnsi,
 } from './colors.js';
@@ -39,6 +40,11 @@ let hasEverRendered = false;
 // toggle that works from the Codex pane.
 const STATUS_HINT = `[view] [?] help · ${process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T'} view · t tools · d details · r rename · i info`;
 let headerButtons: { start: number; hasHelp: boolean } | undefined;
+let paintedOverviewRow: Pick<SessionOverviewItem, 'id' | 'tmuxSession'> | undefined;
+
+export function displayedOverviewRow(): typeof paintedOverviewRow {
+  return paintedOverviewRow;
+}
 
 export function headerControlAt(column: number, row: number): MouseControl | null {
   if (row !== 1 || !headerButtons) return null;
@@ -76,6 +82,7 @@ function statusHintVisible(): boolean {
 export function invalidateRenderedFrame(): void {
   lastStdoutFrame = null;
   headerButtons = undefined;
+  paintedOverviewRow = undefined;
 }
 
 /**
@@ -88,6 +95,7 @@ export function invalidateRenderedFrame(): void {
  */
 export function renderFallbackFrame(summary: string): void {
   headerButtons = undefined;
+  paintedOverviewRow = undefined;
   try {
     const width = getTerminalWidth();
     const height = Math.max(1, getTerminalHeight());
@@ -271,10 +279,17 @@ export function renderToStdout(data: HudData): RenderedFrame {
   // One spinner step per painted frame, whatever the render cadence.
   advanceSpinnerFrame();
   const fitted = fitLinesToViewport(renderHud(data, options), maxLines, width);
+  // The one/two-row overview composes notices with the target and quota itself.
+  const headerNoticeFits = data.displayMode === 'overview' ? maxLines > 2 : maxLines > 1;
+  const notice = headerNoticeFits ? data.uiNotice ?? hudDetailsNotice() : null;
   const lines = truncateLines(
-    applyStatusHint(fitted, width, hint, maxLines > 1 ? data.uiNotice ?? hudDetailsNotice() : null),
+    applyStatusHint(fitted, width, hint, notice),
     width
   );
+  const selection = options.measure?.selectedOverviewRow;
+  // Width fitting and notices can still clip the marker and identity from a prepared row.
+  const visible = selection && /^(?:Current HUD: )?>\s+…?[^\s…]/u.test(stripAnsi(lines[selection.line] ?? ''));
+  paintedOverviewRow = visible ? { id: selection.session.id, tmuxSession: selection.session.tmuxSession } : undefined;
   // The layout reports its uncompressed height using the cells already
   // prepared for this frame; the height fitter needs no second render.
   const rendered: RenderedFrame = {

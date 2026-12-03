@@ -635,7 +635,7 @@ export function renderRateLimitLine(
   data: HudData,
   width: number = Number.POSITIVE_INFINITY,
   nowMs: number = Date.now(),
-  options: { includeBelowPressure?: boolean } = {}
+  options: { includeBelowPressure?: boolean; compact?: boolean } = {}
 ): string | null {
   const limits = data.rateLimits;
   const knownWindows = [limits?.primary, limits?.secondary].filter(
@@ -674,7 +674,7 @@ export function renderRateLimitLine(
   const parts: string[] = [];
   if (limits.spend_control_reached) {
     parts.push(theme.error('spend limit reached'));
-    if (data.rateLimitsObservedAt && nowMs - data.rateLimitsObservedAt.getTime() >= 5 * 60_000) {
+    if (!options.compact && data.rateLimitsObservedAt && nowMs - data.rateLimitsObservedAt.getTime() >= 5 * 60_000) {
       parts.push(colors.dim('awaiting refresh'));
     }
   }
@@ -692,10 +692,10 @@ export function renderRateLimitLine(
     // and the reader was left to do the subtraction between three directions.
     parts.push(
       color(
-        `${formatRateWindow(window.window_minutes)} ${Math.max(0, Math.round(100 - usedPercent))}% left`
+        `${formatRateWindow(window.window_minutes)} ${Math.max(0, Math.round(100 - usedPercent))}%${options.compact ? '' : ' left'}`
       )
     );
-    const reset = formatResetTime(
+    const reset = !options.compact && formatResetTime(
       window.resets_at,
       window.window_minutes,
       nowMs
@@ -716,7 +716,7 @@ export function renderRateLimitLine(
   // confused, and placed last so a narrow pane truncates the forecasts
   // before the facts.
   const projections = data.quotaProjections;
-  if (projections) {
+  if (projections && !options.compact) {
     for (const window of shownWindows) {
       const windowMinutes = window.window_minutes;
       if (windowMinutes === undefined || !Number.isFinite(windowMinutes)) {

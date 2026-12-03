@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repo = fileURLToPath(new URL('../..', import.meta.url));
+const wrapper = path.join(repo, 'bin/codex-hud');
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-doctor-')));
+const home = path.join(root, 'home');
+const env = {
+  HOME: home, SHELL: '/bin/zsh', TERM: 'xterm-256color',
+  PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
+  TMUX_TMPDIR: path.join(root, 'tmux'), TMPDIR: path.join(root, 'tmp'), XDG_STATE_HOME: path.join(root, 'state'),
+};
+for (const dir of [home, env.TMUX_TMPDIR, env.TMPDIR, path.join(root, 'bin')]) fs.mkdirSync(dir);
+fs.writeFileSync(path.join(home, '.zshrc'), '# codex-hud alias\n');
+fs.writeFileSync(path.join(root, 'bin/codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+const tmux = (...args) => execFileSync('tmux', args, { env, cwd: root, stdio: 'pipe' });
+function doctor(args = [], overrides = {}) {
+  const result = spawnSync(wrapper, ['--doctor', ...args], { cwd: root, env: { ...env, ...overrides }, encoding: 'utf8', timeout: 12000 });
+  if (result.error) throw result.error;
+  return { status: result.status, stdout: result.stdout, text: result.stdout + result.stderr };
+}
+let serverStarted = false;
+try {
+  const fresh = doctor();
+  assert.equal(fresh.status, 0, fresh.text);
+  assert.match(fresh.text, /Self-check passed/);
+  assert.match(fresh.text, /No HUD diagnostics logged/);
+  const freshJson = JSON.parse(doctor(['--json']).stdout);
+  assert.deepEqual(freshJson.errors, [], 'a stopped tmux server is healthy in JSON mode too');
+  assert.deepEqual(freshJson.panes, []);
+  assert.equal(fs.existsSync(path.join(home, '.codex')), false, 'first-run data roots remain uncreated');
+  const fallback = path.join(env.TMPDIR, 'codex-hud-' + process.getuid(), 'hud.log');
+  for (const dir of [path.join(home, 'Library'), env.XDG_STATE_HOME, path.dirname(fallback)]) {
+    assert.equal(fs.existsSync(dir), false, 'inspection must not create log directories');
+  }
+  const blockedBin = path.join(root, 'blocked-bin');
+  fs.mkdirSync(blockedBin);
+  fs.writeFileSync(path.join(blockedBin, 'tmux'), `#!/bin/sh
+case "$*" in
+  *-V) echo 'tmux 3.2' ;;
+  *) echo 'error connecting to socket (Permission denied)' >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const denied = doctor([], { PATH: blockedBin + path.delimiter + env.PATH });
+  assert.equal(denied.status, 1, denied.text);
+  assert.match(denied.text, /Permission denied/);
+  assert.match(denied.text, /No HUD diagnostics logged/);
+  const deniedJson = JSON.parse(doctor(['--json'], { PATH: blockedBin + path.delimiter + env.PATH }).stdout);
+  assert.ok(deniedJson.errors.some(message => message.includes('Permission denied')));
+
+  tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', 'exec sleep 60');
+  serverStarted = true;
+  tmux('set-window-option', '-g', 'pane-base-index', '2');
+  assert.match(doctor().text, /pane-base-index=2/);
+  const healthy = JSON.parse(doctor(['--json']).stdout);
+  assert.deepEqual(healthy.errors, []);
+  assert.equal(healthy.codexHome, path.join(home, '.codex'));
+  assert.equal(healthy.sessionsDir, path.join(home, '.codex', 'sessions'));
+
+  for (const [variable, field] of [['CODEX_HOME', 'codexHome'], ['CODEX_SESSIONS_PATH', 'sessionsDir']]) {
+    const missing = { [variable]: path.join(root, 'missing') };
+    const text = doctor([], missing);
+    assert.equal(text.status, 1, text.text);
+    assert.match(text.text, /Self-check found/);
+    const machine = doctor(['--json'], missing);
+    assert.equal(machine.status, 0, 'completed JSON reports expose check failures in errors[]');
+    const report = JSON.parse(machine.stdout);
+    assert.equal(report[field], null);
+    const error = report.errors.find(message => message.includes(variable));
+    assert.ok(error && text.text.includes(error), variable + ' failure agrees across formats');
+  }
+  const missingBoth = doctor([], { CODEX_HOME: path.join(root, 'missing-home'), CODEX_SESSIONS_PATH: path.join(root, 'missing-sessions') });
+  assert.equal(missingBoth.status, 1);
+  assert.match(missingBoth.text, /Self-check found 2 issue/);
+
+  // Force the real writer past both preferred directories, on macOS and Linux.
+  fs.writeFileSync(path.join(home, 'Library'), 'not a directory');
+  fs.writeFileSync(env.XDG_STATE_HOME, 'not a directory');
+  const beforeWriting = doctor();
+  assert.match(beforeWriting.text, /No HUD diagnostics logged\r?$/m);
+  assert.equal(fs.existsSync(path.dirname(fallback)), false);
+  const writer = new URL('../../dist/utils/hud-log.js', import.meta.url).href;
+  execFileSync(process.execPath, ['--input-type=module', '-e',
+    `import { logHudError } from ${JSON.stringify(writer)}; for (let i=1; i<=7; i++) logHudError('fixture', 'diagnostic-' + i);`],
+  { cwd: root, env, stdio: 'pipe' });
+  assert.equal(fs.existsSync(fallback), true);
+  fs.chmodSync(fallback, 0o644);
+  fs.chmodSync(path.dirname(fallback), 0o755);
+  const withHistory = doctor();
+  assert.equal(withHistory.status, 0, withHistory.text);
+  assert.ok(withHistory.text.includes(fallback));
+  assert.doesNotMatch(withHistory.text, /diagnostic-[12]/);
+  assert.match(withHistory.text, /diagnostic-3/);
+  assert.match(withHistory.text, /diagnostic-7/);
+  assert.equal(fs.statSync(fallback).mode & 0o777, 0o644);
+  assert.equal(fs.statSync(path.dirname(fallback)).mode & 0o777, 0o755);
+  assert.match(doctor([], { CODEX_HUD_LOG_FILE: 'OFF' }).text, /logging is disabled/);
+  console.log('test-doctor-paths: PASS');
+} finally {
+  if (serverStarted) tmux('kill-server');
+  fs.rmSync(root, { recursive: true, force: true });
+}

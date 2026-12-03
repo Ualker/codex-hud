@@ -27,17 +27,18 @@ git -C "$SEED" config user.name 'Codex HUD Transaction Test'
 cp "$ROOT_DIR/install.sh" "$SEED/install.sh"
 mkdir -p "$SEED/scripts"
 cp "$ROOT_DIR/scripts/shell-rc.sh" "$SEED/scripts/shell-rc.sh"
-cp "$ROOT_DIR/scripts/build-lock.sh" "$SEED/scripts/"
+cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/runtime-dependencies.mjs" "$SEED/scripts/"
 for name in codex-hud codex-hud-install codex-hud-sync codex-hud-upgrade codex-hud-uninstall; do
   printf '#!/usr/bin/env bash\nexit 0\n' > "$SEED/bin/$name"
 done
 chmod +x "$SEED/install.sh" "$SEED/bin/"*
 printf '{"name":"transaction-fixture","version":"0.1.0"}\n' > "$SEED/package.json"
+printf '{"name":"transaction-fixture","version":"0.1.0","lockfileVersion":3,"packages":{"":{"name":"transaction-fixture","version":"0.1.0"}}}\n' > "$SEED/package-lock.json"
 printf 'node_modules/\ndist/\n' > "$SEED/.gitignore"
 mkdir -p "$SEED/node_modules"
 printf 'tracked-dependency\n' > "$SEED/node_modules/tracked.txt"
 printf 'base\n' > "$SEED/version.txt"
-git -C "$SEED" add install.sh scripts bin package.json version.txt .gitignore
+git -C "$SEED" add install.sh scripts bin package.json package-lock.json version.txt .gitignore
 git -C "$SEED" add -f node_modules/tracked.txt
 git -C "$SEED" commit --quiet -m base
 git -C "$SEED" remote add origin "$REMOTE"

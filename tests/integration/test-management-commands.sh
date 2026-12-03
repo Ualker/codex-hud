@@ -23,7 +23,7 @@ trap cleanup EXIT
 # that supplied the suite and its active HUDs.
 ROOT_DIR="$LOG_DIR/codex-hud"
 mkdir -p "$ROOT_DIR"
-cp -R "$SOURCE_DIR/bin" "$SOURCE_DIR/scripts" "$SOURCE_DIR/install.sh" "$SOURCE_DIR/uninstall.sh" "$ROOT_DIR/"
+cp -R "$SOURCE_DIR/bin" "$SOURCE_DIR/scripts" "$SOURCE_DIR/package.json" "$SOURCE_DIR/package-lock.json" "$SOURCE_DIR/install.sh" "$SOURCE_DIR/uninstall.sh" "$ROOT_DIR/"
 
 mkdir -p "$ZDOTDIR_DIR" "$FISH_CONFIG_DIR"
 touch "$TEST_HOME/.bashrc"

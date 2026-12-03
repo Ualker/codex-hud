@@ -11,7 +11,10 @@ import { QuotaTrendTracker } from './quota-trend.js';
 
 export const ACCOUNT_LIMITS_INTERVAL_MS = 60_000;
 
-function reviveReading(raw: unknown): AccountRateLimits | null {
+const confirmedMiss = Symbol('confirmed quota miss');
+
+function reviveReading(raw: unknown): AccountRateLimits | typeof confirmedMiss | null {
+  if (raw === null) return confirmedMiss;
   if (!raw || typeof raw !== 'object') return null;
   const { limits, observedAt } = raw as Record<string, unknown>;
   if (!validRateLimits(limits) || typeof observedAt !== 'string') return null;
@@ -37,10 +40,12 @@ export class AccountQuota {
   private async load(pool: string | undefined): Promise<AccountRateLimits | null> {
     const key = `account-limits-${this.namespace}-${poolKey(pool)}`;
     const shared = readSharedSnapshot(key, ACCOUNT_LIMITS_INTERVAL_MS, reviveReading);
+    if (shared === confirmedMiss) return null;
     if (shared) return shared;
     const path = this.boundPath();
     const reading = await findLatestAccountRateLimits(path ? [path] : [], pool);
-    if (reading) writeSharedSnapshot(key, reading);
+    if (reading === undefined) throw new Error('Unable to finish reading account quota from rollouts.');
+    writeSharedSnapshot(key, reading);
     return reading;
   }
 

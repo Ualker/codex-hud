@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 
 const TEMP_PREFIX = 'codex-hud-file-watcher-';
 
@@ -89,7 +90,7 @@ watcher.onChange((filePath, event) => {
 
 try {
   watcher.start();
-  // Let chokidar finish arming before mutating the tree.
+  // Let the initial directory listing finish before mutating the tree.
   await delay(400);
 
   // The day directory is created after the watcher starts, as happens at
@@ -134,7 +135,38 @@ try {
     'stale date directories are pruned from the watch tree'
   );
 
-  console.log('test-file-watcher: PASS');
+  await watcher.stop();
+  const oldWatchFile = fs.watchFile;
+  const registrations = new Set();
+  const pollEvents = [];
+  process.env.CHOKIDAR_USEPOLLING = '1';
+  process.env.CHOKIDAR_INTERVAL = '100';
+  for (let i = 0; i < 240; i++) fs.writeFileSync(path.join(dayDir, `rollout-idle-${i}.jsonl`), '{}\n');
+  fs.watchFile = function(file, ...args) {
+    registrations.add(String(file));
+    return oldWatchFile.call(this, file, ...args);
+  };
+  syncBuiltinESMExports();
+  const polling = createSessionWatcher();
+  try {
+    polling.onChange(file => pollEvents.push(file));
+    polling.start();
+    await waitFor(() => registrations.has(dayDir), 2000, 'the day directory is polled');
+    await delay(250);
+    const newFile = path.join(dayDir, 'rollout-poll-control.jsonl');
+    fs.appendFileSync(rolloutPath, '{}\n');
+    fs.writeFileSync(newFile, '{}\n');
+    await waitFor(() => pollEvents.includes(newFile), 5000, 'directory polling discovers a new rollout');
+    assert.deepEqual(pollEvents, [newFile]);
+    assert.equal([...registrations].filter(file => file.endsWith('.jsonl')).length, 0);
+  } finally {
+    await polling.stop();
+    fs.watchFile = oldWatchFile;
+    syncBuiltinESMExports();
+    delete process.env.CHOKIDAR_USEPOLLING;
+    delete process.env.CHOKIDAR_INTERVAL;
+  }
+  console.log('test-file-watcher: PASS (new directory, polling and zero idle file watches)');
 } finally {
   await watcher.stop();
   removeTestRoot(testRoot);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -233,6 +234,64 @@ const originalSessionsPath = process.env.CODEX_SESSIONS_PATH;
 const originalPath = process.env.PATH;
 
 try {
+  {
+    const home = makeTempCodexHome();
+    const cwd = path.join(home, 'project');
+    fs.mkdirSync(cwd);
+    const savedTmux = process.env.TMUX;
+    const single = installFakeTmux({ '%0': 101 }, '101 1 -zsh');
+    process.env.CODEX_HOME = home;
+    delete process.env.CODEX_SESSIONS_PATH;
+    process.env.CODEX_HUD_MAIN_PANE = '%0';
+    const a = 'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa';
+    const b = 'bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb';
+    const t = snapshotNonce();
+    for (const sessionId of [a, b]) writeRollout(home, { sessionId, cwd });
+    const dir = path.join(fs.realpathSync(home), 'shell_snapshots');
+    const originalRead = fs.readFileSync;
+    let reads = 0;
+    fs.readFileSync = function(file, ...args) {
+      if (typeof file === 'string' && file.startsWith(dir + path.sep)) reads++;
+      return originalRead.call(this, file, ...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      const first = writeSnapshot(home, a, '%0', t);
+      const second = writeSnapshot(home, b, '%0', t + 1n);
+      process.env.TMUX = '/tmp/server,a,1000,0';
+      assert.equal(await new SessionFinder(cwd).check(true), null, 'serverless legacy snapshots conflict');
+      fs.writeFileSync(first, "declare -x TMUX='/tmp/server,a,1000,2'\nexport TMUX_PANE='%0'\n");
+      fs.writeFileSync(second, "export TMUX='/tmp/server-b,2000,0'\nexport TMUX_PANE='%0'\n");
+      const finder = new SessionFinder(cwd);
+      assert.equal((await finder.check(true))?.sessionId, a, 'the original server owns its pane even after a session move');
+      const initial = reads;
+      finder.setDeepIdle(true);
+      await finder.check(true);
+      assert.equal(reads, initial, 'unchanged files are not reread on a full deep-idle check');
+      fs.writeFileSync(second, "declare -x TMUX='/tmp/server,a,1000,2'\nexport TMUX_PANE='%0'\n");
+      assert.equal((await finder.check(true))?.sessionId, b, 'in-place rewrites invalidate the owner cache');
+      assert.equal(reads, initial + 1);
+      const replacement = fs.readFileSync(first, 'utf8').replace('1000', '3000');
+      fs.writeFileSync(first + '.new', replacement);
+      fs.renameSync(first + '.new', first);
+      process.env.TMUX = '/tmp/server,a,3000,0';
+      assert.equal((await finder.check())?.sessionId, a, 'a reused socket/pane under a new server PID immediately resets the high-water mark');
+      fs.unlinkSync(first);
+      fs.writeFileSync(second, "export TMUX_PANE='%0'\n");
+      process.env.TMUX = '/tmp/server,a,1000,0';
+      const many = installFakeTmux({ '%0': 101 }, '1000 1 tmux: server\n101 1000 -zsh\n2000 1 /usr/bin/tmux -L other new\n102 2000 -zsh');
+      try { assert.equal(await new SessionFinder(cwd).check(true), null, 'two live servers cannot attribute one legacy %0 snapshot'); }
+      finally { many(); }
+    } finally {
+      fs.readFileSync = originalRead;
+      syncBuiltinESMExports();
+      if (savedTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = savedTmux;
+      single();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
   {
     const home = makeTempCodexHome();
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-cwd-'));

@@ -12,7 +12,7 @@ const definition = (name) => {
 // Exercise the actual functions in the conditional contexts that disable
 // Bash errexit. Stub only the tmux boundary, never the function under test.
 const script = `set -e
-info() { echo "$*"; }
+HUD_DIR="$PWD"\nhud_session_checkout() { echo "$HUD_DIR"; }\ninfo() { echo "$*"; }
 warn() { echo "$*" >&2; }
 error() { echo "$*" >&2; exit 1; }
 pane_exists_in_session() { return 0; }

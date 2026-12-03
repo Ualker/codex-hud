@@ -22,12 +22,14 @@ const LOG_SIZE_LIMIT_BYTES = 5 * 1024 * 1024;
 const LOG_FILE_NAME = 'hud.log';
 
 /**
- * Candidate default directories, most preferred first. The last one is the
+ * Candidate log files, most preferred first. The last default uses the
  * temp dir, which is per-user on macOS and always writable — the earlier
  * candidates can be missing or owned by another user, and a diagnostics path
  * that silently fails is the problem this default exists to fix.
  */
-function defaultLogDirCandidates(): string[] {
+function logFileCandidates(): string[] {
+  const configured = process.env.CODEX_HUD_LOG_FILE;
+  if (configured) return configured.toLowerCase() === 'off' ? [] : [configured];
   const home = os.homedir();
   const candidates: string[] = [];
   if (process.platform === 'darwin' && home) {
@@ -40,7 +42,7 @@ function defaultLogDirCandidates(): string[] {
     candidates.push(path.join(home, '.local', 'state', 'codex-hud'));
   }
   candidates.push(path.join(os.tmpdir(), `codex-hud-${process.getuid?.() ?? os.userInfo().username}`));
-  return candidates;
+  return candidates.map(dir => path.join(dir, LOG_FILE_NAME));
 }
 
 // Resolved once: the directory probe costs a few syscalls and the answer
@@ -48,27 +50,59 @@ function defaultLogDirCandidates(): string[] {
 let resolvedTarget: string | null | undefined;
 
 function logFilePath(): string | null {
-  const configured = process.env.CODEX_HUD_LOG_FILE;
-  if (configured) {
-    return configured.toLowerCase() === 'off' ? null : configured;
-  }
+  if (process.env.CODEX_HUD_LOG_FILE) return logFileCandidates()[0] ?? null;
 
   if (resolvedTarget !== undefined) {
     return resolvedTarget;
   }
 
   resolvedTarget = null;
-  for (const dir of defaultLogDirCandidates()) {
+  for (const file of logFileCandidates()) {
+    const dir = path.dirname(file);
     try {
       ensurePrivateDirectory(dir);
       fs.accessSync(dir, fs.constants.W_OK);
-      resolvedTarget = path.join(dir, LOG_FILE_NAME);
+      resolvedTarget = file;
       break;
     } catch {
       // Try the next candidate.
     }
   }
   return resolvedTarget;
+}
+
+/** Read history without creating or chmodding the writer's directories or files. */
+export async function readHudLogTail(): Promise<{ file?: string; lines: string[] } | null> {
+  const candidates = logFileCandidates();
+  if (!candidates.length) return null;
+  for (const file of candidates) {
+    let handle: fs.promises.FileHandle | undefined;
+    try {
+      if (!process.env.CODEX_HUD_LOG_FILE) {
+        const dir = await fs.promises.lstat(path.dirname(file));
+        if (!dir.isDirectory() || (process.getuid && dir.uid !== process.getuid())) continue;
+      }
+      handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const stat = await handle.stat();
+      if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) continue;
+      const lines: string[] = [];
+      const start = Math.max(0, stat.size - LOG_SIZE_LIMIT_BYTES);
+      for await (const line of handle.readLines({ start, autoClose: false })) {
+        if (lines.length === 5) lines.shift();
+        lines.push(line.slice(0, 300));
+      }
+      return { file, lines };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+      if (!process.env.CODEX_HUD_LOG_FILE && (code === 'EACCES' || code === 'EPERM')) continue;
+      throw error;
+    } finally {
+      await handle?.close();
+    }
+  }
+  // With no existing default log, the writer has not selected a location.
+  return { file: process.env.CODEX_HUD_LOG_FILE, lines: [] };
 }
 
 export function logHudError(scope: string, error: unknown): void {

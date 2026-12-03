@@ -137,10 +137,12 @@ hash_cwd() {
     printf "%s" "$cwd" | shasum -a 256 | awk '{print substr($1, 1, 8)}'
   fi
 }
-here_hash="$(hash_cwd "$PWD")"
-here_old="codex-hud-codex-hud-${here_hash}-20260812135511-57225"
-here_new="codex-hud-codex-hud-${here_hash}-20260905092810-22918"
-out="$(cd "$PWD" && run_list "$here_old|%1|%2|attached
+mkdir -p "$TEST_HOME/list project"
+project_dir="$(cd "$TEST_HOME/list project" && pwd -P)"
+here_hash="$(hash_cwd "$project_dir")"
+here_old="codex-hud-list-project-${here_hash}-20260812135511-57225"
+here_new="codex-hud-list-project-${here_hash}-20260905092810-22918"
+out="$(cd "$project_dir" && run_list "$here_old|%1|%2|attached
 $here_new|%3|%4|attached
 codex-hud-api-9f3c1a20-20260812151832-33905|%5|%6|detached" \
   "%1|live|4100|/x

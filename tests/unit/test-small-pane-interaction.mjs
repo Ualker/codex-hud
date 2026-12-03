@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { renderHud } from '../../dist/render/header.js';
-import { renderToStdout, invalidateRenderedFrame, headerControlAt } from '../../dist/render/index.js';
+import { renderToStdout, invalidateRenderedFrame, headerControlAt, displayedOverviewRow } from '../../dist/render/index.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
 import { moveSelection } from '../../dist/ui/state.js';
 
@@ -78,5 +78,40 @@ for (const direction of [...Array(8).fill(1), ...Array(8).fill(-1)]) {
   assert.ok(browsing.some(row => row.startsWith('> ') && row.includes(`Task ${selected}`)));
   assert.ok(rows.some(row => row.includes('[me]') && row.includes('Task H')));
   assert.equal(measure.wantedRows, sessions.length + 1);
+}
+const fleet = { ...input, overviewSelectionId: 'B', rateLimits: alerts.rateLimits,
+  overview: { ...input.overview, sessions: sessions.map(row => row.id === 'G' ? { ...row, unavailable: true } : row) } };
+for (const width of [40, 80, 110]) {
+  for (const height of [1, 2]) {
+    const { lines, wantedRows } = paint(fleet, width, height);
+    assert.match(lines.join('\n'), /> Task B/);
+    assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: 'hud-B' });
+    assert.match(lines.join('\n'), /5h 0%/);
+    if (height > 1 || width >= 80) assert.match(lines.join('\n'), /1 unavailable/);
+    assert.ok(wantedRows >= sessions.length + 2, 'the height fitter still sees the full list and global alerts');
+  }
+}
+const similar = sessions.slice(0, 2).map(row => ({ ...row, title: `Publish release to the cluster ${row.id}`, unavailable: true }));
+for (const [index, row] of similar.entries()) {
+  const { lines } = paint({ ...fleet, overviewSelectionId: row.id, overview: { ...fleet.overview, sessions: similar } }, 40, 1);
+  assert.ok(lines[0].includes(`${index + 1}/2`), 'clipped titles with the same prefix can still be distinguished');
+}
+const mixed = sessions.map(row => row.id === 'H' ? row : { ...row, tmuxSession: undefined, tmuxPane: undefined });
+const initial = { ...input, overviewSelfSessionId: undefined, overview: { ...input.overview, sessions: mixed } };
+assert.match(paint(initial, 80, 4).lines.join('\n'), /> .*Task H/, 'the default live target scrolls into view past old logs');
+assert.deepEqual(displayedOverviewRow(), { id: 'H', tmuxSession: 'hud-H' });
+paint({ ...initial, overviewSelectionId: 'B' }, 80, 5);
+assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: undefined });
+paint({ ...initial, helpVisible: true }, 80, 5);
+assert.equal(displayedOverviewRow(), undefined, 'opening an overlay clears the last actionable row');
+paint(fleet, 3, 1);
+assert.equal(displayedOverviewRow(), undefined, 'a pane too narrow to paint a target cannot authorize a jump');
+for (const [phase, label] of [['awaiting-approval', 'Approval'], ['failed', 'Failed'], ['aborted', 'Aborted'], ['interrupted', 'Interrupted']]) {
+  const row = { ...sessions[1], refreshing: true, turnActivity: { ...sessions[1].turnActivity, phase } };
+  const state = { ...input, overviewSelectionId: 'B', overview: { ...input.overview, sessions: [row] } };
+  for (const height of [1, 5]) {
+    const screen = paint(state, 100, height).lines.join('\n');
+    assert.ok(screen.includes(label), `refreshing cannot mask ${label} in a ${height}-row overview`);
+  }
 }
 console.log('test-small-pane-interaction: PASS');

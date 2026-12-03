@@ -192,16 +192,14 @@ export function stripAnsi(text: string): string {
 /**
  * Make untrusted dynamic labels safe to write to a terminal. Styling is added
  * only after this boundary, so embedded ANSI/OSC/control/bidi sequences cannot
- * alter the HUD or visually reorder text.
+ * alter the HUD or visually reorder text. The editor preserves whitespace
+ * while composing a label; persisted labels use the normalized form.
  */
-export function sanitizeTerminalText(text: string): string {
-  return text
-    .replace(/\u001B\][^\u0007]*(?:\u0007|\u001B\\)/g, '')
-    .replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/[\u0000-\u001F\u007F]/g, ' ')
-    .replace(/[\u202A-\u202E\u2066-\u2069]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+export function sanitizeTerminalText(text: string, preserveSpaces = false): string {
+  const safe = stripAnsi(text)
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
+    .replace(/[\u202A-\u202E\u2066-\u2069]/g, '');
+  return preserveSpaces ? safe : safe.replace(/\s+/g, ' ').trim();
 }
 
 /**

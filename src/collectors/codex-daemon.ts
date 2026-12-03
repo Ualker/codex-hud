@@ -31,7 +31,7 @@
  * through a shared state file (see session-finder).
  */
 
-import { codexSubcommand, isCodexProcessCommand } from './runtime-hooks.js';
+import { readCodexInvocation } from './runtime-hooks.js';
 
 /** Codex subcommands that never host an interactive session (bin/codex-hud). */
 const NON_INTERACTIVE_SUBCOMMANDS = new Set([
@@ -102,20 +102,13 @@ export interface LedgerSnapshot {
 }
 
 export function isManagedDaemonCommand(command: string): boolean {
-  return (
-    isCodexProcessCommand(command) &&
-    /\sapp-server(?=\s|$)/.test(command) &&
-    /\s--managed-daemon(?=\s|$)/.test(command)
-  );
+  return readCodexInvocation(command)?.managedDaemon === true;
 }
 
 /** A Codex process that can host an interactive session (a TUI, or its wrapper). */
 export function isInteractiveCodexCommand(command: string): boolean {
-  if (!isCodexProcessCommand(command) || /\sapp-server(?=\s|$)/.test(command)) {
-    return false;
-  }
-  const subcommand = codexSubcommand(command);
-  return subcommand === null || !NON_INTERACTIVE_SUBCOMMANDS.has(subcommand);
+  const invocation = readCodexInvocation(command);
+  return invocation !== null && (invocation.subcommand === null || !NON_INTERACTIVE_SUBCOMMANDS.has(invocation.subcommand));
 }
 
 /** `pid:<PID>:<UUID>` -> PID, or null for any other shape. */
@@ -438,30 +431,27 @@ export function mapConnectionsToClients(
     }
   }
 
-  const nearByConnection = new Map<number, string[]>();
-  for (const client of clients) {
-    const connectedAt = connectedAtMs.get(client.pid);
-    if (connectedAt === undefined ||
-      (Number.isFinite(client.startMs) && connectedAt < client.startMs - START_SLACK_MS)) {
-      continue;
-    }
+  const connectClaimant = new Map<number, string | null>();
+  const nearCount = new Map<string, number>();
+  const live = new Map(clients.map(client => [client.pid, client]));
+  for (const [pid, connectedAt] of connectedAtMs) {
     const near = candidates.filter(
       (id) => Math.abs((connections.get(id)?.firstMs ?? 0) - connectedAt) <= CONNECT_TOLERANCE_MS
     );
-    if (near.length === 1) {
-      nearByConnection.set(near[0], [...(nearByConnection.get(near[0]) ?? []), client.pid]);
+    // A departed TUI can still own a historical connection. Its line must
+    // prevent another live client claiming it, including through startup order.
+    const client = live.get(pid);
+    if (near.length && client && (!Number.isFinite(client.startMs) || connectedAt >= client.startMs - START_SLACK_MS)) {
+      nearCount.set(pid, near.length);
     }
+    for (const id of near) connectClaimant.set(id, connectClaimant.has(id) ? null : pid);
   }
-  for (const [id, pids] of nearByConnection) {
-    if (pids.length !== 1) {
-      continue;
+  for (const [id, owner] of connectClaimant) {
+    if (owner === null || nearCount.get(owner) !== 1) continue;
+    for (const [pid, pairedId] of pairs) {
+      if (pairedId === id && pid !== owner) pairs.delete(pid);
     }
-    for (const [pid, pairedId] of [...pairs]) {
-      if (pairedId === id && pid !== pids[0]) {
-        pairs.delete(pid);
-      }
-    }
-    pairs.set(pids[0], id);
+    pairs.set(owner, id);
   }
 
   // A client without a known start time can only pair by its connect line.
@@ -473,7 +463,7 @@ export function mapConnectionsToClients(
     changed = false;
     const possible = new Map<string, number[]>();
     for (const [index, client] of ordered.entries()) {
-      if (pairs.has(client.pid)) continue;
+      if (pairs.has(client.pid) || nearCount.has(client.pid)) continue;
       // Reconnecting clients race after a daemon restart. Their original
       // process start order says nothing about the new connection numbering.
       if (lifecycle && (lifecycle.daemonStartedAtMs === undefined ||
@@ -490,7 +480,7 @@ export function mapConnectionsToClients(
       const high = Math.min(Number.POSITIVE_INFINITY, ...after);
       possible.set(client.pid, candidates.filter(id => {
         const firstMs = connections.get(id)?.firstMs ?? 0;
-        return id > low && id < high && !taken(id) &&
+        return id > low && id < high && !taken(id) && !connectClaimant.has(id) &&
           firstMs >= client.startMs - START_SLACK_MS && firstMs <= client.startMs + STARTUP_WINDOW_MS;
       }));
     }

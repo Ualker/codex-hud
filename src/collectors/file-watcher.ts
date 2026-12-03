@@ -1,6 +1,5 @@
 /**
- * File watcher for monitoring config and rollout file changes
- * Uses chokidar for efficient file system watching
+ * Discover new sessions by directory and watch the selected files for content changes.
  */
 
 import { watch, type FSWatcher } from 'chokidar';
@@ -19,16 +18,28 @@ export type FileChangeCallback = (
   event: 'add' | 'change' | 'unlink'
 ) => void | Promise<void>;
 
+class FileChanges {
+  private callbacks: FileChangeCallback[] = [];
+
+  onChange(callback: FileChangeCallback): void {
+    this.callbacks.push(callback);
+  }
+
+  protected notify(file: string, event: 'add' | 'change' | 'unlink'): void {
+    for (const callback of this.callbacks) {
+      try {
+        void Promise.resolve(callback(file, event)).catch(error => reportWatcherError('File watcher callback failed', error));
+      } catch (error) {
+        reportWatcherError('File watcher callback failed', error);
+      }
+    }
+  }
+}
+
 /**
- * Chokidar 4+ has no FSEvents backend, so on macOS every watched file and
- * directory holds one kqueue file descriptor. Watching the sessions root
- * unscoped therefore scales with the entire rollout history (measured ~1400
- * fds on a months-old install) and grows by one fd per new rollout forever.
- * New rollouts only ever appear under the current date directory, so date
- * directories that ended before this window are pruned from the watch tree
- * (an ignored directory is never descended into). The window covers today
- * and yesterday including timezone slack. Discovery renews at local midnight
- * so an old month can release its handles even if that directory stays quiet.
+ * Watch recent date directories for new names. The window spans two days
+ * plus timezone slack. The midnight refresh releases old directory handles
+ * even when the filesystem stays quiet.
  */
 const SESSION_DATE_ACTIVE_WINDOW_MS = 48 * 60 * 60 * 1000;
 
@@ -80,12 +91,9 @@ export function isStaleSessionDatePath(
 /**
  * File watcher with cleanup support
  */
-export class FileWatcher {
+export class FileWatcher extends FileChanges {
   private watcher: FSWatcher | null = null;
-  private retiringWatcher: FSWatcher | null = null;
-  private rolloverTimer: NodeJS.Timeout | null = null;
   private missingParentTimer: NodeJS.Timeout | null = null;
-  private callbacks: FileChangeCallback[] = [];
 
   constructor(
     private paths: string[],
@@ -93,10 +101,6 @@ export class FileWatcher {
       usePolling?: boolean;
       /** Only notify callbacks for paths accepted by this predicate. */
       filter?: (filePath: string) => boolean;
-      /** Paths (including directories) chokidar must not watch or descend into. */
-      ignored?: (filePath: string) => boolean;
-      /** Reapply date-based exclusions even when a previous month's parent never changes again. */
-      renewAtMidnight?: boolean;
       /**
        * Debounce events until the file stops growing. Rollout JSONL is
        * appended continuously and every consumer tolerates a partial last
@@ -107,7 +111,7 @@ export class FileWatcher {
        */
       awaitWriteFinish?: boolean;
     } = {}
-  ) {}
+  ) { super(); }
 
   /**
    * Start watching files
@@ -117,13 +121,6 @@ export class FileWatcher {
   }
 
   private arm(): void {
-    const previous = this.watcher;
-    let previouslyWatched: Set<string> | undefined;
-    if (previous) {
-      previouslyWatched = new Set(Object.entries(previous.getWatched()).flatMap(
-        ([directory, names]) => names.map(name => path.join(directory, name))
-      ));
-    }
     if (this.missingParentTimer) {
       clearInterval(this.missingParentTimer);
       this.missingParentTimer = null;
@@ -134,10 +131,9 @@ export class FileWatcher {
     const missingParents = new Set(this.paths.filter(file => !fs.existsSync(path.dirname(file))));
     const watcher = watch(this.paths, {
       persistent: true,
-      ignoreInitial: !previous && missingParents.size === 0,
+      ignoreInitial: missingParents.size === 0,
       usePolling: this.options.usePolling ?? false,
       interval: 1000,
-      ...(this.options.ignored ? { ignored: this.options.ignored } : {}),
       ...(this.options.awaitWriteFinish
         ? {
             awaitWriteFinish: {
@@ -149,35 +145,14 @@ export class FileWatcher {
     });
 
     this.watcher = watcher;
-    // Overlap the subscriptions through ready, including if midnight arrived
-    // while the filesystem was busy or the machine was asleep.
-    if (previous) {
-      if (this.retiringWatcher) void this.retiringWatcher.close().catch(error => reportWatcherError('File watcher close', error));
-      this.retiringWatcher = previous;
-      watcher.once('ready', () => {
-        previouslyWatched = undefined;
-        if (this.retiringWatcher !== previous) return;
-        this.retiringWatcher = null;
-        void previous.close().catch(error => reportWatcherError('File watcher close', error));
-      });
-    }
-    if (this.options.renewAtMidnight) {
-      const now = Date.now();
-      const midnight = new Date(now);
-      midnight.setHours(24, 0, 0, 1);
-      this.rolloverTimer = setTimeout(() => this.arm(), midnight.getTime() - now);
-      this.rolloverTimer.unref();
-    }
     watcher.on('error', (error) => {
       reportWatcherError('File watcher error', error);
     });
-    watcher.on('add', filePath => {
-      // On renewal, also deliver files first discovered while the machine
-      // slept, without announcing every unchanged rollout again.
-      if (!previouslyWatched?.has(filePath)) this.notifyCallbacks(filePath, 'add');
-    });
-    watcher.on('change', (filePath) => this.notifyCallbacks(filePath, 'change'));
-    watcher.on('unlink', (filePath) => this.notifyCallbacks(filePath, 'unlink'));
+    for (const event of ['add', 'change', 'unlink'] as const) {
+      watcher.on(event, file => {
+        if (!this.options.filter || this.options.filter(file)) this.notify(file, event);
+      });
+    }
     if (missingParents.size > 0) {
       this.missingParentTimer = setInterval(() => {
         for (const file of missingParents) {
@@ -208,24 +183,13 @@ export class FileWatcher {
    * Stop watching
    */
   async stop(): Promise<void> {
-    if (this.rolloverTimer) {
-      clearTimeout(this.rolloverTimer);
-      this.rolloverTimer = null;
-    }
     if (this.missingParentTimer) {
       clearInterval(this.missingParentTimer);
       this.missingParentTimer = null;
     }
-    const closing = [this.watcher, this.retiringWatcher];
-    this.watcher = this.retiringWatcher = null;
-    await Promise.all(closing.map(watcher => watcher?.close()));
-  }
-
-  /**
-   * Add a callback for file changes
-   */
-  onChange(callback: FileChangeCallback): void {
-    this.callbacks.push(callback);
+    const watcher = this.watcher;
+    this.watcher = null;
+    await watcher?.close();
   }
 
   /** Change an exact subscription set without reopening the paths it retains. */
@@ -245,21 +209,6 @@ export class FileWatcher {
     for (const file of previous) if (!next.has(file)) this.watcher.unwatch(file);
     for (const file of next) if (!previous.has(file)) this.watcher.add(file);
   }
-
-  private notifyCallbacks(filePath: string, event: 'add' | 'change' | 'unlink'): void {
-    if (this.options.filter && !this.options.filter(filePath)) {
-      return;
-    }
-    for (const callback of this.callbacks) {
-      try {
-        void Promise.resolve(callback(filePath, event)).catch((error) => {
-          reportWatcherError('File watcher callback failed', error);
-        });
-      } catch (error) {
-        reportWatcherError('File watcher callback failed', error);
-      }
-    }
-  }
 }
 
 /**
@@ -272,22 +221,147 @@ export function createConfigWatcher(): FileWatcher {
 
 const ROLLOUT_FILE_PATTERN = /^rollout-.*\.jsonl$/;
 
-/**
- * Create a watcher for session rollout files.
- *
- * chokidar 4+ removed glob support, so globs are treated as literal paths and
- * never match. Watch the sessions root directory and filter rollout files by
- * name instead. Watching the root (not today's dir, which the previous
- * implementation froze at construction time) also keeps the watcher valid
- * across midnight.
- */
-export function createSessionWatcher(): FileWatcher {
-  const sessionsDir = getSessionsDir();
-  return new FileWatcher([sessionsDir], {
-    filter: (filePath) => ROLLOUT_FILE_PATTERN.test(path.basename(filePath)),
-    ignored: (filePath) => isStaleSessionDatePath(sessionsDir, filePath),
-    renewAtMidnight: true,
-  });
+/** Discover names in the active date tree. Changes to file contents belong to
+ * the exact rollout subscriptions, so discovery only opens directory watches. */
+class SessionDirectoryWatcher extends FileChanges {
+  private directories = new Map<string, { identity: string; close(): void }>();
+  private known: Set<string> | null = null;
+  private active = false;
+  private rescan = false;
+  private scanning?: Promise<void>;
+  private midnight?: NodeJS.Timeout;
+  private readonly polling = !['', '0', 'false'].includes((process.env.CHOKIDAR_USEPOLLING ?? '').toLowerCase());
+  private readonly interval = Math.max(1, Number.parseInt(process.env.CHOKIDAR_INTERVAL ?? '', 10) || 1000);
+
+  constructor(private readonly root: string) { super(); }
+
+  start(): void {
+    if (this.active) return;
+    this.active = true;
+    // A default Codex home may not exist until the first turn. Its first
+    // files arrived after startup and must be delivered as additions.
+    this.known = fs.existsSync(this.root) ? null : new Set();
+    this.refresh();
+    this.scheduleMidnight();
+  }
+
+  private scheduleMidnight(): void {
+    const now = Date.now();
+    const next = new Date(now);
+    next.setHours(24, 0, 0, 1);
+    this.midnight = setTimeout(() => {
+      this.refresh();
+      this.scheduleMidnight();
+    }, next.getTime() - now);
+    this.midnight.unref();
+  }
+
+  private subscribe(dir: string, identity: string): void {
+    const old = this.directories.get(dir);
+    if (old?.identity === identity) return;
+    old?.close();
+    const update = () => this.refresh();
+    const poll = () => {
+      fs.watchFile(dir, { interval: this.interval, persistent: false }, update);
+      this.directories.set(dir, { identity, close: () => fs.unwatchFile(dir, update) });
+    };
+    // watchFile can also wait for a missing root without opening its parent.
+    if (!this.polling && identity !== 'missing') {
+      try {
+        const handle = fs.watch(dir, (event, name) => {
+          if (event === 'change' && name && this.known?.has(path.join(dir, name))) return;
+          update();
+        });
+        const subscription = { identity, close: () => handle.close() };
+        this.directories.set(dir, subscription);
+        handle.on('error', error => {
+          if (this.directories.get(dir) !== subscription) return;
+          reportWatcherError('Session directory watcher', error);
+          handle.close();
+          poll();
+          update();
+        });
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reportWatcherError('Session directory watcher', error);
+      }
+    }
+    poll();
+  }
+
+  private refresh(): void {
+    if (!this.active) return;
+    this.rescan = true;
+    if (this.scanning) return;
+    this.scanning = (async () => {
+      while (this.active && this.rescan) {
+        this.rescan = false;
+        try {
+          await this.scan();
+        } catch (error) {
+          reportWatcherError('Session discovery', error);
+        }
+      }
+    })().finally(() => {
+      this.scanning = undefined;
+      if (this.rescan) this.refresh();
+    });
+  }
+
+  private async scan(): Promise<void> {
+    const files = new Set<string>();
+    const dirs = new Set<string>();
+    const pending = [this.root];
+    const now = Date.now();
+    while (this.active && pending.length) {
+      const dir = pending.pop()!;
+      try {
+        const stat = await fs.promises.lstat(dir);
+        if (!this.active) return;
+        if (!stat.isDirectory()) continue;
+        // Subscribe before listing so concurrent additions queue a follow-up.
+        this.subscribe(dir, `${stat.dev}:${stat.ino}`);
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        dirs.add(dir);
+        for (const entry of entries) {
+          const file = path.join(dir, entry.name);
+          if (entry.isDirectory() && !isStaleSessionDatePath(this.root, file, now)) pending.push(file);
+          else if (entry.isFile() && ROLLOUT_FILE_PATTERN.test(entry.name)) files.add(file);
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      }
+    }
+    if (!this.active) return;
+    if (!dirs.has(this.root)) {
+      this.subscribe(this.root, 'missing');
+      dirs.add(this.root);
+    }
+    for (const [dir, subscription] of this.directories) {
+      if (dirs.has(dir)) continue;
+      subscription.close();
+      this.directories.delete(dir);
+    }
+    if (this.known) {
+      for (const file of files) {
+        if (!this.known.has(file)) this.notify(file, 'add');
+      }
+    }
+    this.known = files;
+  }
+
+  async stop(): Promise<void> {
+    this.active = false;
+    clearTimeout(this.midnight);
+    for (const subscription of this.directories.values()) subscription.close();
+    this.directories.clear();
+    await this.scanning;
+  }
+}
+
+export function createSessionWatcher(): SessionDirectoryWatcher {
+  return new SessionDirectoryWatcher(getSessionsDir());
 }
 
 /**
@@ -305,7 +379,7 @@ export function createShellSnapshotWatcher(): FileWatcher {
  */
 export class HudFileWatcher {
   private configWatcher: FileWatcher;
-  private sessionWatcher: FileWatcher | null = null;
+  private sessionWatcher: SessionDirectoryWatcher | null = null;
   private shellSnapshotWatcher: FileWatcher | null = null;
   private rolloutWatcher = new FileWatcher([]);
   private currentRolloutPath: string | null = null;

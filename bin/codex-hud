@@ -747,10 +747,31 @@ parse_control_args() {
     return 0
 }
 
+# A session keeps using the checkout that launched its renderer even after
+# another install takes over the shell aliases. Earlier reattachments sometimes
+# overwrote the marker; only the original entrypoint can reclaim such a session.
+hud_session_checkout() {
+    local session="$1" pane="$2" owner command actual
+    source "$SCRIPT_DIR/lib/tmux-session.sh"
+    owner=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session" @codex_hud_root) || return 1
+    command=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$pane" '#{pane_start_command}') || return 1
+    actual=$(hud_checkout_from_command "$command") || actual=""
+    if [[ -n "$actual" && -x "$actual/bin/codex-hud" && "$actual" != "$owner" && ! "$actual" -ef "$owner" ]]; then
+        if [[ -n "$owner" ]]; then remove_resize_hooks "$session" "$owner" || return 1; fi
+        tmux set-option -q -t "$session" @codex_hud_root "$actual" || return 1
+        owner="$actual"
+    fi
+    if [[ -n "$owner" && ! "$owner" -ef "$HUD_DIR" ]]; then
+        # Remove a duplicate left by an older cross-checkout attach.
+        remove_resize_hooks "$session" "$HUD_DIR" || return 1
+    fi
+    printf '%s\n' "${owner:-$HUD_DIR}"
+}
+
 install_resize_hook() {
-    local session="$1" hook="$2" command="$3"
+    local session="$1" hook="$2" command="$3" alternate="$4"
     local hooks inherited=0 slot previous index next=0 installed=0
-    hooks=$(tmux show-hooks -t "$session" "$hook" 2>/dev/null) || return 1
+    hooks=$(LC_ALL=C.UTF-8 tmux show-hooks -t "$session" "$hook" 2>/dev/null) || return 1
     if [[ -z "$hooks" ]]; then
         # Creating a local hook array shadows the global array in tmux.
         hooks=$(tmux show-hooks -g "$hook" 2>/dev/null) || return 1
@@ -764,7 +785,12 @@ install_resize_hook() {
         fi
         # Includes slot zero installed by older wrappers. A user's command
         # that only mentions the same helper remains an independent hook.
-        [[ "$previous" != "$command" ]] || installed=1
+        if [[ "$previous" == "$command" || "$previous" == "$alternate" ]]; then
+            if [[ "$installed" == 1 ]]; then
+                tmux set-hook -u -t "$session" "$slot" || return 1
+            fi
+            installed=1
+        fi
         (( next > index )) || next=$((index + 1))
     done <<< "$hooks"
     [[ "$installed" == 0 ]] || return 0
@@ -846,7 +872,6 @@ set_fixed_hud_height() {
     fi
 
     tmux set-option -t "$session_name" -q @codex_hud_pane "$hud_pane_id" || return 1
-    tmux set-option -t "$session_name" -q @codex_hud_root "$HUD_DIR" || return 1
     case "${CODEX_HUD_HIDE_TITLES:-}" in
         0|1) tmux set-option -t "$session_name" @codex_hud_hide_titles "$CODEX_HUD_HIDE_TITLES" || return 1 ;;
     esac
@@ -884,18 +909,15 @@ set_fixed_hud_height() {
         tmux resize-pane -t "$hud_pane_id" -y "$height" 2>/dev/null || true
     fi
 
-    local hook_cmd shell_cmd reason hook
+    local hook_cmd alternate reason hook
     if [[ -x "$resize_helper" ]]; then
+        source "$SCRIPT_DIR/lib/tmux-session.sh"
         for reason in client-resized pane-resized; do
             hook="$reason"
             [[ "$reason" != pane-resized ]] || hook=after-resize-pane
-            printf -v shell_cmd '%q ' "$resize_helper" "$session_name" "$reason"
-            # Two parsers: first tmux's quoted command, then the shell command.
-            shell_cmd="${shell_cmd//\\/\\\\}"
-            shell_cmd="${shell_cmd//\"/\\\"}"
-            shell_cmd="${shell_cmd//\$/\\\$}"
-            hook_cmd="run-shell \"$shell_cmd\""
-            install_resize_hook "$session_name" "$hook" "$hook_cmd" || true
+            hook_cmd=$(LC_ALL=C resize_hook_command "$resize_helper" "$session_name" "$reason") || return 1
+            alternate=$(LC_ALL=C.UTF-8 resize_hook_command "$resize_helper" "$session_name" "$reason") || return 1
+            install_resize_hook "$session_name" "$hook" "$hook_cmd" "$alternate" || true
         done
     fi
 }
@@ -1131,6 +1153,7 @@ create_session() {
     tmux new-session -d -s "$SESSION_NAME" -x "$term_width" -y "$term_height" \; \
         set-option -q -t "$CLAIMED_SESSION" @codex_hud_attach_owner "$ATTACH_OWNER"
     SESSION_CREATED="true"
+    tmux set-option -q -t "$SESSION_NAME" @codex_hud_root "$HUD_DIR"
     tmux set-option -q -t "$SESSION_NAME" @codex_hud_namespace "$DATA_NAMESPACE"
     local data_var
     # A server first launched inside cmux may still carry that surface's
@@ -1394,8 +1417,12 @@ main() {
         local hud_pane_id
         hud_pane_id=$(tmux show-option -t "$SESSION_NAME" -qv @codex_hud_pane)
         if [[ -n "$hud_pane_id" ]]; then
-            resolve_hud_height_for_tmux_target "$hud_pane_id"
-            set_fixed_hud_height "$SESSION_NAME" "$hud_pane_id" "$HUD_HEIGHT" "$main_pane_id"
+            local owner
+            owner=$(hud_session_checkout "$SESSION_NAME" "$hud_pane_id") || return 1
+            if [[ "$owner" -ef "$HUD_DIR" ]]; then
+                resolve_hud_height_for_tmux_target "$hud_pane_id"
+                set_fixed_hud_height "$SESSION_NAME" "$hud_pane_id" "$HUD_HEIGHT" "$main_pane_id"
+            fi
         fi
         attach_claimed_session
         return 0
@@ -1674,6 +1701,22 @@ reload_hud_pane_for_session() {
     if ! pane_exists_in_session "$session_name" "$hud_pane"; then
         return 1
     fi
+    local owner
+    owner=$(hud_session_checkout "$session_name" "$hud_pane") || return 1
+    if [[ ! "$owner" -ef "$HUD_DIR" ]]; then
+        local original_command
+        original_command=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$hud_pane" '#{pane_start_command}') || return 1
+        source "$SCRIPT_DIR/lib/tmux-session.sh"
+        local actual
+        actual=$(hud_checkout_from_command "$original_command") || actual=""
+        if [[ ! -x "$owner/bin/codex-hud" || ! "$actual" -ef "$owner" ]]; then
+            warn "Cannot verify the original HUD checkout for $session_name: $owner"
+            return 1
+        fi
+        "$owner/bin/codex-hud" --reload --target "$session_name"
+        return
+    fi
+    build_hud || return 1
     main_pane=$(get_main_pane_id_for_session "$session_name") || return 1
     [[ -n "$main_pane" && "$main_pane" != "$hud_pane" ]] || return 1
     # Rebuild the pane command so the relaunch bakes the caller's *current*
@@ -1718,7 +1761,6 @@ reload_hud() {
     if [[ -z "$session_name" ]]; then
         error "No codex-hud session found for the current directory."
     fi
-    build_hud
     if ! reload_hud_pane_for_session "$session_name"; then
         error "HUD reload failed in session: $session_name"
     fi
@@ -1733,7 +1775,6 @@ reload_hud_all() {
     if [[ -z "$sessions" ]]; then
         error "No codex-hud session found for the current directory."
     fi
-    build_hud
     while IFS= read -r session_name; do
         [[ -z "$session_name" ]] && continue
         if reload_hud_pane_for_session "$session_name"; then

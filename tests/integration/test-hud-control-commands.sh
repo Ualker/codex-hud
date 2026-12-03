@@ -15,7 +15,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$TMUX_DIR" "$(dirname "$HELPER_FILE")"
+mkdir -p "$TMUX_DIR" "$(dirname "$HELPER_FILE")" "$TEST_ROOT/control project"
+PROJECT_DIR="$(cd "$TEST_ROOT/control project" && pwd -P)"
 # The standalone fixture uses ESM like the real HUD, including on Node 22.5
 # before automatic syntax detection became the default.
 printf '%s\n' '{"type":"module"}' > "$TEST_ROOT/package.json"
@@ -70,8 +71,8 @@ wait_for_count() {
   return 1
 }
 
-session_hash="$(hash_cwd "$ROOT_DIR")"
-session_name="codex-hud-codex-hud-${session_hash}-20990101000000-test"
+session_hash="$(hash_cwd "$PROJECT_DIR")"
+session_name="codex-hud-control-project-${session_hash}-20990101000000-test"
 node_path="$(command -v node)"
 helper_escaped="$(printf '%q' "$HELPER_FILE")"
 counter_escaped="$(printf '%q' "$COUNTER_FILE")"
@@ -96,10 +97,10 @@ wait_for_count 1
 
 # A newer sibling must not steal controls from the current pane. Every
 # control also rejects ambiguous external selection before sending anything.
-other_session="codex-hud-codex-hud-${session_hash}-20990102000000-other"
+other_session="codex-hud-control-project-${session_hash}-20990102000000-other"
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux new-session -d -s "$other_session" 'sleep 120'
 for control in --kill --reload --toggle-mode --cycle-details; do
-  if (cd "$ROOT_DIR" && env -u TMUX -u TMUX_PANE TMUX_TMPDIR="$TMUX_DIR" \
+  if (cd "$PROJECT_DIR" && env -u TMUX -u TMUX_PANE TMUX_TMPDIR="$TMUX_DIR" \
       "$ROOT_DIR/bin/codex-hud" "$control" >"$TEST_ROOT/ambiguous.log" 2>&1); then
     echo "Expected $control to reject ambiguous selection" >&2
     exit 1
@@ -108,7 +109,7 @@ for control in --kill --reload --toggle-mode --cycle-details; do
 done
 fixture_socket="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux display-message -p -t "$hud_pane" '#{socket_path}')"
 
-(cd "$ROOT_DIR" && env TMUX="$fixture_socket,0,0" TMUX_PANE="$hud_pane" TMUX_TMPDIR="$TMUX_DIR" \
+(cd "$PROJECT_DIR" && env TMUX="$fixture_socket,0,0" TMUX_PANE="$hud_pane" TMUX_TMPDIR="$TMUX_DIR" \
   "$ROOT_DIR/bin/codex-hud" --toggle-mode >/dev/null)
 for _ in $(seq 1 200); do
   [[ -s "$SIGNAL_FILE" ]] && break
@@ -121,7 +122,7 @@ fi
 
 # --cycle-details is the `t` key without focusing the pane: USR2 to the same
 # process.
-(cd "$ROOT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
+(cd "$PROJECT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
   "$ROOT_DIR/bin/codex-hud" --cycle-details --target "$session_name" >/dev/null)
 for _ in $(seq 1 200); do
   grep -q '^details$' "$SIGNAL_FILE" 2>/dev/null && break
@@ -132,7 +133,7 @@ if ! grep -q '^details$' "$SIGNAL_FILE"; then
   exit 1
 fi
 
-(cd "$ROOT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
+(cd "$PROJECT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
   "$ROOT_DIR/bin/codex-hud" --reload --target "$hud_pane" >/dev/null)
 wait_for_count 2
 
@@ -162,7 +163,7 @@ env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux has-session -t "$other_session"
 # An accepted respawn whose command immediately exits must fail readiness.
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-window-option -t "$session_name" remain-on-exit on
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux respawn-pane -k -t "$hud_pane" 'exit 17'
-if (cd "$ROOT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
+if (cd "$PROJECT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
   "$ROOT_DIR/bin/codex-hud" --reload --target "$session_name" >"$TEST_ROOT/failed-start.log" 2>&1); then
   echo "A HUD that exits on startup must not report reload success" >&2
   exit 1

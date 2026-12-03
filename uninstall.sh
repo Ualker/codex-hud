@@ -104,24 +104,30 @@ remove_alias() {
 # Stop only this checkout's registered HUD panes, leaving main panes alive.
 kill_sessions() {
     command -v tmux >/dev/null 2>&1 || return 0
-    local session hud main command owner pane_session
+    source "$SCRIPT_DIR/bin/lib/tmux-session.sh"
+    local session hud main command owner actual pane_session
     while IFS= read -r session; do
         [[ -n "$session" ]] || continue
         hud=$(tmux show-option -t "$session" -qv @codex_hud_pane 2>/dev/null || true)
         main=$(tmux show-option -t "$session" -qv @codex_hud_main_pane 2>/dev/null || true)
         [[ "$hud" =~ ^%[0-9]+$ && "$main" =~ ^%[0-9]+$ && "$hud" != "$main" ]] || continue
-        owner=$(tmux show-option -t "$session" -qv @codex_hud_root 2>/dev/null || true)
-        [[ -z "$owner" || "$owner" == "$SCRIPT_DIR" ]] || continue
+        owner=$(LC_ALL=C.UTF-8 tmux show-option -t "$session" -qv @codex_hud_root 2>/dev/null || true)
         pane_session=$(tmux display-message -p -t "$hud" '#{session_name}' 2>/dev/null || true)
         [[ "$pane_session" == "$session" ]] || continue
         pane_session=$(tmux display-message -p -t "$main" '#{session_name}' 2>/dev/null || true)
         [[ "$pane_session" == "$session" ]] || continue
-        command=$(tmux display-message -p -t "$hud" '#{pane_start_command}' 2>/dev/null || true)
+        command=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$hud" '#{pane_start_command}' 2>/dev/null || true)
         # A root marker alone can be stale after a manual respawn. Require our
         # entrypoint as well, including for legacy installations without a marker.
-        if [[ "$command" == *"$SCRIPT_DIR/dist/index.js"* || "$command" == *"$SCRIPT_DIR/bin/codex-hud-renderer"* ]]; then
+        actual=$(hud_checkout_from_command "$command") || continue
+        if [[ "$actual" -ef "$SCRIPT_DIR" ]]; then
             tmux kill-pane -t "$hud" 2>/dev/null || continue
+            remove_resize_hooks "$session" "$actual"
+            if [[ -n "$owner" && ! "$owner" -ef "$SCRIPT_DIR" ]]; then
+                remove_resize_hooks "$session" "$owner"
+            fi
             tmux set-option -u -t "$session" @codex_hud_pane 2>/dev/null || true
+            tmux set-option -u -t "$session" @codex_hud_root 2>/dev/null || true
             info "Stopped HUD pane $hud; preserved main pane $main"
         fi
     done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)

@@ -11,7 +11,7 @@ import {
   findRolloutByThreadId,
   type SessionFile,
 } from './session-finder.js';
-import { InvalidJsonlRecord, scanCompleteJsonl } from '../utils/jsonl-tail.js';
+import { InvalidJsonlRecord, JsonlRecordValidationError, scanCompleteJsonl } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
 
@@ -65,7 +65,7 @@ export function parseAgentInactivityTimeoutMs(raw: string | undefined): number {
 
 function requireIdentity(value: unknown, fieldName: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       `Invalid agent spawn activity: ${fieldName} must be a non-empty string.`
     );
   }
@@ -75,7 +75,7 @@ function requireIdentity(value: unknown, fieldName: string): string {
 
 function requireOccurredAtMs(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       'Invalid agent spawn activity: occurredAtMs must be a positive number.'
     );
   }
@@ -121,7 +121,7 @@ export function createAgentState(
 
 function requireRecordTimestampMs(record: JsonRecord): number {
   if (typeof record.timestamp !== 'string') {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
     );
   }
@@ -131,7 +131,7 @@ function requireRecordTimestampMs(record: JsonRecord): number {
       record.timestamp
     );
   if (!match) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
     );
   }
@@ -155,14 +155,14 @@ function requireRecordTimestampMs(record: JsonRecord): number {
     31,
   ];
   if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1]) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
     );
   }
 
   const timestampMs = Date.parse(record.timestamp);
   if (!Number.isFinite(timestampMs)) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
     );
   }
@@ -172,7 +172,7 @@ function requireRecordTimestampMs(record: JsonRecord): number {
 
 function requireTurnId(value: unknown, eventType: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       `Invalid agent lifecycle record: ${eventType}.turn_id must be a non-empty string.`
     );
   }
@@ -190,7 +190,7 @@ function startedAtMs(payload: JsonRecord, recordTimestampMs: number): number {
     !Number.isSafeInteger(payload.started_at) ||
     !Number.isSafeInteger(payload.started_at * 1000)
   ) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: task_started.started_at must be integer Unix seconds or null.'
     );
   }
@@ -214,7 +214,7 @@ export function reduceAgentLifecycleRecord(
 ): AgentState {
   const entry = asRecord(record);
   if (!entry) {
-    throw new Error('Invalid agent lifecycle record: expected a JSON object.');
+    throw new JsonlRecordValidationError('Invalid agent lifecycle record: expected a JSON object.');
   }
 
   const recordTimestampMs = requireRecordTimestampMs(entry);
@@ -229,7 +229,7 @@ export function reduceAgentLifecycleRecord(
 
   const payload = asRecord(entry.payload);
   if (!payload) {
-    throw new Error(
+    throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: event_msg.payload must be a JSON object.'
     );
   }
@@ -421,7 +421,7 @@ function isStartedActivityKind(value: unknown): boolean {
     return false;
   }
 
-  throw new Error(
+  throw new JsonlRecordValidationError(
     'Invalid agent spawn activity: kind must be "started", "interacted", "interrupted", or "completed".'
   );
 }
@@ -497,7 +497,7 @@ interface RootTracker {
   forkedFromId: string | null;
   trackingError: string | null;
   needsReplay: boolean;
-  invalidRecord?: InvalidJsonlRecord;
+  invalidRecord?: { error: InvalidJsonlRecord; version?: FileVersion };
 }
 
 interface TrackedAgentNode extends AgentState {
@@ -511,6 +511,7 @@ interface TrackedAgentNode extends AgentState {
   /** Tracking-error retry backoff so failing nodes do not rescan every cycle. */
   nextRetryAtMs: number;
   retryBackoffMs: number;
+  invalidRecord?: { error: InvalidJsonlRecord; file: string; version: FileVersion; parentTurns: Set<string> };
 }
 
 // Tracking-error retries start at 1s and cap at 10s between attempts.
@@ -815,9 +816,11 @@ export class AgentActivityCollector {
     }
 
     const invalid = root.invalidRecord;
-    const stillInvalid = invalid && await invalid.stillPresent();
+    const sameHistory = !invalid?.version ||
+      !fileWasReplaced(invalid.version, readFileVersion(root.session.path, invalid.version));
+    const stillInvalid = invalid && sameHistory && await invalid.error.stillPresent();
     if (generation !== this.generation) return false;
-    if (stillInvalid) throw invalid;
+    if (stillInvalid) throw invalid.error;
     const observedVersion = readFileVersion(root.session.path, root.lastObservedVersion);
     if (
       root.canonicalValidated &&
@@ -845,7 +848,8 @@ export class AgentActivityCollector {
     let inheritedTurnIds: Set<string> | null = null;
     let eligible = candidate.canonicalValidated;
     let forkError: string | undefined;
-    const seeds: AgentSpawnSeed[] = [];
+    const stagedNodes = new Map<string, TrackedAgentNode>();
+    const touchedThreadIds = new Set<string>();
     try {
       candidate.offset = await scanCompleteJsonl(root.session.path, candidate.offset, async (record) => {
         if (!candidate.canonicalValidated) {
@@ -873,7 +877,10 @@ export class AgentActivityCollector {
         }
         if (eligible) {
           const seed = normalizeAgentSpawnSeed(record);
-          if (seed !== null) seeds.push(seed);
+          if (seed !== null) {
+            touchedThreadIds.add(seed.childThreadId);
+            this.stageSeed(stagedNodes, seed, candidate.session.sessionId, replaced);
+          }
         }
       });
     } catch (error) {
@@ -882,7 +889,13 @@ export class AgentActivityCollector {
         this.setRootTrackingError(forkError);
         return false;
       }
-      root.invalidRecord = error instanceof InvalidJsonlRecord ? error : undefined;
+      // A fork's external history can move the local boundary without editing
+      // this file. Its inherited records never prove a repeatable field error.
+      root.invalidRecord = undefined;
+      if (error instanceof InvalidJsonlRecord) {
+        if (!(error.cause instanceof JsonlRecordValidationError)) root.invalidRecord = { error };
+        else if (candidate.forkedFromId === null) root.invalidRecord = { error, version: observedVersion };
+      }
       throw error;
     }
     if (generation !== this.generation) return false;
@@ -901,12 +914,11 @@ export class AgentActivityCollector {
       throw new Error('Root rollout changed while reading; retrying.');
     }
     if (generation !== this.generation) return false;
-    const stagedNodes = this.stageSeeds(seeds, candidate.session.sessionId, replaced);
     if (replaced) this.nodes.clear();
-    for (const seed of seeds) {
-      const existing = this.nodes.get(seed.childThreadId);
+    for (const id of touchedThreadIds) {
+      const existing = this.nodes.get(id);
       if (existing) {
-        this.nodes.set(seed.childThreadId, {
+        this.nodes.set(id, {
           ...existing,
           nextCheckAtMs: 0,
         });
@@ -915,7 +927,7 @@ export class AgentActivityCollector {
     candidate.lastObservedVersion = observedVersion;
     candidate.trackingError = null;
     this.root = candidate;
-    this.applyStagedNodes(stagedNodes);
+    this.applyStagedNodes(stagedNodes.values());
     this.clearRootTrackingError(root.trackingError, candidate.forkedFromId);
     return true;
   }
@@ -984,6 +996,7 @@ export class AgentActivityCollector {
         ? current.startedAtMs - ROLLOUT_RESOLVE_SLACK_MS
         : undefined;
 
+    let readSource: { file: string; version: FileVersion } | undefined;
     try {
       let rolloutPath = current.rolloutPath;
       let resolvedSessionId: string | null = null;
@@ -999,7 +1012,7 @@ export class AgentActivityCollector {
 
       let observedVersion: FileVersion | null = null;
       try {
-        observedVersion = readFileVersion(rolloutPath, current.lastObservedVersion);
+        observedVersion = readFileVersion(rolloutPath, current.invalidRecord?.version ?? current.lastObservedVersion);
       } catch (error) {
         // A previously validated rollout can move from active sessions to the
         // archive. Let the existing read/re-resolve path handle ENOENT.
@@ -1024,8 +1037,14 @@ export class AgentActivityCollector {
         readOffset = 0;
         resolvedSessionId = current.threadId;
       }
-      const seeds: AgentSpawnSeed[] = [];
+      const stagedNodes = new Map<string, TrackedAgentNode>();
       const replay = async (): Promise<void> => {
+        if (observedVersion) {
+          readSource = { file: rolloutPath!, version: observedVersion };
+          const invalid = current.invalidRecord;
+          if (invalid?.file === rolloutPath && invalid.parentTurns === parent.physicalTurnIds &&
+            !fileWasReplaced(invalid.version, observedVersion) && await invalid.error.stillPresent()) throw invalid.error;
+        }
         const nextOffset = await scanCompleteJsonl(rolloutPath!, readOffset, (record) => {
           if (!candidate.canonicalValidated) {
             if (resolvedSessionId === null) {
@@ -1042,7 +1061,7 @@ export class AgentActivityCollector {
           if (candidate.localBoundaryFound) {
             candidate = { ...candidate, ...reduceAgentLifecycleRecord(candidate, record) };
             const seed = normalizeAgentSpawnSeed(record);
-            if (seed !== null) seeds.push(seed);
+            if (seed !== null) this.stageSeed(stagedNodes, seed, candidate.threadId, replaced);
           }
         });
         candidate.offset = nextOffset;
@@ -1072,7 +1091,7 @@ export class AgentActivityCollector {
         replaced = true;
         readOffset = 0;
         candidate = { ...resetNode(current), rolloutPath };
-        seeds.length = 0;
+        stagedNodes.clear();
         await replay();
       }
       const finalVersion = readFileVersion(rolloutPath, observedVersion);
@@ -1090,49 +1109,40 @@ export class AgentActivityCollector {
         : this.idleCheckIntervalMs;
       candidate.nextCheckAtMs = nowMs + checkInterval;
       if (generation !== this.generation) return;
-      const stagedNodes = this.stageSeeds(seeds, candidate.threadId, replaced);
       if (replaced) this.removeDescendants(candidate.threadId);
       candidate.trackingError = null;
-      this.commitNodeSuccess(current, candidate, stagedNodes);
+      candidate.invalidRecord = undefined;
+      this.commitNodeSuccess(current, candidate, stagedNodes.values());
     } catch (error) {
       if (generation !== this.generation) return;
-      this.setNodeTrackingError(current, errorMessage(error), nowMs);
+      const invalid = error instanceof InvalidJsonlRecord && readSource
+        ? { error, ...readSource, parentTurns: parent.physicalTurnIds } : undefined;
+      this.setNodeTrackingError(current, errorMessage(error), nowMs, invalid);
     }
   }
 
-  private stageSeeds(
-    seeds: readonly AgentSpawnSeed[],
+  private stageSeed(
+    staged: Map<string, TrackedAgentNode>,
+    seed: AgentSpawnSeed,
     parentThreadId: string,
-    rebuilding: boolean = false
-  ): TrackedAgentNode[] {
-    const stagedNodes: TrackedAgentNode[] = [];
-    const stagedThreadIds = new Set<string>();
-    for (const seed of seeds) {
-      if (
-        (!rebuilding && this.nodes.has(seed.childThreadId)) ||
-        stagedThreadIds.has(seed.childThreadId)
-      ) {
-        continue;
-      }
-
-      stagedNodes.push({
-        ...createAgentState(seed, parentThreadId),
-        rolloutPath: null,
-        offset: 0,
-        physicalTurnIds: new Set<string>(),
-        canonicalValidated: false,
-        localBoundaryFound: false,
-        lastObservedVersion: null,
-        nextCheckAtMs: 0,
-        nextRetryAtMs: 0,
-        retryBackoffMs: 0,
-      });
-      stagedThreadIds.add(seed.childThreadId);
-    }
-    return stagedNodes;
+    rebuilding: boolean
+  ): void {
+    if (staged.has(seed.childThreadId) || (!rebuilding && this.nodes.has(seed.childThreadId))) return;
+    staged.set(seed.childThreadId, {
+      ...createAgentState(seed, parentThreadId),
+      rolloutPath: null,
+      offset: 0,
+      physicalTurnIds: new Set<string>(),
+      canonicalValidated: false,
+      localBoundaryFound: false,
+      lastObservedVersion: null,
+      nextCheckAtMs: 0,
+      nextRetryAtMs: 0,
+      retryBackoffMs: 0,
+    });
   }
 
-  private applyStagedNodes(stagedNodes: readonly TrackedAgentNode[]): void {
+  private applyStagedNodes(stagedNodes: Iterable<TrackedAgentNode>): void {
     for (const node of stagedNodes) {
       this.nodes.set(node.threadId, node);
     }
@@ -1150,7 +1160,8 @@ export class AgentActivityCollector {
   private setNodeTrackingError(
     node: TrackedAgentNode,
     concreteCause: string,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    invalidRecord?: TrackedAgentNode['invalidRecord']
   ): void {
     const retryBackoffMs = Math.min(
       Math.max(node.retryBackoffMs * 2, this.trackingErrorRetryMinMs),
@@ -1159,6 +1170,7 @@ export class AgentActivityCollector {
     this.nodes.set(node.threadId, {
       ...node,
       trackingError: concreteCause,
+      invalidRecord,
       retryBackoffMs,
       nextRetryAtMs: nowMs + retryBackoffMs,
     });
@@ -1174,7 +1186,7 @@ export class AgentActivityCollector {
   private commitNodeSuccess(
     previous: TrackedAgentNode,
     candidate: TrackedAgentNode,
-    stagedNodes: readonly TrackedAgentNode[] = []
+    stagedNodes: Iterable<TrackedAgentNode>
   ): void {
     candidate.retryBackoffMs = 0;
     candidate.nextRetryAtMs = 0;

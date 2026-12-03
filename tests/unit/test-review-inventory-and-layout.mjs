@@ -90,8 +90,10 @@ try {
   assert.equal(getSpinnerFrame(), still);
   delete process.env.CODEX_HUD_ANIMATION;
   const rows = [{ id: 'a', tmuxSession: 'hud-a' }, { id: 'read-only' }, { id: 'b', tmuxSession: 'hud-b' }];
-  assert.equal(moveSelection(rows, 'a', 1), 'b');
-  assert.equal(moveSelection([{ id: 'read-only' }], undefined, 1), undefined);
+  assert.equal(moveSelection(rows, 'a', 1), 'read-only');
+  assert.equal(moveSelection(rows, 'read-only', 1), 'b');
+  assert.equal(moveSelection(rows, 'b', -1), 'read-only');
+  assert.equal(moveSelection([{ id: 'read-only' }], undefined, 1), 'read-only');
   console.log('test-review-inventory-and-layout: PASS');
 } finally {
   if (oldHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldHome;

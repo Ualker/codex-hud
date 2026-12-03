@@ -49,20 +49,18 @@ const marked = renderHud(
 ).map(stripAnsi);
 assert.equal(marked.length, 2, 'one row per session');
 assert.ok(
-  marked[1].startsWith('  [me] ') && marked[1].includes('proj-b'),
-  `the bound session row carries the marker: ${marked[1]}`
+  marked[1].startsWith('> [me] proj-b'),
+  `the selected bound session carries both markers: ${marked[1]}`
 );
 assert.ok(
   marked[0].startsWith('  ') && marked[0].includes('proj-a'),
   `other rows stay aligned with a blank marker: ${marked[0]}`
 );
 
-// Without a bound session no row is marked, and alignment is unchanged.
+// Without a binding, the first history row is selected and none claims [me].
 const unmarked = renderHud(baseData, options).map(stripAnsi);
-assert.ok(
-  unmarked.every((row) => row.startsWith('  ')),
-  'no marker without a bound session'
-);
+assert.ok(unmarked.every(row => !row.includes('[me]')));
+assert.ok(unmarked[0].startsWith('> proj-a') && unmarked[1].startsWith('  proj-b'));
 
 // A confirmed fresh `/new` prompt outranks the stale phase word: the row's
 // state describes the previous session until the first message rebinds it.

@@ -39,11 +39,24 @@ self_check() {
     fi
 
     if command_exists tmux; then
-        info "tmux $(tmux -V)"
-        local pane_index
-        pane_index=$(tmux show-options -gqv pane-base-index)
-        if [[ -n "$pane_index" && "$pane_index" != "0" ]]; then
-            info "tmux pane-base-index=$pane_index (supported)"
+        local pane_index version query_flags=()
+        # -N (tmux 3.2+) also tells managed clients not to start a server.
+        if version=$(tmux -N -V 2>/dev/null); then
+            query_flags=(-N)
+        elif ! version=$(tmux -V 2>/dev/null); then
+            version=unknown
+        fi
+        info "tmux $version"
+        # An installed tmux may have no server until the first HUD starts.
+        if pane_index=$(LC_ALL=C tmux "${query_flags[@]}" show-options -gqv pane-base-index 2>&1); then
+            if [[ -n "$pane_index" && "$pane_index" != "0" ]]; then
+                info "tmux pane-base-index=$pane_index (supported)"
+            fi
+        else
+            case "$pane_index" in
+                *"no server running"*|*"No such file or directory"*|*"Connection refused"*) ;;
+                *) warn "Unable to read tmux options: $pane_index"; failures=$((failures + 1)) ;;
+            esac
         fi
     else
         warn "tmux not found in PATH"
@@ -85,40 +98,13 @@ self_check() {
         info "HUD build output is current"
     fi
 
-    # Render errors and uncaught exceptions land in the diagnostics log (see
-    # src/utils/hud-log.ts for the resolution chain mirrored here), but until
-    # now nothing displayed it — and this command is where users look first
-    # when the HUD misbehaves. History is not a current fault, so log entries
-    # never count as self-check failures.
-    local log_file="${CODEX_HUD_LOG_FILE:-}"
-    if [[ "$(printf '%s' "$log_file" | tr '[:upper:]' '[:lower:]')" == "off" ]]; then
-        info "HUD diagnostics logging is disabled (CODEX_HUD_LOG_FILE=off)"
-    else
-        if [[ -z "$log_file" ]]; then
-            local log_candidates=()
-            if [[ "$OSTYPE" == darwin* ]]; then
-                log_candidates+=("$HOME/Library/Logs/codex-hud/hud.log")
-            fi
-            if [[ -n "${XDG_STATE_HOME:-}" ]]; then
-                log_candidates+=("$XDG_STATE_HOME/codex-hud/hud.log")
-            else
-                log_candidates+=("$HOME/.local/state/codex-hud/hud.log")
-            fi
-            log_candidates+=("${TMPDIR:-/tmp}/codex-hud/hud.log")
-            local log_candidate
-            log_file="${log_candidates[0]}"
-            for log_candidate in "${log_candidates[@]}"; do
-                if [[ -f "$log_candidate" ]]; then
-                    log_file="$log_candidate"
-                    break
-                fi
-            done
-        fi
-        if [[ -s "$log_file" ]]; then
-            info "Recent HUD diagnostics ($log_file):"
-            tail -n 5 "$log_file" | cut -c 1-300 | sed 's/^/    /'
+    if command_exists node; then
+        if [[ -f "$HUD_DIR/dist/doctor.js" ]]; then
+            # The path checker returns the number of distinct errors it printed.
+            node "$HUD_DIR/dist/doctor.js" --text-paths || failures=$((failures + $?))
         else
-            info "No HUD diagnostics logged ($log_file)"
+            warn "Cannot check Codex data directories and HUD log until built: npm run build"
+            failures=$((failures + 1))
         fi
     fi
 

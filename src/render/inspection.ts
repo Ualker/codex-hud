@@ -13,14 +13,16 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   const questionCount = inOverview ? selected?.pendingQuestionCount : data.pendingQuestionCount;
   const entries = [
     ...(selected ? [
-      `Target: ${selected.tmuxSession}`,
+      selected.tmuxSession ? `Target: ${selected.tmuxSession}` : 'Log only · no live HUD to open',
       `Session: ${selected.id}`,
       `Directory: ${selected.cwd ?? 'unknown'}`,
+      ...(!selected.tmuxSession && selected.rolloutPath ? [`Rollout: ${selected.rolloutPath}`] : []),
       `Selected state: ${selected.unavailable ? 'session log unavailable' : selected.turnActivity?.phase ?? 'waiting for first turn'}`,
-      'Enter in overview: open this target',
+      ...(selected.refreshing ? ['Updating session log'] : []),
+      ...(selected.tmuxSession ? ['Enter in overview: open this target'] : []),
     ] : inOverview ? [
       'No available overview target',
-      'Return to overview and select an open session with j/k.',
+      'Return to overview and select a session with j/k.',
     ] : [
       `Target: ${data.hudSession ?? 'no tmux target'}`,
       `Session: ${data.session?.id ?? 'not bound yet'}`,

@@ -166,10 +166,10 @@ interface QuotaCandidate {
 }
 
 type RolloutMetadata = NonNullable<ReturnType<typeof peekRolloutMetadata>>;
-// The discovery cache owns the metadata lifetime. Keep one last lookup per
-// file, including misses, so static logs for other pools cost no tail rereads.
+// The discovery cache owns the metadata lifetime. A successful lookup with
+// no matching record is reusable for the same pool (including no pool).
 const pooledTails = new WeakMap<RolloutMetadata, {
-  pool: string; version: FileVersion; reading: AccountRateLimits | null;
+  pool?: string; version: FileVersion; reading: AccountRateLimits | null;
 }>();
 
 async function readCandidateTail(file: string, metadata: RolloutMetadata, pool?: string) {
@@ -177,22 +177,27 @@ async function readCandidateTail(file: string, metadata: RolloutMetadata, pool?:
   const cached = pooledTails.get(metadata);
   if (cached && cached.pool === pool && sameFileVersion(cached.version, version)) return cached.reading;
   const reading = await readTailSnapshot(file, version.size, pool);
-  if (pool !== undefined && reading !== undefined) pooledTails.set(metadata, { pool, version, reading });
+  if (reading !== undefined) pooledTails.set(metadata, { pool, version, reading });
   return reading;
 }
 
-async function quotaCandidates(activePaths: readonly string[], now: number): Promise<QuotaCandidate[]> {
+async function quotaCandidates(activePaths: readonly string[], now: number) {
   const root = getSessionsDir();
   const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
   const since = now - LOOKBACK_MS;
   const paths = new Set<string>();
+  let complete = true;
+  const recordError = (error: unknown): void => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') complete = false;
+  };
   const days = Array.from({ length: LOOKBACK_DAYS + 1 }, async (_, daysAgo) => {
     const date = new Date(now);
     date.setDate(date.getDate() - daysAgo);
     try {
       const dir = await fs.realpath(dateDirectory(root, date));
       if (dir.startsWith(rootPrefix)) await addDirectoryFiles(dir, paths);
-    } catch { /* Missing or unreadable date directories contribute no snapshots. */ }
+    } catch (error) { recordError(error); }
   });
   const [bindings, indexed] = await Promise.all([
     process.env.TMUX ? listOpenHudBindings() : [],
@@ -206,7 +211,7 @@ async function quotaCandidates(activePaths: readonly string[], now: number): Pro
     try {
       const canonical = await fs.realpath(file);
       if (canonical.startsWith(rootPrefix)) paths.add(canonical);
-    } catch { /* The rollout may have been archived since the index was read. */ }
+    } catch (error) { recordError(error); }
   }));
 
   const files = [...paths];
@@ -216,22 +221,24 @@ async function quotaCandidates(activePaths: readonly string[], now: number): Pro
       try {
         const stat = await fs.lstat(file);
         if (stat.isFile() && stat.mtimeMs >= since) candidates.push({ file, mtimeMs: stat.mtimeMs });
-      } catch { /* Files may disappear between listing and stat. */ }
+      } catch (error) { recordError(error); }
     }));
   }
-  return candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file));
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file));
+  return { candidates, complete };
 }
 
-/** Without a bound pool, use the newest informative reading in the namespace. */
+/** Null is a confirmed miss within the scan budget. Undefined means a read failed. */
 export async function findLatestAccountRateLimits(
   activePaths: readonly string[] = [],
   pool?: string
-): Promise<AccountRateLimits | null> {
+): Promise<AccountRateLimits | null | undefined> {
   let candidates: QuotaCandidate[];
+  let complete: boolean;
   try {
-    candidates = await quotaCandidates(activePaths, Date.now());
+    ({ candidates, complete } = await quotaCandidates(activePaths, Date.now()));
   } catch {
-    return null;
+    return undefined;
   }
 
   let newest: AccountRateLimits | null = null;
@@ -255,6 +262,7 @@ export async function findLatestAccountRateLimits(
     for (const { file } of batch) {
       const metadata = peekRolloutMetadata(file);
       const expected = parseRolloutFilename(path.basename(file))?.sessionId;
+      if (!metadata) complete = false;
       if (metadata?.sessionId && (!expected || expected === metadata.sessionId)) {
         reads.push(readCandidateTail(file, metadata, pool));
       }
@@ -262,6 +270,7 @@ export async function findLatestAccountRateLimits(
     opened += reads.length;
     const snapshots = await Promise.all(reads);
     for (const snapshot of snapshots) {
+      if (snapshot === undefined) complete = false;
       if (!snapshot) {
         continue;
       }
@@ -287,7 +296,7 @@ export async function findLatestAccountRateLimits(
       observedAt: newestWindowless.observedAt,
     };
   }
-  return newest;
+  return newest ?? (complete ? null : undefined);
 }
 
 /**

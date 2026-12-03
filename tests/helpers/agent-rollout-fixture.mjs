@@ -13,6 +13,14 @@ export function makeAgentTestRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), AGENT_TEST_PREFIX));
 }
 
+export function readTmuxPaneIdentity(tmux, target) {
+  const format = '#{socket_path},#{pid},#{session_id},#{pane_id}';
+  const result = String(tmux(['display-message', '-p', '-t', target, format])).trimEnd();
+  const identity = /^(.+,\d+),\$(\d+),(%\d+)$/.exec(result);
+  if (!identity) throw new Error(`Missing tmux identity for ${target}: ${result}`);
+  return { server: `${identity[1]},${identity[2]}`, pane: identity[3] };
+}
+
 export function cleanupAgentTestRoot(rootPath) {
   const realRoot = fs.realpathSync(rootPath);
   const realTmp = fs.realpathSync(os.tmpdir());

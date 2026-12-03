@@ -466,10 +466,9 @@ function mergeTokenUsage(previous: TokenUsageInfo | null, update: TokenUsageInfo
   return merged;
 }
 
-interface HistoricalUsage {
-  info: TokenUsageInfo | null;
-  timestamp: string;
-  quota?: { limits: RateLimitSnapshot; timestamp: string };
+interface HistoricalReadings {
+  usage?: { info: TokenUsageInfo | null; timestamp: string };
+  quota?: { limits: RateLimitSnapshot | null; timestamp: string };
 }
 
 /**
@@ -479,7 +478,7 @@ interface HistoricalUsage {
  * be outside the bounded windows. `update_plan` is converted to a synthetic
  * plan event so its latest state survives without creating an orphaned call.
  */
-function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], usage?: HistoricalUsage): RolloutLine | undefined {
+function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], readings: HistoricalReadings): RolloutLine | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
   if (
     record.type === 'session_meta' ||
@@ -491,16 +490,14 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
 
   if (record.type === 'event_msg') {
     const payload = record.payload as EventMsgPayload;
-    const update = usage && tokenUsageUpdate(payload);
-    if (usage && update) {
-      usage.info = mergeTokenUsage(usage.info, update);
-      usage.timestamp = record.timestamp;
+    const update = readings.usage && tokenUsageUpdate(payload);
+    if (readings.usage && update) {
+      readings.usage.info = mergeTokenUsage(readings.usage.info, update);
+      readings.usage.timestamp = record.timestamp;
     }
-    if (usage && (payload.type === 'token_count' || payload.type === 'rate_limit') && payload.rate_limits) {
-      usage.quota = {
-        limits: retainRateLimitWindows(usage.quota?.limits, payload.rate_limits, Date.parse(record.timestamp)),
-        timestamp: record.timestamp,
-      };
+    if (readings.quota && (payload.type === 'token_count' || payload.type === 'rate_limit') && payload.rate_limits) {
+      readings.quota.limits = retainRateLimitWindows(readings.quota.limits, payload.rate_limits, Date.parse(record.timestamp));
+      readings.quota.timestamp = record.timestamp;
     }
     switch (payload.type) {
       case 'turn_started':
@@ -597,7 +594,7 @@ async function readSkippedHistoryState(
   rolloutPath: string,
   fromOffset: number,
   toOffset: number,
-  usage?: HistoricalUsage
+  readings: HistoricalReadings
 ): Promise<HistoryStateScan> {
   if (toOffset <= fromOffset) {
     return { records: [], malformedLines: 0 };
@@ -612,7 +609,7 @@ async function readSkippedHistoryState(
   let rejected = false;
   let scannedBytes = 0;
   let recoveredTitle = false;
-  const markers = usage ? HISTORY_WITH_TOKENS : HISTORY_STATE_MARKERS;
+  const markers = readings.usage || readings.quota ? HISTORY_WITH_TOKENS : HISTORY_STATE_MARKERS;
 
   const resetLine = (): void => {
     lineFragments = [];
@@ -679,7 +676,7 @@ async function readSkippedHistoryState(
           ? lineFragments[0]
           : Buffer.concat(lineFragments, lineBytes);
         const recovered = recoverHistoryStateRecord(
-          JSON.parse(line.toString('utf8')) as RolloutLine, records, usage
+          JSON.parse(line.toString('utf8')) as RolloutLine, records, readings
         );
         if (recovered) {
           const isTitle = isTitleMessageRecord(recovered);
@@ -779,13 +776,11 @@ async function readRolloutBatch(
   // rather than render a bound session with no capacity information.
   let hasTokenCount = false;
   let tailHasUsage = false;
-  let tailHasQuota = false;
   let tailHasWindow = false;
   for (const record of tail.records) {
     const event = record.payload as EventMsgPayload;
     if (record.type !== 'event_msg' || (event.type !== 'token_count' && event.type !== 'rate_limit')) continue;
     if (event.rate_limits) {
-      tailHasQuota = true;
       tailHasWindow ||= statesRateLimitWindow(event.rate_limits);
     }
     if (event.type === 'token_count') {
@@ -798,13 +793,15 @@ async function readRolloutBatch(
     return readWholeSpan(0);
   }
 
-  // Some token_count events update quota only. Recover a single accumulated
-  // usage snapshot when the tail cannot supply all counters and the window.
-  const needsEarlierUsage = !tailHasUsage || (tailHasQuota && !tailHasWindow);
-  const usage: HistoricalUsage | undefined = needsEarlierUsage ? { info: null, timestamp: '' } : undefined;
+  // Usage and quota can arrive on separate events. Recover only the readings
+  // the tail cannot supply, including windows preceding a credit-only event.
+  const readings: HistoricalReadings = {
+    usage: tailHasUsage ? undefined : { info: null, timestamp: '' },
+    quota: tailHasWindow ? undefined : { limits: null, timestamp: '' },
+  };
   const headState: BatchRecord[] = [];
   for (const record of head.records) {
-    const recovered = recoverHistoryStateRecord(record, headState, usage);
+    const recovered = recoverHistoryStateRecord(record, headState, readings);
     if (recovered) headState.push(recovered);
   }
   // Both the head and the skipped-state scan recover the first prompt; a
@@ -813,15 +810,15 @@ async function readRolloutBatch(
     rolloutPath,
     head.nextOffset,
     tail.recordsStartOffset,
-    usage
+    readings
   );
-  if (usage?.info) {
-    middleState.records.push({ timestamp: usage.timestamp, type: 'event_msg',
-      payload: { type: 'token_count', info: usage.info } });
+  if (readings.usage?.info) {
+    middleState.records.push({ timestamp: readings.usage.timestamp, type: 'event_msg',
+      payload: { type: 'token_count', info: readings.usage.info } });
   }
-  if (usage?.quota) {
-    middleState.records.push({ timestamp: usage.quota.timestamp, type: 'event_msg',
-      payload: { type: 'rate_limit', rate_limits: usage.quota.limits } });
+  if (readings.quota?.limits) {
+    middleState.records.push({ timestamp: readings.quota.timestamp, type: 'event_msg',
+      payload: { type: 'rate_limit', rate_limits: readings.quota.limits } });
   }
 
   return {
@@ -1407,18 +1404,13 @@ export async function parseRolloutFile(
       // Tools do not survive an aborted turn: without this, interrupted
       // calls would spin as "running" forever and hold the current-tool slot.
       finishRunningCalls(timestamp, 'error');
-    } else if (payload.type === 'agent_reasoning') {
+    } else if (payload.type === 'agent_reasoning' || payload.type === 'agent_message') {
+      if (!matchesActiveTurn(turnActivity, payload.turn_id, true)) continue;
+      const responding = payload.type === 'agent_message';
+      if (responding) lastAssistantMessageTime = timestamp;
       turnActivity = transitionTurn(
         turnActivity,
-        'thinking',
-        timestamp,
-        { turnId: payload.turn_id }
-      );
-    } else if (payload.type === 'agent_message') {
-      lastAssistantMessageTime = timestamp;
-      turnActivity = transitionTurn(
-        turnActivity,
-        'responding',
+        responding ? 'responding' : 'thinking',
         timestamp,
         { turnId: payload.turn_id }
       );

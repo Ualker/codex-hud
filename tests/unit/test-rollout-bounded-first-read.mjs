@@ -172,6 +172,31 @@ try {
   assert.deepEqual(reopenedUsage.rateLimits, liveUsage.rateLimits);
   assert.deepEqual(reopenedUsage.rateLimitsAt, liveUsage.rateLimitsAt);
 
+  // Complete usage at EOF does not replace an earlier quota. Exercise both
+  // locations the bounded reader recovers: the head and the skipped middle.
+  for (const inMiddle of [false, true]) {
+    const file = rolloutPath(`usage-only-tail-${inMiddle}`);
+    const observed = at(5, 'event_msg', { type: 'rate_limit', rate_limits: {
+      limit_id: 'codex', primary: quotaWindow, rate_limit_reached_type: 'five_hour',
+    } });
+    write(file, [sessionMeta('usage-only-tail'), ...(inMiddle ? [filler(0), filler(1)] : []), observed]);
+    const live = new RolloutParser();
+    live.setRolloutPath(file);
+    await live.parse();
+    const output = at(6, 'response_item', { type: 'function_call_output', call_id: 'large', output: 'x'.repeat(3_325_000) });
+    fs.appendFileSync(file, [output, tokenCount(54321)].map(row => JSON.stringify(row) + '\n').join(''));
+    const expected = await live.parse();
+    const reload = new RolloutParser();
+    reload.setRolloutPath(file);
+    const actual = await reload.parse();
+    assert.equal(actual.partialHistory, true);
+    assert.equal(expected.rateLimits.rate_limit_reached_type, 'five_hour');
+    assert.deepEqual(actual.rateLimits, expected.rateLimits);
+    assert.deepEqual(actual.rateLimitsAt, new Date(observed.timestamp));
+    assert.deepEqual(actual.tokenUsage, expected.tokenUsage);
+    assert.equal(actual.tokenUsage.last_token_usage.total_tokens, 54321);
+  }
+
   // ---- a large rollout reads a bounded head and tail -----------------------
   const big = rolloutPath('019f1111-a111-7111-8111-111111111111');
   const midCalls = [];

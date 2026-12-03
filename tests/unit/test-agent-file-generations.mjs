@@ -29,6 +29,27 @@ const create = options => {
   collector.setRootSession(rolloutSessionFile(main, rootId));
   return collector;
 };
+function countReads(file) {
+  const original = fsp.open;
+  let bytes = 0;
+  fsp.open = async (...args) => {
+    const handle = await original(...args);
+    if (args[0] === file) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...parameters) => {
+        const result = await read(...parameters);
+        bytes += result.bytesRead;
+        return result;
+      };
+    }
+    return handle;
+  };
+  syncBuiltinESMExports();
+  return {
+    bytes: () => bytes,
+    restore() { fsp.open = original; syncBuiltinESMExports(); },
+  };
+}
 try {
   fs.writeFileSync(main, encode(rootRecords));
   fs.writeFileSync(child, running);
@@ -100,44 +121,58 @@ try {
   // A rejected append must not turn every poll into a replay of the valid
   // 8 MiB prefix. Place the broken line outside both file-version samples.
   const filler = encode([{ type: 'padding', payload: 'x'.repeat(8192) }]);
-  fs.writeFileSync(main, encode(rootRecords.slice(0, 2)) + filler.repeat(1024));
-  const healthyBytes = fs.statSync(main).size;
-  const afterError = create();
-  await afterError.collect();
-  fs.appendFileSync(main, '{bad}\n' + encode([rootRecords[2]]) + filler);
-  const restoreFailure = freezeFileRevision(main);
-  const originalOpen = fsp.open;
-  let historyBytes = 0;
-  try {
-    fsp.open = async (...args) => {
-      const handle = await originalOpen(...args);
-      if (args[0] === main) {
-        const read = handle.read.bind(handle);
-        handle.read = async (...parameters) => {
-          const result = await read(...parameters);
-          historyBytes += result.bytesRead;
-          return result;
-        };
+  const validSpawn = encode([rootRecords[2]]);
+  for (const [invalid, repair, message] of [
+    ['{bad}\n', '{   }\n', /Invalid JSONL record at byte/],
+    [validSpawn.replace('/root/review', '/root/revie/'), validSpawn, /agentPath leaf.*at byte/],
+  ]) {
+    fs.writeFileSync(main, encode(rootRecords.slice(0, 2)) + filler.repeat(1024));
+    const healthyBytes = fs.statSync(main).size;
+    const afterError = create();
+    await afterError.collect();
+    fs.appendFileSync(main, invalid + encode([rootRecords[2]]) + filler);
+    const restoreFailure = freezeFileRevision(main);
+    const reads = countReads(main);
+    try {
+      await assert.rejects(afterError.collect(), { code: 'JSONL_INVALID', message });
+      const initialBytes = reads.bytes();
+      for (let retry = 0; retry < 3; retry++) {
+        await assert.rejects(afterError.collect(), { code: 'JSONL_INVALID', message });
       }
-      return handle;
-    };
-    syncBuiltinESMExports();
-    await assert.rejects(afterError.collect(), { code: 'JSONL_INVALID' });
-    historyBytes = 0;
-    for (let retry = 0; retry < 3; retry++) {
-      await assert.rejects(afterError.collect(), { code: 'JSONL_INVALID' });
+      assert.equal(reads.bytes() - initialBytes, 3 * (1 + Buffer.byteLength(invalid)),
+        'three retries only read the broken record and its delimiters');
+      assert.equal(Buffer.byteLength(invalid), Buffer.byteLength(repair));
+      const handle = fs.openSync(main, 'r+');
+      try { fs.writeSync(handle, Buffer.from(repair), 0, Buffer.byteLength(repair), healthyBytes); }
+      finally { fs.closeSync(handle); }
+      assert.equal((await afterError.collect(now + 45000)).visibleAgentCount, 1,
+        'an equal-length repair in the middle of a frozen revision commits the previously rejected batch');
+    } finally {
+      reads.restore();
+      restoreFailure();
     }
-    assert.equal(historyBytes, 3 * Buffer.byteLength('\n{bad}\n'),
-      'three retries only read the broken record and its delimiters');
-    const handle = fs.openSync(main, 'r+');
-    try { fs.writeSync(handle, Buffer.from('{   }\n'), 0, 6, healthyBytes); }
-    finally { fs.closeSync(handle); }
-    assert.equal((await afterError.collect(now + 45000)).visibleAgentCount, 1,
-      'an equal-length repair in the middle of a frozen revision commits the previously rejected batch');
+  }
+  fs.writeFileSync(main, encode(rootRecords));
+  const childPrefix = encode([meta, started]) + encode([{ timestamp, type: 'padding', text: 'x'.repeat(8192) }]).repeat(1024);
+  const childTurn = encode([taskStarted({ timestamp, turnId: 'q', startedAt: now / 1000 })]);
+  const badTurn = childTurn.replace('"turn_id":"q"', '"turn_id":" "');
+  fs.writeFileSync(child, childPrefix + badTurn + encode([{ timestamp, type: 'padding', text: 'y'.repeat(8192) }]));
+  const tree = create();
+  const restoreChildFailure = freezeFileRevision(child);
+  const childReads = countReads(child);
+  try {
+    const status = async ms => (await tree.collect(ms)).rows.find(row => row.threadId === childId)?.status;
+    assert.equal(await status(now), 'tracking-error');
+    const initialBytes = childReads.bytes();
+    assert.equal(await status(now + 30_000), 'tracking-error');
+    assert.equal(childReads.bytes() - initialBytes, Buffer.byteLength(badTurn) + 1);
+    const fd = fs.openSync(child, 'r+');
+    try { fs.writeSync(fd, Buffer.from(childTurn), 0, Buffer.byteLength(childTurn), Buffer.byteLength(childPrefix)); }
+    finally { fs.closeSync(fd); }
+    assert.equal(await status(now + 60_000), 'running');
   } finally {
-    fsp.open = originalOpen;
-    syncBuiltinESMExports();
-    restoreFailure();
+    childReads.restore();
+    restoreChildFailure();
   }
   console.log('test-agent-file-generations: PASS');
 } finally { cleanupAgentTestRoot(root); }
