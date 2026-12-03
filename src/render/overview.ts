@@ -72,6 +72,16 @@ function overviewAddress(
   return session.id.length > 8 ? session.id.slice(0, 8) : session.id;
 }
 
+/** A short pane must identify the selected target even when warnings also need the row. */
+function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[]): string {
+  const title = compactSessionTitle(session.title, session.cwd) || overviewAddress(session);
+  const room = Math.max(0, width - 2);
+  const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(room / 2));
+  const tail = truncateAnsi(details.filter(Boolean).join(' · '), room - minimumTitle - 2);
+  const name = truncateAnsi(title, room - (tail ? visualLength(tail) + 2 : 0));
+  return theme.selection(truncateAnsi(`> ${colors.bold(name)}${tail ? '  ' + tail : ''}`, width));
+}
+
 export function renderOverviewLayout(
   data: HudData,
   layout: LayoutConfig,
@@ -155,7 +165,7 @@ export function renderOverviewLayout(
   const reserved = warnings + Number(Boolean(scanningNote)) + Number(showSummary);
   const capacity = Math.max(1, maxLines - reserved);
   const selected = selectedSession(allSessions, data.overviewSelectionId, data.overviewSelfSessionId);
-  const focus = data.overviewSelectionId ?? (capacity === 1 ? selected?.id ?? data.overviewSelfSessionId : undefined);
+  const focus = data.overviewSelectionId ?? (capacity === 1 || selected?.id !== data.overviewSelfSessionId ? selected?.id : undefined);
   const overview = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity);
 
   const formatAge = (timestamp: Date | undefined): string =>
@@ -166,7 +176,6 @@ export function renderOverviewLayout(
     if (session.unavailable) {
       return theme.warning('Unknown');
     }
-    if (session.refreshing) return colors.dim('Updating');
     // An open session that has never run a turn is not unknown; Codex simply
     // has not written a rollout for it yet.
     if (session.neverStarted) {
@@ -176,6 +185,7 @@ export function renderOverviewLayout(
     if (session.freshPrompt) {
       return colors.dim('Ready');
     }
+    if (session.refreshing && !needsAttention(session)) return colors.dim('Updating');
     const phase = session.turnActivity?.phase;
     switch (phase) {
       case 'awaiting-approval':
@@ -200,6 +210,30 @@ export function renderOverviewLayout(
         return colors.dim('Unknown');
     }
   };
+
+  if (maxLines <= 2) {
+    const shortQuota = quotaAlert && renderRateLimitLine(data, width, now, { compact: true });
+    const warning = healthLine ?? (unavailableCount ? theme.warning(`${unavailableCount} unavailable`) : '');
+    const alerts = [data.uiNotice, shortQuota, warning, scanningNote].filter((line): line is string => Boolean(line));
+    const banner = alerts.join(' · ') || summaryLine;
+    const separateBanner = maxLines === 2 && banner;
+    const details = separateBanner ? [] : [...alerts];
+    if (selected) {
+      // Even two clipped titles with the same prefix must change when navigation moves.
+      if (allSessions.length > 1) details.unshift(colors.dim(`${allSessions.indexOf(selected) + 1}/${allSessions.length}`));
+      details.push(phaseLabel(selected));
+      if (!selected.freshPrompt && selected.pendingQuestionCount) details.push(theme.warning(`Q${selected.pendingQuestionCount}`));
+      if (selected.id === data.overviewSelfSessionId) details.push('[me]');
+      if (!selected.tmuxSession && !scanning && !data.uiNotice) details.push('log only');
+    }
+    const rowWidth = separateBanner ? width : headingWidth;
+    const row = selected ? compactSelectedRow(selected, rowWidth, details)
+      : truncateAnsi(['No selection · j/k choose', ...details].join(' · '), rowWidth);
+    if (measure && selected && rowWidth >= 4) measure.selectedOverviewRow = { session: selected, line: separateBanner ? 1 : 0 };
+    const lines = separateBanner ? [truncateAnsi(banner, headingWidth), row] : [row];
+    if (quotaCalm && !quotaAlert && lines.length < maxLines) lines.push(quotaCalm);
+    return finish(lines, Math.max(lines.length, allSessions.length + warnings + Number(Boolean(summaryLine)) + Number(scanning)));
+  }
 
   // Pad the leading columns to shared widths so the overview scans as a table.
   const projectNames = overview.sessions.map((session) => {
@@ -334,7 +368,7 @@ export function renderOverviewLayout(
   const hidden = allSessions.length - overview.sessions.length;
   if (hidden) {
     const last = rows.length - (overview.pinned ? 2 : 1);
-    rows[last] = markHiddenRows(rows[last], hidden, width);
+    if (overview.sessions[last] !== selected || width >= 16) rows[last] = markHiddenRows(rows[last], hidden, width);
   }
   if (scanningNote) {
     rows.push(scanningNote);
@@ -347,6 +381,10 @@ export function renderOverviewLayout(
     rows.unshift(quotaAlert);
   } else if (quotaCalm && rows.length < maxLines) {
     rows.push(quotaCalm);
+  }
+  if (measure && selected && width >= 4) {
+    const index = overview.sessions.indexOf(selected);
+    if (index >= 0) measure.selectedOverviewRow = { session: selected, line: index + warnings + Number(showSummary) };
   }
   return finish(rows, rows.length + hidden + Number(Boolean(summaryLine) && !showSummary));
 }

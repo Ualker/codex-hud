@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { SessionFinder } from '../../dist/collectors/session-finder.js';
 import { getSqliteWorkerResources, releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
@@ -63,14 +65,14 @@ function rollout(id) {
   return fs.realpathSync(file);
 }
 const changes = [];
-function finder(Finder = SessionFinder) {
+function finder(Finder = SessionFinder, pid = process.pid) {
   const value = new Finder(cwd, session => changes.push(session?.sessionId ?? null), new Date());
   // Only OS ownership discovery is faked. Ledger SQL, ordering, metadata,
   // binding callbacks and rollout discovery use the real implementation.
-  value.getPanePid = async () => String(process.pid);
-  value.getProcessTree = async () => ({ processIds: [String(process.pid)],
-    commands: ['/usr/local/bin/codex'], codexPids: [String(process.pid)],
-    tuiPids: [String(process.pid)], daemonPids: [] });
+  const tree = { processIds: [String(pid)], commands: ['/usr/local/bin/codex'],
+    codexPids: [String(pid)], tuiPids: [String(pid)], daemonPids: [] };
+  value.getPanePid = async () => String(pid);
+  value.getProcessTree = async () => tree;
   return value;
 }
 try {
@@ -256,6 +258,43 @@ try {
     INSERT INTO threads VALUES (${quote(oldId)}, ${quote(movedPath)}, 'cli', 0);`);
   recovered.lastFullResolveAt = 0;
   assert.equal((await recovered.check())?.path, movedPath, 'an unchanged logs DB cannot hide a new authoritative rollout path');
+
+  // Two generations both contain this live process and connection. Only one
+  // is open by the process, while the newer file shows a different thread.
+  const multi = path.join(root, 'multiple-logs');
+  fs.mkdirSync(multi);
+  process.env.CODEX_HOME = multi;
+  process.env.CODEX_SESSIONS_PATH = path.join(home, 'sessions');
+  const active = path.join(multi, 'logs_1.sqlite'), copy = path.join(multi, 'logs_2.sqlite');
+  for (const file of [active, copy]) executeSql(file, schema);
+  const writer = spawn(process.execPath, ['-e',
+    'require("node:fs").openSync(process.argv[1], "r+"); process.stdout.write("ready"); process.stdin.resume()', active],
+    { stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = once(writer, 'exit');
+  try {
+    await once(writer.stdout, 'data');
+    const uuid = quote(`pid:${writer.pid}:fixture`);
+    for (const [file, thread] of [[active, oldId], [copy, newId]]) {
+      executeSql(file, `INSERT INTO logs VALUES (1, ${Math.floor(Date.now() / 1000)}, 0,
+        'INFO', 'codex_core', 'legacy process event', ${quote(thread)}, ${uuid});`);
+    }
+    assert.equal((await finder(SessionFinder, writer.pid).check(true))?.sessionId, oldId,
+      'legacy process rows use the database actually opened by the TUI');
+    const body = 'app_server.request{rpc.method="thread/start" rpc.request_id=1 app_server.connection_id=0 app_server.client_name="codex-tui"}: handled';
+    for (const file of [active, copy]) executeSql(file, `UPDATE logs SET feedback_log_body=${quote(body)};`);
+    const owner = finder(SessionFinder, writer.pid);
+    assert.equal((await owner.check(true))?.sessionId, oldId, 'duplicated connection evidence is settled by a real OS descriptor');
+    owner.setDeepIdle(true);
+    await releaseIdleSqliteWorker();
+    const multiQueries = sqlCount();
+    owner.lastFullResolveAt = 0;
+    assert.equal((await owner.check())?.sessionId, oldId);
+    assert.equal(sqlCount(), multiQueries, 'unchanged alternative schemas cause no deep-idle SQLite queries');
+    assert.equal(getSqliteWorkerResources().active, false);
+  } finally {
+    writer.stdin.end();
+    await exited;
+  }
 } finally {
   for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
   Object.assign(process.env, saved);

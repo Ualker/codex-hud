@@ -108,6 +108,10 @@ export function peekRolloutMetadata(filePath: string): RolloutCwdCacheEntry | nu
     if (error instanceof JsonlReadError) {
       readLimitExceeded = true;
       logHudError('rollout-discovery', error);
+    } else if ((error as NodeJS.ErrnoException).code) {
+      // An unavailable first line can be retried at the same file version.
+      rolloutCwdCache.delete(filePath);
+      return null;
     }
   }
 
@@ -165,14 +169,9 @@ export function dateDirectory(root: string, date: Date): string {
     String(date.getDate()).padStart(2, '0'));
 }
 
-export async function addDirectoryFiles(dir: string, paths: Set<string>, depth = 0): Promise<void> {
+export async function addDirectoryFiles(dir: string, paths: Set<string>): Promise<void> {
   for (const entry of await entries(dir)) {
-    if (depth > 0) {
-      const datePart = depth === 3 ? /^\d{4}$/ : /^\d{2}$/;
-      if (entry.isDirectory() && datePart.test(entry.name)) {
-        await addDirectoryFiles(path.join(dir, entry.name), paths, depth - 1);
-      }
-    } else if (entry.isFile() && parseRolloutFilename(entry.name)) {
+    if (entry.isFile() && parseRolloutFilename(entry.name)) {
       paths.add(path.join(dir, entry.name));
     }
   }

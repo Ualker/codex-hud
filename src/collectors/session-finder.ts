@@ -77,8 +77,7 @@ const THREAD_FACTS_TTL_MS = 30 * 1000;
 interface PaneSnapshot {
   threadId: string;
   nonce: bigint;
-  path: string;
-  timestamp: Date | null;
+  server: string | null;
 }
 
 export { getCodexHome, getSessionsDir };
@@ -103,20 +102,35 @@ function parseSnapshotFilename(filename: string): { threadId: string; nonce: big
   }
 }
 
-function readSnapshotPane(filePath: string): string | null {
-  try {
-    const content = fs.readFileSync(filePath, 'utf8');
-    // Shell snapshots export TMUX_PANE in several forms depending on the shell:
-    // bare/export assignments plus declare/typeset flag sets containing `x`.
-    // Non-exported locals and same-suffix decoys must not bind the HUD.
-    const match = content.match(
-      /(?:^|\n)(?:(?:export|(?:declare|typeset)\s+-[a-zA-Z]*x[a-zA-Z]*)\s+)?TMUX_PANE=(?:'([^']*)'|"([^"]*)"|([^\n]+))/
-    );
-    const pane = match?.[1] ?? match?.[2] ?? match?.[3];
-    return pane ? pane.trim() : null;
-  } catch {
-    return null;
+// TMUX identifies the socket, server PID and session number. The same server
+// can move a pane between sessions, and socket paths can contain commas.
+function tmuxServer(value: string | undefined): string | null {
+  return value?.match(/^(.+,\d+),\d+$/)?.[1] ?? null;
+}
+
+interface SnapshotOwner { pane: string; server: string | null }
+interface CachedSnapshot { version: string; owner: SnapshotOwner | null }
+
+function snapshotVersion(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+function readSnapshotOwner(file: string, version: string, cache: Map<string, CachedSnapshot>): SnapshotOwner | null {
+  const cached = cache.get(file);
+  if (cached?.version === version) return cached.owner;
+  const body = fs.readFileSync(file, 'utf8');
+  if (snapshotVersion(fs.statSync(file, { bigint: true })) !== version) return null;
+  const assignments = /^(?:(?:export|(?:declare|typeset)\s+-[a-zA-Z]*x[a-zA-Z]*)\s+)?(TMUX|TMUX_PANE)=(?:'([^'\n]*)'|"([^"\n]*)"|([^\n]*))/gm;
+  let pane = '', serverValue: string | undefined;
+  for (const match of body.matchAll(assignments)) {
+    const value = (match[2] ?? match[3] ?? match[4]).trim();
+    if (match[1] === 'TMUX') serverValue = value;
+    else pane = value;
   }
+  const server = tmuxServer(serverValue);
+  const owner = pane && (serverValue === undefined || server) ? { pane, server } : null;
+  cache.set(file, { version, owner });
+  return owner;
 }
 
 function snapshotTimestampFromNonce(nonce: bigint): Date | null {
@@ -136,55 +150,43 @@ function snapshotTimestampFromNonce(nonce: bigint): Date | null {
   return new Date(timestamp);
 }
 
-function findSnapshotForPane(mainPaneId: string): PaneSnapshot | null {
-  const snapshotsDir = path.join(getCodexHome(), SHELL_SNAPSHOTS_SUBDIR);
-  if (!fs.existsSync(snapshotsDir)) {
-    return null;
+function findSnapshotForPane(
+  pane: string, server: string | null, since: number, cache: Map<string, CachedSnapshot>,
+  acceptedLegacy: string | null, scopedHighWater: bigint | null, multipleServers: boolean
+): PaneSnapshot | 'ambiguous' | null {
+  const dir = path.join(getCodexHome(), SHELL_SNAPSHOTS_SUBDIR);
+  let files: Set<string>;
+  try { files = new Set(fs.readdirSync(dir).map(name => path.join(dir, name))); }
+  catch { cache.clear(); return null; }
+  for (const file of cache.keys()) if (!files.has(file)) cache.delete(file);
+
+  let exact: PaneSnapshot | null = null, legacy: PaneSnapshot | null = null;
+  let foreign = false, ambiguous = false;
+  for (const file of files) {
+    const parsed = parseSnapshotFilename(path.basename(file));
+    if (!parsed || (scopedHighWater !== null && parsed.nonce <= scopedHighWater)) continue;
+    const created = snapshotTimestampFromNonce(parsed.nonce)?.getTime();
+    if (created !== undefined && created < since) continue;
+    try {
+      const stat = fs.statSync(file, { bigint: true });
+      if (!stat.isFile() || (created === undefined && Number(stat.mtimeMs) < since)) continue;
+      const owner = readSnapshotOwner(file, snapshotVersion(stat), cache);
+      if (!owner || owner.pane !== pane) continue;
+      const candidate = { ...parsed, server: owner.server };
+      if (owner.server) {
+        if (owner.server !== server) foreign = true;
+        else if (!exact || candidate.nonce > exact.nonce) exact = candidate;
+      } else {
+        if (legacy && legacy.threadId !== candidate.threadId) ambiguous = true;
+        if (!legacy || candidate.nonce > legacy.nonce) legacy = candidate;
+      }
+    } catch { cache.delete(file); } // The writer can retire a snapshot during discovery.
   }
-
-  const matches: PaneSnapshot[] = [];
-
-  try {
-    const files = fs.readdirSync(snapshotsDir);
-    for (const file of files) {
-      const parsed = parseSnapshotFilename(file);
-      if (!parsed) {
-        continue;
-      }
-
-      const filePath = path.join(snapshotsDir, file);
-      if (readSnapshotPane(filePath) !== mainPaneId) {
-        continue;
-      }
-
-      let timestamp = snapshotTimestampFromNonce(parsed.nonce);
-      if (!timestamp) {
-        try {
-          timestamp = fs.statSync(filePath).mtime;
-        } catch {
-          timestamp = null;
-        }
-      }
-
-      matches.push({
-        threadId: parsed.threadId,
-        nonce: parsed.nonce,
-        path: filePath,
-        timestamp,
-      });
-    }
-  } catch {
-    return null;
-  }
-
-  matches.sort((a, b) => {
-    if (a.nonce === b.nonce) {
-      return b.path.localeCompare(a.path);
-    }
-    return a.nonce > b.nonce ? -1 : 1;
-  });
-
-  return matches[0] ?? null;
+  if (exact) return exact;
+  if (foreign || (legacy && multipleServers)) return 'ambiguous';
+  // Outside a known server, older single-pane installs can advance a binding
+  // they have already witnessed. A cold reader cannot choose among threads.
+  return ambiguous && (server !== null || !acceptedLegacy) ? 'ambiguous' : legacy;
 }
 
 /**
@@ -317,7 +319,7 @@ export function findRolloutByThreadId(
 async function findSessionByThreadId(
   sessionId: string,
   targetCwd: string | null,
-  knownRolloutPath?: string | null
+  knownRolloutPath?: string | null, knownLogDatabase?: string
 ): Promise<SessionFile | null> {
   if (knownRolloutPath) {
     // An authoritative path must not silently fall back to a superseded file.
@@ -329,7 +331,7 @@ async function findSessionByThreadId(
     return rolloutSession;
   }
 
-  return buildLogBackedSession(sessionId, targetCwd);
+  return buildLogBackedSession(sessionId, targetCwd, knownLogDatabase);
 }
 
 function isThreadId(value: string): boolean {
@@ -350,25 +352,17 @@ function getLogDatabaseCandidates(): string[] {
     return [];
   }
 
-  return entries
-    .filter((entry) => /^logs(?:_\d+)?\.sqlite$/.test(entry))
-    .map((entry) => path.join(codexHome, entry))
-    .filter((entryPath) => {
-      try {
-        return fs.statSync(entryPath).isFile();
-      } catch {
-        return false;
-      }
-    })
-    .sort((left, right) => {
-      try {
-        return fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs;
-      } catch {
-        return right.localeCompare(left);
-      }
-    });
+  const databases: { file: string; modified: number }[] = [];
+  for (const entry of entries) {
+    if (!/^logs(?:_\d+)?\.sqlite$/.test(entry)) continue;
+    const file = path.join(codexHome, entry);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile()) databases.push({ file, modified: stat.mtimeMs });
+    } catch { /* A schema may be retired during discovery. */ }
+  }
+  return databases.sort((left, right) => right.modified - left.modified).map(db => db.file);
 }
-
 
 async function getPaneProcessId(mainPaneId: string): Promise<string | null> {
   const finishProbe = startProbe('tmux');
@@ -401,6 +395,7 @@ interface ProcessTreeSnapshot {
    * the pane whose Codex launched it would otherwise see all of them.
    */
   daemonPids: string[];
+  multipleTmuxServers: boolean;
   /** Innermost interactive Codex processes anywhere in the process table. */
   tuiPids: string[];
 }
@@ -421,7 +416,7 @@ async function getProcessTreeSnapshot(
   rootPid: string
 ): Promise<ProcessTreeSnapshot | null> {
   if (!/^\d+$/.test(rootPid)) {
-    return { processIds: [], commands: [], codexPids: [], daemonPids: [], tuiPids: [] };
+    return { processIds: [], commands: [], codexPids: [], daemonPids: [], tuiPids: [], multipleTmuxServers: false };
   }
 
   let output: string;
@@ -458,15 +453,21 @@ async function getProcessTreeSnapshot(
     childrenByParent.set(parentPid, children);
   }
 
-  const daemonPids = [...commandsByPid.keys()].filter((pid) =>
-    isManagedDaemonCommand(commandsByPid.get(pid) ?? '')
-  );
-  const daemons = new Set(daemonPids);
-  const interactive = new Set(
-    [...commandsByPid.keys()].filter((pid) =>
-      isInteractiveCodexCommand(commandsByPid.get(pid) ?? '')
-    )
-  );
+  const daemonPids: string[] = [];
+  const interactive = new Set<string>();
+  const excluded = new Set<string>();
+  const tmuxServers = new Set<string>();
+  for (const [pid, command] of commandsByPid) {
+    // tmux servers parent the shell in each pane. Clients such as attach and
+    // display-message do not. BSD ps commonly shows the server's original argv.
+    if (childrenByParent.has(pid) && /^(?:\S*\/)?tmux(?:\s|:\s*server\b|$)/.test(command)) tmuxServers.add(pid);
+    if (!isCodexProcessCommand(command)) continue;
+    if (isInteractiveCodexCommand(command)) interactive.add(pid);
+    else {
+      excluded.add(pid); // Nested exec/review and app-server processes have their own threads.
+      if (isManagedDaemonCommand(command)) daemonPids.push(pid);
+    }
+  }
   // The node launcher and the native binary both look like Codex; the TUI is
   // the innermost one (the daemon it may have spawned is not interactive).
   const tuiPids = [...interactive].filter(
@@ -479,7 +480,7 @@ async function getProcessTreeSnapshot(
 
   while (queue.length > 0 && result.length < 32) {
     const pid = queue.shift();
-    if (!pid || seen.has(pid) || daemons.has(pid)) {
+    if (!pid || seen.has(pid) || excluded.has(pid)) {
       continue;
     }
 
@@ -488,6 +489,7 @@ async function getProcessTreeSnapshot(
     queue.push(...(childrenByParent.get(pid) ?? []));
   }
 
+  const currentServerPid = tmuxServer(process.env.TMUX)?.match(/,(\d+)$/)?.[1];
   return {
     processIds: result,
     commands: result
@@ -497,6 +499,7 @@ async function getProcessTreeSnapshot(
       isCodexProcessCommand(commandsByPid.get(pid) ?? '')
     ),
     daemonPids,
+    multipleTmuxServers: !!currentServerPid && tmuxServers.has(currentServerPid) && tmuxServers.size > 1,
     tuiPids,
   };
 }
@@ -511,6 +514,7 @@ class DatabaseLedger extends DaemonLedger {
   sharedReadAt = Number.NEGATIVE_INFINITY;
   sharedWriteAt = Number.NEGATIVE_INFINITY;
   readonly sharedName: string;
+  readonly databaseSharedName: string;
 
   constructor(
     daemonPid: string,
@@ -520,6 +524,7 @@ class DatabaseLedger extends DaemonLedger {
   ) {
     super(daemonPid);
     this.sharedName = `${scope}-ledger-${getCodexDataNamespace()}`;
+    this.databaseSharedName = `${this.sharedName}-${path.basename(dbPath)}`;
   }
 }
 const daemonLedgers = new Map<string, DatabaseLedger>();
@@ -547,31 +552,35 @@ async function mergeSharedDaemonLedger(
   }
   ledger.sharedReadAt = nowMs;
   try {
-    const shared = readSharedSnapshot(
-      ledger.sharedName,
-      LEDGER_SHARE_MAX_AGE_MS,
-      (raw) => {
-        const value = (raw ?? {}) as Partial<SharedDaemonLedger>;
-        if (value.dbPath !== ledger.dbPath) return null;
-        const legacy = !Object.hasOwn(value, 'dbIdentity');
-        if (!legacy && value.dbIdentity !== ledger.dbIdentity) return null;
-        const snapshot = reviveLedgerSnapshot(value.ledger);
-        return snapshot && snapshot.processUuid === ledger.processUuid && snapshot.lastRowId <= watermark
-          ? { snapshot, legacy } : null;
-      },
-      nowMs
-    );
-    if (!shared) return;
-    // An in-process TUI requires a single connection even when a second
-    // one has lost every request row used to check the old snapshot.
-    if (shared.legacy && ledger.scope !== 'daemon' &&
-      shared.snapshot.connections.filter(([, c]) => c.client === 'codex-tui').length !== 1) return;
-    const facts = shared.legacy ? await verifyLegacyDaemonLedger(ledger.dbPath, shared.snapshot,
-      ledger.scope === 'daemon' ? clients : [], ledger.connectedAtMs) : shared.snapshot;
-    if (!facts || (shared.legacy && readSqliteRevision(ledger.dbPath)?.identity !== ledger.dbIdentity)) return;
-    const before = ledger.snapshot();
-    ledger.merge(facts);
-    if (!isDeepStrictEqual(before, ledger.snapshot())) ledger.revision = null;
+    // The namespace file also carries pre-upgrade evidence. A separate file
+    // lets concurrent live schema versions retain their pruned connections.
+    for (const name of [ledger.sharedName, ledger.databaseSharedName]) {
+      const shared = readSharedSnapshot(
+        name,
+        LEDGER_SHARE_MAX_AGE_MS,
+        (raw) => {
+          const value = (raw ?? {}) as Partial<SharedDaemonLedger>;
+          if (value.dbPath !== ledger.dbPath) return null;
+          const legacy = !Object.hasOwn(value, 'dbIdentity');
+          if (!legacy && value.dbIdentity !== ledger.dbIdentity) return null;
+          const snapshot = reviveLedgerSnapshot(value.ledger);
+          return snapshot && snapshot.processUuid === ledger.processUuid && snapshot.lastRowId <= watermark
+            ? { snapshot, legacy } : null;
+        },
+        nowMs
+      );
+      if (!shared) continue;
+      // An in-process TUI requires a single connection even when a second
+      // one has lost every request row used to check the old snapshot.
+      if (shared.legacy && ledger.scope !== 'daemon' &&
+        shared.snapshot.connections.filter(([, c]) => c.client === 'codex-tui').length !== 1) continue;
+      const facts = shared.legacy ? await verifyLegacyDaemonLedger(ledger.dbPath, shared.snapshot,
+        ledger.scope === 'daemon' ? clients : [], ledger.connectedAtMs) : shared.snapshot;
+      if (!facts || (shared.legacy && readSqliteRevision(ledger.dbPath)?.identity !== ledger.dbIdentity)) continue;
+      const before = ledger.snapshot();
+      ledger.merge(facts);
+      if (!isDeepStrictEqual(before, ledger.snapshot())) ledger.revision = null;
+    }
   } catch {
     // Sharing is an aid; binding must never depend on it.
   }
@@ -590,7 +599,8 @@ function shareDaemonLedger(
     ledger.prune(nowMs, retainedConnections);
     const snapshot = ledger.snapshot();
     if (snapshot) {
-      writeSharedSnapshot(ledger.sharedName,
+      const name = getLogDatabaseCandidates().length > 1 ? ledger.databaseSharedName : ledger.sharedName;
+      writeSharedSnapshot(name,
         { dbPath: ledger.dbPath, dbIdentity: ledger.dbIdentity, ledger: snapshot } satisfies SharedDaemonLedger, nowMs);
     }
   } catch {
@@ -605,9 +615,18 @@ function shareDaemonLedger(
 // stay out of the daemon's pairing: a connect line or start time close to a
 // client's could hand them another pane's connection. A process keeps its
 // mode, so a positive answer is kept while the pid lives.
-const inProcessTuis = new Set<string>();
+const inProcessByDatabase = new Map<string, { identity: string; pids: Set<string> }>();
 
 async function findInProcessTuis(pids: readonly string[], dbPath: string): Promise<Set<string>> {
+  const identity = readSqliteRevision(dbPath)?.identity;
+  if (!identity) return new Set();
+  let cached = inProcessByDatabase.get(dbPath);
+  if (cached?.identity !== identity) {
+    if (inProcessByDatabase.size >= 4) inProcessByDatabase.delete(inProcessByDatabase.keys().next().value!);
+    cached = { identity, pids: new Set() };
+    inProcessByDatabase.set(dbPath, cached);
+  }
+  const inProcessTuis = cached.pids;
   for (const pid of [...inProcessTuis]) {
     if (!pids.includes(pid)) {
       inProcessTuis.delete(pid);
@@ -701,7 +720,12 @@ async function refreshDaemonLedger(
   if (watermark < ledger.lastRowId) {
     // A restore or row-id reset can reuse this inode and the same process UUID.
     // Retire its shared evidence before a smaller new watermark can grow past it.
-    writeSharedSnapshot(ledger.sharedName, null, nowMs);
+    for (const name of [ledger.sharedName, ledger.databaseSharedName]) {
+      const sharedPath = readSharedSnapshot(name, LEDGER_SHARE_MAX_AGE_MS,
+        raw => (raw as Partial<SharedDaemonLedger> | null)?.dbPath ?? null, nowMs);
+      if (sharedPath === dbPath) writeSharedSnapshot(name, null, nowMs);
+    }
+    inProcessByDatabase.delete(dbPath);
     daemonLedgers.delete(key);
     ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope);
   }
@@ -831,7 +855,7 @@ function extractLogField(body: string, field: string): string | undefined {
 
 async function buildLogBackedSession(
   threadId: string,
-  targetCwd: string | null
+  targetCwd: string | null, knownLogDatabase?: string
 ): Promise<SessionFile | null> {
   if (!isThreadId(threadId)) {
     return null;
@@ -851,7 +875,9 @@ SELECT
   ), '') AS body
 `.trim();
 
-  for (const dbPath of getLogDatabaseCandidates()) {
+  const candidates = getLogDatabaseCandidates();
+  const databases = knownLogDatabase ? [knownLogDatabase, ...candidates.filter(file => file !== knownLogDatabase)] : candidates;
+  for (const dbPath of databases) {
     const output = await querySqlite(dbPath, [sql]);
     if (!output) {
       continue;
@@ -899,12 +925,11 @@ interface ThreadCandidate {
 
 /**
  * Threads recently logged by the given processes, newest first.
- * Returns null when every logs database query failed (transient error),
- * as opposed to [] which means the query ran and found nothing.
+ * A null result means the databases were unreadable or their owners could
+ * not be distinguished. An empty array means the query found no threads.
  */
 async function findThreadCandidatesForProcesses(
-  processIds: string[],
-  sinceMs: number
+  processIds: string[], sinceMs: number, ownerPid: string, databases: readonly string[]
 ): Promise<ThreadCandidate[] | null> {
   const validProcessIds = processIds.filter((processId) => /^\d+$/.test(processId)).slice(0, 32);
   if (validProcessIds.length === 0) {
@@ -956,7 +981,8 @@ LIMIT ${MAX_THREAD_CANDIDATES}
 `.trim();
 
   let sawSuccessfulQuery = false;
-  for (const dbPath of getLogDatabaseCandidates()) {
+  const matches: { dbPath: string; candidates: ThreadCandidate[] }[] = [];
+  for (const dbPath of databases) {
     const output =
       (await querySqlite(dbPath, [sql])) ??
       (await querySqlite(dbPath, [legacySql]));
@@ -977,12 +1003,14 @@ LIMIT ${MAX_THREAD_CANDIDATES}
       }
     }
 
-    if (candidates.length > 0) {
-      return candidates;
-    }
+    if (candidates.length) matches.push({ dbPath, candidates });
   }
-
-  return sawSuccessfulQuery ? [] : null;
+  if (!matches.length) return sawSuccessfulQuery ? [] : null;
+  if (matches.length === 1) return matches[0].candidates;
+  const index = await uniqueOpenDatabase(matches.map(({ dbPath }) => ({
+    daemonPid: ownerPid, dbPath, dbIdentity: readSqliteRevision(dbPath)?.identity,
+  })));
+  return matches[index]?.candidates ?? null;
 }
 
 /**
@@ -1014,10 +1042,10 @@ interface ThreadFacts {
   fetchedAt: number;
 }
 
-function stateDatabaseRevision(files: readonly string[]): string | null {
+function databaseRevisions(files: readonly string[], captured?: ReadonlyMap<string, string | null>): string | null {
   const versions: string[] = [];
   for (const file of files) {
-    const version = readSqliteRevision(file)?.version;
+    const version = captured ? captured.get(file) : readSqliteRevision(file)?.version;
     if (!version) return null;
     versions.push(file, version);
   }
@@ -1123,6 +1151,40 @@ interface DaemonLink {
   sinceMs: number;
 }
 
+interface DatabaseOwner { daemonPid: string; dbPath: string; dbIdentity: string | undefined }
+
+async function processHoldsDatabase({ daemonPid, dbPath, dbIdentity }: DatabaseOwner): Promise<boolean | null> {
+  if (!dbIdentity) return null;
+  if (!isProcessAlive(daemonPid)) return false;
+  if (process.platform === 'darwin') {
+    // lsof matches the supplied pathname by device and inode. Consult it
+    // only when two databases already claim this exact live connection.
+    try {
+      const { stdout } = await execFileAsync('lsof', ['-a', '-nP', '-p', daemonPid, '-Ff', dbPath],
+        { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
+      return /^f\d+$/m.test(stdout) && readSqliteRevision(dbPath)?.identity === dbIdentity;
+    } catch (error) {
+      const failure = error as { code?: number; stderr?: string };
+      return failure.code === 1 && !failure.stderr?.trim() ? false : null;
+    }
+  }
+  try {
+    const dir = `/proc/${daemonPid}/fd`;
+    return fs.readdirSync(dir).some(fd => {
+      try {
+        const file = fs.statSync(path.join(dir, fd), { bigint: true });
+        return `${file.dev}:${file.ino}:${file.birthtimeNs}` === dbIdentity;
+      } catch { return false; }
+    });
+  } catch { return null; }
+}
+
+async function uniqueOpenDatabase(candidates: DatabaseOwner[]): Promise<number> {
+  const open = await Promise.all(candidates.map(processHoldsDatabase));
+  const index = open.indexOf(true);
+  return !open.includes(null) && index === open.lastIndexOf(true) ? index : -1;
+}
+
 export class SessionFinder {
   private lastCheckError: string | null = null;
   private lastCheckAt = 0;
@@ -1133,6 +1195,9 @@ export class SessionFinder {
   private targetCwd: string | null = null;
   private currentThreadId: string | null = null;
   private currentPaneId: string | null = null;
+  private currentPaneServer: string | null = null;
+  private readonly snapshotOwners = new Map<string, CachedSnapshot>();
+  private acceptedScopedSnapshot = false;
   private acceptedSnapshotThreadId: string | null = null;
   private snapshotNonceHighWater: bigint | null = null;
   private targetStartTime: Date | null = null;
@@ -1149,6 +1214,7 @@ export class SessionFinder {
   private stateRevision: string | null = null;
   private deepIdle = false;
   private daemonLink: DaemonLink | null = null;
+  private otherLogsRevision: string | null = null;
   private freshSessionKey: string | null = null;
   private previousSessionId: string | undefined;
 
@@ -1216,7 +1282,10 @@ export class SessionFinder {
   private async runCheck(force: boolean): Promise<SessionFile | null> {
     const now = Date.now();
     const current = this.currentSession;
-    let currentExists = current ? fs.existsSync(current.path) || isLogBackedSession(current) : false;
+    const mainPaneId = process.env.CODEX_HUD_MAIN_PANE;
+    const paneChanged = this.observePane(mainPaneId ?? null);
+    if (paneChanged) force = true;
+    let currentExists = !paneChanged && !!current && (fs.existsSync(current.path) || isLogBackedSession(current));
 
     if (current && currentExists) {
       try {
@@ -1232,13 +1301,12 @@ export class SessionFinder {
     // new request rows for the already-proven process/connection, even in deep
     // idle; leave process discovery and historical scans on their slow clock.
     const link = this.daemonLink;
-    if (process.env.CODEX_HUD_MAIN_PANE === this.currentPaneId && link &&
-      isProcessAlive(link.ledger.daemonPid) && isProcessAlive(link.tuiPid)) {
-      const dbPath = getLogDatabaseCandidates()[0];
-      const ledger = dbPath && await refreshDaemonLedger(
-        dbPath, link.ledger.daemonPid, link.sinceMs, now, link.ledger.scope, link.ledger
+    if (link && isProcessAlive(link.ledger.daemonPid) && isProcessAlive(link.tuiPid)) {
+      const ledger = await refreshDaemonLedger(
+        link.ledger.dbPath, link.ledger.daemonPid, link.sinceMs, now, link.ledger.scope, link.ledger
       );
-      if (ledger && (ledger !== link.ledger || ledger.processUuid !== link.processUuid)) {
+      if ((!ledger && !fs.existsSync(link.ledger.dbPath)) ||
+        (ledger && (ledger !== link.ledger || ledger.processUuid !== link.processUuid))) {
         // The old cursor, thread selection and connection number cannot be
         // carried across a replaced database, a rewind or PID reuse.
         this.daemonLink = null;
@@ -1276,11 +1344,9 @@ export class SessionFinder {
     }
     this.lastFullResolveAt = now;
 
-    let previousPath = current && currentExists ? current.path : null;
+    const previousPath = current && currentExists ? current.path : null;
 
-    const mainPaneId = process.env.CODEX_HUD_MAIN_PANE;
     if (!mainPaneId) {
-      this.observePane(null);
       this.currentThreadId = null;
       this.runtimeHookOverrides = [];
       this.runtimeHooksEnabled = null;
@@ -1288,14 +1354,6 @@ export class SessionFinder {
         this.resolveNextSession(this.findFallbackSession(), currentExists),
         previousPath
       );
-    }
-
-    // A SessionFinder normally lives for one pane, but reset pane-scoped
-    // snapshot/process state if its target changes. The old session must not
-    // be retained merely because its rollout still exists.
-    if (this.observePane(mainPaneId)) {
-      currentExists = false;
-      previousPath = null;
     }
 
     const binding = await this.resolvePaneThreadBinding(mainPaneId, now);
@@ -1385,10 +1443,12 @@ export class SessionFinder {
     // Even with silent logs, a resumed thread can move in the state database
     // and the pane can acquire a different process. Keep checking both on
     // the full-resolve clock, without starting SQLite just to reread them.
-    if (!this.stateRevision || this.stateRevision !== stateDatabaseRevision(getStateDatabaseCandidates())) {
+    if (!this.stateRevision || this.stateRevision !== databaseRevisions(getStateDatabaseCandidates())) {
       this.threadFactsCache.clear();
       return false;
     }
+    const others = getLogDatabaseCandidates().filter(file => file !== link.ledger.dbPath).sort();
+    if (this.otherLogsRevision === null || this.otherLogsRevision !== databaseRevisions(others)) return false;
     const panePid = await this.getPanePid(this.currentPaneId!);
     const tree = panePid ? await this.getProcessTree(panePid, now) : null;
     return !!tree && tree.processIds.includes(link.tuiPid) &&
@@ -1456,12 +1516,15 @@ export class SessionFinder {
    * used as the fallback for the new pane.
    */
   private observePane(mainPaneId: string | null): boolean {
-    if (this.currentPaneId === mainPaneId) {
+    const server = mainPaneId ? tmuxServer(process.env.TMUX) : null;
+    if (this.currentPaneId === mainPaneId && this.currentPaneServer === server) {
       return false;
     }
 
     const paneChanged = this.currentPaneId !== null && mainPaneId !== null;
     this.currentPaneId = mainPaneId;
+    this.currentPaneServer = server;
+    this.acceptedScopedSnapshot = false;
     this.currentThreadId = null;
     this.acceptedSnapshotThreadId = null;
     this.snapshotNonceHighWater = null;
@@ -1510,19 +1573,25 @@ export class SessionFinder {
    * back; only a strictly newer nonce can move the exact binding forward.
    */
   private resolveSnapshotThread(mainPaneId: string): string | null {
-    const snapshot = findSnapshotForPane(mainPaneId);
-    if (!snapshot || !this.isFreshPaneSnapshot(snapshot)) {
+    const since = this.targetStartTime ? this.targetStartTime.getTime() - PANE_SNAPSHOT_STALE_TOLERANCE_MS : 0;
+    const snapshot = findSnapshotForPane(mainPaneId, this.currentPaneServer, since, this.snapshotOwners,
+      this.acceptedSnapshotThreadId, this.acceptedScopedSnapshot ? this.snapshotNonceHighWater : null,
+      this.processTree?.snapshot.multipleTmuxServers ?? false);
+    if (snapshot === 'ambiguous') {
+      if (!this.acceptedScopedSnapshot && this.acceptedSnapshotThreadId) {
+        this.snapshotNonceHighWater = null;
+        this.acceptedSnapshotThreadId = null;
+        if (!this.boundViaProcess) this.resolveNextSession(null, false);
+      }
       return this.acceptedSnapshotThreadId;
     }
-
-    if (
-      this.snapshotNonceHighWater === null ||
-      snapshot.nonce > this.snapshotNonceHighWater
-    ) {
+    if (!snapshot || (this.acceptedScopedSnapshot && !snapshot.server)) return this.acceptedSnapshotThreadId;
+    if ((snapshot.server && !this.acceptedScopedSnapshot) || this.snapshotNonceHighWater === null ||
+      snapshot.nonce > this.snapshotNonceHighWater) {
+      this.acceptedScopedSnapshot = snapshot.server !== null;
       this.snapshotNonceHighWater = snapshot.nonce;
       this.acceptedSnapshotThreadId = snapshot.threadId;
     }
-
     return this.acceptedSnapshotThreadId;
   }
 
@@ -1537,6 +1606,7 @@ export class SessionFinder {
     const current = this.currentSession;
     if (current && current.sessionId !== threadId) this.previousSessionId = current.sessionId;
     const facts = this.threadFactsCache.get(threadId);
+    const logs = this.daemonLink?.threadId === threadId ? this.daemonLink.ledger.dbPath : undefined;
     const pathChanged = Boolean(facts?.rolloutPath && facts.rolloutPath !== current?.path);
 
     // Already bound to a real rollout file for this thread: nothing to re-resolve.
@@ -1561,9 +1631,9 @@ export class SessionFinder {
         (facts?.rolloutPath && fs.existsSync(facts.rolloutPath)
           ? buildSessionFile(facts.rolloutPath, threadId)
           : null) ?? findRecentRolloutBySessionId(threadId, 2);
-      next = rollout ?? (await buildLogBackedSession(threadId, this.targetCwd)) ?? current;
+      next = rollout ?? (await buildLogBackedSession(threadId, this.targetCwd, logs)) ?? current;
     } else {
-      next = await findSessionByThreadId(threadId, this.targetCwd, facts?.rolloutPath ?? null);
+      next = await findSessionByThreadId(threadId, this.targetCwd, facts?.rolloutPath ?? null, logs);
     }
 
     if (!next) {
@@ -1594,28 +1664,18 @@ export class SessionFinder {
       this.runtimeHooksEnabled = hookState.enabled;
     }
 
-    const dbPath = getLogDatabaseCandidates()[0];
-    if (!dbPath) {
+    const databases = getLogDatabaseCandidates();
+    if (!databases.length) {
       // This Codex install has no logs database; use the legacy paths.
       return { threadId: null, keepCurrent: false };
     }
 
-    // In-process TUIs own their request spans too. Selection evidence wins
-    // over persistence rank: a blank /clear thread has no rollout yet.
-    if (processTree) {
-      const inProcess = await this.resolveInProcessThread(processTree, dbPath, now);
-      if (inProcess) return inProcess;
-    }
-
-    // A managed-daemon client runs no thread itself: its daemon connection
-    // says which one it is on (see codex-daemon.ts). Ask that first — the
-    // rows such a TUI does log can name other panes' threads.
-    const viaDaemon =
-      processTree && processTree.daemonPids.length > 0
-        ? await this.resolveDaemonThread(processTree, dbPath, now)
-        : null;
-    if (viaDaemon) {
-      return viaDaemon;
+    // The active Codex may still be writing an older schema or its WAL. File
+    // modification order cannot establish which database owns this connection.
+    const tui = processTree && [...processTree.processIds].reverse().find(pid => processTree.tuiPids.includes(pid));
+    if (processTree && tui) {
+      const connection = await this.resolvePaneConnection(processTree, tui, databases, now);
+      if (connection) return connection;
     }
 
     const sinceMs = Math.max(
@@ -1623,10 +1683,8 @@ export class SessionFinder {
       (this.targetStartTime?.getTime() ?? 0) - 60_000
     );
     const processIds = processTree?.processIds ?? [panePid];
-    let candidates = await findThreadCandidatesForProcesses(
-      processIds,
-      sinceMs
-    );
+    const ownerPid = tui ?? panePid;
+    let candidates = await findThreadCandidatesForProcesses(processIds, sinceMs, ownerPid, databases);
 
     // A reloaded HUD has no in-memory binding. A pane quiet for over a day
     // can have no recent rows even though its original Codex is still alive.
@@ -1642,7 +1700,7 @@ export class SessionFinder {
       !this.historicalPaneProbeDone && launchMs !== undefined &&
       Number.isFinite(launchMs) && historicalSince < sinceMs
     ) {
-      const historical = await findThreadCandidatesForProcesses(processIds, historicalSince);
+      const historical = await findThreadCandidatesForProcesses(processIds, historicalSince, ownerPid, databases);
       if (historical !== null) {
         this.historicalPaneProbeDone = true;
         candidates = historical;
@@ -1652,7 +1710,7 @@ export class SessionFinder {
     if (candidates === null || candidates.length === 0) {
       // Nothing in the pane's own tree logs threads while a managed daemon
       // runs: the pane's Codex is a daemon client that is not paired yet.
-      return viaDaemon ?? { threadId: null, keepCurrent: this.boundViaProcess };
+      return { threadId: null, keepCurrent: this.boundViaProcess };
     }
 
     const annotated = await this.annotateCandidates(candidates);
@@ -1660,19 +1718,55 @@ export class SessionFinder {
     return { threadId: chosen, keepCurrent: this.boundViaProcess };
   }
 
-  /**
-   * Each managed daemon visible to ps must prove ownership in this Codex
-   * home's logs. Only one matching daemon/connection may bind the pane.
-   */
-  private async resolveDaemonThread(
-    tree: ProcessTreeSnapshot,
-    dbPath: string,
-    now: number
+  private async resolvePaneConnection(
+    tree: ProcessTreeSnapshot, tui: string, databases: string[], now: number
   ): Promise<PaneThreadBinding | null> {
-    const tuiPid = [...tree.processIds].reverse().find((pid) => tree.tuiPids.includes(pid));
-    if (!tuiPid) return null;
-    const inProcess = await findInProcessTuis(tree.tuiPids, dbPath);
-    if (inProcess.has(tuiPid)) return null;
+    const previous = this.daemonLink;
+    const known = previous?.ledger.dbPath;
+    const paths = known && databases.includes(known) ? [known, ...databases.filter(file => file !== known)] : databases;
+    // Record revisions before discovery so a write racing this pass is checked
+    // next time. A stable, proven connection only needs its own ledger.
+    const versions = new Map(paths.length > 1 ? paths.map(file => [file, readSqliteRevision(file)?.version ?? null]) : []);
+    const otherRevision = (file: string) => databaseRevisions(paths.filter(candidate => candidate !== file).sort(), versions);
+    let unpaired = false, unavailable = false;
+    const matches: DaemonLink[] = [];
+    for (const file of paths) {
+      const inProcess = await findInProcessTuis(tree.tuiPids, file);
+      const result = inProcess.has(tui) ? await this.findInProcessConnection(tree, tui, file, now) :
+        tree.daemonPids.length ? await this.findDaemonConnection(tree, tui, inProcess, file, now) : null;
+      if (result === 'ambiguous') {
+        this.daemonLink = null;
+        return { threadId: null, keepCurrent: false, daemonClient: true };
+      }
+      if (result === 'unpaired') unpaired = true;
+      else if (result === 'unavailable') unavailable = true;
+      else if (result) {
+        matches.push(result);
+        if (previous && file === known && result.tree === previous.tree && result.ledger === previous.ledger &&
+          this.otherLogsRevision !== null && this.otherLogsRevision === otherRevision(file)) break;
+      }
+    }
+    // A copied database can contain the same PID, process UUID and connection
+    // as the writer's database. Only an open file descriptor distinguishes them.
+    const index = matches.length > 1 ? await uniqueOpenDatabase(matches.map(match => match.ledger)) : 0;
+    const link = matches[index];
+    if (!link) {
+      if (!matches.length && unavailable && previous) return { threadId: null, keepCurrent: true, daemonClient: true };
+      this.daemonLink = null;
+      if (matches.length || unpaired || unavailable) return { threadId: null, keepCurrent: false, daemonClient: true };
+      return null;
+    }
+    this.daemonLink = link;
+    this.otherLogsRevision = otherRevision(link.ledger.dbPath);
+    shareDaemonLedger(link.ledger, now, link.retainedConnections);
+    const binding = await this.connectionBinding(link);
+    // A native TUI can emit its own thread rows before its first request span.
+    return link.ledger.scope === 'daemon' || binding.threadId || binding.freshKey ? binding : null;
+  }
+
+  private async findDaemonConnection(
+    tree: ProcessTreeSnapshot, tuiPid: string, inProcess: ReadonlySet<string>, dbPath: string, now: number
+  ): Promise<DaemonLink | 'ambiguous' | 'unpaired' | 'unavailable'> {
     const starts = await getProcessStartTimesMs([...tree.daemonPids, ...tree.tuiPids]);
     const clients: DaemonClient[] = tree.tuiPids
       .filter((pid) => !inProcess.has(pid))
@@ -1695,58 +1789,42 @@ export class SessionFinder {
         daemonStartedAtMs !== undefined
           ? await recoverDaemonConnections(daemonPid, daemonStartedAtMs, clients, ledger, now)
           : undefined;
-      const pairs = mapConnectionsToClients(clients, ledger.connections, ledger.connectedAtMs, now, fixed, { daemonStartedAtMs });
+      // Connection messages from a TUI that hosts its own app-server are
+      // in this same database, but can never own a managed daemon's span.
+      const connects = inProcess.size
+        ? new Map([...ledger.connectedAtMs].filter(([pid]) => !inProcess.has(pid))) : ledger.connectedAtMs;
+      const pairs = mapConnectionsToClients(clients, ledger.connections, connects, now, fixed, { daemonStartedAtMs });
       const connectionId = pairs.get(tuiPid);
       if (connectionId === undefined) continue;
-      if (match) {
-        this.daemonLink = null;
-        return { threadId: null, keepCurrent: false, daemonClient: true };
-      }
+      if (match) return 'ambiguous';
       match = {
         tuiPid, connectionId, threadId: previous?.threadId ?? null,
         sinceMs, processUuid: ledger.processUuid, ledger, tree, ownershipRevision: ledger.revision,
         retainedConnections: new Set(pairs.values()),
       };
     }
-    if (incomplete) {
-      return { threadId: null, keepCurrent: !!this.daemonLink, daemonClient: true };
-    }
-    if (!match) {
-      this.daemonLink = null;
-      return { threadId: null, keepCurrent: false, daemonClient: true };
-    }
-    shareDaemonLedger(match.ledger, now, match.retainedConnections);
-    this.daemonLink = match;
-    return this.connectionBinding(match);
+    return incomplete ? 'unavailable' : match ?? 'unpaired';
   }
 
-  private async resolveInProcessThread(tree: ProcessTreeSnapshot, dbPath: string, now: number): Promise<PaneThreadBinding | null> {
-    const tuiPid = [...tree.processIds].reverse().find(pid => tree.tuiPids.includes(pid));
-    if (!tuiPid || !(await findInProcessTuis([tuiPid], dbPath)).has(tuiPid)) return null;
-    const previous = this.daemonLink?.tuiPid === tuiPid && this.daemonLink.ledger.daemonPid === tuiPid
-      ? this.daemonLink : null;
+  private async findInProcessConnection(
+    tree: ProcessTreeSnapshot, tuiPid: string, dbPath: string, now: number
+  ): Promise<DaemonLink | 'ambiguous' | 'unavailable' | null> {
+    const previous = this.daemonLink?.tuiPid === tuiPid && this.daemonLink.ledger.daemonPid === tuiPid &&
+      this.daemonLink.ledger.dbPath === dbPath ? this.daemonLink : null;
     const starts = previous ? null : await getProcessStartTimesMs([tuiPid]);
     const sinceMs = previous?.sinceMs ?? ((starts?.get(tuiPid) ?? this.targetStartTime?.getTime() ??
       now - THREAD_CANDIDATE_WINDOW_MS) - 2000);
     const scope = `in-process-${tuiPid}`;
     const ledger = await refreshDaemonLedger(dbPath, tuiPid, sinceMs, now, scope, previous?.ledger);
-    if (!ledger) return previous ? { threadId: previous.threadId, keepCurrent: true } : null;
+    if (!ledger) return previous ? 'unavailable' : null;
     // The native TUI has one in-process client. Ambiguity cannot authorize a
     // clear: keep the existing binding until ownership can be proved.
     const connections = [...ledger.connections].filter(([, connection]) => connection.client === 'codex-tui');
-    if (connections.length !== 1) {
-      this.daemonLink = null;
-      return connections.length > 1 ? { threadId: null, keepCurrent: true, daemonClient: true } : null;
-    }
+    if (connections.length !== 1) return connections.length > 1 ? 'ambiguous' : null;
     const connectionId = connections[0][0];
     const threadId = previous?.ledger === ledger && previous.processUuid === ledger.processUuid ? previous.threadId : null;
-    this.daemonLink = { tuiPid, connectionId, threadId, sinceMs, processUuid: ledger.processUuid,
+    return { tuiPid, connectionId, threadId, sinceMs, processUuid: ledger.processUuid,
       ledger, tree, ownershipRevision: ledger.revision, retainedConnections: new Set([connectionId]) };
-    shareDaemonLedger(ledger, now, this.daemonLink.retainedConnections);
-    const binding = await this.connectionBinding(this.daemonLink);
-    // While request evidence is pruned or absent, keep the incremental watch
-    // running and give legacy process discovery a chance to recover.
-    return binding.threadId || binding.freshKey ? binding : null;
   }
 
   private enterFreshSession(key: string): null {
@@ -1852,7 +1930,7 @@ export class SessionFinder {
 
     if (needsFetch.length > 0) {
       const stateDbs = getStateDatabaseCandidates();
-      const revision = stateDatabaseRevision(stateDbs);
+      const revision = databaseRevisions(stateDbs);
       const fetched = await queryThreadFactsFromState(needsFetch, stateDbs);
       this.stateRevision = fetched !== null ? revision : null;
       if (fetched !== null) {
@@ -2012,15 +2090,6 @@ export class SessionFinder {
     }
 
     return this.selectBestSession(rollouts);
-  }
-
-  private isFreshPaneSnapshot(snapshot: PaneSnapshot): boolean {
-    if (!this.targetStartTime || !snapshot.timestamp) {
-      return true;
-    }
-
-    const targetMs = this.targetStartTime.getTime();
-    return snapshot.timestamp.getTime() >= targetMs - PANE_SNAPSHOT_STALE_TOLERANCE_MS;
   }
 
   private selectBestSession(sessions: SessionFile[]): SessionFile | null {

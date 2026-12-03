@@ -90,11 +90,11 @@ run_and_assert_new_session() {
   local label="$1"
   shift
   local log_file
-  log_file="$(mktemp)"
+  log_file="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
   prepare_tmux_env "$log_file"
   export TMUX_SESSION_LIST="$existing_session"
 
-  "$ROOT_DIR/bin/codex-hud" "$@" >/tmp/codex-hud-test.log 2>&1
+  "$ROOT_DIR/bin/codex-hud" "$@" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
 
   if ! grep -q '^new-session ' "$log_file"; then
     echo "[$label] expected new-session command" >&2
@@ -122,11 +122,11 @@ run_and_assert_attach_existing() {
   local label="$1"
   shift
   local log_file
-  log_file="$(mktemp)"
+  log_file="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
   prepare_tmux_env "$log_file"
   export TMUX_SESSION_LIST="$existing_session"
 
-  "$ROOT_DIR/bin/codex-hud" "$@" >/tmp/codex-hud-test.log 2>&1
+  "$ROOT_DIR/bin/codex-hud" "$@" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
 
   if grep -q '^new-session ' "$log_file"; then
     echo "[$label] should not create new session" >&2
@@ -148,20 +148,20 @@ run_and_assert_attach_existing() {
 run_and_assert_noncritical_setup_failure_keeps_session() {
   local label="$1"
   local log_file
-  log_file="$(mktemp)"
+  log_file="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
   prepare_tmux_env "$log_file"
   export TMUX_SESSION_LIST=""
   export TMUX_FAIL_SET_HOOK="1"
 
   set +e
-  "$ROOT_DIR/bin/codex-hud" >/tmp/codex-hud-test.log 2>&1
+  "$ROOT_DIR/bin/codex-hud" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
   local status=$?
   set -e
   unset TMUX_FAIL_SET_HOOK
 
   if [[ "$status" -ne 0 ]]; then
     echo "[$label] noncritical set-hook failure should not abort the wrapper" >&2
-    cat /tmp/codex-hud-test.log >&2
+    cat "$FAKE_BIN_DIR/wrapper.log" >&2
     exit 1
   fi
   if ! grep -q '^new-session ' "$log_file"; then
@@ -191,21 +191,21 @@ export CODEX_HUD_AUTO_ATTACH="1"
 run_and_assert_new_session "cli-new-session-overrides" --new-session
 unset CODEX_HUD_AUTO_ATTACH
 
-invalid_log="$(mktemp)"
+invalid_log="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
 prepare_tmux_env "$invalid_log"
 export TMUX_SESSION_LIST="$existing_session"
 export CODEX_HUD_AUTO_ATTACH="maybe"
 set +e
-"$ROOT_DIR/bin/codex-hud" >/tmp/codex-hud-test.log 2>&1
+"$ROOT_DIR/bin/codex-hud" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
 status=$?
 set -e
 if [[ "$status" -eq 0 ]]; then
   echo "[invalid-boolean] expected non-zero exit" >&2
   exit 1
 fi
-if ! grep -q 'CODEX_HUD_AUTO_ATTACH must be one of' /tmp/codex-hud-test.log; then
+if ! grep -q 'CODEX_HUD_AUTO_ATTACH must be one of' "$FAKE_BIN_DIR/wrapper.log"; then
   echo "[invalid-boolean] expected validation error message" >&2
-  cat /tmp/codex-hud-test.log >&2
+  cat "$FAKE_BIN_DIR/wrapper.log" >&2
   exit 1
 fi
 unset CODEX_HUD_AUTO_ATTACH

@@ -65,8 +65,8 @@ export function getSessionsDir(): string {
 
   const home = getCodexHome();
   const sessionsDir = path.join(home, 'sessions');
-  // Codex creates this lazily, after its first session starts. Chokidar can
-  // watch a missing directory; the namespace remains the same when it appears.
+  // Codex creates this lazily. The directory watcher waits for its creation
+  // and the namespace remains the same when the first session appears.
   if (!fs.existsSync(sessionsDir)) return sessionsDir;
   const resolved = resolveExistingDirectory(sessionsDir);
   if (!resolved) {

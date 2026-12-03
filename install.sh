@@ -213,46 +213,6 @@ get_zsh_rc_file() {
     echo "$HOME/.zshrc"
 }
 
-# Backup existing codex aliases if present
-backup_existing_aliases() {
-    local rc_file="$1"
-    
-    if [[ ! -f "$rc_file" ]]; then
-        return 0
-    fi
-    
-    local existing_aliases=""
-    local alias_names=(
-        "codex-hud"
-        "codex"
-        "cx"
-        "codex-resume"
-        "codex-hud-install"
-        "codex-hud-sync"
-        "codex-hud-upgrade"
-        "codex-hud-uninstall"
-    )
-    local alias_name
-    local alias_line
-    for alias_name in "${alias_names[@]}"; do
-        alias_line=$(grep "^alias ${alias_name}[= ]" "$rc_file" 2>/dev/null | grep -v "$MARKER" || true)
-        if [[ -n "$alias_line" ]]; then
-            existing_aliases+="$alias_line"$'\n'
-        fi
-    done
-    
-    if [[ -n "$existing_aliases" ]]; then
-        warn "Found existing codex alias entries in $rc_file"
-        backup_rc_aliases "$rc_file" "$existing_aliases" || return 1
-        info "Backed up aliases with their original RC path"
-        
-        local temp_file
-        temp_file=$(prepare_rc_temp "$rc_file") || return 1
-        awk '!/^alias (codex-hud|codex|cx|codex-resume|codex-hud-install|codex-hud-sync|codex-hud-upgrade|codex-hud-uninstall)[= ]/' "$rc_file" > "$temp_file" || { rm -f "$temp_file"; return 1; }
-        replace_rc_file "$rc_file" "$temp_file" || return 1
-    fi
-}
-
 # Add our alias to the RC file
 add_alias() {
     local rc_file
@@ -266,11 +226,6 @@ add_alias() {
         touch "$rc_file"
     fi
     
-    # Back up any user-owned aliases before we rewrite our managed block.
-    if [[ "$shell_name" != bash-login ]] && ! grep -q "$MARKER" "$rc_file" 2>/dev/null; then
-        backup_existing_aliases "$rc_file"
-    fi
-
     # Preserve user overrides after the managed block in every shell, and
     # keep repeated install/sync byte-for-byte stable.
     rewrite_managed_aliases "$rc_file" "$shell_name" install || return 1
@@ -290,6 +245,9 @@ build_project_at() {
     step "Building TypeScript project..."
     (cd "$project_dir" && npm run build) || return 2
     
+    if [[ "${2:-install}" == install ]]; then
+        record_dependency_inputs "$project_dir" || return 2
+    fi
     info "Build complete"
 }
 
@@ -389,10 +347,6 @@ cleanup_build_transaction() {
     BUILD_TRANSACTION_ROOT=""
     BUILD_CANDIDATE=""
     BUILD_BACKUP_ROOT=""
-}
-
-directory_identity() {
-    stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
 }
 
 # A checkout can track extra files inside its generated directories. Carry
@@ -560,7 +514,7 @@ configure_shells() {
 main() {
     case "$MODE" in
         ensure-runtime)
-            if ! runtime_dependencies_present "$SCRIPT_DIR"; then
+            if ! runtime_dependencies_present "$SCRIPT_DIR" && ! adopt_legacy_dependencies "$SCRIPT_DIR"; then
                 build_local_checkout install
             elif runtime_needs_build "$SCRIPT_DIR"; then
                 build_local_checkout reuse

@@ -16,9 +16,10 @@ const file = path.join(root, 'root.jsonl');
 const bindings = path.join(root, 'bindings');
 const record = (type, payload) => JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n';
 fs.writeFileSync(file, record('session_meta', { id: 'root', cwd: root }) + record('event_msg', { type: 'task_complete', turn_id: 'old' }));
-const setBinding = (state = {}) => fs.writeFileSync(bindings, `hud-root %2 0 %2 ${Buffer.from(JSON.stringify({
-  namespace: getCodexDataNamespace(), tmuxSession: 'hud-root', sessionId: 'root', rolloutPath: file, ...state,
-})).toString('base64')}`);
+const pane = (name, id, state) => `${name} ${id} 0 ${id} ${Buffer.from(JSON.stringify({
+  namespace: getCodexDataNamespace(), tmuxSession: name, sessionId: 'root', rolloutPath: file, ...state,
+})).toString('base64')}`;
+const setBinding = (state = {}) => fs.writeFileSync(bindings, pane('hud-root', '%2', state));
 setBinding();
 process.env.HUD_TEST_BINDINGS = bindings;
 process.env.PATH = path.join(root, 'bin') + path.delimiter + process.env.PATH;
@@ -57,6 +58,39 @@ try {
   now += 1600;
   assert.equal(phase(await b.refresh()), 'running-tool', 'clearing approval restores the raw shared phase');
   assert.equal(b.getDiagnostics().parsedLastRefresh, 0);
+
+  const own = pane('hud-root', '%2', { label: 'My pane' });
+  const waiting = pane('hud-peer', '%4', { label: 'Answer here', approvalNeeded: true });
+  for (const order of [[own, waiting], [waiting, own]]) {
+    fs.writeFileSync(bindings, order.join('\n'));
+    now += 1600;
+    process.env.CODEX_HUD_TMUX_SESSION = 'hud-root';
+    const mine = (await a.refresh()).sessions;
+    assert.deepEqual(mine.map(row => [row.tmuxSession, row.tmuxPane, row.label, row.title, row.turnActivity.phase]),
+      [['hud-root', '%2', 'My pane', 'My pane', 'awaiting-approval']],
+      'both panes contribute detectors, and my label and address stay local regardless of list order');
+    for (const viewer of ['hud-peer', 'third-hud']) {
+      process.env.CODEX_HUD_TMUX_SESSION = viewer;
+      const peer = new OverviewCollector({ now: () => now });
+      const [row] = (await peer.refresh()).sessions;
+      assert.deepEqual([row.tmuxSession, row.tmuxPane, row.label, row.title], ['hud-peer', '%4', 'Answer here', 'Answer here']);
+      assert.equal(peer.getDiagnostics().parsedLastRefresh, 0, 'another HUD resolves its destination from the same shared snapshot');
+    }
+  }
+  delete process.env.CODEX_HUD_TMUX_SESSION;
+  fs.writeFileSync(bindings, [pane('hud-root', '%2', { codexExited: true }), pane('hud-peer', '%4', {})].join('\n'));
+  now += 1600;
+  assert.equal(phase(await a.refresh()), 'running-tool', 'one exited copy cannot mark a still-live session exited');
+  fs.appendFileSync(file, record('event_msg', { type: 'task_complete', turn_id: 'tool' }));
+  now += 1600;
+  const discarded = a.refresh();
+  a.noteBindingChanged();
+  const replacement = a.refresh();
+  assert.equal(phase(await discarded), 'running-tool', 'a batch overtaken by a binding change publishes no rows');
+  assert.equal(phase(await replacement), 'idle', 'the replacement publishes the completed row with its new file version');
+  now += 1600;
+  assert.equal(phase(await a.refresh()), 'idle');
+  assert.equal(a.getDiagnostics().parsedLastRefresh, 0, 'the accepted revision remains reusable');
   setBinding({ rolloutPath: undefined, codexExited: true, freshPrompt: true });
   now += 1600;
   const exited = (await b.refresh()).sessions[0];

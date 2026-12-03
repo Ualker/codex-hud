@@ -50,7 +50,7 @@ export class LabelEditor {
   constructor(public value: string) {}
 
   paste(text: string): void {
-    this.append(sanitizeTerminalText(text));
+    this.append(sanitizeTerminalText(text, true));
   }
 
   input(chunk: string): 'save' | 'cancel' | 'shutdown' | undefined {

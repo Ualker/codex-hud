@@ -51,7 +51,7 @@ export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
 export CODEX_HUD_HEIGHT="5"
 export CODEX_HUD_HEIGHT_AUTO="0"
 
-log_file="$(mktemp)"
+log_file="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
 export TMUX_LOG_FILE="$log_file"
 export TMUX_MAIN_PANE_ID="%1"
 export TMUX_PANE_ID="%2"
@@ -67,7 +67,7 @@ export TMUX_PANE_HEIGHT="5"
 export TMUX_MAIN_PANE_IN_MODE="0"
 export TMUX_REJECT_TARGET_0="1"
 
-"$ROOT_DIR/bin/codex-hud" >/tmp/codex-hud-main-pane-test.log 2>&1
+"$ROOT_DIR/bin/codex-hud" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
 
 if ! grep -q '^split-window ' "$log_file"; then
   echo "expected split-window command in fake tmux log" >&2

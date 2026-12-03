@@ -5,7 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { getSessionsDir } from '../../dist/utils/codex-path.js';
 import { createSessionWatcher } from '../../dist/collectors/file-watcher.js';
-import { canonicalSessionMeta, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
+import { canonicalSessionMeta, readTmuxPaneIdentity, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hf-')));
 const home = path.join(root, 'home'), codexHome = path.join(home, '.codex'), socket = path.join(root, 'tmux');
 fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(socket);
@@ -29,7 +29,7 @@ try {
   watcher = createSessionWatcher();
   const seen = []; watcher.onChange(file => { seen.push(file); }); watcher.start();
   tmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'first-use', '-x', '120', '-y', '30', 'exec sleep 120']);
-  const main = tmux(['display-message', '-p', '-t', 'first-use', '#{pane_id}']);
+  const { server, pane: main } = readTmuxPaneIdentity(tmux, 'first-use');
   const mainPid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
   const command = `exec env CODEX_HUD_CWD=${quote(root)} CODEX_HUD_MAIN_PANE=${quote(main)} CODEX_HUD_TMUX_SESSION=first-use CODEX_HUD_HEIGHT_FIT=0 CODEX_HUD_LOG_FILE=${quote(path.join(root, 'hud.log'))} ${quote(process.execPath)} ${quote(path.join(process.cwd(), 'dist/index.js'))}`;
   const hud = tmux(['split-window', '-d', '-v', '-l', '7', '-t', main, '-P', '-F', '#{pane_id}', command]);
@@ -37,7 +37,8 @@ try {
   await until(() => capture().includes('Waiting for a Codex session'), 'renderer survives missing default sessions');
   const id = '019f3333-3333-7333-8333-333333333333';
   fs.mkdirSync(path.join(codexHome, 'shell_snapshots'), { recursive: true });
-  fs.writeFileSync(path.join(codexHome, 'shell_snapshots', `${id}.${BigInt(Date.now()) * 1000000n}.sh`), `export TMUX_PANE='${main}'\n`);
+  fs.writeFileSync(path.join(codexHome, 'shell_snapshots', `${id}.${BigInt(Date.now()) * 1000000n}.sh`),
+    `export TMUX=${quote(server)}\nexport TMUX_PANE=${quote(main)}\n`);
   const today = new Date();
   const date = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')];
   const file = writeRolloutFile(codexHome, { sessionId: id, relativeDir: date.join('/'), timestampLabel: `${date.join('-')}T00-00-00`, records: [canonicalSessionMeta({ id, cwd: root, timestamp: today.toISOString() }), taskStarted()] });

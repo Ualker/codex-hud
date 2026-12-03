@@ -13,19 +13,11 @@ import { readApprovalPolicy, type ApprovalPolicy } from '../protocol/approval-po
 const CODEX_BINARY_PATTERN = String.raw`(?:[^"\s]*/)?codex(?:\.exe)?`;
 const NODE_BINARY_PATTERN = String.raw`(?:[^"\s]*/)?node(?:\.exe)?`;
 const CODEX_SCRIPT_PATTERN = String.raw`(?:[^"\s]*/)?codex(?:\.(?:js|mjs|cjs))?`;
+const CODEX_COMMAND = new RegExp(`^\\s*${CODEX_BINARY_PATTERN}(?=\\s|$)`);
+const CODEX_NODE_COMMAND = new RegExp(`^\\s*${NODE_BINARY_PATTERN}\\s+${CODEX_SCRIPT_PATTERN}(?=\\s|$)`);
 
 function codexArgumentsStart(command: string): number | null {
-  const directMatch = new RegExp(
-    `^\\s*${CODEX_BINARY_PATTERN}(?=\\s|$)`
-  ).exec(command);
-  if (directMatch) {
-    return directMatch[0].length;
-  }
-
-  const nodeMatch = new RegExp(
-    `^\\s*${NODE_BINARY_PATTERN}\\s+${CODEX_SCRIPT_PATTERN}(?=\\s|$)`
-  ).exec(command);
-  return nodeMatch ? nodeMatch[0].length : null;
+  return (CODEX_COMMAND.exec(command) ?? CODEX_NODE_COMMAND.exec(command))?.[0].length ?? null;
 }
 
 function scanArgumentEnd(input: string, start: number): number {
@@ -135,22 +127,16 @@ function readProcessArgument(command: string, start: number): ProcessArgument | 
   };
 }
 
-function optionConsumesValue(option: string): boolean {
-  return [
-    '-m',
-    '--model',
-    '-p',
-    '--profile',
-    '-C',
-    '--cd',
-    '--remote',
-    '-a',
-    '--ask-for-approval',
-    '-s',
-    '--sandbox',
-    '--output-last-message',
-  ].includes(option);
-}
+const globalValueOptions = new Set([
+  '-m', '--model', '-p', '--profile', '-C', '--cd', '--remote', '--remote-auth-token-env',
+  '-i', '--image', '--local-provider', '--add-dir', '-a', '--ask-for-approval', '-s', '--sandbox',
+  '--output-last-message', '-c', '--config', '--enable', '--disable',
+]);
+const appServerValueOptions = new Set([
+  '--listen', '--startup-client-info', '--cloud-skills-snapshot', '--code-mode-host',
+  '--ws-auth', '--ws-token-file', '--ws-token-sha256', '--ws-shared-secret-file',
+  '--ws-issuer', '--ws-audience', '--ws-max-clock-skew-seconds',
+]);
 
 function isHookOverride(value: string): boolean {
   return /^hooks\.[A-Za-z][A-Za-z0-9_-]*\s*=/.test(value);
@@ -213,7 +199,7 @@ function extractCommandHookOverrides(
       continue;
     }
 
-    if (optionConsumesValue(argument.value)) {
+    if (globalValueOptions.has(argument.value)) {
       const valueArgument = readProcessArgument(command, position);
       if (!valueArgument) {
         break;
@@ -245,19 +231,29 @@ export function isCodexProcessCommand(command: string): boolean {
   return codexArgumentsStart(command) !== null;
 }
 
-/**
- * First argument after the Codex binary when it is not an option (`exec`,
- * `app-server`, `resume`, ...); null for option-first interactive launches
- * and non-Codex commands. `ps` flattens argv, so a bare prompt argument reads
- * as its first word — callers must match against known subcommand names.
- */
-export function codexSubcommand(command: string): string | null {
-  const argumentsStart = codexArgumentsStart(command);
-  if (argumentsStart === null) {
-    return null;
+/** Parse option positions before looking for a subcommand. ps also contains prompt text. */
+export function readCodexInvocation(command: string): { subcommand: string | null; managedDaemon: boolean } | null {
+  const start = codexArgumentsStart(command);
+  if (start === null) return null;
+  let position = start;
+  let subcommand: string | null = null;
+  let managedDaemon = false;
+  for (let arg; (arg = readProcessArgument(command, position));) {
+    position = arg.end;
+    if (arg.value === '--') break;
+    if (!arg.value.startsWith('-')) {
+      if (subcommand !== null) break;
+      subcommand = arg.value;
+      if (subcommand !== 'app-server') break;
+    } else if (globalValueOptions.has(arg.value) || (subcommand === 'app-server' && appServerValueOptions.has(arg.value))) {
+      const value = readProcessArgument(command, position);
+      if (!value) break;
+      position = value.end;
+    } else if (subcommand === 'app-server' && arg.value === '--managed-daemon') {
+      managedDaemon = true;
+    }
   }
-  const first = command.slice(argumentsStart).trim().split(/\s+/, 1)[0] ?? '';
-  return first && !first.startsWith('-') ? first : null;
+  return { subcommand, managedDaemon };
 }
 
 export interface CodexRuntimeHookState {
@@ -518,20 +514,7 @@ export function extractCodexCliPolicy(command: string): CodexCliPolicy {
       continue;
     }
 
-    // `--enable hooks` pairs with a value; without this the feature name
-    // reads as the first bare argument and stops the walk before the policy
-    // flags behind it (the live invocation shape).
-    if (value === '--enable' || value === '--disable') {
-      const valueArgument = readProcessArgument(command, position);
-      if (!valueArgument) {
-        stoppedEarly = true;
-        break;
-      }
-      position = valueArgument.end;
-      continue;
-    }
-
-    if (optionConsumesValue(value)) {
+    if (globalValueOptions.has(value)) {
       const valueArgument = readProcessArgument(command, position);
       if (!valueArgument) {
         stoppedEarly = true;

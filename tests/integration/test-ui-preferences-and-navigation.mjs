@@ -21,12 +21,12 @@ case "$1" in
   @codex_hud_bound) echo "$HUD_TEST_BOUND";;
  esac;;
  set-option) printf '%s' "$6" > "$HUD_TEST_UI";;
- display-message) printf 'target\\t0\\t1\\t%s\\t%s\\n' "$HUD_TEST_TARGET_WORKSPACE" "$HUD_TEST_TARGET_SURFACE";;
+ display-message) printf 'target\\t$23\\t%%11\\t0\\t1\\t%s\\t%s\\t%s\\n' "$HUD_TEST_TARGET_WORKSPACE" "$HUD_TEST_TARGET_SURFACE" "$HUD_TEST_BOUND";;
  list-clients) case "$3" in
   %11) printf '%s' "$HUD_TEST_CLIENTS";;
   *) printf 'source-client\\t%s\\n' "$HUD_TEST_SOURCE_SURFACE";;
  esac;;
- switch-client|select-window|select-pane) printf '%s\\n' "$*" >> "$HUD_TEST_ACTIONS";;
+ if-shell) printf '%s\\n' "$6" >> "$HUD_TEST_ACTIONS";;
 esac
 `,{mode:0o755});
  const prefs={mode:'overview',details:'full',tools:'off',layout:'coexist',label:'Review job',filter:'attention'};
@@ -35,7 +35,7 @@ esac
  delete process.env.CODEX_HUD_LAYOUT;
  assert.equal(await focusSession('target','stale-thread'),false);assert.equal(fs.existsSync(log),false,'stale binding causes no navigation');
  assert.equal(await focusSession('target','thread'),true);
- assert.match(fs.readFileSync(log,'utf8'),/switch-client -c source-client -t %11\nselect-pane -t %11/);
+ assert.match(fs.readFileSync(log,'utf8'),/switch-client -c 'source-client' -t %11 ; select-pane -t %11/);
  process.env.HUD_TEST_BOUND=Buffer.from(JSON.stringify({namespace:getCodexDataNamespace(),sessionId:null,tmuxSession:'target',freshPrompt:true})).toString('base64');
  assert.equal(await focusSession('target','hud:target'),true,'a confirmed pending row navigates by pane identity');
  assert.equal(await focusSession('target','thread'),false,'the previous session cannot navigate after clear');

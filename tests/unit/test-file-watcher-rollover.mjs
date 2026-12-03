@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { HudFileWatcher } from '../../dist/collectors/file-watcher.js';
+import { syncBuiltinESMExports } from 'node:module';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-watcher-rollover-')));
 const sessions = path.join(root, 'sessions');
+// This case counts native handles. test-file-watcher covers directory polling.
+process.env.CHOKIDAR_USEPOLLING = '0';
 const realNow = Date.now;
 let offset = new Date(2026, 10, 30, 12).getTime() - realNow();
 Date.now = () => realNow() + offset;
@@ -20,6 +22,22 @@ globalThis.setTimeout = (fn, ms, ...args) => {
   return timer;
 };
 Object.assign(process.env, { CODEX_HOME: root, CODEX_SESSIONS_PATH: sessions, HOME: root });
+const realWatch = fs.watch;
+const subscriptions = new Map();
+let suspendDirectoryEvents = false;
+// Count OS subscriptions, including exact subscriptions for the bound file
+// and agent. Files seen in a directory listing do not own a handle.
+fs.watch = function (file, ...args) {
+  const callback = args.pop();
+  const handle = realWatch.call(this, file, ...args, (...event) => {
+    if (!suspendDirectoryEvents || String(file).endsWith('.jsonl')) callback(...event);
+  });
+  subscriptions.set(handle, String(file));
+  handle.once('close', () => subscriptions.delete(handle));
+  return handle;
+};
+syncBuiltinESMExports();
+const { HudFileWatcher } = await import('../../dist/collectors/file-watcher.js');
 const hud = new HudFileWatcher();
 async function waitFor(check, message) {
   const deadline = performance.now() + 8000;
@@ -30,7 +48,7 @@ try {
   fs.mkdirSync(path.join(root, 'shell_snapshots'));
   const november = path.join(sessions, '2026', '11', '30');
   fs.mkdirSync(november, { recursive: true });
-  const old = Array.from({ length: 64 }, (_, i) => {
+  const old = Array.from({ length: 240 }, (_, i) => {
     const file = path.join(november, `rollout-${i}.jsonl`);
     fs.writeFileSync(file, '{}\n');
     return file;
@@ -41,10 +59,9 @@ try {
   hud.start();
   hud.setRolloutPath(old[0]);
   hud.setAgentRolloutPaths([old[1]]);
-  // Observe the real chokidar tree, including handles that have stayed open
-  // long after their last visible event.
-  const watched = dir => hud.sessionWatcher.watcher.getWatched()[dir]?.length ?? 0;
-  await waitFor(() => watched(november) === 64, 'all November files start inside the watch window');
+  const watching = name => [...subscriptions.values()].includes(name);
+  await waitFor(() => watching(november) && watching(old[0]) && watching(old[1]), 'day, bound file and agent are watched');
+  assert.equal(old.filter(watching).length, 2, 'discovery needs no per-rollout handles among 240 files');
   for (let day = 1; day <= 8; day++) {
     offset = new Date(2026, 11, day, 12).getTime() - realNow();
     const dir = path.join(sessions, '2026', '12', String(day).padStart(2, '0'));
@@ -57,7 +74,7 @@ try {
   // Model a missed notification while suspended. The replacement watcher's
   // initial scan must announce this new rollout and avoid replaying the old ones.
   const missed = path.join(december, 'rollout-missed.jsonl');
-  hud.sessionWatcher.watcher.unwatch(missed);
+  suspendDirectoryEvents = true;
   fs.writeFileSync(missed, '{}\n');
   const due = longTimers.find(entry => entry.at <= Date.now());
   assert.ok(due, 'session discovery scheduled a date rollover');
@@ -65,8 +82,9 @@ try {
   clearTimeout(due.timer);
   seen.length = 0;
   due.fire();
-  await waitFor(() => watched(november) === 0 && watched(december) === 2 && received(missed, 'add'),
+  await waitFor(() => !watching(november) && watching(december) && received(missed, 'add'),
     'a long-lived HUD must release the previous month without touching it');
+  suspendDirectoryEvents = false;
   assert.ok(!received(path.join(december, 'rollout-december.jsonl'), 'add'), 'unchanged files stay quiet at rollover');
   fs.appendFileSync(old[0], '{}\n');
   fs.appendFileSync(old[1], '{}\n');
@@ -83,6 +101,8 @@ try {
   console.log('test-file-watcher-rollover: PASS');
 } finally {
   await hud.stop();
+  fs.watch = realWatch;
+  syncBuiltinESMExports();
   globalThis.setTimeout = realTimeout;
   Date.now = realNow;
   fs.rmSync(root, { recursive: true, force: true });

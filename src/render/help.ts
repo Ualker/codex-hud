@@ -12,7 +12,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
     return [
       theme.info('HUD help · ? close · Esc: close / return to Codex'),
       `${toggle}: switch view · t: tool text (${toolDetailsMode()}) · d: history/info (${details})`,
-      'Overview: j/k, arrows or wheel select · Enter: open · f filter · [me] current',
+      'Overview: j/k, arrows or wheel select · Enter: open live HUD · f filter · [me] current',
       `c: native-status companion (${data.layoutPreset ?? 'standard'}) · i: target / diagnostics · a: agents`,
       'r: rename this HUD · Enter save · Esc cancel · Ctrl+U clear',
     ].map(row => truncateAnsi(row, width));
@@ -28,7 +28,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
     '[me]: current session',
     'i: target / diagnostics',
     'a: active agents in single view',
-    'Enter: open selected session',
+    'Enter: open live HUD · i: inspect log',
     'f: all / attention filter',
     'Esc: close / return to Codex',
     'r: rename this HUD',

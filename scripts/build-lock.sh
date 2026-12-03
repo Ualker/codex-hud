@@ -23,18 +23,67 @@ with_build_lock() {
     mkdir -p "$checkout/.cache" && with_file_lock "$checkout/.cache/build.lock" "$@"
 }
 
-runtime_dependencies_present() {
-    local checkout="$1"
-    [[ -d "$checkout/node_modules" ]] || return 1
-    # npm writes its hidden lock after a successful install. Also accept valid
-    # pre-existing dependency trees without it (including linked installs).
-    [[ -f "$checkout/node_modules/.package-lock.json" ]] || node -e '
-        const fs = require("node:fs"), path = require("node:path");
-        const root = process.argv[1], { dependencies } = require(path.join(root, "package.json"));
-        process.exit(Object.keys(dependencies || {}).every(name =>
-            fs.existsSync(path.join(root, "node_modules", name, "package.json"))) ? 0 : 1);
-    ' "$checkout"
+directory_identity() {
+    stat -c '%d:%i' "$1/." 2>/dev/null || stat -f '%d:%i' "$1/."
 }
+
+dependency_tree_identity() {
+    local files=("$1/node_modules/.")
+    [[ ! -f "$1/node_modules/.package-lock.json" ]] || files+=("$1/node_modules/.package-lock.json")
+    stat -c '%d:%i:%s:%Y' "${files[@]}" 2>/dev/null || stat -f '%d:%i:%z:%m' "${files[@]}"
+}
+
+# The stamp goes through the same activation and rollback as node_modules.
+record_dependency_inputs() {
+    local root="$1" stamp="${2:-$1/node_modules/.codex-hud-inputs}" mode="${3:-record}"
+    mkdir -p "$stamp" &&
+        cp "$root/package.json" "$root/package-lock.json" "$stamp/" &&
+        node "$root/scripts/runtime-dependencies.mjs" "$root" "$mode" > "$stamp/required"
+}
+
+runtime_dependencies_present() {
+    local root="$1" stamp="$1/node_modules/.codex-hud-inputs" file identity
+    [[ -d "$root/node_modules" ]] || return 1
+    if [[ ! -d "$stamp" ]]; then
+        stamp="$root/.cache/legacy-dependency-inputs"
+        if [[ ! -f "$stamp/identity" ]] &&
+            { [[ -d "$root/.cache" && ! -w "$root/.cache" ]] || [[ ! -d "$root/.cache" && ! -w "$root" ]]; }; then
+            # A read-only pre-stamp installation can still launch its existing build.
+            node "$root/scripts/runtime-dependencies.mjs" "$root" verify > /dev/null
+            return
+        fi
+        [[ -f "$stamp/identity" ]] || return 1
+        identity=$(<"$stamp/identity")
+        [[ "$(dependency_tree_identity "$root")" == "$identity" ]] || return 1
+    fi
+    cmp -s "$root/package.json" "$stamp/package.json" &&
+        cmp -s "$root/package-lock.json" "$stamp/package-lock.json" &&
+        [[ -f "$stamp/required" ]] || return 1
+    while IFS= read -r -d '' file; do
+        [[ -f "$root/$file" ]] || return 1
+    done < "$stamp/required"
+}
+
+# A pre-stamp checkout may have a healthy install and no npm cache. Prove it
+# once under the build lock. Store this evidence in the checkout, never through
+# a node_modules symlink shared with another installation.
+adopt_legacy_dependencies() (
+    local root="$1" stamp="$1/.cache/legacy-dependency-inputs" temp identity old
+    [[ -d "$root/node_modules" && ! -e "$root/node_modules/.codex-hud-inputs" ]] || return 1
+    identity=$(dependency_tree_identity "$root") || return 1
+    if [[ -f "$stamp/identity" ]]; then
+        old=$(<"$stamp/identity")
+        [[ "$old" != "$identity" ]] || return 1
+    fi
+    temp=$(mktemp -d "$root/.cache/.legacy-inputs.XXXXXX") || return 1
+    trap 'rm -rf "$temp"' EXIT
+    record_dependency_inputs "$root" "$temp" verify &&
+        cmp -s "$root/package.json" "$temp/package.json" &&
+        cmp -s "$root/package-lock.json" "$temp/package-lock.json" &&
+        [[ "$(dependency_tree_identity "$root")" == "$identity" ]] || return 1
+    printf '%s\n' "$identity" > "$temp/identity" &&
+        rm -rf "$stamp" && mv "$temp" "$stamp"
+)
 
 runtime_needs_build() {
     local checkout="$1" entry="$1/dist/index.js"

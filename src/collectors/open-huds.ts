@@ -303,7 +303,6 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
   const bindings: OpenHudBinding[] = [];
   const candidates: DecodedBinding[] = [];
   const expectedNamespace = options.namespace ?? getCodexDataNamespace();
-  const seen = new Set<string>();
   for (const line of stdout.split('\n')) {
     const match = /^(\S+) (%\d+) ([01]) (%\d+) (\S+)$/.exec(line.trim());
     if (!match || match[2] !== match[4] || match[3] !== '0') continue;
@@ -325,13 +324,6 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
     // rolling upgrade. New payloads must match a live process incarnation.
     if (decoded.ownerPid && !owners.has(decoded)) continue;
     const { namespace: _namespace, ownerPid: _pid, ownerStartedAt: _started, ...binding } = decoded;
-    // The same Codex session can be bound by more than one pane; the dashboard
-    // shows a session once.
-    const rowId = hudBindingRowId(binding);
-    if (seen.has(rowId)) {
-      continue;
-    }
-    seen.add(rowId);
     bindings.push(binding);
   }
   return bindings;

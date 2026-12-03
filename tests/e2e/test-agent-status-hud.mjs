@@ -11,6 +11,7 @@ import {
   legacyAgentStart,
   makeAgentTestRoot,
   paginatedAgentStart,
+  readTmuxPaneIdentity,
   taskComplete,
   taskStarted,
   turnAborted,
@@ -94,7 +95,7 @@ function toolActivity(ms = Date.now()) {
   };
 }
 
-function createHudEnvironment(testRoot, name, mainPane) {
+function createHudEnvironment(testRoot, name) {
   const environmentRoot = path.join(testRoot, name);
   const codexHome = path.join(environmentRoot, 'codex-home');
   const workspace = path.join(environmentRoot, 'workspace');
@@ -118,7 +119,7 @@ function createHudEnvironment(testRoot, name, mainPane) {
     writePaneSnapshot(threadId) {
       fs.writeFileSync(
         path.join(codexHome, 'shell_snapshots', `${threadId}.1.sh`),
-        `export TMUX_PANE='${mainPane}'\n`,
+        `export TMUX='${baseEnv.TMUX}'\nexport TMUX_PANE='${baseEnv.CODEX_HUD_MAIN_PANE}'\n`,
         'utf8'
       );
     },
@@ -131,7 +132,6 @@ function buildProcessEnv(environment, overrides = {}) {
     HOME: environment.home,
     CODEX_HUD_LOG_FILE: environment.logFile,
     CODEX_HOME: environment.codexHome,
-    CODEX_HUD_MAIN_PANE: '%agent-test',
     CODEX_HUD_CWD: environment.workspace,
     CODEX_HUD_CLEAR_SCROLLBACK: '0',
     COLUMNS: '100',
@@ -323,7 +323,7 @@ function writeSession(codexHome, sessionId, records) {
 }
 
 async function runSingleModeFlow(testRoot, processStates, metrics) {
-  const environment = createHudEnvironment(testRoot, 'single', '%agent-test');
+  const environment = createHudEnvironment(testRoot, 'single');
   environment.writePaneSnapshot(ROOT_THREAD_ID);
 
   const seedStartedAtMs = Date.now() - 10_000;
@@ -651,7 +651,7 @@ async function runSingleModeFlow(testRoot, processStates, metrics) {
 }
 
 async function runOverviewFlow(testRoot, processStates, metrics) {
-  const environment = createHudEnvironment(testRoot, 'overview', '%agent-test');
+  const environment = createHudEnvironment(testRoot, 'overview');
   environment.writePaneSnapshot(OVERVIEW_ROOT_ID);
   const nowMs = Date.now();
 
@@ -747,11 +747,7 @@ async function runInvalidTimeoutFlow(testRoot, processStates, metrics) {
     ['zero', '0'],
     ['negative', '-1'],
   ]) {
-    const environment = createHudEnvironment(
-      testRoot,
-      `invalid-timeout-${name}`,
-      '%agent-test'
-    );
+    const environment = createHudEnvironment(testRoot, `invalid-timeout-${name}`);
     const processState = startHud(environment, {
       CODEX_HUD_MODE: 'single',
       CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS: value,
@@ -814,6 +810,9 @@ async function main() {
 
   try {
     privateTmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', 'exec sleep 180']);
+    const { server, pane } = readTmuxPaneIdentity(privateTmux, 'fixture');
+    baseEnv.TMUX = server;
+    baseEnv.CODEX_HUD_MAIN_PANE = pane;
     await runSingleModeFlow(testRoot, processStates, metrics);
     await runOverviewFlow(testRoot, processStates, metrics);
     await runInvalidTimeoutFlow(testRoot, processStates, metrics);

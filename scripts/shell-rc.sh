@@ -43,20 +43,13 @@ replace_rc_file() {
 }
 
 
-# Each record carries its original resolved path; never concatenate shell dialects.
-backup_rc_aliases() (
-    umask 077
-    local rc_path="$1" aliases="$2" entry
-    mkdir -p "$BACKUP_FILE.d" || return 1
-    entry=$(mktemp -d "$BACKUP_FILE.d/rc.XXXXXX") || return 1
-    printf '%s\n' "$rc_path" > "$entry/path" || return 1
-    printf '%s' "$aliases" > "$entry/aliases" || return 1
-    printf '%s\n' "$WRAPPER_PATH" > "$entry/owner" || return 1
-)
-
+# Backups made by older installers lack source positions. Only restore complete
+# declarations; an old first line of a multiline alias cannot be reassembled
+# from that record without guessing where its missing continuation belonged.
 restore_rc_aliases() {
     [[ -d "$BACKUP_FILE.d" ]] || return 0
     local entry rc_path temp_file alias_line alias_name conflict owner
+    local -a syntax_check
     for entry in "$BACKUP_FILE.d"/rc.*; do
         [[ -f "$entry/path" && -f "$entry/aliases" ]] || continue
         IFS= read -r rc_path < "$entry/path" || continue
@@ -75,9 +68,19 @@ restore_rc_aliases() {
         # interrupted after replacing the aliases and before claiming backups.
         if grep -Eq '^alias .*  # codex-hud alias$' "$rc_path"; then continue; fi
         temp_file=$(prepare_rc_temp "$rc_path") || return 1
+        syntax_check=(bash --noprofile --norc -n)
+        case "$rc_path" in
+            *.fish) if command -v fish >/dev/null; then syntax_check=(fish --no-config -n); fi ;;
+            *zshrc) if command -v zsh >/dev/null; then syntax_check=(zsh -fn); fi ;;
+        esac
         conflict=0
         while IFS= read -r alias_line || [[ -n "$alias_line" ]]; do
             [[ -n "$alias_line" ]] || continue
+            if [[ "$alias_line" == *'\' ]] || ! printf '%s\n' "$alias_line" | env -u BASH_ENV -u ENV "${syntax_check[@]}" 2>/dev/null; then
+                warn "Incomplete legacy alias in $entry; retained for recovery with the original RC."
+                conflict=1
+                continue
+            fi
             if grep -Fxq -- "$alias_line" "$temp_file"; then continue; fi
             alias_name=$(printf '%s\n' "$alias_line" | sed -E 's/^alias ([^= ]+).*/\1/')
             if grep -Eq "^alias $alias_name(=| )" "$temp_file"; then
@@ -88,7 +91,7 @@ restore_rc_aliases() {
         done < "$entry/aliases"
         replace_rc_file "$rc_path" "$temp_file" || return 1
         if [[ "$conflict" == 1 ]]; then
-            warn "Preserved newer aliases in $rc_path; original backup retained: $entry"
+            warn "Some aliases could not be restored to $rc_path; backup retained: $entry"
         else
             rm -f "$entry/path" "$entry/aliases" "$entry/owner"
             rmdir "$entry"
@@ -116,6 +119,7 @@ alias_literal() {
 write_aliases() {
     local rc_file="$1" shell_name="$2"
     local separator="=" name target body owner
+    printf '%s\n' '# >>> codex-hud managed aliases >>>' >> "$rc_file" || return 1
     if [[ "$shell_name" == bash-login ]]; then
         printf -v owner '%q' "$WRAPPER_PATH"
         printf 'if [ -n "${BASH_VERSION:-}" ] && ! alias codex-hud >/dev/null 2>&1; then  %s login %s\n' "$MARKER" "$owner" >> "$rc_file" || return 1
@@ -139,6 +143,7 @@ write_aliases() {
     if [[ "$shell_name" == bash-login ]]; then
         printf 'fi  %s login %s\n' "$MARKER" "$owner" >> "$rc_file" || return 1
     fi
+    printf '%s\n' '# <<< codex-hud managed aliases <<<' >> "$rc_file" || return 1
 }
 
 # Backups follow the active installer for this RC. This transfers pre-owner
@@ -224,36 +229,90 @@ rewrite_managed_aliases() (
     trap 'rm -f "$definitions" "${temp:-}"' EXIT
     write_aliases "$definitions" "$shell_name" || exit 1
     temp=$(prepare_rc_temp "$rc") || exit 1
-    local status=0
-    awk -v operation="$operation" '
+    local status=0 legacy=0 trailing_lf=1
+    if [[ -s "$rc" && -n "$(tail -c 1 "$rc")" ]]; then trailing_lf=0; fi
+    if ! grep -Eq '^# >>> codex-hud managed aliases >>>( no-final-newline)?$' "$rc" &&
+        grep -Eq '(^[[:space:]]*# codex-hud alias[[:space:]]*$|[[:space:]]+# codex-hud alias$)' "$rc"; then
+        legacy=1
+    fi
+    awk -v operation="$operation" -v legacy="$legacy" -v trailingLF="$trailing_lf" '
         NR == FNR {
-            owned[$0] = 1
             template[++n] = $0
+            if ($0 ~ /^# [<>][<>][<>] codex-hud managed aliases/) next
+            owned[$0] = 1
             line = $0
-            if (sub(/[[:space:]]+# codex-hud alias$/, "", line)) owned[line] = 1
+            if (sub(/[[:space:]]+# codex-hud alias$/, "", line)) oldOwned[line] = 1
             next
         }
-        function emit(    i) {
+        function put(line) {
+            if (wrote) printf "\n"
+            printf "%s", line
+            wrote = 1
+        }
+        function emit(noEol,    i) {
             if (operation != "install" || inserted) return
-            for (i=1; i<=n; i++) print template[i]
+            put(template[1] (noEol ? " no-final-newline" : ""))
+            for (i = 2; i <= n; i++) put(template[i])
             inserted = 1
+        }
+        function aliasLine(line) {
+            return line ~ /^alias (codex-hud|codex|cx|codex-resume|codex-hud-install|codex-hud-sync|codex-hud-upgrade|codex-hud-uninstall)(=| )/
+        }
+        function tagged(line) {
+            return (aliasLine(line) && line ~ /[[:space:]]+# codex-hud alias$/) ||
+                line ~ /^(if \[ -n .*; then|fi)  # codex-hud alias login /
+        }
+        function oldGenerated(line) {
+            return (line in oldOwned) || (aliasLine(line) &&
+                line ~ /\/bin\/codex-hud(-install|-sync|-upgrade|-uninstall| resume)?[\047"]$/)
+        }
+        $0 == template[1] || $0 == template[1] " no-final-newline" {
+            if (inside) exit 2
+            inside = 1; count = 0; ours = 0; noEol = ($0 != template[1]); next
+        }
+        inside {
+            if ($0 != template[n]) {
+                buffer[++count] = $0
+                if ($0 in owned) ours = 1
+                next
+            }
+            if (operation == "remove" && !ours) {
+                put(template[1] (noEol ? " no-final-newline" : ""))
+                for (i = 1; i <= count; i++) put(buffer[i])
+                put(template[n])
+            } else {
+                emit(noEol); matched = 1
+                if (noEol && operation != "install") removedAtEnd = NR
+                for (i = 1; i <= count; i++) if (!tagged(buffer[i])) put(buffer[i])
+            }
+            inside = 0; next
         }
         {
             line = $0
-            aliasline = line ~ /^alias (codex-hud|codex|cx|codex-resume|codex-hud-install|codex-hud-sync|codex-hud-upgrade|codex-hud-uninstall)(=| )/
             if (pending) {
-                if (aliasline && (operation != "remove" || line in owned)) { emit(); legacy = 1; matched = 1 }
-                else print pending
+                if (oldGenerated(line) && (operation != "remove" || (line in oldOwned))) {
+                    emit(); inOldBlock = 1; matched = 1
+                } else put(pending)
                 pending = ""
             }
-            if (line ~ /^[[:space:]]*# codex-hud alias[[:space:]]*$/) { pending = line; next }
-            if (line in owned || (operation != "remove" && ((legacy && aliasline) ||
-                (aliasline && line ~ /[[:space:]]+# codex-hud alias[[:space:]]*$/) ||
-                line ~ /^(if \[ -n .*; then|fi)  # codex-hud alias login /))) { emit(); matched = 1; next }
-            legacy = 0
-            print
+            if (legacy && line ~ /^[[:space:]]*# codex-hud alias[[:space:]]*$/) { pending = line; next }
+            if (legacy && ((line in owned) || (line in oldOwned) ||
+                (operation != "remove" && (tagged(line) || (inOldBlock && oldGenerated(line)))))) {
+                emit(); matched = 1; next
+            }
+            inOldBlock = 0
+            put(line)
         }
-        END { if (pending) print pending; emit(); if (operation != "install" && !matched) exit 3 }
+        END {
+            if (inside) exit 2
+            if (pending) put(pending)
+            if (operation == "install" && !inserted) {
+                emit(wrote && !trailingLF)
+                trailingLF = 1
+            }
+            if (wrote && trailingLF && removedAtEnd != NR) printf "\n"
+            if (operation != "install" && !matched) exit 3
+        }
     ' "$definitions" "$rc" > "$temp" || status=$?
     [[ "$status" != 3 ]] || exit 0
     [[ "$status" == 0 ]] || exit 1

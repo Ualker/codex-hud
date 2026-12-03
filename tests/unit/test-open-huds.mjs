@@ -146,7 +146,7 @@ try {
   }
 
   {
-    // Two panes can bind the same Codex session; the dashboard lists it once.
+    // The overview groups these handles after collecting every pane's signals.
     const parsed = JSON.parse(
       withStubTmux(
         emitStub([
@@ -156,8 +156,7 @@ try {
         listBody
       )
     );
-    assert.equal(parsed.length, 1);
-    assert.equal(parsed[0].tmuxSession, 'codex-hud-a', 'the first pane wins');
+    assert.deepEqual(parsed.map(binding => binding.tmuxSession), ['codex-hud-a', 'codex-hud-b']);
   }
 
   {

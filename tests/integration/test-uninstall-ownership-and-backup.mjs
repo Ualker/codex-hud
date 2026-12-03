@@ -11,14 +11,29 @@ try {
  const originals=["alias codex='bash-old'\n","alias codex='zsh-old'\n","alias codex 'fish-old'\n"];
  [bash,zsh,fish].forEach((f,i)=>fs.writeFileSync(f,originals[i]));
  const common=`set -eu\nsource ${quote(path.join(repo,'scripts/shell-rc.sh'))}\nWRAPPER_PATH=${quote(path.join(repo,'bin/codex-hud'))}\nBACKUP_FILE=${quote(backup)}\nMARKER='# codex-hud alias'\nwarn(){ :; }\ninfo(){ :; }\nstep(){ :; }\n`;
- const result=spawnSync('bash',['-c',common+extract('install.sh','backup_existing_aliases')+'\n'+[bash,zsh,fish].map(f=>`backup_existing_aliases ${quote(f)}`).join('\n')+'\nrestore_rc_aliases'],{encoding:'utf8'});
+ const storeOld = (id, rc, value) => {
+   const record=path.join(backup+'.d','rc.'+id);
+   fs.mkdirSync(record,{recursive:true});
+   fs.writeFileSync(path.join(record,'path'),rc+'\n');
+   fs.writeFileSync(path.join(record,'aliases'),value);
+   fs.writeFileSync(path.join(record,'owner'),path.join(repo,'bin/codex-hud')+'\n');
+ };
+ const restore = () => spawnSync('bash',['-c',common+'restore_rc_aliases'],{encoding:'utf8'});
+ for (const [i,file] of [bash,zsh,fish].entries()) {
+   fs.writeFileSync(file,'');
+   storeOld(i,file,originals[i]);
+ }
+ const result=restore();
  assert.equal(result.status,0,result.stderr);
  [bash,zsh,fish].forEach((f,i)=>assert.equal(fs.readFileSync(f,'utf8').trim(),originals[i].trim()));
  assert.equal(fs.existsSync(backup+'.d'),false);
- const conflict=spawnSync('bash',['-c',common+`backup_rc_aliases ${quote(zsh)} ${quote("alias codex='older'\n")}\nrestore_rc_aliases`],{encoding:'utf8'});
+ storeOld('conflict',zsh,"alias codex='older'\n");
+ storeOld('incomplete',bash,"alias cx='partial\n");
+ const conflict=restore();
  assert.equal(conflict.status,0,conflict.stderr);
  assert.equal(fs.readFileSync(zsh,'utf8').trim(),originals[1].trim());
- assert.equal(fs.existsSync(backup+'.d'),true,'keep backup when newer override exists');
+ assert.equal(fs.readFileSync(bash,'utf8').trim(),originals[0].trim());
+ assert.equal(fs.readdirSync(backup+'.d').length,2,'preserve conflicting and truncated legacy records');
  const fake=path.join(dir,'tmux'),log=path.join(dir,'actions');
  fs.writeFileSync(fake,`#!/usr/bin/env bash
 case "$1" in

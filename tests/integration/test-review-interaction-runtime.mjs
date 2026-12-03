@@ -56,8 +56,12 @@ try {
  assert.doesNotMatch(capture().split('\n')[0], /\[view\]/, 'rename has no view switch');
  tmux(['send-keys','-t',hud,'C-u']);
  tmux(['send-keys','-l','-t',hud,'交互修复']);
+ tmux(['set-buffer','-b','hud-label',' notes ']);
+ tmux(['paste-buffer','-p','-d','-b','hud-label','-t',hud]);
+ tmux(['send-keys','-l','-t',hud,'today']);
+ await waitFor(()=>capture().includes('交互修复 notes today|'),'bracketed paste keeps word boundaries in the editor');
  tmux(['send-keys','-t',hud,'Enter']);
- await waitFor(()=>capture().includes('交互修复')&&!capture().includes('Rename this HUD'),'inline rename saves');
+ await waitFor(()=>capture().includes('交互修复 notes today')&&!capture().includes('Rename this HUD'),'inline rename saves the same words');
  tmux(['send-keys','-t',hud,'r']);await waitFor(()=>capture().includes('Rename this HUD'),'rename reopens');
  tmux(['send-keys','-t',hud,'C-u']);tmux(['send-keys','-l','-t',hud,'discarded']);tmux(['send-keys','-t',hud,'Escape']);
  await waitFor(()=>!capture().includes('Rename this HUD'),'Escape cancels rename');
@@ -98,8 +102,32 @@ try {
   {timestamp:stamp,type:'event_msg',payload:{type:'task_complete',turn_id:'t',error:{message:'fixture failed'}}}].map(JSON.stringify).join('\n')+'\n');
  tmux(['set-option','-t',second,'@codex_hud_main_pane',secondMain]);tmux(['set-option','-t',second,'@codex_hud_pane',secondHud]);
  tmux(['set-option','-t',second,'@codex_hud_bound',Buffer.from(JSON.stringify({namespace:getCodexDataNamespace(env),tmuxSession:second,sessionId:thread,rolloutPath:rollout,cwd:root,label:'Target label'})).toString('base64')]);
+ const logId='019f2222-2222-7222-8222-222222222222';
+ const localDay=new Date(), day=[localDay.getFullYear(),String(localDay.getMonth()+1).padStart(2,'0'),String(localDay.getDate()).padStart(2,'0')];
+ const logDir=path.join(codexHome,'sessions',...day.map(String));fs.mkdirSync(logDir,{recursive:true});
+ const logFile=path.join(logDir,`rollout-${day.join('-')}T00-00-00-${logId}.jsonl`);
+ fs.writeFileSync(logFile,[
+  {timestamp:stamp,type:'session_meta',payload:{id:logId,cwd:path.join(root,'other-project'),source:'cli'}},
+  {timestamp:stamp,type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'History report'}]}},
+  {timestamp:stamp,type:'event_msg',payload:{type:'task_started',turn_id:'log-turn'}},
+  {timestamp:stamp,type:'event_msg',payload:{type:'task_complete',turn_id:'log-turn'}},
+ ].map(JSON.stringify).join('\n')+'\n');
  tmux(['send-keys','-t',hud,'C-t','C-t']);
- await waitFor(()=>capture().includes('Target label'),'other HUD label arrives in overview');
+ await waitFor(()=>capture().includes('Target label') && capture().includes('History report'),'open and log-only sessions arrive in overview');
+ tmux(['send-keys','-l','-t',hud,'\x1b[<65;5;3M']);
+ await waitFor(()=>capture().split('\n').some(row=>row.includes('> ') && row.includes('History report')),'wheel selects the log-only session');
+ tmux(['resize-pane','-t',hud,'-y','1']);
+ await waitFor(()=>capture().includes('> History report'),'one-line overview displays the selected log');
+ tmux(['send-keys','-t',hud,'Enter']);
+ await waitFor(()=>capture().includes('History report') && capture().includes('no live HUD'),'Enter explains the log-only target in the same row');
+ assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one');
+ tmux(['resize-pane','-t',hud,'-y','9']);
+ tmux(['send-keys','-t',hud,'i']);
+ await waitFor(()=>capture().includes(logId) && capture().includes('Rollout:'),'inspection shows the selected log identity and path');
+ tmux(['send-keys','-t',hud,'Escape']);
+ await waitFor(()=>!capture().includes('HUD info'),'return to the selected log in overview');
+ tmux(['send-keys','-t',hud,'k']);
+ await waitFor(()=>capture().split('\n').some(row=>row.includes('> ') && row.includes('Target label')),'k returns to the live target');
  tmux(['send-keys','-t',hud,'f']);
  tmux(['send-keys','-l','-t',hud,'\x1b[<65;5;3M']);
  await waitFor(()=>capture().includes('> '),'selected overview row is visible');

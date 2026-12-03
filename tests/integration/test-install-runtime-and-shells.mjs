@@ -77,10 +77,11 @@ try {
 
   // Keep the remaining tests about shell ownership and actual Bash startup.
   // npm produces both required staged artifacts without network or a compiler.
+  offline.HUD_TEST_MODULES = fs.realpathSync(path.join(repo, 'node_modules'));
   script('npm', [
     'case "$*" in',
     '  --version) echo test ;;',
-    '  ci) mkdir -p node_modules; touch node_modules/.package-lock.json ;;',
+    '  ci) cp -R "$HUD_TEST_MODULES" node_modules ;;',
     '  "run build") mkdir -p dist; touch dist/index.js dist/namespace.js ;;',
     '  *) exit 2 ;;', 'esac',
   ].join('\n'));
@@ -89,14 +90,47 @@ try {
   const bashrc = path.join(home, '.bashrc');
   const backup = path.join(home, '.codex-hud-backup-aliases.d');
   fs.writeFileSync(profile, 'export HUD_LOGIN_PROBE=profile\n');
-  fs.writeFileSync(bashrc, "alias codex='before-hud'\n");
+  const originalBash = ['export HUD_BEFORE_ALIAS=before', "alias codex='printf original-alias",
+    ":'", 'export HUD_AFTER_ALIAS=after', ''].join('\n');
+  fs.writeFileSync(bashrc, originalBash);
+  const shellFiles = [
+    { shell: 'zsh', flags: ['-f'], rc: path.join(home, '.zshrc'),
+      original: "export USER_SETTING=before\nalias codex='printf zsh-before\n:'\nexport USER_SETTING=after" },
+    { shell: 'fish', flags: ['--no-config'], rc: path.join(home, '.config/fish/config.fish'),
+      original: "set -gx USER_SETTING before\nalias codex 'printf fish-before\ntrue'\nset -gx USER_SETTING after\n" },
+  ];
+  function evaluate(file) {
+    return success(file.shell, [...file.flags, '-c', 'source "$HUD_TEST_RC"\neval codex; printf " %s" "$USER_SETTING"'],
+      { env: { ...offline, HUD_TEST_RC: file.rc } });
+  }
+  for (const file of shellFiles) {
+    fs.mkdirSync(path.dirname(file.rc), { recursive: true });
+    fs.writeFileSync(file.rc, file.original);
+    file.available = run(file.shell, ['--version']).status === 0;
+    if (file.available) assert.equal(evaluate(file), file.shell + '-before after');
+  }
   assert.equal(login('echo "$HUD_LOGIN_PROBE"'), 'profile');
   success(installA, []);
+  const missingEntry = path.join(a, 'node_modules/chokidar/index.js');
+  fs.unlinkSync(missingEntry);
+  success(path.join(a, 'install.sh'), ['--ensure-runtime']);
+  assert.ok(fs.existsSync(missingEntry), 'repair deleted entrypoint even with current input stamp');
   assert.ok(!fs.existsSync(bashProfile));
   assert.equal(login('echo "$HUD_LOGIN_PROBE"'), 'profile');
   assert.match(login('alias codex-hud'), /A\/bin\/codex-hud/);
-  // Simulate a backup produced by a version predating checkout ownership.
-  for (const dir of fs.readdirSync(backup)) fs.unlinkSync(path.join(backup, dir, 'owner'));
+  assert.ok(fs.readFileSync(bashrc, 'utf8').startsWith(originalBash), 'multiline alias and neighboring commands stay in place');
+  success('/bin/bash', ['-n', bashrc]);
+  assert.ok(!fs.existsSync(backup), 'fresh installs leave user aliases in their original RC');
+  for (const file of shellFiles) {
+    assert.ok(fs.readFileSync(file.rc, 'utf8').startsWith(file.original));
+    if (file.available) success(file.shell, [...file.flags, '-n', file.rc]);
+  }
+  // A record from an older installer pre-dates owners and contains a
+  // complete alias removed from this file. The next installer claims it.
+  const oldRecord = path.join(backup, 'rc.legacy');
+  fs.mkdirSync(oldRecord, { recursive: true });
+  fs.writeFileSync(path.join(oldRecord, 'path'), bashrc + '\n');
+  fs.writeFileSync(path.join(oldRecord, 'aliases'), "alias cx='past-cx'\n");
   success(installB, []);
   const activeAliases = fs.readFileSync(bashrc, 'utf8');
   assert.equal(activeAliases.split('# codex-hud alias').length - 1, 8);
@@ -105,7 +139,15 @@ try {
   assert.ok(fs.existsSync(backup), 'original aliases stay with the active installer');
   assert.match(login('alias codex-hud'), /checkout\/bin\/codex-hud/);
   success(uninstallB, []);
-  assert.equal(fs.readFileSync(bashrc, 'utf8').trim(), "alias codex='before-hud'");
+  for (const file of shellFiles) {
+    assert.equal(fs.readFileSync(file.rc, 'utf8'), file.original, 'restore exact bytes including original EOF');
+    if (file.available) assert.equal(evaluate(file), file.shell + '-before after');
+  }
+  const restoredBash = fs.readFileSync(bashrc, 'utf8');
+  assert.ok(restoredBash.startsWith(originalBash));
+  assert.match(restoredBash, /^alias cx='past-cx'$/m);
+  assert.equal(success('/bin/bash', ['-O', 'expand_aliases', '-c',
+    'source "$HOME/.bashrc"\neval codex; printf " %s/%s" "$HUD_BEFORE_ALIAS" "$HUD_AFTER_ALIAS"']), 'original-alias before/after');
   assert.equal(fs.readFileSync(profile, 'utf8'), 'export HUD_LOGIN_PROBE=profile\n');
   assert.ok(!fs.existsSync(backup));
 

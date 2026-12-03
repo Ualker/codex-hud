@@ -130,6 +130,8 @@ export interface SessionOverviewItem {
    */
   tmuxSession?: string;
   tmuxPane?: string;
+  /** All live HUD addresses for this thread, with actionable panes first. */
+  targets?: Array<{ tmuxSession: string; tmuxPane?: string; label?: string }>;
   /** First prompt of the session; see SessionInfo.title. */
   title?: string;
   /** Explicit user label, safe to retain when prompt titles are hidden. */
@@ -778,7 +780,10 @@ export interface HudData {
 
 export interface RenderOptions {
   /** Filled from the same prepared layout, without formatting a second frame. */
-  measure?: { wantedRows: number };
+  measure?: {
+    wantedRows: number;
+    selectedOverviewRow?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession'>; line: number };
+  };
   width: number;
   showDetails: boolean;
   layout?: LayoutConfig;

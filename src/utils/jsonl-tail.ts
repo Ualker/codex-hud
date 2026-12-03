@@ -10,6 +10,9 @@ export class JsonlReadError extends Error {
   }
 }
 
+/** A consumer rejected the fields of this particular record. */
+export class JsonlRecordValidationError extends Error {}
+
 /** A complete invalid line can prove the same failure without replaying the history before it. */
 export class InvalidJsonlRecord extends JsonlReadError {
   private readonly start: number;
@@ -17,7 +20,8 @@ export class InvalidJsonlRecord extends JsonlReadError {
   private readonly digest: string;
 
   constructor(private readonly file: string, offset: number, bytes: Buffer, cause: unknown) {
-    super('JSONL_INVALID', `Invalid JSONL record at byte ${offset}: ${file}`, { cause });
+    const reason = cause instanceof JsonlRecordValidationError ? cause.message.replace(/\.$/, '') : 'Invalid JSONL record';
+    super('JSONL_INVALID', `${reason} at byte ${offset}: ${file}`, { cause });
     this.start = Math.max(0, offset - 1);
     this.end = offset + bytes.length;
     const hash = createHash('sha256');
@@ -95,7 +99,14 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
           catch (error) {
             throw new InvalidJsonlRecord(filePath, nextOffset, lineBuffer, error);
           }
-          await consume(record);
+          try {
+            await consume(record);
+          } catch (error) {
+            if (error instanceof JsonlRecordValidationError) {
+              throw new InvalidJsonlRecord(filePath, nextOffset, lineBuffer, error);
+            }
+            throw error;
+          }
         }
         nextOffset = position + newline + 1;
         start = newline + 1;

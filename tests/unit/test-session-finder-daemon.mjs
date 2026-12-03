@@ -58,6 +58,15 @@ assert.equal(isInteractiveCodexCommand(`${WRAPPER} resume --last`), true);
 assert.equal(isInteractiveCodexCommand(`${DAEMON} app-server --listen unix:// --managed-daemon`), false);
 assert.equal(isInteractiveCodexCommand(`${NATIVE} exec "run tests"`), false);
 assert.equal(isInteractiveCodexCommand('-zsh'), false);
+for (const flags of ['--model gpt-5', '-m gpt-5 -p custom', '--cd=/tmp', '-c features.hooks=true', '--enable hooks', '--image picture.png']) {
+  assert.equal(isInteractiveCodexCommand(`${NATIVE} ${flags} exec run tests`), false, flags);
+}
+for (const prompt of ['explain app-server startup', 'explain app-server --managed-daemon', '-- app-server --managed-daemon']) {
+  assert.equal(isInteractiveCodexCommand(`${NATIVE} ${prompt}`), true, prompt);
+  assert.equal(isManagedDaemonCommand(`${NATIVE} ${prompt}`), false, prompt);
+}
+assert.equal(isManagedDaemonCommand(`${DAEMON} -c features.test=true app-server --listen unix:// --managed-daemon`), true);
+
 
 // ---------------------------------------------------------------- spans
 
@@ -320,6 +329,18 @@ const asObject = (pairs) => Object.fromEntries([...pairs].sort());
   const conns = book({ 2: [T + 1_100, null, 'codex-tui'], 5: [T + 1_700, null, 'codex-tui'] });
   const connected = new Map([['A', T + 1_000], ['B', T + 1_600]]);
   assert.deepEqual(asObject(mapConnectionsToClients(clients, conns, connected, NOW)), {});
+}
+
+{
+  const clients = [{ pid: 'Y', startMs: T - 100 }, { pid: 'X', startMs: T }];
+  const conns = book({ 2: [T + 1000, null, 'codex-tui'], 5: [T + 1900, null, 'codex-tui'] });
+  const logs = new Map([['Y', T + 200], ['X', T + 1000]]);
+  assert.deepEqual(asObject(mapConnectionsToClients(clients, conns, logs, NOW)), {},
+    'X is a possible owner of both spans: its competing claim prevents Y taking 2 after its own rows were pruned');
+  assert.deepEqual(asObject(mapConnectionsToClients(clients, conns, logs, NOW, new Map([['X', 2]]))), { X: 2 },
+    'ambiguous neighbours cannot evict a previously proved owner or acquire its connection');
+  assert.deepEqual(asObject(mapConnectionsToClients([clients[0]], conns, logs, NOW)), {},
+    'a departed neighbour still owns its old connect line');
 }
 
 {
@@ -632,6 +653,35 @@ async function resolve(pane, finder = new SessionFinder(cwd, undefined, new Date
 try {
   const otherDaemon = `${fixturePid(703)} 1 ${DAEMON} app-server --listen unix:// --managed-daemon`;
   const tablePath = path.join(root, 'table');
+  const started = () => new SessionFinder(cwd, undefined, new Date(T0));
+  const otherDb = path.join(home, 'logs_1.sqlite');
+  fs.copyFileSync(dbPath, otherDb);
+  // Both databases contain the same exact daemon UUID and selected thread.
+  // The fake PID has no OS descriptor to distinguish these copies.
+  assert.equal((await resolve('%2', started())).session, null, 'competing log databases cannot establish an owner');
+  executeSql(otherDb, 'DELETE FROM logs');
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(otherDb, later, later);
+  const proven = (await resolve('%2', started())).finder;
+  assert.equal(proven.getCurrentSession()?.path, rolloutB, 'a newer empty log database cannot hide the actual connection');
+  assert.equal((await resolve('%5', started())).session?.path, rolloutD, 'in-process evidence also falls through unrelated schemas');
+  const schemaSnapshot = file => resolveHudStateFile(`shared-daemon-ledger-${getCodexDataNamespace()}-${path.basename(file)}.json`);
+  assert.equal(JSON.parse(fs.readFileSync(schemaSnapshot(dbPath))).value.dbPath, fs.realpathSync(dbPath));
+  fs.renameSync(dbPath, dbPath + '.saved');
+  fs.renameSync(otherDb, dbPath);
+  fs.renameSync(dbPath + '.saved', otherDb);
+  assert.equal((await resolve('%2', proven)).session?.path, rolloutB, 'a replaced proved file is rediscovered under its new name');
+  assert.equal(JSON.parse(fs.readFileSync(schemaSnapshot(otherDb))).value.dbPath, fs.realpathSync(otherDb));
+  fs.unlinkSync(dbPath);
+  fs.renameSync(otherDb, dbPath);
+  log(T0 + 70_000, 206, span('thread/start', 6), THREAD_D);
+  fs.writeFileSync(tablePath, table + `\n${fixturePid(206)} ${fixturePid(202)} ${NATIVE} --model gpt-5 exec run tests\n`);
+  assert.equal((await resolve('%2', started())).session?.path, rolloutB, 'the noninteractive child cannot replace the pane owner');
+  fs.writeFileSync(tablePath, table.replace(`${fixturePid(202)} ${fixturePid(200)} ${NATIVE} --sandbox danger-full-access`,
+    `${fixturePid(202)} ${fixturePid(200)} ${NATIVE} explain app-server --managed-daemon`) + '\n');
+  assert.equal((await resolve('%2', started())).session?.path, rolloutB, 'an initial prompt cannot turn the TUI into a daemon');
+  fs.writeFileSync(tablePath, table + '\n');
+
   for (const arranged of [[otherDaemon, table], [table, otherDaemon]]) {
     fs.writeFileSync(tablePath, arranged.join('\n') + '\n');
     assert.equal((await resolve('%1')).session?.path, rolloutA,

@@ -75,10 +75,10 @@ assert_mouse_setting() {
   local label="$1"
   local expected="$2"
   local log_file
-  log_file="$(mktemp)"
+  log_file="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
 
   prepare_tmux_env "$log_file"
-  "$ROOT_DIR/bin/codex-hud" >/tmp/codex-hud-mouse.log 2>&1
+  "$ROOT_DIR/bin/codex-hud" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
 
   if ! grep -q "mouse=${expected}" "$log_file"; then
     echo "[$label] expected mouse=${expected}" >&2
@@ -102,20 +102,20 @@ export CODEX_HUD_MOUSE="0"
 assert_mouse_setting "explicit-off" "off"
 unset CODEX_HUD_MOUSE
 
-invalid_log="$(mktemp)"
+invalid_log="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
 prepare_tmux_env "$invalid_log"
 export CODEX_HUD_MOUSE="maybe"
 set +e
-"$ROOT_DIR/bin/codex-hud" >/tmp/codex-hud-mouse.log 2>&1
+"$ROOT_DIR/bin/codex-hud" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
 status=$?
 set -e
 if [[ "$status" -eq 0 ]]; then
   echo "[invalid-mouse] expected non-zero exit" >&2
   exit 1
 fi
-if ! grep -q 'CODEX_HUD_MOUSE must be one of' /tmp/codex-hud-mouse.log; then
+if ! grep -q 'CODEX_HUD_MOUSE must be one of' "$FAKE_BIN_DIR/wrapper.log"; then
   echo "[invalid-mouse] expected validation error message" >&2
-  cat /tmp/codex-hud-mouse.log >&2
+  cat "$FAKE_BIN_DIR/wrapper.log" >&2
   exit 1
 fi
 unset CODEX_HUD_MOUSE
