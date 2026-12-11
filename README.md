@@ -55,6 +55,8 @@ After the first install, these are available in your shell:
 
 ## Interaction and recovery
 
+Open terminals can reconnect simultaneously after a Codex daemon update. The HUD checks each foreground process's PID, start time and previous session against the new daemon's initial resume, then follows subsequent `/new` and `/resume` selections on that connection. If two connections resume the same session, the HUD waits for further ownership evidence.
+
 HUD keys work while the HUD pane has focus. `Prefix+H` still switches views from the main pane.
 
 | Key | Action |

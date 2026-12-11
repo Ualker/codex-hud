@@ -82,6 +82,7 @@ assert.deepEqual(parseConnectionSpan(span('account/rateLimits/read', 8)), {
 });
 for (const body of [
   '',
+  'TurnDiffEvent: diff --git a/tests/reconnect.mjs b/tests/reconnect.mjs\n+' + THREAD_START_BODY,
   'app-server request: initialize connection_id=ConnectionId(15) request_id=Integer(1)',
   'session_loop{thread_id=01a0cd68-193f-70f1-a693-f34605672562}: Submission',
   'app_server.request{otel.kind="server" rpc.method="x"}: no connection id',
