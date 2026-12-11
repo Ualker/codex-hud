@@ -72,6 +72,10 @@ export interface DaemonConnection {
   firstMs: number;
   lastMs: number;
   client: string | null;
+  /** The first selection survives compaction of later requests on the same thread. */
+  initial?: ThreadEvent;
+  /** Process generation paired with this connection; null means contradictory owners. */
+  owner?: DaemonClient | null;
   /** Thread-bearing requests, oldest first. */
   events: ThreadEvent[];
 }
@@ -79,6 +83,22 @@ export interface DaemonConnection {
 export interface DaemonClient {
   pid: string;
   startMs: number;
+}
+
+function mergeOwner(a: DaemonConnection['owner'], b: DaemonConnection['owner']): DaemonConnection['owner'] {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a && b && a.pid === b.pid && a.startMs === b.startMs ? a : null;
+}
+
+function firstSelection(a?: ThreadEvent, b?: ThreadEvent): ThreadEvent | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  // A successful start notification may be followed by its thread ID.
+  if (a.requestId && a.requestId === b.requestId && a.method === b.method && (!a.threadId || !b.threadId)) {
+    return { ...a, atMs: Math.min(a.atMs, b.atMs), threadId: a.threadId ?? b.threadId };
+  }
+  return a.atMs <= b.atMs ? a : b;
 }
 
 export interface LedgerRow {
@@ -120,7 +140,7 @@ export function pidOfProcessUuid(processUuid: string): string | null {
 export function parseConnectionSpan(
   body: string
 ): { connectionId: number; method: string | null; client: string | null } | null {
-  const span = /app_server\.request\{([^}]*)\}/.exec(body);
+  const span = /^app_server\.request\{([^}]*)\}/.exec(body);
   if (!span) {
     return null;
   }
@@ -195,7 +215,7 @@ export function reviveLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
   const connections: Array<[number, DaemonConnection]> = [];
   for (const entry of value.connections as unknown[]) {
     const [id, item] = Array.isArray(entry) ? entry : [];
-    const { firstMs, lastMs, client, events } = (item ?? {}) as Record<string, unknown>;
+    const { firstMs, lastMs, client, events, initial, owner } = (item ?? {}) as Record<string, unknown>;
     if (
       !Number.isInteger(id) ||
       !isFiniteNumber(firstMs) ||
@@ -205,8 +225,7 @@ export function reviveLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
     ) {
       continue;
     }
-    const kept = (events as unknown[]).filter(
-      (event): event is ThreadEvent =>
+    const valid = (event: unknown): event is ThreadEvent =>
         typeof event === 'object' &&
         event !== null &&
         isFiniteNumber((event as ThreadEvent).atMs) &&
@@ -215,9 +234,14 @@ export function reviveLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
           ((event as ThreadEvent).threadId === null && (event as ThreadEvent).method === 'thread/start' &&
             typeof (event as ThreadEvent).requestId === 'string')) &&
         ((event as ThreadEvent).requestId === undefined || typeof (event as ThreadEvent).requestId === 'string') &&
-        ((event as ThreadEvent).forked === undefined || typeof (event as ThreadEvent).forked === 'boolean')
-    );
-    connections.push([id as number, { firstMs, lastMs, client, events: compactEvents(kept) }]);
+        ((event as ThreadEvent).forked === undefined || typeof (event as ThreadEvent).forked === 'boolean');
+    const knownOwner = owner as Partial<DaemonClient> | null;
+    if (owner !== undefined && owner !== null && (!knownOwner || typeof knownOwner.pid !== 'string' ||
+      !/^\d+$/.test(knownOwner.pid) || !isFiniteNumber(knownOwner.startMs))) return null;
+    if (initial !== undefined && (!valid(initial) || initial.atMs < firstMs || initial.atMs > lastMs)) return null;
+    connections.push([id as number, { firstMs, lastMs, client, events: compactEvents(events.filter(valid)),
+      ...(initial !== undefined ? { initial: initial as ThreadEvent } : {}),
+      ...(owner !== undefined ? { owner: knownOwner as DaemonClient | null } : {}) }]);
   }
   const connectedAtMs = (value.connectedAtMs as unknown[]).filter(
     (entry): entry is [string, number] =>
@@ -285,7 +309,12 @@ export class DaemonLedger {
           }
         }
       }
-      const span = parseConnectionSpan(row.body);
+      // Loaded-thread resumes can publish the ID in the response instead
+      // of in the surrounding request span (Codex 0.17x).
+      const response = row.threadId && row.target?.startsWith('codex_app_server::') &&
+        /^composing running thread resume response thread_id=([0-9a-f-]{36}) request_id=ConnectionRequestId \{ connection_id: ConnectionId\((\d+)\),/.exec(row.body);
+      const span = response && response[1] === row.threadId ?
+        { connectionId: Number(response[2]), method: 'thread/resume', client: null } : parseConnectionSpan(row.body);
       if (!span) {
         continue;
       }
@@ -306,11 +335,10 @@ export class DaemonLedger {
         span.client === 'codex-tui' && row.target === 'codex_app_server::outgoing_message' &&
         /: app-server event: thread\/started(?:\s|$)/.test(row.body);
       if ((row.threadId || freshStart) && span.method && THREAD_METHODS.has(span.method)) {
-        connection.events = compactEvents([
-          ...connection.events,
-          { atMs: row.tsMs, method: span.method, threadId: row.threadId || null,
-            ...(requestId ? { requestId } : {}) },
-        ]);
+        const event = { atMs: row.tsMs, method: span.method, threadId: row.threadId || null,
+          ...(requestId ? { requestId } : {}) };
+        connection.initial = firstSelection(connection.initial, event);
+        connection.events = compactEvents([...connection.events, event]);
       }
     }
   }
@@ -347,11 +375,15 @@ export class DaemonLedger {
     }
     for (const [id, theirs] of snapshot.connections) {
       const mine = this.connections.get(id);
+      const owner = mergeOwner(mine?.owner, theirs.owner);
+      const initial = firstSelection(mine?.initial ?? mine?.events[0], theirs.initial ?? theirs.events[0]);
       this.connections.set(id, {
         firstMs: Math.min(mine?.firstMs ?? theirs.firstMs, theirs.firstMs),
         lastMs: Math.max(mine?.lastMs ?? theirs.lastMs, theirs.lastMs),
         client: mine?.client ?? theirs.client,
         events: compactEvents([...(mine?.events ?? []), ...theirs.events]),
+        ...(initial ? { initial } : {}),
+        ...(owner !== undefined ? { owner } : {}),
       });
     }
     for (const [pid, atMs] of snapshot.connectedAtMs) {
@@ -362,6 +394,14 @@ export class DaemonLedger {
     }
     while (this.turns.size > 64) this.turns.delete(this.turns.keys().next().value!);
     return true;
+  }
+
+  pairOwners(clients: readonly DaemonClient[], pairs: ReadonlyMap<string, number>): void {
+    for (const client of clients) {
+      const id = pairs.get(client.pid);
+      const connection = id === undefined ? undefined : this.connections.get(id);
+      if (connection && Number.isFinite(client.startMs)) connection.owner = mergeOwner(connection.owner, client);
+    }
   }
 
   /**
@@ -422,10 +462,19 @@ export function mapConnectionsToClients(
   const pairs = new Map<string, number>();
   const taken = (id: number) => [...pairs.values()].includes(id);
   for (const client of clients) {
-    const remembered = fixed?.get(client.pid);
-    const firstMs = remembered === undefined ? undefined : connections.get(remembered)?.firstMs;
+    const recorded = candidates.filter(id => {
+      const owner = connections.get(id)?.owner;
+      return owner && owner.pid === client.pid && owner.startMs === client.startMs;
+    });
+    const pinned = fixed?.get(client.pid);
+    if (recorded.length > 1 || (recorded.length && pinned !== undefined && pinned !== recorded[0])) continue;
+    const remembered = pinned ?? recorded[0];
+    const rememberedConnection = remembered === undefined ? undefined : connections.get(remembered);
+    const firstMs = rememberedConnection?.firstMs;
+    const owner = rememberedConnection?.owner;
     if (remembered !== undefined && candidates.includes(remembered) && !taken(remembered) &&
-      [...(fixed?.values() ?? [])].filter(id => id === remembered).length === 1 &&
+      owner !== null && (!owner || (owner.pid === client.pid && owner.startMs === client.startMs)) &&
+      [...(fixed?.values() ?? [])].filter(id => id === remembered).length <= 1 &&
       (!Number.isFinite(client.startMs) || (firstMs ?? 0) >= client.startMs - START_SLACK_MS)) {
       pairs.set(client.pid, remembered);
     }
@@ -503,32 +552,61 @@ export function mapReconnectedClients(
   clients: readonly DaemonClient[],
   connections: ReadonlyMap<number, DaemonConnection>,
   previousLedgers: readonly DaemonLedger[],
-  daemonStartedAtMs: number
+  daemonStartedAtMs: number,
+  tuiTranscripts: ReadonlyMap<string, ReadonlySet<string>> = new Map()
 ): Map<string, number> {
-  const priorThreads = new Map<string, Set<string>>();
+  const history = new Map<string, DaemonConnection[]>();
   const oldClients = clients.filter((c) => c.startMs < daemonStartedAtMs - START_SLACK_MS);
   for (const ledger of previousLedgers) {
-    // NaN disables every order-based guess for historical evidence.
-    const exact = mapConnectionsToClients(oldClients.map(c => ({ ...c, startMs: NaN })),
-      ledger.connections, ledger.connectedAtMs, daemonStartedAtMs);
+    // Check the actual birth even for an old connect line. Never infer the
+    // owner of a historical connection by launch order or elimination.
+    const exact = mapConnectionsToClients(oldClients, ledger.connections, ledger.connectedAtMs,
+      daemonStartedAtMs, undefined, { daemonStartedAtMs: undefined });
+    // A pre-owner snapshot may have lost a TUI's startup log. Its own
+    // transcript and a uniquely matching connection at its birth corroborate
+    // each other. A recap from another time alone cannot claim a connection.
+    const nearBirth = (client: DaemonClient, conn: DaemonConnection) =>
+      Math.abs(conn.firstMs - client.startMs) <= START_SLACK_MS;
+    const legacy = [...ledger.connections].filter(([, conn]) => conn.owner === undefined &&
+      conn.client === 'codex-tui' && conn.events.length && conn.lastMs < daemonStartedAtMs);
+    for (const client of oldClients) {
+      if (exact.has(client.pid) || !tuiTranscripts.has(client.pid)) continue;
+      const near = legacy.filter(([, conn]) => nearBirth(client, conn));
+      if (near.length !== 1) continue;
+      const [cid, conn] = near[0];
+      const thread = connectionThreads(conn).current;
+      if (thread && tuiTranscripts.get(client.pid)?.has(thread) &&
+        oldClients.filter(c => nearBirth(c, conn)).length === 1 && ![...exact.values()].includes(cid) &&
+        ![...ledger.connectedAtMs.values()].some(at => Math.abs(conn.firstMs - at) <= CONNECT_TOLERANCE_MS)) {
+        exact.set(client.pid, cid);
+      }
+    }
     for (const [pid, id] of exact) {
-      const threadId = connectionThreads(ledger.connections.get(id)).current;
-      if (!threadId) continue;
-      const threads = priorThreads.get(pid) ?? new Set<string>();
-      threads.add(threadId);
-      priorThreads.set(pid, threads);
+      const old = ledger.connections.get(id);
+      const client = oldClients.find(c => c.pid === pid)!;
+      if (!old || old.firstMs < client.startMs || old.lastMs >= daemonStartedAtMs ||
+        old.owner === null || (old.owner && (old.owner.pid !== pid || old.owner.startMs !== client.startMs))) continue;
+      const previous = history.get(pid) ?? [];
+      previous.push(old);
+      history.set(pid, previous);
     }
   }
   const candidates = new Map<string, number[]>();
-  for (const [pid, threads] of priorThreads) {
-    if (threads.size !== 1) continue;
+  const unique = new Set<string>();
+  for (const [pid, previous] of history) {
+    // A proved connection of a later daemon supersedes a generation that
+    // had already ended. Overlapping contradictory claims remain blockers.
+    const latestBirth = Math.max(...previous.map(c => c.firstMs));
+    const threads = new Set(previous.filter(c => c.lastMs >= latestBirth).map(c => connectionThreads(c).current));
+    if (threads.size === 1 && !threads.has(null)) unique.add(pid);
     const ids: number[] = [];
     for (const [id, connection] of connections) {
-      const first = connection.events[0];
+      const first = connection.initial ?? connection.events[0];
       const client = (connection.client ?? '').toLowerCase();
       if (client && !client.includes('tui')) continue;
       if (first?.method === 'thread/resume' && first.threadId && threads.has(first.threadId) &&
         connection.firstMs >= daemonStartedAtMs - START_SLACK_MS &&
+        connection.firstMs <= daemonStartedAtMs + 30_000 &&
         first.atMs - connection.firstMs >= 0 && first.atMs - connection.firstMs <= 30_000) {
         ids.push(id);
       }
@@ -537,7 +615,7 @@ export function mapReconnectedClients(
   }
   const pairs = new Map<string, number>();
   for (const [pid, ids] of candidates) {
-    if (ids.length === 1 && [...candidates.values()].filter(v => v.includes(ids[0])).length === 1) {
+    if (unique.has(pid) && ids.length === 1 && [...candidates.values()].filter(v => v.includes(ids[0])).length === 1) {
       pairs.set(pid, ids[0]);
     }
   }

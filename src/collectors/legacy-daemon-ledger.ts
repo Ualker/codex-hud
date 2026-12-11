@@ -31,7 +31,7 @@ export async function verifyLegacyDaemonLedger(
     FROM logs WHERE ts IN (${seconds.join(',')}) AND process_uuid = '${uuid}' AND id <= ${snapshot.lastRowId}
       AND (SELECT COALESCE(MAX(id), 0) FROM logs) >= ${snapshot.lastRowId}
       AND ts * 1000 + COALESCE(ts_nanos, 0) / 1000000.0 IN (${times.join(',')})
-      AND feedback_log_body LIKE '%app_server.connection_id=%'
+      AND feedback_log_body LIKE 'app_server.request{%app_server.connection_id=%'
     LIMIT ${MAX_PROOF_ROWS + 1}`]);
   if (!output) return null;
   const rows = output.split('\n');
