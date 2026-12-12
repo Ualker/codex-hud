@@ -192,10 +192,17 @@ try {
   assert.equal(paneValue(first.hud, '#{pane_active}'), '1');
 
   const paneHeightModule = pathToFileURL(path.join(repo, 'dist/collectors/pane-height.js')).href;
-  execFileSync(process.execPath, ['--input-type=module', '-e',
-    `const {applyPaneHeight} = await import(${JSON.stringify(paneHeightModule)});
-     if (!await applyPaneHeight(${JSON.stringify(first.session)}, ${JSON.stringify(first.hud)}, 7)) process.exit(1);`],
-    { env, timeout: 10_000 });
+  const fit = (rows, observed) => {
+    const result = execFileSync(process.execPath, ['--input-type=module', '-e',
+      `const {applyPaneHeight} = await import(${JSON.stringify(paneHeightModule)});
+       console.log(await applyPaneHeight(${JSON.stringify(first.session)}, ${JSON.stringify(first.hud)}, ${rows}, ${observed}));`],
+      { env, encoding: 'utf8', timeout: 10_000 });
+    return result.trim();
+  };
+  assert.equal(fit(7, 5), 'false', 'a frame measured before the drag cannot undo it');
+  assert.equal(option(first.session, '@codex_hud_manual_height'), '9');
+  assert.equal(paneValue(first.hud, '#{pane_height}'), '9');
+  assert.equal(fit(7, 9), 'true');
   await pause(150);
   assert.equal(paneValue(first.hud, '#{pane_height}'), '7');
   assert.equal(option(first.session, '@codex_hud_manual_height'), '', 'changed content clears manual height');
@@ -209,6 +216,7 @@ try {
   reloadHeight('9');
   reloadHeight();
   assert.equal(option(first.session, '@codex_hud_height_adaptive'), '0');
+  assert.equal(fit(8, 9), 'false', 'a delayed resize cannot overwrite a new fixed policy');
   assert.equal(option(first.session, '@codex_hud_base_height'), '9', 'plain reload keeps a fixed height');
   assert.equal(paneValue(first.hud, '#{pane_height}'), '9');
   tmux('resize-pane', '-t', first.hud, '-y', '10');

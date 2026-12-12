@@ -10,11 +10,23 @@ The wrapper passes the renderer command to Bash explicitly on split and reload. 
 
 For a new session, tmux queues the Codex launch after a successful attach. A failed initial attach or split can remove only this launcher's unfinished, unattached session. A later attach reuses the existing shell. Reload verifies the pane command and process generation before replacing the renderer. It then checks two consecutive readings of the new PID, main pane, scope, collector health and any previously bound session ID. A concurrent thread switch fails verification and leaves the main pane running.
 
+`--reload --all-dirs` enumerates registered `codex-hud-*` sessions on the current tmux server. The checkout and data namespace must match. It preserves each pane's original launch arguments and re-enters its saved directory. An inaccessible launch directory prevents replay. If the current saved directory still exists, use `--reload --target NAME` to rebuild that command. `--dry-run` only inspects. `--outdated` requires a known renderer build timestamp different from the installed entry. Unverified registrations are skipped and individual validation failures yield an overall failure after the remaining sessions are checked.
+
 The first completed binding check publishes diagnostics promptly, followed by the normal ten-second interval. `--doctor --json` reports `diagnosticsAgeMs` and `diagnosticsStatus`. A report older than 30 seconds is stale. For new renderers the pane PID must match the renderer or its supervisor. A missing, dead, replaced or unverified owner cannot certify a fresh HUD.
+
+The JSON `summary` aggregates fresh snapshots. Each pane has a `buildStatus`. Runtime fields include `binding.lastChange` (time and evidence source), `cadence.idleReason`, `resources` (RSS, SQLite worker and subscription counts), `probes.psTable`, `probes.psStart` and native `sqlite.slowQueries` categories. `probes.ps` already includes both ps subtypes. The first snapshot and attention changes publish outside the periodic interval.
+
+Single view reads a short `@codex_hud_attention` signal on the same tmux call that publishes diagnostics. Signals require a matching pane and live owner, namespace and age under 30 seconds. A thread counts once, excluding the current one. No peer logs are opened by this check. The overview saves up to 128 hashed thread/turn receipts for seven days in `@codex_hud_read` on its own tmux session. Startup reads preferences and receipts together in one tmux call. Each is decoded separately so a corrupt value cannot reset the other. Search text stays local to the renderer.
 
 A TUI's in-process evidence is scoped to its PID and birth time when available. Discovery retries while the daemon is still starting. A startup time match cannot take a connection with a known or disputed owner. A malformed tool input increments the invalid-record count and parsing continues. A new turn retires unfinished calls, and completion items identified as belonging to an earlier turn cannot complete the new turn's calls.
 
 When connection ownership is uncertain, the single-session info panel (`i`) and `runtime.binding.waitingReason` explain why binding is pending. Simultaneous binding and liveness probes share one pane PID lookup and one process table request. The table is discarded after the request. Background polling starts with a per-process offset under 250 ms. Initial collection, file events and keys remain immediate.
+
+On macOS the process table also supplies birth times. Compatible lookups share a batch. Only requested PIDs and timestamps enter shared state. Birth evidence expires after 750 ms. Up to 512 recent participants from the last minute help form batches but expired evidence cannot certify ownership. Linux uses `/proc`. For a TUI without server evidence the first lookup covers up to 24 hours. The next pass reuses an unchanged database version or checks only new IDs after validating the earlier tail. A replaced database, cursor rewind, unreliable version or new process requires fresh evidence. This assumes Codex appends by ID and prunes older rows.
+
+The state index keeps at most four snapshots of up to 256 rows each, keyed by database and result limit. A later cutoff can filter an unchanged snapshot in memory. A wider time window, a new database or a WAL commit requires a fresh read. The process fallback reuses a single thread candidate only while its database version, PID list and time window still match. Each pane trims old thread metadata to 128 entries, preserving its current binding and candidates. After 30 seconds, confirmed metadata can be reused if the sole state database has the same revision and its rollout still exists. This check also applies before deep idle.
+
+After 30 seconds outside overview, discard overview parsers and keep compact verified rows. Deep idle drops local query results and releases native SQLite handles. If another session keeps the database busy, new idle handles use a 256 KiB page-cache target each. Waking restores normal defaults. These settings apply only to HUD read-only connections.
 
 Codex 0.164.0 `additional_tools` records are recognized as tool definitions. They do not trigger compatibility warnings or count as tool executions; other unknown record types still produce diagnostics.
 
@@ -60,11 +72,23 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 新会话的 tmux 命令队列在连接成功后才执行 Codex。分屏或初次接入失败时，只清理本次启动占有且无人连接的未完成会话。重新接入已有会话沿用原来的 shell。重载会先核对 HUD 的启动命令和进程，替换后连续两次检查新进程、主 pane、数据范围、采集状态和此前已绑定的会话 ID。若用户同时切换了会话，验证会返回失败并保留主 pane。
 
+`--reload --all-dirs` 枚举当前 tmux 服务上登记的 `codex-hud-*` 会话，要求安装目录与 Codex 数据范围相符。跨目录重载复用各 pane 原有的启动参数，再进入保存的工作目录。原启动目录已删除时会拒绝重放，若保存的工作目录仍存在，可以用 `--reload --target NAME` 重建启动命令。`--dry-run` 只检查。`--outdated` 只选择启动时记录的构建时间与当前入口文件不一致的进程。归属未确认时跳过，已登记的会话验证失败时继续检查其余会话，最后返回失败。
+
 首次完成绑定检查后会立即补发诊断，之后按约十秒的间隔发布。`--doctor --json` 用 `diagnosticsAgeMs` 和 `diagnosticsStatus` 表示诊断时间与状态。超过 30 秒的样本视为过期。新版渲染器还会核对 pane 的 PID 是否与渲染器或其父进程相符，避免把替换前的记录当作当前状态。
+
+`summary` 只汇总有效期内且归属可信的诊断，`buildStatus` 标识各 pane 的构建状态。运行时新增 `binding.lastChange`（时间与绑定依据）、`cadence.idleReason`、`resources`（RSS、SQLite Worker、订阅目标数量）、`probes.psTable`、`probes.psStart` 和原生 `sqlite.slowQueries` 分类计数。`probes.ps` 已包含两类子计数，不应重复相加。首次检查和待处理状态改变时会提前发布。
+
+单会话复用发布诊断的 tmux 调用读取 `@codex_hud_attention`。只有 pane、存活进程和数据范围匹配，且年龄不到 30 秒的信号会进入汇总。排除自身，同一线程只计一次。这项检查不读取其他会话日志。总览在当前 tmux 会话的 `@codex_hud_read` 中最多保留 128 份会话和回合摘要、读状态与时间，7 天有效。启动时一次读取偏好与回执，分别解码，单项损坏不影响另一项。搜索词仅留在进程内。
 
 能获取进程启动时间时，进程内服务端的证据同时按 TUI 的 PID 和启动时间筛选。daemon 尚未出现时继续探测。启动时间近似匹配无法抢占归属已确认或存在冲突的连接。工具输入格式异常会计入坏记录并继续解析。新回合开始时清理上一轮未结束的调用，带旧回合 ID 的完成事件不会结束本轮调用。
 
 连接归属尚未确认时，在单会话按 `i` 或查看 `runtime.binding.waitingReason` 可了解原因。会话绑定和存活检查同时发起时，共用一次 pane PID 查询和一次进程表扫描，扫描结束即释放完整进程表。不同 HUD 的后台轮询起点错开不到 250 毫秒，首次采集、文件事件和按键立即处理。
+
+macOS 读取进程表时一并提取启动时间，合并同批次的查询。共享状态只存请求过的 PID 与时间，启动时间证据 750 毫秒过期。最近一分钟内最多 512 个参与进程用于组织复查批次，过期证据不参与归属判断。Linux 继续使用 `/proc`。首次查找终端内置服务端证据时最多回看 24 小时。若未找到，数据库版本不变时复用结果，追加时核对上一条尾记录后只查新增 ID。数据库替换、游标回退、版本不可靠或进程换代时重新核验。此优化依赖 Codex 按 ID 追加和淘汰旧日志的行为。
+
+状态索引按数据库和查询条数分开缓存，最多保留 4 份快照，每份最多 256 行。版本未变且查询时间范围缩小时，直接过滤已有结果。扩大时间范围、替换数据库或提交 WAL 后重新查询。按进程查找的备用路径只复用单库中的唯一候选，并核对数据库版本、PID 列表和时间范围。每个窗格的线程信息超过 128 条时优先清理旧记录，保留当前绑定和候选。已确认的线程信息在 30 秒后会复查，若只有一份状态数据库、版本未变且对应日志仍存在，就可以复用。进入深度空闲前也适用。
+
+退出总览 30 秒后释放总览专用解析器，保留已核验的精简行。进入深度空闲时清理本地查询缓存并释放 SQLite 连接。若其他会话持续写入，空闲时重新打开的各连接以 256 KiB 为页缓存目标，唤醒后恢复默认值。仅影响 HUD 的只读连接。
 
 Codex 0.164.0 的 `additional_tools` 记录已按工具定义识别，不触发兼容警告，也不计为工具执行；其他未知记录类型仍保留诊断提示。
 

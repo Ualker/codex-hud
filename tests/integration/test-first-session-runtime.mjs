@@ -64,6 +64,22 @@ try {
     try { return JSON.parse(Buffer.from(value, 'base64')).sessionId === id; } catch { return false; }
   }, 'renderer binds first rollout without restart');
   reload(id);
+  // Register this renderer exactly as the wrapper would. Exercise the
+  // selective batch guard against real diagnostics, including a live binding.
+  const current = snapshot('diagnostics');
+  assert.equal(current.build.mtimeMs, fs.statSync(path.join(process.cwd(), 'dist/index.js')).mtimeMs);
+  for (const [key, value] of Object.entries({ root: process.cwd(), namespace: current.namespace, cwd: root })) {
+    tmux(['set-option', '-t', session, '@codex_hud_' + key, value]);
+  }
+  const batch = (...args) => execFileSync(path.join(process.cwd(), 'bin/codex-hud'),
+    ['--reload', '--all-dirs', ...args], { env, timeout: 15000, encoding: 'utf8' });
+  assert.match(batch('--outdated'), /0 succeeded, 0 failed, 1 skipped/);
+  assert.equal(snapshot('diagnostics').pid, current.pid);
+  assert.match(batch(), /1 succeeded, 0 failed, 0 skipped/);
+  const refreshed = snapshot('diagnostics');
+  assert.notEqual(refreshed.pid, current.pid);
+  assert.equal(refreshed.binding.sessionId, id);
+  assert.equal(snapshot('bound').ownerPid, refreshed.pid);
   assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), mainPid);
   assert.doesNotMatch(fs.existsSync(path.join(root, 'hud.log')) ? fs.readFileSync(path.join(root, 'hud.log'), 'utf8') : '', /sessions directory not found/);
   console.log('test-first-session-runtime: PASS (missing root, watcher, real binding, main pane preserved)');

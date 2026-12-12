@@ -114,6 +114,14 @@ try {
  ].map(JSON.stringify).join('\n')+'\n');
  tmux(['send-keys','-t',hud,'C-t','C-t']);
  await waitFor(()=>capture().includes('Target label') && capture().includes('History report'),'open and log-only sessions arrive in overview');
+ tmux(['send-keys','-t',hud,'4']);
+ await waitFor(() => capture().includes('Live 1/2') && capture().includes('Target label') && !capture().includes('History report'),
+   '4 filters out history-only rows while keeping an actionable failure');
+ tmux(['send-keys','-t',hud,'5']);
+ await waitFor(() => capture().includes('Active 1/2') && capture().includes('Target label') && !capture().includes('History report'),
+   '5 folds an already read completion');
+ tmux(['send-keys','-t',hud,'0']);
+ await waitFor(() => capture().includes('History report'), '0 restores the full list');
  tmux(['send-keys','-l','-t',hud,'\x1b[<65;5;3M']);
  await waitFor(()=>capture().split('\n').some(row=>row.includes('> ') && row.includes('History report')),'wheel selects the log-only session');
  tmux(['resize-pane','-t',hud,'-y','1']);
@@ -165,8 +173,31 @@ try {
  appendEvent('task_complete');
  const unread = () => capture().split('\n').some(row => row.includes('History report') && row.includes('+'));
  await waitFor(unread, 'new peer completion receives an unread marker');
+ const receipts = () => Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_read']), 'base64').toString();
+ const reload = () => tmux(['respawn-pane','-k','-t',hud,command]);
+ tmux(['send-keys','-t',hud,'g','5']);
+ await waitFor(() => capture().includes('By project') && capture().includes('Active 2/2') && unread(),
+   'unread completions stay visible when quiet rows are folded');
+ await waitFor(() => receipts().includes('"unread"') &&
+   JSON.parse(Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_ui']),'base64')).preferences.filter === 'active',
+   'both session-local options reach tmux before restart');
+ assert.doesNotMatch(receipts(), /History report|Target label|log-turn|019f2222|other-project/,
+   'the read checkpoint contains no raw IDs, paths, labels or prompts');
+ reload();
+ await waitFor(() => capture().includes('By project') && capture().includes('Active 2/2') && unread(),
+   'the completion survives a renderer replacement together with grouping and filters');
  clickRow('History report');
  await waitFor(() => selected('History report') && !unread(), 'click acknowledges only that completion');
+ tmux(['send-keys','-t',hud,'j']);
+ await waitFor(() => selected('Target label') && !capture().includes('History report'),
+   'a selected completion stays until the cursor leaves it');
+ await waitFor(() => !receipts().includes('"unread"'), 'the acknowledgement reaches tmux');
+ reload();
+ await waitFor(() => capture().includes('By project') && capture().includes('Active 1/2') && selected('Target label'),
+   'a second replacement does not mark read history again');
+ tmux(['send-keys','-t',hud,'g','0']);
+ await waitFor(() => capture().includes('History report') && !unread() && !capture().includes('By project'),
+   'status grouping restores the acknowledged completion without a marker');
  clickRow('Target label');
  await waitFor(() => selected('Target label'), 'click on the live row selects without jumping');
  assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one');
@@ -197,7 +228,7 @@ try {
  assert.ok('offset' in diagnostic.runtime.rollout);assert.ok('source' in diagnostic.runtime.binding);
  assert.deepEqual(diagnostic.runtime.quota,{source:'unavailable'},'no quota observation has no provenance or age');
  assert.equal(tmux(['display-message','-p','-t',main,'#{pane_pid}']),mainPid);
- console.log('test-review-interaction-runtime: PASS (label/help/keys/reload/Escape/Enter/filter/doctor, main panes preserved)');
+ console.log('test-review-interaction-runtime: PASS (labels, keys, filters, grouping, unread across reload, doctor, main panes preserved)');
 }finally{
  client?.kill();try{tmux(['kill-server']);}catch{}
  fs.rmSync(root,{recursive:true,force:true});

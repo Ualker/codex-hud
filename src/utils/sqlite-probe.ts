@@ -10,7 +10,19 @@ interface Database {
 export const SQLITE_BUSY_TIMEOUT_MS = 100;
 const BUDGET_MS = 50;
 const loggedAt = new Map<string, number>();
-let diagnostics = { statements: 0, failures: 0, overBudget: 0, maxMs: 0, lastErrorCode: '' };
+// Keep this vocabulary finite. Neither SQL text nor literal-derived keys
+// belong in live diagnostics shared with tmux.
+function statementKind(sql: string): string {
+  if (/\bFROM\s+logs\b/i.test(sql)) {
+    if (/\bDISTINCT\s+substr\(process_uuid/i.test(sql)) {
+      return /\bNOT INDEXED\b/i.test(sql) ? 'processDelta' : 'processHistory';
+    }
+    return /\bMAX\(id\)/i.test(sql) ? 'logTail' : 'logs';
+  }
+  return /\bFROM\s+threads\b/i.test(sql) ? 'threads' : 'other';
+}
+const slowQueries: Record<string, number> = {};
+const diagnostics = { statements: 0, failures: 0, overBudget: 0, maxMs: 0, lastErrorCode: '' };
 
 /** Measure native synchronous work; log plans only for slow, read-only statements. */
 export function runSqliteStatement(db: Database, sql: string, now: () => number = performance.now.bind(performance)): Record<string, unknown>[] {
@@ -34,6 +46,8 @@ export function runSqliteStatement(db: Database, sql: string, now: () => number 
     diagnostics.maxMs = Math.max(diagnostics.maxMs, ms);
     if (ms >= BUDGET_MS) {
       diagnostics.overBudget++;
+      const kind = statementKind(sql);
+      slowQueries[kind] = (slowQueries[kind] ?? 0) + 1;
       // Only the digest and query plan go to diagnostics, never SQL literals
       // (which can contain cwd, thread ids and process command text).
       const query = createHash('sha256').update(sql).digest('hex').slice(0, 12);
@@ -53,10 +67,13 @@ export function runSqliteStatement(db: Database, sql: string, now: () => number 
   }
 }
 
-export function getSqliteDiagnostics(): typeof diagnostics { return { ...diagnostics }; }
+export function getSqliteDiagnostics() { return { ...diagnostics, slowQueries: { ...slowQueries } }; }
 
 /** Aggregate worker deltas without losing doctor/runtime metrics on the main thread. */
 export function mergeSqliteDiagnostics(delta: ReturnType<typeof getSqliteDiagnostics>): void {
+  for (const [kind, count] of Object.entries(delta.slowQueries)) {
+    slowQueries[kind] = (slowQueries[kind] ?? 0) + count;
+  }
   diagnostics.statements += delta.statements;
   diagnostics.failures += delta.failures;
   diagnostics.overBudget += delta.overBudget;

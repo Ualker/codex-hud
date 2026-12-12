@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { SessionFinder, findRolloutByThreadId, findActiveRollouts } from '../../dist/collectors/session-finder.js';
 import { calculateContextUsage } from '../../dist/context-usage.js';
+import { releaseIdleSqliteWorker, getSqliteWorkerResources } from '../../dist/collectors/sqlite.js';
+import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
 import { executeSql } from '../helpers/sqlite.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-rollout-replacement-'));
@@ -43,6 +45,15 @@ try {
     return { threadId: id, keepCurrent: true };
   };
   assert.equal((await finder.check(true))?.path, old, 'the database path wins over a newer filename');
+  await releaseIdleSqliteWorker();
+  for (const deepIdle of [false, true]) {
+    finder.setDeepIdle(deepIdle);
+    finder.threadFactsCache.get(id).fetchedAt = 0;
+    const before = getProbeDiagnostics().sqlite.count;
+    assert.equal((await finder.check(true))?.path, old);
+    assert.equal(getSqliteWorkerResources().active, false, 'unchanged state facts leave SQLite asleep');
+    assert.equal(getProbeDiagnostics().sqlite.count, before, 'a periodic check must not request the same state rows');
+  }
   executeSql(db, `UPDATE threads SET rollout_path='${q(current)}' WHERE id='${id}';`);
   // No watcher event: polling must refresh positive facts too.
   finder.threadFactsCache.get(id).fetchedAt = 0;

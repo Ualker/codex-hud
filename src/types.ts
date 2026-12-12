@@ -114,7 +114,13 @@ export interface ContextUsage {
 // ============================================================================
 
 export type HudDisplayMode = 'single' | 'overview';
-export type OverviewFilter = 'all' | 'attention' | 'running' | 'waiting' | 'completed';
+export type OverviewFilter = 'all' | 'attention' | 'running' | 'waiting' | 'completed' | 'live' | 'active';
+
+export interface PeerSummary {
+  approvals: number;
+  questions: number;
+  issues: number;
+}
 
 export interface SessionOverviewItem {
   /** Viewer-local decorations, never published in shared snapshots. */
@@ -135,7 +141,7 @@ export interface SessionOverviewItem {
   tmuxSession?: string;
   tmuxPane?: string;
   /** All live HUD addresses for this thread, with actionable panes first. */
-  targets?: Array<{ tmuxSession: string; tmuxPane?: string; label?: string }>;
+  targets?: Array<{ tmuxSession: string; tmuxPane?: string; label?: string; codexExited?: boolean }>;
   /** First prompt of the session; see SessionInfo.title. */
   title?: string;
   /** Explicit user label, safe to retain when prompt titles are hidden. */
@@ -569,6 +575,8 @@ export interface ToolCall {
 }
 
 export interface ToolActivity {
+  /** Calls observed in this turn. A partial history is a lower bound. */
+  turn?: { calls: number; partial: boolean; lastFailure?: ToolCall & { endedAtMs: number } };
   recentCalls: ToolCall[];
   /** Live calls are independent of the bounded completed-call history. */
   runningCalls?: ToolCall[];
@@ -674,6 +682,8 @@ export interface HudData {
   bindingInfo?: { source: string; error: string | null; waitingReason?: string };
   uiNotice?: string;
   overviewFilter?: OverviewFilter;
+  overviewGroup?: 'status' | 'project';
+  peerSummary?: PeerSummary;
   overviewSearch?: string;
   overviewSearching?: boolean;
   overviewSelectionId?: string;
@@ -788,6 +798,8 @@ export interface RenderOptions {
   /** Filled from the same prepared layout, without formatting a second frame. */
   measure?: {
     wantedRows: number;
+    peerSummaryRow?: number;
+    peerSummaryWidth?: number;
     overviewRows?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession'>; line: number; selected: boolean }[];
   };
   width: number;

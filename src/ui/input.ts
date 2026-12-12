@@ -33,7 +33,7 @@ export function setupHudInput(handlers: InputHandlers): void {
     // Reject unknown escape sequences as a unit so their suffix is never a key.
     const start = keys.search(/[rR/]/);
     const commands = start < 0 ? keys : keys.slice(0, start + 1);
-    const tokens = commands.match(/\u001b\[[ABIO]|[?acdtfjkpriACDTFJKPRI/0-3\r\n\u0003\u0014]/g) ?? [];
+    const tokens = commands.match(/\u001b\[[ABIO]|[?acdtfgjkpriACDTFGJKPRI/0-5\r\n\u0003\u0014]/g) ?? [];
     if (tokens.join('') !== commands) return;
     for (const token of tokens) handlers.key(token);
     const opened = handlers.editor();

@@ -10,15 +10,17 @@ import { parsePaneHeightSettings } from '../../dist/collectors/pane-height.js';
 
 const t0 = Date.parse('2026-09-05T10:00:00Z');
 const policy = () =>
-  new HeightFitPolicy({ minRows: 5, maxRows: 12, growThrottleMs: 10_000, shrinkAfterMs: 120_000 });
+  new HeightFitPolicy({ minRows: 5, maxRows: 12, shrinkAfterMs: 120_000 });
 
-// ---- growth is prompt, clamped, and throttled --------------------------------
+// ---- growth is prompt, monotonic, and clamped ---------------------------------
 {
   const fit = policy();
   assert.equal(fit.observe(7, 7, t0), null, 'a pane that fits is left alone');
   assert.equal(fit.observe(9, 7, t0 + 1000), 9, 'more content grows the pane at once');
-  assert.equal(fit.observe(11, 9, t0 + 2000), null, 'but not twice within the throttle');
-  assert.equal(fit.observe(11, 9, t0 + 12_000), 11, 'the throttle expires');
+  assert.equal(fit.observe(11, 9, t0 + 1100), 11, 'another task is visible without ten seconds of clipping');
+  assert.equal(fit.observe(11, 11, t0 + 1200), null, 'no repeat resize for the same content');
+  assert.equal(fit.observe(9, 11, t0 + 1300), null, 'a brief dip does not shrink the pane');
+  assert.equal(fit.observe(11, 11, t0 + 1400), null, 'a rebound needs no extra resize');
   assert.equal(fit.observe(20, 11, t0 + 30_000), 12, 'never above the maximum');
 }
 
@@ -30,9 +32,11 @@ const policy = () =>
   assert.equal(fit.observe(6, 9, t0 + 100_000), null, 'and is not acted on early');
   assert.equal(fit.observe(8, 9, t0 + 110_000), null, 'content coming back resets it');
   assert.equal(fit.observe(6, 9, t0 + 120_000), null);
+  assert.equal(fit.observe(6, 9, t0 + 141_000), null, 'the previous, interrupted shrink deadline no longer applies');
   assert.equal(fit.observe(6, 9, t0 + 245_000), 6, 'two quiet minutes later the pane shrinks');
   assert.equal(fit.observe(2, 6, t0 + 400_000), null, 'never below the minimum: 5 wanted, 6 shown');
   assert.equal(fit.observe(2, 6, t0 + 530_000), 5);
+  assert.equal(fit.observe(8, 5, t0 + 530_001), 8, 'a fresh task immediately reverses a completed shrink');
 }
 
 // ---- a height set by hand is respected until the content changes -------------
@@ -69,6 +73,13 @@ const policy = () =>
   assert.equal(settling.observe(5, 9, t0 + 115_000), null);
   assert.equal(settling.observe(6, 9, t0 + 121_000), null, 'a drag cancels the previous shrink timer');
   assert.equal(settling.observe(6, 9, t0 + 241_000), 6);
+
+  const returned = policy();
+  assert.equal(returned.observe(5, 7, t0), null);
+  assert.equal(returned.observe(5, 9, t0 + 1000), null);
+  assert.equal(returned.observe(5, 7, t0 + 2000), null);
+  assert.equal(returned.observe(5, 7, t0 + 200_000), null, 'a second drag back to the initial height remains manual');
+  assert.equal(returned.observe(9, 7, t0 + 201_000), 9, 'subsequent changes still grow promptly');
 }
 
 // ---- a configured minimum replaces the defaults across layout switches --------
@@ -85,6 +96,11 @@ const policy = () =>
   const small = new HeightFitPolicy({ minRows: 1, maxRows: 3 });
   assert.equal(small.observe(1, 1, t0, 'overview'), null, 'explicit lower minimum also wins');
   assert.equal(new HeightFitPolicy({ maxRows: 3 }).observe(1, 1, t0, 'overview'), 3);
+  const switched = new HeightFitPolicy({ maxRows: 12 });
+  assert.equal(switched.observe(5, 7, t0, 'standard'), null);
+  assert.equal(switched.observe(5, 7, t0 + 110_000, 'overview'), null);
+  assert.equal(switched.observe(5, 7, t0 + 120_000, 'overview'), null, 'layout switches restart the quiet period');
+  assert.equal(switched.observe(5, 7, t0 + 230_000, 'overview'), 5);
 }
 
 // ---- nonsense input is ignored -------------------------------------------------

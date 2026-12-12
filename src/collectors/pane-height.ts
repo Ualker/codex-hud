@@ -88,18 +88,26 @@ export async function readPaneHeightSettings(
 export async function applyPaneHeight(
   tmuxSession: string,
   paneId: string,
-  rows: number
+  rows: number,
+  observedRows: number
 ): Promise<boolean> {
-  const resized = await tmux([
-    'set-option',
-    '-t',
-    tmuxSession,
-    '-q',
-    FIT_HEIGHT_OPTION,
-    String(rows),
-    ';', 'set-option', '-t', tmuxSession, '-q', '@codex_hud_height', String(rows),
-    ';', 'set-option', '-t', tmuxSession, '-qu', '@codex_hud_manual_height',
-    ';', 'resize-pane', '-t', paneId, '-y', String(rows),
-  ]);
-  return resized !== null;
+  // tmux parses the branch as a command list. Only interpolate pane IDs
+  // and positive integers; the session name stays in an argv value.
+  if (!/^%\d+$/.test(paneId) || !Number.isSafeInteger(rows) || rows < 1 ||
+      !Number.isSafeInteger(observedRows) || observedRows < 1) return false;
+  const owned = '#{==:#{@codex_hud_pane},#{pane_id}}';
+  const adaptive = '#{==:#{@codex_hud_height_adaptive},1}';
+  const unchanged = `#{==:#{pane_height},${observedRows}}`;
+  const guard = `#{&&:${owned},#{&&:${adaptive},${unchanged}}}`;
+  // A drag or fixed-height reload between paint and this command takes
+  // precedence. Check the geometry and update it in one tmux command queue.
+  const command = [
+    `set-option -q -t ${paneId} ${FIT_HEIGHT_OPTION} ${rows}`,
+    `set-option -q -t ${paneId} @codex_hud_height ${rows}`,
+    `set-option -qu -t ${paneId} @codex_hud_manual_height`,
+    `resize-pane -t ${paneId} -y ${rows}`,
+    'display-message -p resized',
+  ].join(' ; ');
+  const output = await tmux(['if-shell', '-F', '-t', `${tmuxSession}:${paneId}`, guard, command]);
+  return output?.trim() === 'resized';
 }

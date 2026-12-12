@@ -26,6 +26,8 @@ try {
   assert.equal(stats.lastErrorCode, 'ERR_SQLITE_ERROR:5');
   assert.equal(stats.overBudget, 2);
   assert.equal(stats.maxMs, 60);
+  assert.deepEqual(stats.slowQueries, { other: 2 });
+  assert.doesNotMatch(JSON.stringify(stats), /SYNTHETIC_PRIVATE_LITERAL|SELECT broken/);
   const log = fs.readFileSync(process.env.CODEX_HUD_LOG_FILE, 'utf8');
   assert.match(log, /SCAN logs/);
   assert.doesNotMatch(log, /SYNTHETIC_PRIVATE_LITERAL|SELECT broken/);

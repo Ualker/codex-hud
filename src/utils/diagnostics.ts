@@ -1,24 +1,116 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { attentionKind } from './detector-phases.js';
+import type { HudData, PeerSummary } from '../types.js';
+
 const exec = promisify(execFile);
 export const DIAGNOSTICS_OPTION = '@codex_hud_diagnostics';
+export const DIAGNOSTICS_TTL_MS = 30_000;
+const ATTENTION_OPTION = '@codex_hud_attention';
+const PERIOD_MS = 10_000;
+type Attention = keyof PeerSummary;
+type DiagnosticData = {
+  binding: { lastCheckAt: number | null; sessionId: string | null; lastChange?: { at: Date; reason: string } };
+  namespace: string;
+  attention?: Attention;
+  resources: () => object;
+  [key: string]: unknown;
+};
+
+export function attentionFor(data: HudData): Attention | undefined {
+  if (data.paneFreshSession || data.codexExited || data.pendingBytes) return;
+  return attentionKind(data.turnActivity?.phase, data.pendingQuestionCount, data.collectorHealth?.rollout?.status === 'error');
+}
+
+interface Peer {
+  namespace: string;
+  id: string;
+  kind: Attention;
+  pid: number;
+  parent: number;
+  at: number;
+}
+
+const peerFormat = '#{pane_id} #{@codex_hud_pane} #{pane_dead} #{pane_pid} #{@codex_hud_attention}';
+
+/** A live renderer can be the pane process itself or the child of the wrapper. */
+export function readPeerSignals(output: string, namespace: string, now: number): Peer[] {
+  const peers: Peer[] = [];
+  for (const line of output.split('\n')) {
+    const [pane, hudPane, dead, owner, encoded] = line.split(' ');
+    if (pane !== hudPane || dead !== '0' || !encoded || encoded.length > 2048) continue;
+    try {
+      const peer: Peer = JSON.parse(Buffer.from(encoded, 'base64').toString());
+      if (peer.namespace !== namespace || peer.pid === process.pid ||
+          typeof peer.id !== 'string' || !peer.id || !Number.isSafeInteger(peer.pid) || peer.pid <= 0 ||
+          !Number.isFinite(peer.at) || now < peer.at || now - peer.at >= DIAGNOSTICS_TTL_MS ||
+          (peer.pid !== Number(owner) && peer.parent !== Number(owner)) ||
+          !['approvals', 'questions', 'issues'].includes(peer.kind)) continue;
+      process.kill(peer.pid, 0);
+      peers.push(peer);
+    } catch { /* Malformed advertisement or exited owner. */ }
+  }
+  return peers;
+}
+
+let peers: Peer[] = [];
+export function peerSummary(self?: string, signals = peers, now = Date.now()): PeerSummary | undefined {
+  if (!signals.length) return;
+  const kinds = new Map<string, Attention>();
+  for (const { id, kind, at } of signals) {
+    if (id === self || now < at || now - at >= DIAGNOSTICS_TTL_MS) continue;
+    const previous = kinds.get(id);
+    if (!previous || kind === 'approvals' || (kind === 'questions' && previous === 'issues')) kinds.set(id, kind);
+  }
+  if (!kinds.size) return;
+  const summary = { approvals: 0, questions: 0, issues: 0 };
+  for (const kind of kinds.values()) summary[kind]++;
+  return summary;
+}
+
 let inFlight = false;
 let lastWrite = 0;
 let publishedFirstCheck = false;
-type DiagnosticData = { binding: { lastCheckAt: number | null }; [key: string]: unknown };
-export function publishDiagnostics(session: string | undefined, data: DiagnosticData): void {
-  // The provisional first frame precedes session resolution. Publish its
-  // completion once without waiting for the normal ten-second interval.
+let previousSignal = '';
+let previousSingle = false;
+
+/** Publish an atomic diagnostic snapshot. Piggyback a tiny attention feed on
+ * the same tmux client so single view never scans peer logs or spawns a poller. */
+export function publishDiagnostics(
+  session: string | undefined, data: DiagnosticData, single: boolean, onChange: () => void
+): void {
+  if (!session || inFlight) return;
   const firstCheck = !publishedFirstCheck && data.binding.lastCheckAt !== null;
-  if (!session || inFlight || (!firstCheck && Date.now() - lastWrite < 10000))
-    return;
-  lastWrite = Date.now();
-  inFlight = true;
-  const payload = Buffer.from(JSON.stringify({
+  const now = Date.now();
+  const id = data.binding.sessionId;
+  const kind = data.attention;
+  const signal = kind && id ? kind + ':' + id : '';
+  if (!firstCheck && single === previousSingle && signal === previousSignal &&
+      now >= lastWrite && now - lastWrite < PERIOD_MS) return;
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64');
+  const payload = encode({
     schemaVersion: 1, pid: process.pid, parentPid: process.ppid,
-    node: process.version, updatedAt: new Date(), ...data,
-  })).toString('base64');
-  void exec('tmux', ['set-option', '-q', '-t', session, DIAGNOSTICS_OPTION, payload], { timeout: 1500, maxBuffer: 16384 })
-    .then(() => { if (firstCheck) publishedFirstCheck = true; })
-    .catch(() => { lastWrite = 0; }).finally(() => { inFlight = false; });
+    node: process.version, updatedAt: new Date(now), ...data, resources: data.resources(),
+  });
+  const args = ['set-option', '-q', '-t', session, DIAGNOSTICS_OPTION, payload];
+  if (signal || previousSignal || !lastWrite) {
+    const status = id && kind ? encode({ namespace: data.namespace, id, kind, at: now,
+      pid: process.pid, parent: process.ppid } satisfies Peer) : '';
+    args.push(';', 'set-option', '-q', '-t', session, ATTENTION_OPTION, status);
+  }
+  if (single) args.push(';', 'list-panes', '-a', '-F', peerFormat);
+  inFlight = true;
+  void exec('tmux', args, { timeout: 3000, maxBuffer: 1024 * 1024 })
+    .then(({ stdout }) => {
+      lastWrite = now;
+      previousSignal = signal;
+      previousSingle = single;
+      if (firstCheck) publishedFirstCheck = true;
+      if (!single) { peers = []; return; }
+      const before = peerSummary(id ?? undefined);
+      peers = readPeerSignals(stdout, data.namespace, Date.now());
+      if (JSON.stringify(before) !== JSON.stringify(peerSummary(id ?? undefined))) onChange();
+    })
+    .catch(() => { lastWrite = 0; })
+    .finally(() => { inFlight = false; });
 }

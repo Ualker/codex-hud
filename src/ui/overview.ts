@@ -1,10 +1,13 @@
 import type { ContextUsage, OverviewFilter, SessionOverview, SessionOverviewItem, TurnActivity } from '../types.js';
 import { compareOverviewSessions } from '../collectors/overview-order.js';
-import { filteredSessions, isWorkingPhase, moveSelection, selectedSession } from './state.js';
+import { filteredSessions, moveSelection, receiptsOption, selectedSession, writeUiState, type UiPreferences } from './state.js';
+import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { CompletionHistory } from './completions.js';
 import type { LineEditor } from './line-editor.js';
 
 export const filterKeys: Readonly<Partial<Record<string, OverviewFilter>>> = {
   f: 'attention', '0': 'all', '1': 'running', '2': 'waiting', '3': 'completed',
+  '4': 'live', '5': 'active',
 };
 
 interface LocalActivity {
@@ -35,55 +38,74 @@ export class OverviewView {
   editor?: LineEditor;
   private rows: SessionOverviewItem[] = [];
   private observed?: SessionOverview;
-  private readonly unread = new Set<string>();
+  private observedSelf?: string;
+  private viewer?: string;
+  private namespace = '';
+  private readonly history = new CompletionHistory();
+  private pendingSave = Promise.resolve();
 
   get query(): string { return this.editor?.value ?? this.search; }
 
-  private observe(snapshot: SessionOverview, self?: string): void {
-    if (this.observed === snapshot) return;
-    const previous = new Map(this.observed?.sessions.map(row => [row.id, row.turnActivity]));
-    const current = new Set(snapshot.sessions.map(row => row.id));
-    for (const id of this.unread) if (!current.has(id) || id === self) this.unread.delete(id);
-    for (const row of snapshot.sessions) {
-      if (row.id === self || row.unavailable || row.refreshing) continue;
-      const before = previous.get(row.id);
-      const after = row.turnActivity;
-      if (after?.phase !== 'idle' || row.freshPrompt || row.neverStarted) {
-        this.unread.delete(row.id);
-      } else if (before && (isWorkingPhase(before.phase) || before.phase === 'awaiting-approval' ||
-        (before.turnId && after.turnId && before.turnId !== after.turnId))) {
-        this.unread.add(row.id);
-      }
-    }
-    this.observed = snapshot;
+  restore(session: string | undefined, receipts: unknown): void {
+    this.viewer = session;
+    this.namespace = getCodexDataNamespace();
+    this.history.restore(receipts, this.namespace);
+    this.observed = undefined;
   }
 
-  snapshot(snapshot: SessionOverview, pinned: string[], self?: string, local?: LocalActivity): SessionOverview {
+  private save(): void {
+    if (this.viewer) this.pendingSave = writeUiState(this.viewer, receiptsOption, this.history.checkpoint(this.namespace));
+  }
+
+  flush(): Promise<void> { return this.pendingSave; }
+
+  private observe(snapshot: SessionOverview, self?: string): void {
+    if (!snapshot.updatedAt.getTime() || (this.observed === snapshot && this.observedSelf === self)) return;
+    if (snapshot.namespace && snapshot.namespace !== this.namespace) {
+      this.namespace = snapshot.namespace;
+      this.history.restore(undefined, this.namespace);
+    }
+    if (this.history.update(snapshot, self, this.viewer)) this.save();
+    this.observed = snapshot;
+    this.observedSelf = self;
+  }
+
+  snapshot(snapshot: SessionOverview, pinned: string[], self?: string, local?: LocalActivity,
+    group: UiPreferences['group'] = 'status'): SessionOverview {
     this.observe(snapshot, self);
     const rows = withLocalActivity(snapshot.sessions, self, local);
-    if (!pinned.length && !this.unread.size) {
+    if (!pinned.length && !this.history.unread.size && group === 'status') {
       this.rows = rows;
     } else {
       const pins = new Set(pinned);
       this.rows = rows.map(row => {
-        const unread = this.unread.has(row.id) && row.id !== self;
+        const unread = this.history.unread.has(row.id) && row.id !== self;
         return unread || pins.has(row.id) ? { ...row, unread, pinned: pins.has(row.id) } : row;
       });
-      // Keep the collector's priority and recency order within each group.
-      if (pins.size) this.rows.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
+      // Stable sorting keeps urgency within a project. Separate same-name
+      // projects by their actual directories, with no extra heading rows.
+      if (pins.size || group === 'project') this.rows.sort((a, b) => {
+        const pinnedFirst = Number(!!b.pinned) - Number(!!a.pinned);
+        if (pinnedFirst || group === 'status') return pinnedFirst;
+        return (a.projectName ?? '').localeCompare(b.projectName ?? '') || (a.cwd ?? '').localeCompare(b.cwd ?? '');
+      });
     }
     return this.rows === snapshot.sessions ? snapshot : { ...snapshot, sessions: this.rows };
   }
 
-  acknowledge(id: string): void { this.unread.delete(id); }
+  acknowledge(id: string, expectedTurnId?: string): void {
+    if (!this.history.acknowledge(id, expectedTurnId)) return;
+    this.selectedId ??= id;
+    this.save();
+  }
 
   selection(filter: OverviewFilter, self?: string): SessionOverviewItem | undefined {
-    const rows = filteredSessions(this.rows, filter, this.query);
+    const rows = filteredSessions(this.rows, filter, this.query, this.editor ? undefined : this.selectedId);
     return selectedSession(rows, this.editor ? undefined : this.selectedId, self);
   }
 
   move(filter: OverviewFilter, self: string | undefined, delta: number): void {
-    const rows = filteredSessions(this.rows, filter, this.query);
+    const rows = filteredSessions(this.rows, filter, this.query, this.selectedId);
     this.selectedId = moveSelection(rows, selectedSession(rows, this.selectedId, self)?.id, delta);
   }
 

@@ -27,6 +27,8 @@ function databaseIdentity(file: string): string {
 }
 
 const handles = new Map<string, { db: Database; identity: string }>();
+let deepIdle = false;
+const IDLE_CACHE_KIB = 256;
 function close(file: string): void {
   try { handles.get(file)?.db.close(); } catch { /* Broken handle. */ }
   handles.delete(file);
@@ -39,17 +41,29 @@ function database(file: string): Database {
   if (handles.size >= 4) close(handles.keys().next().value!);
   const db = new sqlite!.DatabaseSync(file, { readOnly: true });
   db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+  // Negative cache_size is a per-connection KiB target, never a schema change.
+  if (deepIdle) db.exec(`PRAGMA cache_size = -${IDLE_CACHE_KIB}`);
   handles.set(file, { db, identity });
   return db;
 }
 
-parentPort!.on('message', (message: { type?: string; id: number; file: string; statements: string[] }) => {
+parentPort!.on('message', (message: { type?: string; idle?: boolean; id: number; file: string; statements: string[] }) => {
+  if (message.type === 'idle') {
+    if (deepIdle !== message.idle) {
+      deepIdle = message.idle === true;
+      // The worker processes messages serially. Release the old page caches
+      // now. On wake the next read inherits the platform's original defaults.
+      for (const file of handles.keys()) close(file);
+    }
+    return;
+  }
   if (message.type === 'resources') {
     const memory = process.memoryUsage();
     parentPort!.postMessage({ type: 'resources', resources: {
       sampledAt: Date.now(), heapUsedMiB: memory.heapUsed / 1048576,
       heapTotalMiB: memory.heapTotal / 1048576, externalMiB: memory.external / 1048576,
       arrayBuffersMiB: memory.arrayBuffers / 1048576, handles: handles.size,
+      idleCacheKiB: deepIdle ? IDLE_CACHE_KIB : undefined,
     } });
     return;
   }
@@ -71,6 +85,8 @@ parentPort!.on('message', (message: { type?: string; id: number; file: string; s
   const after = getSqliteDiagnostics();
   parentPort!.postMessage({ id, value, supported: sqlite !== null, diagnostics: {
     ...after,
+    slowQueries: Object.fromEntries(Object.entries(after.slowQueries)
+      .map(([key, count]) => [key, count - (before.slowQueries[key] ?? 0)])),
     statements: after.statements - before.statements,
     failures: after.failures - before.failures,
     overBudget: after.overBudget - before.overBudget,

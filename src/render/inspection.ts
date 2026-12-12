@@ -7,7 +7,8 @@ import { renderPagedRows } from './viewport.js';
 /** Complete targets and actionable health details stay readable in a five-row pane. */
 export function renderInspection(data: HudData, width: number, maxLines = 5): string[] {
   const selected = data.displayMode === 'overview'
-    ? selectedSession(filteredSessions(data.overview?.sessions ?? [], data.overviewFilter ?? 'all', data.overviewSearch),
+    ? selectedSession(filteredSessions(data.overview?.sessions ?? [], data.overviewFilter ?? 'all',
+      data.overviewSearch, data.overviewSelectionId),
       data.overviewSelectionId, data.overviewSelfSessionId) : undefined;
   const inOverview = data.displayMode === 'overview';
   const questionCount = inOverview ? selected?.pendingQuestionCount : data.pendingQuestionCount;

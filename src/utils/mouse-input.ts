@@ -9,7 +9,7 @@
  */
 
 const MOUSE_EVENT_PATTERN = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
-export type MouseControl = 'view' | 'help' | { id: string; tmuxSession?: string };
+export type MouseControl = 'view' | 'help' | 'attention' | { id: string; tmuxSession?: string };
 type HitTest = (column: number, row: number) => MouseControl | null;
 
 export interface MouseIntent {

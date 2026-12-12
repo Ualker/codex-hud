@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadPreferences,savePreferences,focusSession } from '../../dist/ui/state.js';
+import { loadUiState,savePreferences,focusSession } from '../../dist/ui/state.js';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hud-ui-'));
 const env={...process.env};
 try{
@@ -16,12 +16,16 @@ try{
 [ "$1" != -u ] || shift
 case "$1" in
  show-option) case "$5" in
-  @codex_hud_ui) cat "$HUD_TEST_UI";;
   @codex_hud_main_pane) echo %11;;
   @codex_hud_bound) echo "$HUD_TEST_BOUND";;
  esac;;
- set-option) printf '%s' "$6" > "$HUD_TEST_UI";;
- display-message) printf 'target\\t$23\\t%%11\\t0\\t1\\t%s\\t%s\\t%s\\n' "$HUD_TEST_TARGET_WORKSPACE" "$HUD_TEST_TARGET_SURFACE" "$HUD_TEST_BOUND";;
+ set-option) printf '%s' "$6" > "$HUD_TEST_UI"; echo write >> "$HUD_TEST_UI.calls";;
+ display-message) case "$5" in
+  *'#{@codex_hud_ui}'*'#{@codex_hud_read}'*)
+    echo read >> "$HUD_TEST_UI.calls"
+    printf '%s\\t%s\\n' "$(cat "$HUD_TEST_UI")" "$HUD_TEST_RECEIPTS";;
+  *) printf 'target\\t$23\\t%%11\\t0\\t1\\t%s\\t%s\\t%s\\n' "$HUD_TEST_TARGET_WORKSPACE" "$HUD_TEST_TARGET_SURFACE" "$HUD_TEST_BOUND";;
+ esac;;
  list-clients) case "$3" in
   %11) printf '%s' "$HUD_TEST_CLIENTS";;
   *) printf 'source-client\\t%s\\n' "$HUD_TEST_SOURCE_SURFACE";;
@@ -31,11 +35,19 @@ esac
 `,{mode:0o755});
  const prefs={mode:'overview',details:'full',tools:'off',layout:'coexist',label:'Review job',filter:'attention'};
  await savePreferences('target',prefs);
- assert.deepEqual(await loadPreferences('target'),{ ...prefs, pinned: [] }, 'existing preferences load without pins');
- const pinned = { ...prefs, pinned: ['thread', 'other-task'], filter: 'waiting' };
+ process.env.HUD_TEST_RECEIPTS = Buffer.from('{"rows":[]}').toString('base64');
+ const loaded = await loadUiState('target');
+ assert.deepEqual(loaded.receipts, { rows: [] });
+ assert.equal(fs.readFileSync(state + '.calls','utf8'), 'write\nread\n', 'one tmux client reads both options');
+ assert.deepEqual(loaded.preferences,{ ...prefs, pinned: [], group: 'status' },
+   'existing preferences retain the original status order and start without pins');
+ const pinned = { ...prefs, pinned: ['thread', 'other-task'], filter: 'waiting', group: 'project' };
  await savePreferences('target',pinned);
- assert.deepEqual(await loadPreferences('target'),pinned, 'pins and status filter survive reload');
- process.env.CODEX_HUD_LAYOUT='standard';assert.equal((await loadPreferences('target')).layout,'standard');
+ process.env.HUD_TEST_RECEIPTS = 'bad-base64';
+ const restored = await loadUiState('target');
+ assert.equal(restored.receipts, undefined);
+ assert.deepEqual(restored.preferences,pinned, 'pins, project grouping and status filter survive reload');
+ process.env.CODEX_HUD_LAYOUT='standard';assert.equal((await loadUiState('target')).preferences.layout,'standard');
  delete process.env.CODEX_HUD_LAYOUT;
  assert.equal(await focusSession('target','stale-thread'),false);assert.equal(fs.existsSync(log),false,'stale binding causes no navigation');
  assert.equal(await focusSession('target','thread'),true);
@@ -113,7 +125,13 @@ esac
  process.env.CODEX_HUD_TMUX_SESSION = 'target';
  assert.equal(await focusSession('target'), true);
  assert.equal(fs.readFileSync(log, 'utf8').trim(), 'select-pane -t %11', 'Escape within the same HUD only returns keyboard focus');
- fs.writeFileSync(state,'bad-base64');assert.equal((await loadPreferences('target')).mode,'single');
+ process.env.HUD_TEST_RECEIPTS = Buffer.from('{"rows":[1]}').toString('base64');
+ for (const bad of ['', 'bad-base64']) {
+   fs.writeFileSync(state,bad);
+   const fallback = await loadUiState('target');
+   assert.equal(fallback.preferences.mode,'single');
+   assert.deepEqual(fallback.receipts,{rows:[1]},'empty or invalid preferences preserve receipts');
+ }
  console.log('test-ui-preferences-and-navigation: PASS');
 }finally{
  for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);
