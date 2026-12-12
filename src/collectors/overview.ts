@@ -1,16 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { createHash } from 'crypto';
 import type { SessionOverview, SessionOverviewItem } from '../types.js';
 import { buildContextUsage } from '../context-usage.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { sameFileVersion, type FileVersion } from '../utils/file-version.js';
-import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
+import { writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { withDetectorPhases } from '../utils/detector-phases.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { isSubagentSessionSource } from './agent-activity.js';
 import { fleetQuestionRevisions } from './fleet-question-closures.js';
 import { OverviewRollouts, type OverviewFile } from './overview-rollouts.js';
+import { overviewKey, overviewRevision, readOverview, type SharedOverview } from './overview-snapshot.js';
 import { parseRolloutFilename, peekRolloutMetadata } from './rollout-discovery.js';
 import { hudBindingRowId, listOpenHudBindings, type OpenHudBinding } from './open-huds.js';
 import { compareOverviewSessions } from './overview-order.js';
@@ -22,44 +21,22 @@ const WORK_BUDGET_MS = 100;
 
 interface FileCheck {
   at: number;
-  version?: FileVersion;
+  revision?: string;
   complete: boolean;
   questionRevision?: symbol;
 }
 
-function statSafely(file: string): fs.Stats | null {
-  try { return fs.statSync(file); } catch { return null; }
-}
-
-function reviveOverview(value: unknown): SessionOverview | null {
-  if (!value || typeof value !== 'object') return null;
-  const snapshot = value as SessionOverview;
-  if (!Array.isArray(snapshot.sessions)) return null;
-  for (const row of snapshot.sessions) {
-    if (!row || typeof row.id !== 'string') return null;
-    if (row.targets === undefined) continue;
-    if (!Array.isArray(row.targets) || !row.targets.every(target => target && typeof target.tmuxSession === 'string' &&
-      (target.tmuxPane === undefined || typeof target.tmuxPane === 'string') &&
-      (target.label === undefined || typeof target.label === 'string'))) return null;
+function boundRollout(file: string, id: string): OverviewFile | undefined {
+  const metadata = peekRolloutMetadata(file);
+  if (metadata?.sessionId && metadata.sessionId !== id) return;
+  // Keep malformed but readable files in the queue so their failures remain visible.
+  let version = metadata?.version;
+  if (!version) {
+    try { version = fs.statSync(file); } catch { return; }
   }
-  const date = (value: unknown): Date | undefined => {
-    const result = new Date(value as string);
-    return Number.isFinite(result.getTime()) ? result : undefined;
-  };
-  const updatedAt = date(snapshot.updatedAt);
-  if (!updatedAt) return null;
-  return {
-    ...snapshot, updatedAt,
-    sessions: snapshot.sessions.map(row => ({
-      ...row, lastActivityAt: date(row.lastActivityAt),
-      contextUsage: row.contextUsage ? { ...row.contextUsage, lastCompactTime: date(row.contextUsage.lastCompactTime) } : undefined,
-      turnActivity: row.turnActivity ? {
-        ...row.turnActivity,
-        since: date(row.turnActivity.since) ?? updatedAt,
-        lastActivityAt: date(row.turnActivity.lastActivityAt) ?? updatedAt,
-      } : undefined,
-    })),
-  };
+  const modifiedAt = new Date(version.mtimeMs);
+  return { path: file, sessionId: id, source: metadata?.source, size: version.size, modifiedAt, version,
+    timestamp: parseRolloutFilename(path.basename(file))?.timestamp ?? modifiedAt };
 }
 
 function panePriority(binding: OpenHudBinding): number {
@@ -97,11 +74,12 @@ function applyPaneState(row: SessionOverviewItem, bindings: OpenHudBinding[] | u
 /** Small row snapshots outlive parsers; work and memory stay bounded even with 100 open HUDs. */
 export class OverviewCollector {
   private readonly discovery = new OverviewRollouts();
+  private scope?: string;
   private parsers = new Map<string, RolloutParser>();
   private fileChecks = new Map<string, FileCheck>();
-  private changeGeneration = 0;
+  // Null means we need a new inventory, e.g. a binding changed without a file event.
+  private changedFiles: Set<string> | null = new Set();
   private bindingGeneration = 0;
-  private collectedGeneration = 0;
   private inFlight: Promise<SessionOverview> | null = null;
   private previous: SessionOverview = { sessions: [], updatedAt: new Date(0) };
   private lastParseCount = 0;
@@ -109,16 +87,15 @@ export class OverviewCollector {
   constructor(private options: { shared?: boolean; now?: () => number } = {}) {}
 
   noteRolloutChanged(file?: string): void {
-    this.changeGeneration++;
     if (file) this.discovery.noteFileChange(file, (this.options.now ?? Date.now)());
-    const check = file ? this.fileChecks.get(file) : undefined;
-    if (check) check.version = undefined;
+    if (!file || (this.changedFiles && this.changedFiles.size >= 256)) this.changedFiles = null;
+    else this.changedFiles?.add(file);
   }
   noteBindingChanged(): void {
     this.bindingGeneration++;
     this.noteRolloutChanged();
   }
-  hasPendingChanges(): boolean { return this.changeGeneration !== this.collectedGeneration; }
+  hasPendingChanges(): boolean { return this.changedFiles === null || this.changedFiles.size > 0; }
 
   getDiagnostics(): { parserCount: number; parsedLastRefresh: number; sessionCount: number } {
     return { parserCount: this.parsers.size, parsedLastRefresh: this.lastParseCount, sessionCount: this.previous.sessions.length };
@@ -134,27 +111,71 @@ export class OverviewCollector {
 
   private async collect(priorityIds: readonly string[]): Promise<SessionOverview> {
     const now = (this.options.now ?? Date.now)();
-    const generation = this.changeGeneration;
     const bindingGeneration = this.bindingGeneration;
     const namespace = getCodexDataNamespace();
-    // Scope snapshots to the tmux server as well: panes from a private test
-    // socket or another user's server are never valid navigation targets here.
-    const server = process.env.TMUX?.split(',')[0] ?? process.env.TMUX_TMPDIR ?? 'default';
-    const privacy = process.env.CODEX_HUD_HIDE_TITLES === '1' ? '-private' : '';
-    const cacheKey = `overview-v4-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
-    const shared = this.options.shared === false || this.hasPendingChanges()
-      ? null : readSharedSnapshot(cacheKey, 1500, reviveOverview, now);
-    if (shared?.namespace === namespace && shared.updatedAt > this.previous.updatedAt) {
-      this.previous = shared;
-      this.lastParseCount = 0;
-      return forCurrentHud(shared);
+    const key = overviewKey(namespace);
+    if (this.scope && this.scope !== key) {
+      // Titles, bindings and per-file checks all belong to the same scope.
+      this.previous = { sessions: [], updatedAt: new Date(0) };
+      this.fileChecks.clear();
+      this.parsers.clear();
     }
+    this.scope = key;
+    // Events arriving during this pass belong to the next one. A continuous
+    // writer must not keep an earlier binding invalidation alive forever.
+    const changed = this.changedFiles;
+    this.changedFiles = new Set();
+    const { shared, reuse, release, pending } = this.options.shared === false ? {} :
+      await readOverview(key, namespace, now, this.previous.updatedAt, changed, PARSES_PER_REFRESH);
+    try {
+      if (bindingGeneration !== this.bindingGeneration) return forCurrentHud(this.previous);
+      if (reuse && shared) {
+        const { revisions, ...snapshot } = shared;
+        const checks = new Map<string, FileCheck>();
+        for (const row of snapshot.sessions) {
+          if (row.rolloutPath && pending?.has(row.rolloutPath)) {
+            row.refreshing = true;
+            this.changedFiles?.add(row.rolloutPath);
+          }
+          if (row.rolloutPath && revisions[row.rolloutPath] && !row.unavailable && !row.refreshing) {
+            checks.set(row.rolloutPath, { at: snapshot.updatedAt.getTime(), complete: true, revision: revisions[row.rolloutPath] });
+          }
+        }
+        this.fileChecks = checks;
+        this.previous = snapshot;
+        this.lastParseCount = 0;
+      } else {
+        const local = await this.collectLocal(priorityIds, now, namespace, bindingGeneration, shared);
+        if (!local) return forCurrentHud(this.previous);
+        this.previous = local;
+        if (this.options.shared !== false) {
+          const revisions: Record<string, string> = {};
+          for (const row of local.sessions) {
+            if (!row.rolloutPath || row.unavailable || row.refreshing) continue;
+            const check = this.fileChecks.get(row.rolloutPath);
+            if (check?.complete && check.revision) revisions[row.rolloutPath] = check.revision;
+          }
+          writeSharedSnapshot(key, { ...local, revisions } satisfies SharedOverview, now);
+        }
+      }
+      return forCurrentHud(this.previous);
+    } catch (error) {
+      this.changedFiles = null;
+      throw error;
+    } finally {
+      release?.();
+    }
+  }
+
+  private async collectLocal(priorityIds: readonly string[], now: number, namespace: string,
+    bindingGeneration: number, shared?: SharedOverview): Promise<SessionOverview | undefined> {
     const started = performance.now();
     const [scanned, bindings] = await Promise.all([
       this.discovery.find(now),
       listOpenHudBindings({ strict: true, namespace }),
     ]);
     const filesById = new Map<string, OverviewFile>();
+    const byPath = new Map(scanned.map(file => [file.path, file]));
     for (const file of scanned) {
       const previous = filesById.get(file.sessionId);
       if (!previous || file.timestamp > previous.timestamp ||
@@ -183,16 +204,12 @@ export class OverviewCollector {
       const paths = new Set(group.filter(pane => pane.sessionId && !pane.freshPrompt).map(pane => pane.rolloutPath));
       for (const file of paths) {
         if (!file) continue;
-        const stats = statSafely(file);
-        if (!stats) continue;
-        const metadata = peekRolloutMetadata(file);
-        if (metadata?.sessionId && metadata.sessionId !== id) continue;
-        const timestamp = parseRolloutFilename(path.basename(file))?.timestamp ?? stats.mtime;
+        const candidate = byPath.get(file) ?? boundRollout(file, id);
+        if (candidate?.sessionId !== id) continue;
         const previous = filesById.get(id);
-        if (previous && (timestamp < previous.timestamp ||
-          (timestamp.getTime() === previous.timestamp.getTime() && stats.mtime <= previous.modifiedAt))) continue;
-        filesById.set(id, { path: file, sessionId: id, source: metadata?.source, timestamp,
-          size: stats.size, modifiedAt: stats.mtime, version: metadata?.version ?? stats });
+        if (previous && (candidate.timestamp < previous.timestamp ||
+          (candidate.timestamp.getTime() === previous.timestamp.getTime() && candidate.modifiedAt <= previous.modifiedAt))) continue;
+        filesById.set(id, candidate);
       }
       if (!filesById.has(id)) withoutRollout.push(group);
     }
@@ -201,20 +218,34 @@ export class OverviewCollector {
     const files = [...filesById.values()].filter(file =>
       !isSubagentSessionSource(file.source));
 
+    const revisions = new Map(files.map(file => [file.path, overviewRevision(file.version)]));
     const previousById = new Map(this.previous.sessions.map(row => [row.id, row]));
-    const questionRevisions = fleetQuestionRevisions(this.previous.sessions.flatMap(row =>
+    const reads = new Map<string, FileCheck>();
+    // A binding change or one new append can invalidate the aggregate without
+    // invalidating its other rows. Always reapply this inventory's pane state.
+    for (const row of shared?.sessions ?? []) {
+      const file = row.rolloutPath;
+      if (!file || filesById.get(row.id)?.path !== file || row.refreshing || row.unavailable) continue;
+      const revision = shared?.revisions[file];
+      if (!revision || revision !== revisions.get(file)) continue;
+      const previous = this.fileChecks.get(file);
+      if (previous?.complete && previous.revision === revision) continue;
+      previousById.set(row.id, row);
+      reads.set(file, { at: now, complete: true, revision });
+    }
+    const questionRevisions = fleetQuestionRevisions([...previousById.values()].flatMap(row =>
       row.rolloutPendingQuestionCount && row.rolloutPath ? [row.rolloutPath] : []));
     const priority = new Set(priorityIds);
     const interval = (id: string): number => priority.has(id) || previousById.get(id)?.unavailable ||
       ['awaiting-approval', 'failed', 'interrupted'].includes(previousById.get(id)?.turnActivity?.phase ?? '') ? 5000 : 30_000;
     const urgency = (file: typeof files[number]): number => {
-      const check = this.fileChecks.get(file.path);
+      const check = reads.get(file.path) ?? this.fileChecks.get(file.path);
       if (!check) return priority.has(file.sessionId) ? 1000 : 999;
       const previous = previousById.get(file.sessionId);
       // Fleet can settle a question without changing this rollout.
       const questionRevision = questionRevisions.get(file.path);
-      if (this.parsers.get(file.path)?.getCached()?.hasMore ||
-        !check.version || !sameFileVersion(check.version, file.version) ||
+      if ((!check.complete && this.parsers.get(file.path)?.getCached()?.hasMore) ||
+        !check.revision || check.revision !== revisions.get(file.path) ||
         (questionRevision !== undefined && questionRevision !== check.questionRevision)) {
         // Appends and existing backlogs share an age tier, so neither can starve peers.
         return 100 + (now - check.at) / interval(file.sessionId);
@@ -225,7 +256,6 @@ export class OverviewCollector {
     };
     files.sort((a, b) => urgency(b) - urgency(a));
     const sessions: SessionOverviewItem[] = [];
-    const reads = new Map<string, FileCheck>();
     this.lastParseCount = 0;
     for (const file of files) {
       let parser = this.parsers.get(file.path);
@@ -245,7 +275,7 @@ export class OverviewCollector {
         this.parsers.set(file.path, parser);
         while (this.parsers.size > PARSER_LIMIT) this.parsers.delete(this.parsers.keys().next().value!);
         this.lastParseCount++;
-        const read = { at: now, version: file.version, complete: false, questionRevision: questionRevisions.get(file.path) };
+        const read = { at: now, revision: revisions.get(file.path), complete: false, questionRevision: questionRevisions.get(file.path) };
         reads.set(file.path, read);
         try {
           const result = await parser.parse();
@@ -255,12 +285,12 @@ export class OverviewCollector {
         } catch { unavailable = true; }
         deferred = false;
       }
-      const result = parser?.getCached();
+      const result = parsed ? parser?.getCached() : undefined;
       const group = byId.get(file.sessionId);
       const identityMismatch = Boolean(result?.session && result.session.id !== file.sessionId);
       // A shared row may be newer than this HUD's dormant parser. Skipping
       // parsing must not publish that old local state with a fresh timestamp.
-      if (!result?.session || identityMismatch || (!parsed && previous)) {
+      if (!result?.session || identityMismatch) {
         sessions.push(applyPaneState({
           ...previous, id: file.sessionId, rolloutPath: file.path,
           cwd: previous?.cwd ?? group?.[0].cwd,
@@ -301,19 +331,11 @@ export class OverviewCollector {
     sessions.sort(compareOverviewSessions);
     // A binding changed while tmux/parsers were awaited. That result belongs
     // to the previous selection and must not republish its old task rows.
-    if (bindingGeneration !== this.bindingGeneration) return forCurrentHud(this.previous);
-    // Publish a file revision with the row it produced, never with an older
-    // discarded row. A watcher may also have invalidated it during the read.
-    for (const [file, read] of reads) {
-      if (generation !== this.changeGeneration) read.version = undefined;
-      this.fileChecks.set(file, read);
-    }
+    if (bindingGeneration !== this.bindingGeneration) return;
+    for (const [file, read] of reads) this.fileChecks.set(file, read);
     const activePaths = new Set(files.map(file => file.path));
     for (const file of this.fileChecks.keys()) if (!activePaths.has(file)) this.fileChecks.delete(file);
     for (const file of this.parsers.keys()) if (!activePaths.has(file)) this.parsers.delete(file);
-    this.previous = { sessions, updatedAt: new Date(now), namespace };
-    this.collectedGeneration = generation;
-    if (this.options.shared !== false) writeSharedSnapshot(cacheKey, this.previous, now);
-    return forCurrentHud(this.previous);
+    return { sessions, updatedAt: new Date(now), namespace };
   }
 }

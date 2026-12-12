@@ -30,7 +30,11 @@ case "$1" in
 esac
 `,{mode:0o755});
  const prefs={mode:'overview',details:'full',tools:'off',layout:'coexist',label:'Review job',filter:'attention'};
- await savePreferences('target',prefs);assert.deepEqual(await loadPreferences('target'),prefs);
+ await savePreferences('target',prefs);
+ assert.deepEqual(await loadPreferences('target'),{ ...prefs, pinned: [] }, 'existing preferences load without pins');
+ const pinned = { ...prefs, pinned: ['thread', 'other-task'], filter: 'waiting' };
+ await savePreferences('target',pinned);
+ assert.deepEqual(await loadPreferences('target'),pinned, 'pins and status filter survive reload');
  process.env.CODEX_HUD_LAYOUT='standard';assert.equal((await loadPreferences('target')).layout,'standard');
  delete process.env.CODEX_HUD_LAYOUT;
  assert.equal(await focusSession('target','stale-thread'),false);assert.equal(fs.existsSync(log),false,'stale binding causes no navigation');

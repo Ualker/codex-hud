@@ -128,6 +128,48 @@ try {
  await waitFor(()=>!capture().includes('HUD info'),'return to the selected log in overview');
  tmux(['send-keys','-t',hud,'k']);
  await waitFor(()=>capture().split('\n').some(row=>row.includes('> ') && row.includes('Target label')),'k returns to the live target');
+ const clickRow = title => {
+   const row = capture().split('\n').findIndex(line => line.includes(title)) + 1;
+   assert.ok(row > 0, 'clicked row must be painted');
+   tmux(['send-keys','-l','-t',hud,`\x1b[<0;6;${row}M\x1b[<0;6;${row}m`]);
+ };
+ const selected = text => capture().split('\n').some(line => line.includes('> ') && line.includes(text));
+ clickRow('History report');
+ await waitFor(() => selected('History report'), 'single click selects the displayed log row');
+ tmux(['send-keys','-t',hud,'p']);
+ await waitFor(() => capture().indexOf('History report') < capture().indexOf('Target label') &&
+   capture().split('\n').some(row => row.includes('*') && row.includes('History report')), 'pin reorders the list');
+ await waitFor(() => JSON.parse(Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_ui']),'base64')).preferences.pinned.includes(logId),
+   'pins are saved per viewer');
+ tmux(['send-keys','-t',hud,'p','3']);
+ await waitFor(() => capture().includes('Completed') && capture().includes('History report') &&
+   !capture().includes('Target label'), 'completed filter excludes failed turns');
+ tmux(['send-keys','-t',hud,'0']);
+ await waitFor(() => capture().includes('Target label'), 'show all');
+ const search = Buffer.from('/hIStOry\r').toString('hex').match(/../g);
+ tmux(['send-keys','-H','-t',hud,...search]);
+ await waitFor(() => selected('History report') && !capture().includes('Target label') && capture().includes('/hIStOry'),
+   'coalesced search applies without interpreting r as rename or Enter as jump');
+ tmux(['send-keys','-t',hud,'/','C-u']);
+ tmux(['set-buffer','-b','hud-search','随便一个词']);
+ tmux(['paste-buffer','-p','-d','-b','hud-search','-t',hud]);
+ await waitFor(() => capture().includes('随便一个词|') && capture().includes('No matching'), 'search accepts UTF-8 paste');
+ tmux(['send-keys','-t',hud,'Escape']);
+ await waitFor(() => selected('History report') && !capture().includes('Target label'), 'cancel restores applied query');
+ tmux(['send-keys','-t',hud,'Escape']);
+ await waitFor(() => capture().includes('Target label'), 'Esc clears search');
+ const appendEvent = type => fs.appendFileSync(logFile, JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',
+   payload:{type,turn_id:'log-turn-2'}})+'\n');
+ appendEvent('task_started');
+ await waitFor(() => capture().includes('Thinking'), 'watch peer start');
+ appendEvent('task_complete');
+ const unread = () => capture().split('\n').some(row => row.includes('History report') && row.includes('+'));
+ await waitFor(unread, 'new peer completion receives an unread marker');
+ clickRow('History report');
+ await waitFor(() => selected('History report') && !unread(), 'click acknowledges only that completion');
+ clickRow('Target label');
+ await waitFor(() => selected('Target label'), 'click on the live row selects without jumping');
+ assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one');
  tmux(['send-keys','-t',hud,'f']);
  tmux(['send-keys','-l','-t',hud,'\x1b[<65;5;3M']);
  await waitFor(()=>capture().includes('> '),'selected overview row is visible');
@@ -141,12 +183,17 @@ try {
    tmux(['send-keys','-t',hud,'Escape']);
    await waitFor(()=>!capture().includes(heading),'overlay closed');
  }
+ tmux(['resize-window','-t','hud-one','-x','32','-y','35']);
+ tmux(['resize-pane','-t',hud,'-y','5']);
+ await waitFor(() => selected('hud-two') && capture().includes('Failed'), '32x5 still shows the selected target');
  tmux(['send-keys','-t',hud,'Enter']);
- await waitFor(()=>tmux(['list-clients','-F','#{session_name}']).includes(second),'Enter switches the real client to selected session');
+ await waitFor(()=>tmux(['list-clients','-F','#{session_name}']).includes(second),'Enter switches the real client at 32 columns');
  assert.equal(tmux(['display-message','-p','-t',second,'#{pane_id}']),secondMain);
  const doctor=JSON.parse(execFileSync(path.join(repo,'bin/codex-hud'),['--doctor','--json'],{env,encoding:'utf8',timeout:8000}));
  const diagnostic=doctor.panes.find(p=>p.pane===hud);
  assert.ok(diagnostic?.diagnosticsFresh,JSON.stringify(doctor));
+ assert.equal(diagnostic.diagnosticsStatus,'fresh');
+ assert.ok(diagnostic.diagnosticsAgeMs >= 0 && diagnostic.diagnosticsAgeMs < 30000);
  assert.ok('offset' in diagnostic.runtime.rollout);assert.ok('source' in diagnostic.runtime.binding);
  assert.deepEqual(diagnostic.runtime.quota,{source:'unavailable'},'no quota observation has no provenance or age');
  assert.equal(tmux(['display-message','-p','-t',main,'#{pane_pid}']),mainPid);

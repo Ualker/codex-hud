@@ -6,6 +6,14 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 ## English
 
+For a new session, tmux queues the Codex launch after a successful attach. A failed initial attach or split can remove only this launcher's unfinished, unattached session. A later attach reuses the existing shell. Reload verifies the pane command and process generation before replacing the renderer. It then checks two consecutive readings of the new PID, main pane, scope, collector health and any previously bound session ID. A concurrent thread switch fails verification and leaves the main pane running.
+
+The first completed binding check publishes diagnostics promptly, followed by the normal ten-second interval. `--doctor --json` reports `diagnosticsAgeMs` and `diagnosticsStatus`. A report older than 30 seconds is stale. For new renderers the pane PID must match the renderer or its supervisor. A missing, dead, replaced or unverified owner cannot certify a fresh HUD.
+
+A TUI's in-process evidence is scoped to its PID and birth time when available. Discovery retries while the daemon is still starting. A startup time match cannot take a connection with a known or disputed owner. A malformed tool input increments the invalid-record count and parsing continues. A new turn retires unfinished calls, and completion items identified as belonging to an earlier turn cannot complete the new turn's calls.
+
+When connection ownership is uncertain, the single-session info panel (`i`) and `runtime.binding.waitingReason` explain why binding is pending. Simultaneous binding and liveness probes share one pane PID lookup and one process table request. The table is discarded after the request. Background polling starts with a per-process offset under 250 ms. Initial collection, file events and keys remain immediate.
+
 Codex 0.164.0 `additional_tools` records are recognized as tool definitions. They do not trigger compatibility warnings or count as tool executions; other unknown record types still produce diagnostics.
 
 Codex 0.165.0 `configuration_update` records update the displayed reasoning effort without changing tool or turn activity. The setting also survives a HUD reload with a large session log; invalid consumed fields and other unknown record types still produce diagnostics.
@@ -26,11 +34,15 @@ A confirmed `binding` in `@codex_hud_diagnostics` identifies the foreground TUI 
 
 The overview retains at most 20 parsers and advances at most 8 per refresh, with a 100 ms scheduling budget (an already-started bounded batch finishes). Current, selected and actionable sessions receive priority; other rows rotate at a slower cadence and retain their last snapshot. A fully parsed row keeps its file revision after its parser is evicted. An unchanged row can reuse that result. A Fleet receipt for an outstanding question triggers a refresh of the affected row. Rows waiting for log data show `Updating`. A confirmed approval, failure or interruption takes priority during catch-up. HUDs on the same data scope and tmux server share short-lived snapshots. Native and CLI SQLite probes are timed; native statements exceeding 50 ms log a query digest, row count and query plan without SQL literals.
 
-Rollout changes invalidate shared overview reuse and bypass the ordinary per-row parse interval. On waking from deep idle, both the renderer and the overview data cache refresh. A refresh superseded by a binding change discards its rows and their file revisions together. An older local parser cannot overwrite a newer adopted snapshot; existing backlogs and newly appended files share an age-based queue so continuously busy peers cannot starve catch-up work.
+A changed file must match the shared revision before its row can be reused. Other verified, complete rows survive a peer append. On waking from deep idle, both the renderer and the overview data cache refresh. A refresh superseded by a binding change discards its rows and their file revisions together. An older local parser cannot overwrite a newer adopted snapshot; existing backlogs and newly appended files share an age-based queue so continuously busy peers cannot starve catch-up work.
 
 Session discovery watches directories for new names in both native and polling modes. It also checks for missed additions and releases old date directories at local midnight. The bound rollout, active agents and tracked overview rows retain exact file subscriptions. Without a usable session index, or with a separate sessions root, each overview refresh checks at most 256 additional historical files. HUDs in the same data scope share the cursor and recently active paths. An unindexed, unbound session resumed in an old directory can appear on a later page. Retries of malformed agent records check the failing bytes, including invalid field values, and pick up an in-place repair.
 
-The periodic overview refresh uses the cadence interval directly. It bypasses the separate event-cache TTL, whose success timestamp can otherwise make a scheduled tick arrive slightly too early and double the normal refresh interval. File-event bursts still share the cache TTL.
+An up-to-date bound parse can immediately repaint its own row for the same thread and file. Shared-thread rows use the merged pane state. Peer events coalesce within a one-second refresh interval. Concurrent readers on the same tmux server and data and privacy scope can share a refresh. A reader waits up to 120 ms before collecting independently. The periodic fallback runs every five seconds, or every thirty in deep idle.
+
+Changes arriving during a refresh stay queued for the next pass. If more than eight files change together, readers can share progress and mark the remaining unverified rows as `Updating`. Collector results arriving within 16 ms can share a frame. Input and resize events paint immediately.
+
+Shared SQLite results require an explicit metadata-only query. Log bodies remain in process memory. File fingerprints use digests. On snapshot writes each process checks up to 64 disposable cache entries every 15 minutes, removing its user's regular files older than one day. The sweep excludes symlinks, ledgers, notification claims and trend history. Common Cookie and Authorization headers are redacted before truncating display text. Keep arbitrary secrets out of prompts and labels.
 
 In full details, `Skills enabled: enabled/discovered` describes filesystem inventory and inspected configuration, **not skills loaded in the current turn**. Sources include repository and user `~/.agents/skills`, `/etc/codex/skills`, legacy `.codex/skills`, and explicit system/admin roots. Canonical `SKILL.md` paths deduplicate symlinks; `[[skills.config]] enabled=false` in `CODEX_HOME/config.toml` disables entries. The HUD does not reproduce Codex's project trust or complete profile merge; runtime loaded count remains unknown.
 
@@ -41,6 +53,14 @@ Unexpected global exceptions stop the renderer. The wrapper restarts only that p
 The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and four concurrent long-log readers. `npm run bench:runtime` also exercises 1/5/20 full HUD processes, process binding, SQLite, tmux, Git, watchers and continuous log appends. Supported tmux tests and runtime benchmarks use private servers or substitutes. Legacy manual tmux/install entry points are retired. Runtime benchmarks clean up on success; failures retain per-HUD metrics, bounded stdout/stderr and exit details, and print their diagnostics directory.
 
 ## 中文
+
+新会话的 tmux 命令队列在连接成功后才执行 Codex。分屏或初次接入失败时，只清理本次启动占有且无人连接的未完成会话。重新接入已有会话沿用原来的 shell。重载会先核对 HUD 的启动命令和进程，替换后连续两次检查新进程、主 pane、数据范围、采集状态和此前已绑定的会话 ID。若用户同时切换了会话，验证会返回失败并保留主 pane。
+
+首次完成绑定检查后会立即补发诊断，之后按约十秒的间隔发布。`--doctor --json` 用 `diagnosticsAgeMs` 和 `diagnosticsStatus` 表示诊断时间与状态。超过 30 秒的样本视为过期。新版渲染器还会核对 pane 的 PID 是否与渲染器或其父进程相符，避免把替换前的记录当作当前状态。
+
+能获取进程启动时间时，进程内服务端的证据同时按 TUI 的 PID 和启动时间筛选。daemon 尚未出现时继续探测。启动时间近似匹配无法抢占归属已确认或存在冲突的连接。工具输入格式异常会计入坏记录并继续解析。新回合开始时清理上一轮未结束的调用，带旧回合 ID 的完成事件不会结束本轮调用。
+
+连接归属尚未确认时，在单会话按 `i` 或查看 `runtime.binding.waitingReason` 可了解原因。会话绑定和存活检查同时发起时，共用一次 pane PID 查询和一次进程表扫描，扫描结束即释放完整进程表。不同 HUD 的后台轮询起点错开不到 250 毫秒，首次采集、文件事件和按键立即处理。
 
 Codex 0.164.0 的 `additional_tools` 记录已按工具定义识别，不触发兼容警告，也不计为工具执行；其他未知记录类型仍保留诊断提示。
 
@@ -65,11 +85,15 @@ daemon 绑定会保留仍存活 TUI 的已确认连接，即使数小时没有�
 
 总览最多保留 20 个日志解析器，每轮最多推进 8 个，解析调度预算 100 ms（已开始的单批读取会完成）。当前、选中和需处理的会话优先；其他行按较慢节奏轮换，保留最近快照。已读完的行在解析器被淘汰后保留文件版本，静止行可直接复用。已有待答问题收到 Fleet 回执时，仅对应行需要重验。新文件待解析或有积压的行显示 `Updating`，已确认的审批、失败或中断优先显示。同范围、同 tmux server 的 HUD 可复用短期总览快照。原生 SQLite 在独立 Worker 中执行，兼容旧 Node 的 CLI 查询仍异步执行；查询最多等待 8 秒，超时后重建 Worker。小型查询结果按数据库与 WAL 版本复用最多 750 ms，进程启动时间也只短暂共享，不缓存完整进程命令。原生 SQLite 与 CLI 查询都计时，原生单条查询超过 50 ms 时记录查询摘要、行数和查询计划，不写入原 SQL 参数。
 
-日志变化会使旧的总览共享快照失效，并越过普通的单行解析间隔。深度空闲后的唤醒同时刷新画面和数据缓存；刷新途中换绑时，该轮的行数据和文件版本一起丢弃。已接收的新快照不会再被旧的本地解析结果覆盖。已有积压与新追加日志按等待时间一起调度，持续繁忙的其他会话不会让积压一直排不到解析机会。
+日志变化后，只有文件指纹与当前版本一致时才可复用相应的共享行。其他已完整读取、版本一致的行可继续复用。深度空闲后的唤醒同时刷新画面和数据缓存；刷新途中换绑时，该轮的行数据和文件版本一起丢弃。已接收的新快照不会再被旧的本地解析结果覆盖。已有积压与新追加日志按等待时间一起调度，持续繁忙的其他会话不会让积压一直排不到解析机会。
 
 原生和轮询模式都通过目录发现新会话。本地午夜会补查遗漏的新文件并释放过期目录；已绑定的根日志、活跃子代理和总览正在跟踪的日志继续独立监听。缺少可用索引或单独指定会话目录时，每次总览刷新最多额外检查 256 份历史文件，同一数据范围内的 HUD 共享进度和近期活跃路径。旧目录里重新写入的会话如果没有索引或在线绑定，可能到后续一批才出现。子代理日志的语法或字段错误会记录具体位置，重试时核对出错字节，可识别原地修复。
 
-定时总览刷新直接遵循调度间隔，越过文件事件使用的缓存 TTL，避免成功时间比定时器稍晚时多跳过一轮、把正常刷新间隔翻倍。突发文件事件仍受缓存 TTL 限制。
+当前绑定解析完成后，同一会话、同一文件的较新记录可直接更新自己的行。多个 pane 共享同一会话时，沿用合并后的探测状态。其他会话的事件按一秒间隔合并。tmux 服务、数据范围和隐私设置均相同时，可以共用一次采集，等候同伴最多 120 毫秒后自行采集。定时兜底间隔为五秒，深度空闲时为三十秒。
+
+刷新过程中收到的日志变化留到下一轮处理。超过八份日志同时变化时，各个 HUD 可以复用已经完成的结果，仍待核对的行会标为 `Updating`。16 毫秒内陆续到达的采集结果可合并绘制，按键和窗口缩放立即重绘。
+
+SQLite 查询默认只在进程内缓存，仅明确标记为元数据的结果可以写入共享文件，文件指纹只存摘要。写快照时，每个进程每十五分钟最多检查 64 份可丢弃的临时缓存，仅移除当前用户拥有且超过一天的普通文件。符号链接、连接账本、通知记录和趋势历史均不参与清理。显示文本在截断前遮盖 Cookie 和 Authorization 等常见敏感头，提示词和标签仍应避免包含秘密。
 
 JSONL 版本检查会读取有界文件头与上次追加边界，覆盖同一 inode 上变长的重写，以及容器内时间戳完全不变的等长改写。未变化文件的校验读取最多 1 KiB，追加时最多 1.5 KiB。实际消费的 token／额度数值必须有限且非负；坏记录计入诊断并保留上一次有效状态。SQLite Worker 连续 30 秒没有查询时退出，下次查询按需恢复；有未完成查询时不会回收。
 

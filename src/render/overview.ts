@@ -7,7 +7,7 @@ import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle } from './session-title.js';
 import { formatCompactAge } from '../utils/format-age.js';
-import { markHiddenRows } from './viewport.js';
+import { renderBuildNotice } from './viewport.js';
 
 /** Scroll a contiguous slice of the same ordered sessions used by j/k. If
  * the current HUD is outside it, show it separately as a pinned footer. */
@@ -16,8 +16,8 @@ function overviewViewport(
   focusId: string | undefined,
   selfSessionId: string | undefined,
   capacity: number
-): { sessions: readonly SessionOverviewItem[]; pinned?: SessionOverviewItem } {
-  if (sessions.length <= capacity) return { sessions };
+): readonly SessionOverviewItem[] {
+  if (sessions.length <= capacity) return sessions;
   const focus = Math.max(0, sessions.findIndex(row => row.id === focusId));
   const window = (size: number) => {
     const start = Math.max(0, focus - size + 1);
@@ -26,9 +26,53 @@ function overviewViewport(
   const visible = window(capacity);
   const self = sessions.find(row => row.id === selfSessionId);
   if (capacity > 1 && self && !visible.includes(self)) {
-    return { sessions: [...window(capacity - 1), self], pinned: self };
+    return [...window(capacity - 1), self];
   }
-  return { sessions: visible };
+  return visible;
+}
+
+/** The summary owns the overflow count. It never consumes a target's cells. */
+function overviewHeading(
+  data: HudData, sessions: readonly SessionOverviewItem[], hidden: number, width: number, compact: boolean
+): { line: string; sharedProject: boolean } {
+  const filter = data.overviewFilter ?? 'all';
+  const all = data.overview?.sessions ?? [];
+  const query = sanitizeTerminalText(data.overviewSearch ?? '', true);
+  const matches = `${sessions.length}/${all.length}`;
+  const overflow = hidden ? ` · +${hidden} hidden` : '';
+  const group = filter[0].toUpperCase() + filter.slice(1);
+  const count = filter === 'all' && !query ? String(sessions.length) : matches;
+  let heading = group + ' ' + count;
+  if (query || data.overviewSearching) {
+    const cursor = data.overviewSearching ? '|' : '';
+    const suffix = [` · ${group} ${matches}${overflow}`, ` · ${matches}${overflow}`, overflow, '']
+      .find(tail => visualLength(tail) + Math.min(8, visualLength(query)) + 2 <= width) ?? '';
+    heading = '/' + truncateStart(query, width - visualLength(suffix) - 1 - cursor.length) + cursor + suffix;
+    return { line: colors.dim(truncateAnsi(heading, width)), sharedProject: false };
+  }
+  if (overflow) {
+    if (visualLength(heading + overflow) > width) heading = group;
+    heading = visualLength(heading + overflow) <= width ? heading + overflow : group + ' +' + hidden;
+  }
+  const first = sessions[0];
+  const room = width - visualLength(heading) - 3;
+  const project = compact && sessions.length > 1 && room >= 4 && first.cwd && first.projectName &&
+    sessions.every(row => row.cwd === first.cwd) && sessions.some(row => row.title || row.label)
+    ? truncate(sanitizeTerminalText(first.projectName), Math.min(18, room)) : '';
+  if (project) heading = project + ' · ' + heading;
+  const append = (text: string) => {
+    if (visualLength(heading + ' · ' + text) <= width) heading += ' · ' + text;
+  };
+  const unread = sessions.filter(row => row.unread).length;
+  if (unread) append(`${unread} unread`);
+  const attention = filter === 'all' && all.filter(needsAttention).length;
+  if (attention) append(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`);
+  append(filter === 'all' ? 'f filter' : filter === 'attention' ? 'f show all' : '0 show all');
+  return { line: colors.dim(truncateAnsi(heading, width)), sharedProject: Boolean(project) };
+}
+
+function indicators(session: SessionOverviewItem): string {
+  return (session.pinned ? '*' : '') + (session.unread ? '+' : '');
 }
 
 /**
@@ -37,10 +81,7 @@ function overviewViewport(
  * 19-21 columns. Wider only re-prints part of the hash every row shares.
  */
 const OVERVIEW_ADDRESS_WIDTH = 22;
-/**
- * Below this the tail says nothing (`…-20…` was measured at 80 columns), so
- * the column is dropped whole instead of printing a stub.
- */
+/** Below this a complete pane number is preferable to a clipped session name. */
 const OVERVIEW_ADDRESS_MIN_WIDTH = 12;
 /** The session's first prompt; narrower than on row 1, it shares a table. */
 const OVERVIEW_TITLE_WIDTH = 48;
@@ -59,8 +100,9 @@ function overviewAddress(
   session: SessionOverviewItem,
   maxWidth: number = OVERVIEW_ADDRESS_WIDTH
 ): string {
-  if (!hudDetailsExpanded() && session.tmuxPane && /^%\d+$/.test(session.tmuxPane)) {
-    return session.tmuxPane;
+  if (session.tmuxPane && /^%\d+$/.test(session.tmuxPane) && (!hudDetailsExpanded() ||
+      (maxWidth < OVERVIEW_ADDRESS_MIN_WIDTH && (session.tmuxSession?.length ?? 0) > maxWidth))) {
+    return truncateStart(session.tmuxPane, maxWidth);
   }
   if (session.tmuxSession) {
     return truncateStart(
@@ -69,17 +111,18 @@ function overviewAddress(
     );
   }
   // Not running under a codex-hud pane: the id is all there is.
-  return session.id.length > 8 ? session.id.slice(0, 8) : session.id;
+  return truncate(sanitizeTerminalText(session.id.slice(0, 8)), maxWidth);
 }
 
 /** A short pane must identify the selected target even when warnings also need the row. */
-function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[]): string {
-  const title = compactSessionTitle(session.title, session.cwd) || overviewAddress(session);
+function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[], selected = true): string {
+  const title = compactSessionTitle(session.label || session.title, session.cwd) || overviewAddress(session);
   const room = Math.max(0, width - 2);
   const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(room / 2));
   const tail = truncateAnsi(details.filter(Boolean).join(' · '), room - minimumTitle - 2);
   const name = truncateAnsi(title, room - (tail ? visualLength(tail) + 2 : 0));
-  return theme.selection(truncateAnsi(`> ${colors.bold(name)}${tail ? '  ' + tail : ''}`, width));
+  const row = truncateAnsi(`${selected ? '> ' : '  '}${colors.bold(name)}${tail ? '  ' + tail : ''}`, width);
+  return selected ? theme.selection(row) : row;
 }
 
 export function renderOverviewLayout(
@@ -94,57 +137,39 @@ export function renderOverviewLayout(
     if (measure) measure.wantedRows = wanted;
     return rows;
   };
+  if (measure) measure.overviewRows = [];
   const scanned = (data.overview?.updatedAt?.getTime() ?? 0) > 0;
   const sessions = data.overview?.sessions ?? [];
-  const attentionCount = sessions.filter(needsAttention).length;
-  const summary = data.overviewFilter === 'attention'
-    ? `Attention ${attentionCount}/${sessions.length} · f show all`
-    : `All ${sessions.length} · ${attentionCount} need attention · f filter`;
+  // The bound task has an identity even before the first fleet scan finishes.
+  const fallback = !scanned && !sessions.length ? boundSessionAsOverviewItem(data) : null;
+  const scanning = Boolean(fallback);
+  const filter = data.overviewFilter ?? 'all';
+  const searching = data.overviewSearching === true;
+  const showFilters = Boolean(data.overview?.namespace || filter !== 'all' || data.overviewSearch || searching);
+  const allSessions = filteredSessions(fallback ? [fallback] : sessions, filter, data.overviewSearch);
   const compactColumns = width < 72;
-  const matching = filteredSessions(sessions, data.overviewFilter ?? 'all');
-  const first = matching[0];
   const now = Date.now();
   const quotaAlert = renderRateLimitLine(data, width, now);
-  const summaryWidth = quotaAlert ? width : headingWidth;
-  const groupWidth = Math.min(18, summaryWidth - visualLength(summary) - 3);
-  const sharedProject = compactColumns && matching.length > 1 && data.overview?.namespace && groupWidth >= 4 &&
-    first.cwd && first.projectName && matching.every(row => row.cwd === first.cwd) && matching.some(row => row.title)
-      ? truncate(sanitizeTerminalText(first.projectName), groupWidth) : '';
-  const summaryLine = data.overview?.namespace ? colors.dim(sharedProject ? `${sharedProject} · ${summary}` : summary) : null;
+  const summaryWidth = quotaAlert && !searching ? width : headingWidth;
+  const buildNotice = renderBuildNotice(data.hudBuildUpdated, width);
   const healthLine = renderHealthLine({
     ...data,
     protocolHealth: undefined,
     collectorHealth: { overview: data.collectorHealth?.overview },
   }, width);
-  const emptyStateWarnings = [
-    ...(quotaAlert ? [quotaAlert] : []),
-    ...(summaryLine ? [truncateAnsi(summaryLine, width)] : []),
-    ...(healthLine ? [healthLine] : []),
-  ];
-  let allSessions = data.overview?.sessions;
-  let scanning = false;
-  if (!allSessions || allSessions.length === 0) {
-    // The snapshot refreshes asynchronously, and the overview cache is cold
-    // until the first toggle, so the scan is on screen for a few seconds every
-    // time. The session this HUD is bound to needs no scan — it is already on
-    // the rest of the pane — and one real row beats a screen of blanks.
-    const self = boundSessionAsOverviewItem(data);
-    if (!scanned && self) {
-      allSessions = [self];
-      scanning = true;
-    } else {
-      return finish([
-        ...emptyStateWarnings,
-        ...(!healthLine ? [colors.dim(scanned ? 'No active sessions' : 'Looking for sessions…')] : []),
-      ]);
-    }
+  if (!allSessions.length) {
+    const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns).line : null;
+    const message = !scanned ? 'Looking for sessions…'
+      : !sessions.length ? (healthLine ? null : 'No active sessions')
+      : data.overviewSearch ? 'No matching sessions · Esc clear'
+      : filter === 'attention' ? 'No sessions need attention · f show all'
+      : 'No matching sessions · 0 show all';
+    const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(healthLine));
+    const room = maxLines - warnings - Number(Boolean(message));
+    const rows = [searching && summary, quotaAlert, !searching && room > 0 && summary, healthLine,
+      message && colors.dim(message), buildNotice].filter((row): row is string => Boolean(row));
+    return finish(rows.slice(0, maxLines).map(row => truncateAnsi(row, width)), rows.length);
   }
-
-  allSessions = allSessions === sessions ? matching : filteredSessions(allSessions, data.overviewFilter ?? 'all');
-  if (!allSessions.length) return finish([
-    ...emptyStateWarnings,
-    colors.dim(healthLine ? 'No matching cached sessions · f: show all' : 'No sessions need attention · f: show all'),
-  ]);
 
   // The weekly quota is the one number that describes the whole fleet rather
   // than any single row, and the overview is where the fleet is. Pressure
@@ -161,12 +186,22 @@ export function renderOverviewLayout(
     ? theme.warning(`${unavailableCount} session log${unavailableCount === 1 ? '' : 's'} unavailable · retrying`)
     : null);
   const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(overviewWarning));
-  const showSummary = Boolean(summaryLine) && maxLines > warnings + 1;
-  const reserved = warnings + Number(Boolean(scanningNote)) + Number(showSummary);
-  const capacity = Math.max(1, maxLines - reserved);
-  const selected = selectedSession(allSessions, data.overviewSelectionId, data.overviewSelfSessionId);
-  const focus = data.overviewSelectionId ?? (capacity === 1 || selected?.id !== data.overviewSelfSessionId ? selected?.id : undefined);
-  const overview = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity);
+  const wantsSummary = showFilters || allSessions.length + warnings > maxLines;
+  const showSummary = wantsSummary && (searching || maxLines > warnings + 1);
+  const remaining = maxLines - warnings - Number(showSummary) - 1;
+  const showScanning = scanning && remaining > 0;
+  const showBuild = Boolean(buildNotice) && remaining > Number(showScanning);
+  const reserved = warnings + Number(showScanning) + Number(showSummary) + Number(showBuild);
+  const capacity = maxLines <= 2 ? 1 : Math.max(0, maxLines - reserved);
+  // Enter in the search editor applies the first match. Preview that exact
+  // target even if the user's previous selection or own session also matches.
+  const selectionId = searching ? (data.overviewSearch?.trim() ? allSessions[0].id : undefined) : data.overviewSelectionId;
+  const selected = selectedSession(allSessions, selectionId, data.overviewSelfSessionId);
+  const focus = selectionId ?? (capacity === 1 || selected?.id !== data.overviewSelfSessionId ? selected?.id : undefined);
+  const visible = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity);
+  const hidden = allSessions.length - visible.length;
+  const heading = wantsSummary ? overviewHeading(data, allSessions, hidden, summaryWidth, compactColumns) : null;
+  const wanted = allSessions.length + warnings + Number(wantsSummary) + Number(scanning) + Number(Boolean(buildNotice));
 
   const formatAge = (timestamp: Date | undefined): string =>
     timestamp ? formatCompactAge(now - timestamp.getTime()) : '--';
@@ -215,12 +250,14 @@ export function renderOverviewLayout(
     const shortQuota = quotaAlert && renderRateLimitLine(data, width, now, { compact: true });
     const warning = healthLine ?? (unavailableCount ? theme.warning(`${unavailableCount} unavailable`) : '');
     const alerts = [data.uiNotice, shortQuota, warning, scanningNote].filter((line): line is string => Boolean(line));
-    const banner = alerts.join(' · ') || summaryLine;
+    if (maxLines === 1 && searching && heading) return finish([heading.line], wanted);
+    const banner = searching ? heading?.line : alerts.join(' · ') || heading?.line;
     const separateBanner = maxLines === 2 && banner;
     const details = separateBanner ? [] : [...alerts];
     if (selected) {
       // Even two clipped titles with the same prefix must change when navigation moves.
       if (allSessions.length > 1) details.unshift(colors.dim(`${allSessions.indexOf(selected) + 1}/${allSessions.length}`));
+      if (indicators(selected)) details.unshift(indicators(selected));
       details.push(phaseLabel(selected));
       if (!selected.freshPrompt && selected.pendingQuestionCount) details.push(theme.warning(`Q${selected.pendingQuestionCount}`));
       if (selected.id === data.overviewSelfSessionId) details.push('[me]');
@@ -229,26 +266,29 @@ export function renderOverviewLayout(
     const rowWidth = separateBanner ? width : headingWidth;
     const row = selected ? compactSelectedRow(selected, rowWidth, details)
       : truncateAnsi(['No selection · j/k choose', ...details].join(' · '), rowWidth);
-    if (measure && selected && rowWidth >= 4) measure.selectedOverviewRow = { session: selected, line: separateBanner ? 1 : 0 };
+    if (selected && rowWidth >= 5) measure?.overviewRows?.push({ session: selected, line: separateBanner ? 1 : 0, selected: true });
     const lines = separateBanner ? [truncateAnsi(banner, headingWidth), row] : [row];
     if (quotaCalm && !quotaAlert && lines.length < maxLines) lines.push(quotaCalm);
-    return finish(lines, Math.max(lines.length, allSessions.length + warnings + Number(Boolean(summaryLine)) + Number(scanning)));
+    return finish(lines, Math.max(lines.length, wanted));
   }
 
-  // Pad the leading columns to shared widths so the overview scans as a table.
-  const projectNames = overview.sessions.map((session) => {
-    if (sharedProject && showSummary) return session.id === data.overviewSelfSessionId ? '[me]' : '';
-    const shortId = session.id.length > 8 ? session.id.slice(0, 8) : session.id;
-    const project =
-      sanitizeTerminalText(
-        session.projectName ?? session.cwd ?? shortId
-      ) || shortId;
-    return session.id === data.overviewSelfSessionId ? `[me] ${truncate(project, 19)}` : truncate(project, 24);
+  // Keep row IDs with the cells that were actually given space. No hit tests
+  // need to parse ANSI, ellipses, or the whitespace of a shared project.
+  const top = [searching && heading?.line, quotaAlert, !searching && showSummary && heading?.line, overviewWarning]
+    .filter((line): line is string => Boolean(line)).map(line => truncateAnsi(line, width));
+  if (!visible.length) return finish(top, wanted);
+  const tableWidth = top.length ? width : headingWidth;
+  const prefixes = visible.map(session => [
+    indicators(session), session.id === data.overviewSelfSessionId ? '[me]' : '',
+  ].filter(Boolean).join(' '));
+  const prefixWidth = Math.max(...prefixes.map(visualLength));
+  const projectNames = visible.map((session, index) => {
+    const project = sanitizeTerminalText(session.projectName || session.cwd || session.id.slice(0, 8));
+    if (showSummary && heading?.sharedProject) return prefixes[index];
+    return [prefixes[index], project].filter(Boolean).join(' ');
   });
-  const desiredProjectWidth = Math.max(
-    ...projectNames.map((name) => visualLength(name))
-  );
-  const phaseLabels = overview.sessions.map(session => {
+  const desiredProjectWidth = Math.min(24, Math.max(...projectNames.map(visualLength)));
+  const phaseLabels = visible.map(session => {
     const phase = phaseLabel(session);
     const count = session.pendingQuestionCount ?? 0;
     if (!count || session.freshPrompt) return phase;
@@ -267,9 +307,9 @@ export function renderOverviewLayout(
       ? getContextColor(ctx.percent)(`${Math.max(0, 100 - ctx.percent)}%${compactColumns ? '' : ' left'}`)
       : colors.dim('--');
   };
-  let ctxDisplays = overview.sessions.map(contextText);
+  let ctxDisplays = visible.map(contextText);
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
-  const ageDisplays = overview.sessions.map((session) =>
+  const ageDisplays = visible.map((session) =>
     colors.dim(
       session.lastActivityAt ? `${formatAge(session.lastActivityAt)} ago` : '--'
     )
@@ -286,7 +326,7 @@ export function renderOverviewLayout(
       .filter((model): model is string => Boolean(model))
   );
   let showModel = false;
-  const modelDisplays = overview.sessions.map((session) =>
+  const modelDisplays = visible.map((session) =>
     colors.dim(truncate(sanitizeTerminalText(session.model ?? '--'), 20))
   );
   const modelColumnWidth = Math.max(...modelDisplays.map(visualLength));
@@ -294,99 +334,84 @@ export function renderOverviewLayout(
   // The first prompt of each session, which is how a user tells two rows of
   // the same project apart. It competes with the address for the columns the
   // fixed cells leave over: shown only while the address keeps its minimum.
-  const titleDisplays = overview.sessions.map((session) =>
-    session.title
-      ? colors.bold(
-          truncate(compactSessionTitle(session.title, session.cwd), OVERVIEW_TITLE_WIDTH)
-        )
-      : ''
-  );
+  const titleDisplays = visible.map(session => {
+    const title = compactSessionTitle(session.label || session.title, session.cwd);
+    return title ? colors.bold(truncate(title, OVERVIEW_TITLE_WIDTH)) : '';
+  });
   const desiredTitleWidth = Math.max(
     0,
     ...titleDisplays.map((display) => visualLength(display))
   );
   const columnSeparator = compactColumns ? ' ' : '  ';
   const separatorWidth = visualLength(columnSeparator);
+  // Reserve identity, phase, context number and the distinguishing end of
+  // the address before adding model, age or a progress bar. A project that
+  // would collapse into a lone ellipsis yields its column to the task.
+  const addressWidth = Math.max(...visible.map(row => visualLength(overviewAddress(row))));
+  let addressBudget = Math.min(OVERVIEW_ADDRESS_MIN_WIDTH, addressWidth);
   const markerWidth = 2;
-  // Identity, phase and remaining context get a budget before decoration.
-  // A narrow table must still tell two sessions in the same project apart.
-  const addressMinimum = Math.min(OVERVIEW_ADDRESS_MIN_WIDTH,
-    Math.max(...overview.sessions.map((session) => visualLength(overviewAddress(session)))));
-  const titleReserve = desiredTitleWidth > 0 ? Math.min(12, desiredTitleWidth) + separatorWidth : 0;
-  const projectColumnWidth = Math.max(1, Math.min(desiredProjectWidth,
-    width - markerWidth - phaseColumnWidth - ctxColumnWidth - addressMinimum - separatorWidth * 3 - titleReserve));
-  let addressBudget = Math.max(0, Math.min(addressMinimum,
-    width - markerWidth - projectColumnWidth - phaseColumnWidth - ctxColumnWidth - separatorWidth * 3));
-  const showAddress = addressBudget > 0;
-  let spare = width - markerWidth - projectColumnWidth - phaseColumnWidth - ctxColumnWidth
-    - (showAddress ? addressBudget : 0) - separatorWidth * (showAddress ? 3 : 2);
-  let titleColumnWidth = 0;
-  if (desiredTitleWidth > 0 && spare >= separatorWidth + Math.min(8, desiredTitleWidth)) {
-    titleColumnWidth = Math.min(desiredTitleWidth, spare - separatorWidth);
-    spare -= titleColumnWidth + separatorWidth;
+  const fixed = markerWidth + phaseColumnWidth + ctxColumnWidth + 3 * separatorWidth;
+  const titleMinimum = Math.min(6, desiredTitleWidth);
+  const nameMinimum = Math.max(3, prefixWidth + (prefixWidth && titleMinimum ? separatorWidth : 0) + titleMinimum);
+  addressBudget = Math.min(addressBudget, Math.max(0, tableWidth - fixed - nameMinimum));
+  const nameRoom = tableWidth - fixed - addressBudget;
+  const titleReserve = desiredTitleWidth ? Math.min(12, desiredTitleWidth) + separatorWidth : 0;
+  let projectColumnWidth = Math.min(desiredProjectWidth, nameRoom - titleReserve);
+  if (projectColumnWidth < prefixWidth + (prefixWidth ? 4 : 3)) {
+    projectColumnWidth = desiredTitleWidth ? prefixWidth : Math.min(nameRoom, desiredProjectWidth);
   }
-  const overviewBarWidth = layout.barWidth ?? 12;
-  if (spare >= overviewBarWidth + 1) {
-    const withBars = overview.sessions.map((session) =>
-      `${session.contextUsage && !session.freshPrompt && !session.unavailable
-        ? remainingBar(session.contextUsage.percent, overviewBarWidth)
-        : ' '.repeat(overviewBarWidth)} ${contextText(session)}`);
-    const withBarsWidth = Math.max(...withBars.map(visualLength));
-    spare -= withBarsWidth - ctxColumnWidth;
-    ctxDisplays = withBars;
-    ctxColumnWidth = withBarsWidth;
-  }
+  const titleRoom = nameRoom - projectColumnWidth - (projectColumnWidth ? separatorWidth : 0);
+  const titleColumnWidth = titleRoom >= Math.min(3, desiredTitleWidth) ? Math.min(desiredTitleWidth, titleRoom) : 0;
+  let spare = nameRoom - projectColumnWidth - titleColumnWidth - (projectColumnWidth && titleColumnWidth ? separatorWidth : 0);
+  const growAddress = Math.max(0, Math.min(spare, addressWidth - addressBudget));
+  addressBudget += growAddress;
+  spare -= growAddress;
   if (models.size > 1 && spare >= separatorWidth + modelColumnWidth) {
     showModel = true;
     spare -= separatorWidth + modelColumnWidth;
   }
-  const showAge = spare >= separatorWidth + ageColumnWidth;
+  const showAge = visible.some(session => session.lastActivityAt) && spare >= separatorWidth + ageColumnWidth;
   if (showAge) spare -= separatorWidth + ageColumnWidth;
-  if (showAddress && (hudDetailsExpanded() || desiredTitleWidth === 0)) addressBudget += Math.min(spare, OVERVIEW_ADDRESS_WIDTH - addressBudget);
+  const barWidth = layout.barWidth ?? 12;
+  if (barWidth > 0 && spare >= barWidth + 1 &&
+      visible.some(row => row.contextUsage && !row.freshPrompt && !row.unavailable)) {
+    ctxDisplays = visible.map((session, index) => {
+      const bar = session.contextUsage && !session.freshPrompt && !session.unavailable
+        ? remainingBar(session.contextUsage.percent, barWidth) : ' '.repeat(barWidth);
+      return padEnd(ctxDisplays[index], ctxColumnWidth) + ' ' + bar;
+    });
+    ctxColumnWidth += barWidth + 1;
+  }
 
-  const rows = overview.sessions.map((session, index) => {
+  const rows = visible.map((session, index) => {
+    const isSelected = session === selected;
+    const line = top.length + index;
+    if (tableWidth >= 5 && line < maxLines) {
+      measure?.overviewRows?.push({ session, line, selected: isSelected });
+    }
+    if (addressBudget < Math.min(addressWidth, 3) || nameRoom < nameMinimum) {
+      return compactSelectedRow(session, tableWidth, [prefixes[index], phaseLabels[index], contextText(session)], isSelected);
+    }
+    const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);
     const parts = [
-      padEnd((desiredTitleWidth > 0 ? colors.dim : theme.projectName)(
-        truncate(projectNames[index], projectColumnWidth)
-      ), projectColumnWidth),
+      ...(projectColumnWidth ? [padEnd((desiredTitleWidth > 0 ? colors.dim : theme.projectName)(project), projectColumnWidth)] : []),
       ...(titleColumnWidth ? [padEnd(truncateAnsi(titleDisplays[index], titleColumnWidth), titleColumnWidth)] : []),
       ...(showModel ? [padEnd(modelDisplays[index], modelColumnWidth)] : []),
       padEnd(phaseLabels[index], phaseColumnWidth),
       padEnd(ctxDisplays[index], ctxColumnWidth),
       ...(showAge ? [padEnd(ageDisplays[index], ageColumnWidth)] : []),
-      ...(showAddress
-        ? [colors.dim(overviewAddress(session, addressBudget))]
-        : []),
+      colors.dim(overviewAddress(session, addressBudget)),
     ];
-    const isSelected = session === selected;
     const marker = isSelected ? theme.info('> ') : '  ';
-    const pinned = session === overview.pinned ? colors.dim('Current HUD: ') : '';
-    const row = truncateAnsi(pinned + marker + parts.join(columnSeparator), width);
+    const row = marker + parts.join(columnSeparator);
     return isSelected ? theme.selection(row) : row;
   });
 
-  const hidden = allSessions.length - overview.sessions.length;
-  if (hidden) {
-    const last = rows.length - (overview.pinned ? 2 : 1);
-    if (overview.sessions[last] !== selected || width >= 16) rows[last] = markHiddenRows(rows[last], hidden, width);
-  }
-  if (scanningNote) {
-    rows.push(scanningNote);
-  }
-  if (overviewWarning) rows.unshift(truncateAnsi(overviewWarning, width));
-  if (summaryLine && showSummary) rows.unshift(truncateAnsi(summaryLine, width));
-  if (quotaAlert) {
-    // A quota this high outlives the sessions it would be listed under, and
-    // the bottom of an overflowing list is exactly where the viewport clips.
-    rows.unshift(quotaAlert);
-  } else if (quotaCalm && rows.length < maxLines) {
-    rows.push(quotaCalm);
-  }
-  if (measure && selected && width >= 4) {
-    const index = overview.sessions.indexOf(selected);
-    if (index >= 0) measure.selectedOverviewRow = { session: selected, line: index + warnings + Number(showSummary) };
-  }
-  return finish(rows, rows.length + hidden + Number(Boolean(summaryLine) && !showSummary));
+  const lines = [...top, ...rows];
+  if (showScanning && scanningNote) lines.push(truncateAnsi(scanningNote, width));
+  if (showBuild && buildNotice) lines.push(buildNotice);
+  if (!quotaAlert && quotaCalm && lines.length < maxLines) lines.push(quotaCalm);
+  return finish(lines, Math.max(wanted, lines.length));
 }
 
 /**

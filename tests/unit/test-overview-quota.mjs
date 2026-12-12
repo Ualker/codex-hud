@@ -100,8 +100,9 @@ const threeSessions = [
     lines[0].includes('7d 8% left'),
     'the warning leads, because the bottom of a full list is what gets clipped'
   );
+  assert.match(lines[1], /\+2 hidden/, 'the count includes both rows reserved for quota and heading');
   assert.ok(
-    lines.slice(1).every((line) => line.includes('prj')),
+    lines.slice(2).every((line) => line.includes('prj')),
     'and nothing else is displaced'
   );
 }

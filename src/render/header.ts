@@ -5,7 +5,7 @@ import { rateLimitAlertKind, renderCompactAlerts } from './lines/activity-line.j
  * Header line renderer
  * 
  * Layout:
- * Row 1: project-name git:(branch *)  model effort  title  [view]
+ * Row 1: task title  project-name git:(branch *)  model effort  [view]
  * Row 2: permissions and Fast mode (inventory in full details)
  * Row 3: collector/protocol health warnings when needed
  * Row 4: context remaining, compactions and rate-limit pressure
@@ -25,7 +25,6 @@ import {
   icons,
   inlineSeparator,
   sanitizeTerminalText,
-  stripAnsi,
   truncate,
   truncateAnsi,
   visualLength,
@@ -53,7 +52,7 @@ import { compactSessionTitle } from './session-title.js';
 import { renderHelp } from './help.js';
 import { renderInspection } from './inspection.js';
 import { renderLabelEditor } from './label-editor.js';
-import { headingContentWidth, renderPagedRows } from './viewport.js';
+import { headingContentWidth, renderBuildNotice, renderPagedRows } from './viewport.js';
 
 export function renderCompactAgentSummary(agentActivity: AgentActivity | undefined): string | null {
   if (!agentActivity) {
@@ -70,12 +69,12 @@ export function renderCompactAgentSummary(agentActivity: AgentActivity | undefin
 
 /**
  * Render the compact layout (single line)
- * Format: [Model] █████ 45% | project git:(branch *) | 2 MCPs | ⏱️ 10m
+ * Format: task | [Model] █████ 45% left | project git:(branch *) | 2 MCPs | up 10m
  */
 function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number): string[] {
+  const title = taskTitle(data);
   const alerts = renderCompactAlerts(data, width);
   if (alerts) {
-    const title = compactSessionTitle(data.sessionLabel || data.session?.title, data.project.cwd);
     const budget = width - visualLength(alerts) - 2;
     return [title && budget >= 8 ? `${alerts}  ${colors.bold(truncate(title, budget))}` : alerts];
   }
@@ -106,6 +105,17 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   }
   
   const separator = layout.showSeparators ? theme.separator(' │ ') : ' ';
+  if (title) {
+    // Retain the only context gauge and the active-agent count even when
+    // the title replaces the project, inventory and uptime.
+    const live = [parts[0], agentSummary].filter(Boolean).join(separator);
+    const budget = width - visualLength(live) - visualLength(separator);
+    if (budget >= Math.min(8, visualLength(title))) {
+      const task = colors.bold(truncate(title, Math.min(SESSION_TITLE_WIDTH, budget)));
+      const full = [task, ...parts].join(separator);
+      return [visualLength(full) <= width ? full : task + separator + live];
+    }
+  }
   let row = parts.join(separator);
   if (visualLength(row) <= width) {
     return [row];
@@ -177,13 +187,6 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   return [truncateAnsi(identity + separator + project, width)];
 }
 
-/**
- * Render the expanded layout (multiple lines)
- * Row 1: [Model] █████░░░░░ 45% | project-name git:(branch *) | ⏱️ 10m
- * Row 2: 2 AGENTS.md | 3 extensions | 3 skills | 2 hooks | Approval: ask for approval | Fast: on
- * Row 3: Ctx: ████░░░░ 45% (50K/128K) | Tokens: 12.5K
- * Row 4+: Current activity and agents, then Dir/Session, plan, and tool history
- */
 /** Longest a session title gets on row 1; the overview column is narrower. */
 const SESSION_TITLE_WIDTH = 64;
 
@@ -193,12 +196,8 @@ const SESSION_TITLE_WIDTH = 64;
  * only distinguishing cell was the session id on the last row, which is the
  * first row to go.
  */
-function renderSessionTitleCell(title: string | undefined, maxWidth: number, cwd: string): string | null {
-  const clean = compactSessionTitle(title, cwd);
-  if (!clean) {
-    return null;
-  }
-  return colors.bold(truncate(clean, Math.min(SESSION_TITLE_WIDTH, maxWidth)));
+function taskTitle(data: HudData): string {
+  return compactSessionTitle(data.sessionLabel || data.session?.title, data.session?.cwd ?? data.project.cwd);
 }
 
 /** Cells joining the environment content to row 1 when it rides there. */
@@ -223,37 +222,34 @@ function renderExpandedLayout(
   const identityLine = renderIdentityLine(data, layout, {
     maxWidth: headingWidth, showContext: false, framed: false,
   });
-  const title = (budget: number): string | null => renderSessionTitleCell(
-    data.sessionLabel || data.session?.title, budget, data.session?.cwd ?? data.project.cwd
-  );
+  const task = taskTitle(data);
+  const title = (budget: number) => task ? colors.bold(truncate(task, Math.min(SESSION_TITLE_WIDTH, budget))) : '';
+  const fullTitle = title(SESSION_TITLE_WIDTH);
+  const projectLine = renderProjectLine(data, { includeFileStats: fullDetails, emphasizeName: !task });
+  const usageLine = renderUsageLine(data, layout);
   const buildRow1 = (suffix: string | null): string => {
     const join = (parts: (string | null)[]): string => parts.filter(Boolean).join(separator);
-    const projectLine = renderProjectLine(data, { includeFileStats: fullDetails, emphasizeName: !title(SESSION_TITLE_WIDTH) });
-    const usageLine = renderUsageLine(data, layout);
-    const all = join([projectLine, identityLine, title(SESSION_TITLE_WIDTH), usageLine, suffix]);
+    const all = join([fullTitle, projectLine, identityLine, usageLine, suffix]);
     if (visualLength(all) <= headingWidth) return all;
-    if (title(SESSION_TITLE_WIDTH)) {
-      const gap = visualLength(separator);
-      const fixed = visualLength(join([identityLine, suffix])) + 2 * gap;
-      const titleMinimum = Math.min(24, visualLength(title(SESSION_TITLE_WIDTH) ?? ''));
-      const projectBudget = headingWidth - fixed - titleMinimum;
-      if (projectBudget >= Math.min(12, visualLength(sanitizeTerminalText(data.project.projectName)))) {
-        const project = renderProjectLine(data, { includeFileStats: false, maxWidth: projectBudget, emphasizeName: false });
-        const task = title(headingWidth - fixed - visualLength(project));
-        const row = join([project, identityLine, task, suffix]);
-        if (visualLength(row) <= headingWidth) return row;
-      }
-      // On narrow panes preserve the task before long model/branch metadata.
-      const project = colors.dim(truncate(sanitizeTerminalText(data.project.projectName), 12));
-      const budget = headingWidth - visualLength(join([project, suffix])) - 2 * gap;
-      if (budget >= 8) return join([project, title(budget), suffix]);
-    }
-    const withoutTitle = join([projectLine, identityLine, suffix]);
-    if (visualLength(withoutTitle) <= headingWidth) return withoutTitle;
     const gap = visualLength(separator);
     const contentWidth = Math.max(0,
       headingWidth - (suffix ? visualLength(suffix) + gap : 0));
     if (contentWidth === 0) return truncateAnsi(suffix ?? '', headingWidth);
+    if (fullTitle) {
+      const taskWidth = visualLength(fullTitle);
+      const projectWidth = Math.min(12, visualLength(sanitizeTerminalText(data.project.projectName)));
+      const minimum = Math.min(24, taskWidth) + projectWidth + gap;
+      if (contentWidth < minimum) return join([title(contentWidth), suffix]);
+      const model = contentWidth >= minimum + gap + visualLength(identityLine) ? identityLine : null;
+      const available = contentWidth - gap - (model ? gap + visualLength(model) : 0);
+      const project = renderProjectLine(data, {
+        includeFileStats: false, emphasizeName: false,
+        maxWidth: Math.max(projectWidth, available - taskWidth),
+      });
+      return join([title(available - visualLength(project)), project, model, suffix]);
+    }
+    const withoutUptime = join([projectLine, identityLine, suffix]);
+    if (visualLength(withoutUptime) <= headingWidth) return withoutUptime;
     const projectMinimum = Math.min(
       visualLength(sanitizeTerminalText(data.project.projectName)),
       12,
@@ -299,15 +295,7 @@ function renderExpandedLayout(
   // Unknown top-level record types and slow probes are a dim note, not a
   // warning, and the last row the budget ladder hands out.
   const noteLine = renderNoteLine(data, width);
-  // The pane keeps rendering with whatever build it was spawned on; after a
-  // rebuild this is the one place that says so, and the fix is one command.
-  const buildLine =
-    data.hudBuildUpdated === true
-      ? truncateAnsi(
-          colors.dim('HUD updated on disk · codex-hud --reload'),
-          width
-        )
-      : null;
+  const buildLine = renderBuildNotice(data.hudBuildUpdated, width);
 
   // A successful thread/start can precede the new ID and rollout. The same
   // presentation also serves the conservative footer fallback for old CLIs.
@@ -418,6 +406,8 @@ function renderExpandedLayout(
   const { sandboxMode: runtimeSandbox } = runtimePermissions(data);
   const accessUnknown = runtimeSandbox === undefined;
   const fullAccess = runtimeSandbox === 'danger-full-access';
+  const movedAccessBadge = fullAccess ? theme.info('[FULL ACCESS]') : accessUnknown ? colors.dim('[ACCESS ?]') : null;
+  const compactHeading = mergedRow1 ?? (movedAccessBadge ? buildRow1(movedAccessBadge) : row1Plain);
 
   /**
    * The rows the budget can hand out, each independent of the others. The
@@ -445,18 +435,7 @@ function renderExpandedLayout(
     // Without its own row the environment content rides on row 1 when it
     // fits; otherwise only the sandbox badge moves up, so the permission mode
     // never disappears with the row.
-    const movedAccessBadge = fullAccess
-      ? theme.info('[FULL ACCESS]')
-      : accessUnknown
-        ? colors.dim('[ACCESS ?]')
-        : null;
-    if (envOnRow && envLine) {
-      lines.push(buildRow1(null));
-    } else if (mergedRow1 !== null) {
-      lines.push(mergedRow1);
-    } else {
-      lines.push(buildRow1(movedAccessBadge));
-    }
+    lines.push(envOnRow ? row1Plain : compactHeading);
     // A request for human action gets a reserved row before diagnostics and
     // capacity. This remains visible even if the minimum frame overflows.
     if (urgentTurn && turnLineShown) lines.push(turnLineShown);
@@ -582,7 +561,7 @@ function renderExpandedLayout(
  */
 /** A companion to Codex's native status line: activity first, calm capacity in details. */
 function renderCoexistLayout(data: HudData, width: number, maxLines: number, reservedRow1Width: number, measure?: RenderOptions['measure']): string[] {
-  const title = sanitizeTerminalText(data.sessionLabel || data.session?.title || data.project.projectName);
+  const title = taskTitle(data) || sanitizeTerminalText(data.project.projectName);
   const headingWidth = headingContentWidth(width, reservedRow1Width);
   let label = colors.bold(truncate(title, Math.max(1, Math.min(headingWidth, Math.floor(width * .5)))));
   let environment = renderEnvironmentLine(data, Math.max(0, headingWidth - visualLength(label) - 2), { compact: true });
@@ -591,7 +570,8 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     const badge = sandbox === 'danger-full-access' ? '[FULL ACCESS]' : sandbox === undefined ? '[ACCESS ?]' : null;
     if (badge && headingWidth >= badge.length) {
       environment = theme.info(badge);
-      label = colors.bold(truncate(title, Math.max(0, headingWidth - badge.length - 2)));
+      const available = headingWidth - badge.length - 2;
+      label = available > 0 ? colors.bold(truncate(title, available)) : '';
     }
   }
   const identity = [label, environment].filter(Boolean).join('  ');
@@ -620,7 +600,7 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   }
   rows.push(renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', data.project.cwd));
   const agents = renderAgentLines(data.agentActivity, width);
-  const tail = [renderTodosLine(data.planProgress, width)];
+  const tail = [renderTodosLine(data.planProgress, width), renderBuildNotice(data.hudBuildUpdated, width)];
   if (hudDetailsExpanded()) tail.push(renderSessionDetailLine(data, width), renderNoteLine(data, width));
   if (measure) measure.wantedRows = rows.filter(Boolean).length + agents.length + tail.filter(Boolean).length;
   if (maxLines === 1) return [renderCompactAlerts(data, headingWidth, now) ?? truncateAnsi(identity, headingWidth)];

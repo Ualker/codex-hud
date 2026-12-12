@@ -142,6 +142,8 @@ echo "--reload re-bakes the current environment:"
 : > "$log_file"
 export TMUX_STORED_CWD="$PWD"
 export TMUX_STORED_SESSION_START="1787280000"
+export TMUX_PANE_START_COMMAND="bash $(printf '%q' "$ROOT_DIR/bin/codex-hud-renderer")"
+export TMUX_PANE_PID=12345
 env \
   CODEX_HUD_NOTIFY_CMD="tmux display-message updated" \
   "$ROOT_DIR/bin/codex-hud" --reload >/dev/null 2>&1 || true

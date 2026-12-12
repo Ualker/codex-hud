@@ -104,16 +104,16 @@ export TMUX_PANE_HEIGHT="5"
 
 "$ROOT_DIR/bin/codex-hud" --new-session >"$OUTPUT_FILE" 2>&1
 
-if grep -q '^send-keys .*#{session_attached}' "$LOG_FILE"; then
+if grep -q '^send-keys ' "$LOG_FILE"; then
   fail "Codex launch is still injected into the interactive shell with send-keys"
 fi
 
-launch_line="$(grep -m1 '^respawn-pane .*#{session_attached}' "$LOG_FILE" || true)"
+launch_line="$(grep -m1 '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$LOG_FILE" || true)"
 if [[ -z "$launch_line" ]]; then
   fail "expected a direct respawn-pane launch command"
 fi
 
-for required in '#{session_attached}' 'cd ' 'codex' 'exec '; do
+for required in 'attach-session' 'cd ' 'codex' 'exec '; do
   if [[ "$launch_line" != *"$required"* ]]; then
     fail "respawn-pane launch is missing required component: $required"
   fi
@@ -138,7 +138,8 @@ fi
 # Execute the emitted pane command with the gate already open. The fake Codex
 # exits non-zero; the command must still replace its dispatcher with the user's
 # shell, and shell metacharacters in either executable path must remain inert.
-runtime_cmd="${launch_line#respawn-pane -k -t %1 }"
+runtime_cmd="${launch_line#*; respawn-pane -k -t %1 bash -c }"
+runtime_cmd="${runtime_cmd% ; if-shell *}"
 TMUX_SHOW_OPTION_DEFAULT="1" bash -c "$runtime_cmd"
 
 if [[ "$(cat "$CODEX_MARKER_FILE" 2>/dev/null || true)" != "codex" ]]; then

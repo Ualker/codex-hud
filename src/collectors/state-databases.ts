@@ -37,12 +37,12 @@ export async function recentIndexedRolloutPaths(sinceMs: number, limit?: number)
   const paths = new Set<string>();
   let available = false;
   for (const db of getStateDatabaseCandidates().slice(0, 2)) {
-    const schema = await querySqlite(db, ['PRAGMA table_info(threads)']);
+    const schema = await querySqlite(db, ['PRAGMA table_info(threads)'], 'metadata');
     if (!schema?.split('\n').some(row => row.split('\x1f')[1] === 'updated_at')) continue;
     const cutoff = Math.floor(sinceMs / 1000);
     const rows = await querySqlite(db, [
       `SELECT rollout_path FROM threads WHERE updated_at >= ${cutoff} AND archived = 0 ORDER BY updated_at DESC${limit ? ` LIMIT ${Math.trunc(limit)}` : ''}`,
-    ]);
+    ], 'metadata');
     if (rows == null) continue;
     available = true;
     for (const file of rows.split('\n')) if (file) paths.add(file);

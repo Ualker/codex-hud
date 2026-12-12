@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { publishDiagnostics, useControlClient } from '../helpers/attached-wrapper.mjs';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-owners-'));
@@ -31,7 +32,7 @@ function checkout(name) {
   }
   fs.writeFileSync(path.join(dir,'node_modules/.codex-hud-inputs/required'),'');
   fs.writeFileSync(path.join(dir,'dist/namespace.js'), "console.log('0123456789abcdef');\n");
-  fs.writeFileSync(path.join(dir,'dist/index.js'), 'setInterval(() => {}, 1000);\n');
+  fs.writeFileSync(path.join(dir,'dist/index.js'), publishDiagnostics + 'setInterval(() => {}, 1000);\n');
   return dir;
 }
 function launch(dir, ...args) {
@@ -44,11 +45,10 @@ function control(dir, command, ...args) {
 const list = () => tmux('list-sessions','-F','#{session_name}').split('\n').filter(s => s.startsWith('codex-hud-'));
 const attached = name => Number(tmux('display','-p','-t',name+':','#{session_attached}'));
 const hooks = (name, hook) => tmux('show-hooks','-t',name,hook).split('\n').filter(s => s.includes('codex-hud-resize'));
-const q = value => "'" + value.replaceAll("'", "'\\''") + "'";
 try {
   const a = checkout("original's checkout 中文 $literal"), b = checkout('second 副本');
   fs.writeFileSync(path.join(tools,'codex'), '#!/bin/sh\nexec sleep 90\n', { mode:0o755 });
-  fs.writeFileSync(path.join(tools,'tmux'), '#!/bin/sh\nif [ "$1" = attach-session ]; then exec ' + q(realTmux) + ' -C "$@"; fi\nexec ' + q(realTmux) + ' "$@"\n', {mode:0o755});
+  useControlClient(tools);
   tmux('-f','/dev/null','new-session','-d','-s','bootstrap','exec sleep 120');
   launch(a,'--new-session');
   await waitFor(() => list().length === 1 && attached(list()[0])===1, 'original HUD attaches');
@@ -85,6 +85,19 @@ try {
   assert.equal(hooks(name,'after-resize-pane').length,0);
   assert.match(tmux('show-hooks','-t',name,'client-resized'),/user-hook/);
   assert.equal(tmux('display','-pt',main,'#{pane_pid}'),mainPid);
+
+  // A reused pane keeps its original %ID, checkout and session metadata.
+  launch(a,'--new-session');
+  await waitFor(() => list().length === 2 && list().some(s => s !== name && attached(s) === 1), 'new attached session');
+  const reused = list().find(s => s !== name), pane = option(reused, 'pane');
+  tmux('respawn-pane', '-k', '-t', pane, 'exec sleep 90');
+  const userPid = tmux('display', '-pt', pane, '#{pane_pid}');
+  for (const checkout of [a, b]) {
+    assert.throws(() => control(checkout, 'codex-hud', '--reload', '--target', reused),
+      error => error.status !== 0 && error.stderr.includes('Cannot verify the HUD entrypoint'));
+    assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), userPid);
+    assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
+  }
   console.log('test-hud-checkout-ownership: PASS');
 } finally {
   try { tmux('kill-server'); } catch {}

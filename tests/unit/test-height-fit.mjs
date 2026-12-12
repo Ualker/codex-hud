@@ -63,6 +63,28 @@ const policy = () =>
   assert.equal(reloaded.observe(5, 9, t0 + 200_000), null);
   assert.equal(reloaded.observe(10, 9, t0 + 210_000), 10,
     'a preserved manual override resumes fitting on changed content');
+
+  const settling = policy();
+  assert.equal(settling.observe(5, 7, t0), null);
+  assert.equal(settling.observe(5, 9, t0 + 115_000), null);
+  assert.equal(settling.observe(6, 9, t0 + 121_000), null, 'a drag cancels the previous shrink timer');
+  assert.equal(settling.observe(6, 9, t0 + 241_000), 6);
+}
+
+// ---- a configured minimum replaces the defaults across layout switches --------
+{
+  const settings = parsePaneHeightSettings('@codex_hud_height_adaptive 1\n@codex_hud_height_min auto\n');
+  assert.deepEqual(settings, { adaptive: true, maxRows: 12 });
+  const fit = new HeightFitPolicy(settings);
+  assert.equal(fit.observe(1, 7, t0, 'standard'), null);
+  assert.equal(fit.observe(1, 7, t0 + 120_000, 'standard'), 4);
+  assert.equal(fit.observe(2, 4, t0 + 130_000, 'coexist'), null);
+  assert.equal(fit.observe(2, 4, t0 + 250_000, 'coexist'), 2);
+  assert.equal(fit.observe(2, 2, t0 + 260_000, 'overview'), 5);
+  assert.equal(policy().observe(1, 2, t0, 'coexist'), 5, 'explicit minimum applies in coexist mode');
+  const small = new HeightFitPolicy({ minRows: 1, maxRows: 3 });
+  assert.equal(small.observe(1, 1, t0, 'overview'), null, 'explicit lower minimum also wins');
+  assert.equal(new HeightFitPolicy({ maxRows: 3 }).observe(1, 1, t0, 'overview'), 3);
 }
 
 // ---- nonsense input is ignored -------------------------------------------------

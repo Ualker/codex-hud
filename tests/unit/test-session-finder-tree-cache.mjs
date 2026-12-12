@@ -22,7 +22,7 @@ const alivePid = process.pid;
 fs.writeFileSync(
   path.join(binDir, 'tmux'),
   `#!/usr/bin/env bash
-if [[ "\${1:-}" == "display" ]]; then echo "${alivePid}"; exit 0; fi
+if [[ "\${1:-}" == "display" || "\${1:-}" == "display-message" ]]; then echo "${alivePid}"; exit 0; fi
 exit 1
 `
 );
@@ -57,11 +57,15 @@ const psCalls = () => {
 
 try {
   const { SessionFinder } = await import('../../dist/collectors/session-finder.js');
+  const { CodexLivenessProbe } = await import('../../dist/collectors/codex-liveness.js');
 
   // A tree with a live Codex process: one walk, then the cache answers.
   fs.writeFileSync(treeFile, `${alivePid} 1 node /Users/x/.nvm/versions/node/v25/bin/codex\n`);
   const finder = new SessionFinder(root, () => {});
-  await finder.check(true);
+  const liveness = new CodexLivenessProbe({ mainPane: '%9', eventGraceMs: 0 });
+  await Promise.all([finder.check(true), liveness.refresh({})]);
+  assert.match(liveness.getCodexCommand(), /bin\/codex/);
+  assert.equal(psCalls(), 1, 'simultaneous binding and liveness probes share one process walk');
   await finder.check(true);
   await finder.check(true);
   assert.equal(psCalls(), 1, 'a live Codex tree is walked once');

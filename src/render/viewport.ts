@@ -11,6 +11,14 @@ export function headingContentWidth(width: number, reserved = 0): number {
   return Math.max(1, width - Math.min(reserved, controls ? controls.length + 1 : 0));
 }
 
+/** A rebuilt checkout only affects the running pane after a reload. */
+export function renderBuildNotice(updated: boolean | undefined, width: number): string | null {
+  if (!updated) return null;
+  const message = 'HUD updated on disk · codex-hud --reload';
+  const short = 'Updated · codex-hud --reload';
+  return colors.dim(truncateAnsi(width >= message.length ? message : width >= short.length ? short : 'codex-hud --reload', width));
+}
+
 export function markHiddenRows(line: string, hidden: number, width: number): string {
   const indicator = colors.dim(`+${hidden} hidden`);
   const available = width - visualLength(indicator) - 1;

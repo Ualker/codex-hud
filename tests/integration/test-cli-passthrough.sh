@@ -113,6 +113,10 @@ check_forwarding -c --attach exec --json hello
 check_forwarding exec -- --new-session
 check_forwarding --strict-config --remote unix:// --profile work migrate-nfs-db --help
 check_forwarding -c 'model="fixture"' --help
+check_forwarding --cloud exec --help
+check_forwarding --env 'demo project' exec --help
+check_forwarding --env=demo --cloud agents --help
+check_forwarding --cloud --env exec --profile work completion zsh
 
 rm -f "$MARKER"
 "$ROOT_DIR/bin/codex-hud" -- exec >/dev/null 2>&1 || true
@@ -131,7 +135,7 @@ for prompt in exec 'exec this prompt'; do
 done
 
 echo "interactive entry points still get a HUD:"
-for args in "" "resume" "fork" "write me a test"; do
+for args in "" "resume" "fork" "write me a test" "--cloud resume" "--env exec write a test"; do
   rm -f "$MARKER"
   # shellcheck disable=SC2086
   "$ROOT_DIR/bin/codex-hud" $args >/dev/null 2>&1 || true

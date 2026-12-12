@@ -7,7 +7,7 @@
 
 # Codex HUD
 
-> **注意:** この日本語版は 2026-08-04 時点の内容です。2026-08 以降の変更（回合失敗の表示、`/new` 検出、通知フック、配額予測、マウス操作、コンテンツに合わせたペイン高さなど）は英語版 [README.md](./README.md) と中国語版 [README.zh.md](./README.zh.md) のみに反映されています。
+> **注意** このページは操作方法と高さ設定を一部更新しています。最新の全仕様は[英語版](./README.md)または[中国語版](./README.zh.md)をご覧ください。
 
 [OpenAI Codex CLI](https://github.com/openai/codex) 用のリアルタイムステータスバー HUD。軽量・設定不要・tmux 内で動作。
 
@@ -36,6 +36,8 @@ Windows サポートは Ubuntu WSL 経由で `feature/windows-support-dual-entry
 **Q: 複数の Codex セッションを同時に監視できますか？**
 
 はい。HUD ペインをクリックして `Ctrl+T` を押すか、メインペインで `codex-hud --toggle-mode` を実行すると、**マルチセッション概要モード**に切り替えられます。
+
+概要ではクリック、`j/k`、矢印、ホイールで選択し、`Enter` で移動します。`/` で検索し、`Enter` で確定、`Esc` で解除します。`f` は要対応、`1/2/3/0` は実行中・承認や回答待ち・完了・すべて、`p` はピン留め（`*`）です。`+` は他のセッションの新しい完了を示します。クリック、`i` での確認、移動の成功で消えます。
 
 ![Codex HUD — マルチセッション概要](./doc/fig/overview.svg)
 
@@ -102,7 +104,7 @@ Dir: ~/my-project | Session: abc12345 | CLI: 0.4.2
 
 ツール activity はデフォルトで物理 1 行に収まります。コマンドと patch 対象は表示前にサニタイズおよび長さ制限され、raw stdout/stderr と raw ツール引数は保持も表示もしません。
 
-HUD pane のデフォルト高さはターミナル高の 6 分の 1（5–12 行）で、狭い pane では最大 3 行追加されます。`CODEX_HUD_HEIGHT` を明示すると固定高になり、`CODEX_HUD_HEIGHT_AUTO=1` も設定した場合のみ幅に応じて調整されます。既存 Session は次回の attach または `codex-hud --reload` で新しい設定を採用します。表示が pane 高を超える場合は `+N hidden` を表示します。
+初期値はターミナル高の 6 分の 1（5–12 行）です。狭い場合は最大 3 行追加されます。自動調整時の下限は標準 4 行、共存 2 行、概要 5 行です。再接続と `--reload` では新しい `CODEX_HUD_HEIGHT` 指定、手動調整、保存した固定高の順に優先します。
 
 ### Subagent activity
 
@@ -151,7 +153,7 @@ codex-hud --self-check       # 環境診断を実行
 | 変数 | デフォルト | 説明 |
 |------|------------|------|
 | `CODEX_HUD_HEIGHT_AUTO` | 自動高：`1`、明示高：`0` | 狭い pane で最大 3 行追加 |
-| `CODEX_HUD_HEIGHT_MIN` | 自動：`5`、明示高：`CODEX_HUD_HEIGHT` | 自動モードの最小高さ |
+| `CODEX_HUD_HEIGHT_MIN` | `auto` | レイアウトごとの下限または指定行数 |
 | `CODEX_HUD_HEIGHT_MAX` | `12` | 自動モードの最大高さ |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | Codex 引数がある場合も、同じディレクトリの最も古い未接続セッションを優先して再利用（接続中・予約中は除外） |
 | `CODEX_HUD_ALTERNATE_SCREEN` | `0` | codex ペインの tmux alternate-screen |

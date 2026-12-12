@@ -90,6 +90,13 @@ try {
   tmux(['send-keys', '-t', hud, 'C-t']);
   await until(() => /Thinking/.test(capture()) && /CURRENT TASK TITLE/.test(capture()), 'single view must follow the new rollout');
   assert.doesNotMatch(capture(), /PREVIOUS TASK TITLE|Session ready/);
+  // Keep the PTY alive until the renderer exits. Tearing down the server in
+  // the middle of a paint can race log creation against fixture removal.
+  tmux(['send-keys', '-t', hud, 'C-c']);
+  await until(() => tmux(['list-panes', '-t', 'clear-test', '-F', '#{pane_id}']) === main,
+    'the HUD must exit cleanly without closing the main pane');
+  const logPath = path.join(root, 'hud.log');
+  if (fs.existsSync(logPath)) assert.doesNotMatch(fs.readFileSync(logPath, 'utf8'), /uncaught-exception/);
   assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), nativePid);
   console.log(`test-clear-session-runtime: PASS (custom footer, pending ID, old append, overview, first message; reset ${latency}ms)`);
 } finally {

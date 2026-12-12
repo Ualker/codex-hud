@@ -8,7 +8,8 @@ import * as path from 'path';
 import { execFile } from 'child_process';
 import { isDeepStrictEqual, promisify } from 'util';
 import { getCodexDataNamespace, getCodexHome, getSessionsDir } from '../utils/codex-path.js';
-import { startProbe } from '../utils/probe-latency.js';
+import { getPaneProcessId, readProcessTable } from './process-probes.js';
+import { sanitizeDisplayText } from '../utils/display-text.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { verifyLegacyDaemonLedger } from './legacy-daemon-ledger.js';
@@ -364,26 +365,6 @@ function getLogDatabaseCandidates(): string[] {
   return databases.sort((left, right) => right.modified - left.modified).map(db => db.file);
 }
 
-async function getPaneProcessId(mainPaneId: string): Promise<string | null> {
-  const finishProbe = startProbe('tmux');
-  try {
-    const { stdout } = await execFileAsync(
-      'tmux',
-      ['display', '-p', '-t', mainPaneId, '#{pane_pid}'],
-      {
-        encoding: 'utf8',
-        timeout: PROBE_TIMEOUT_MS,
-      }
-    );
-    const output = stdout.trim();
-    return /^\d+$/.test(output) ? output : null;
-  } catch {
-    return null;
-  } finally {
-    finishProbe();
-  }
-}
-
 interface ProcessTreeSnapshot {
   processIds: string[];
   commands: string[];
@@ -419,23 +400,8 @@ async function getProcessTreeSnapshot(
     return { processIds: [], commands: [], codexPids: [], daemonPids: [], tuiPids: [], multipleTmuxServers: false };
   }
 
-  let output: string;
-  const finishProbe = startProbe('ps');
-  try {
-    // -ww: the HUD pane exports COLUMNS (its own width), and procps then cuts
-    // every command at that width — `... bin/codex app-server --listen unix://
-    // --managed-daemon` lost its flag at 116 columns, so no pane ever saw the
-    // daemon on a live host. BSD ps ignores COLUMNS off a tty; -ww is harmless.
-    ({ stdout: output } = await execFileAsync('ps', ['-axww', '-o', 'pid=,ppid=,command='], {
-      encoding: 'utf8',
-      timeout: PROBE_TIMEOUT_MS,
-      maxBuffer: 10 * 1024 * 1024,
-    }));
-  } catch {
-    return null;
-  } finally {
-    finishProbe();
-  }
+  const output = await readProcessTable();
+  if (output === null) return null;
 
   const childrenByParent = new Map<string, string[]>();
   const commandsByPid = new Map<string, string>();
@@ -621,29 +587,48 @@ function shareDaemonLedger(
   }
 }
 
+function logProcessWhere(pid: string, startedAt: number | undefined): string {
+  if (!/^\d+$/.test(pid)) throw new Error('Invalid log process PID');
+  return `process_uuid >= 'pid:${pid}:' AND process_uuid < 'pid:${pid};'` +
+    (startedAt === undefined ? '' : ` AND ts >= ${Math.floor(startedAt / 1000)}`);
+}
+
+async function hasThreadlessLog(
+  dbPath: string, pid: string, startedAt: number | undefined, evidence: string
+): Promise<boolean> {
+  const where = `${logProcessWhere(pid, startedAt)} AND thread_id IS NULL AND ${evidence}`;
+  // Otherwise SQLite walks idx_logs_thread_id over every thread-less row
+  // (7-20ms on Train2); the partial per-process index takes 0.04-2ms.
+  const output = await querySqlite(dbPath, [
+    `SELECT 1 FROM logs INDEXED BY idx_logs_process_uuid_threadless_ts WHERE ${where} LIMIT 1`,
+  ], 'metadata') ?? await querySqlite(dbPath, [`SELECT 1 FROM logs WHERE ${where} LIMIT 1`], 'metadata');
+  return output === '1';
+}
+
 // TUIs running their own app-server (in-process mode) next to a managed
 // daemon — four on the Mac beside a live one — log that app-server's
 // request spans under their own pid, which a daemon client never does
 // (none of the clients on the three hosts). Their own rows bind them, and they
 // stay out of the daemon's pairing: a connect line or start time close to a
-// client's could hand them another pane's connection. A process keeps its
-// mode, so a positive answer is kept while the pid lives.
-const inProcessByDatabase = new Map<string, { identity: string; pids: Set<string> }>();
+// client's could hand them another pane's connection. A PID may return as a
+// client after hosting an in-process server, even in the same logs database.
+const inProcessByDatabase = new Map<string, { identity: string; starts: Map<string, number> }>();
 
-async function findInProcessTuis(pids: readonly string[], dbPath: string): Promise<Set<string>> {
+async function findInProcessTuis(
+  pids: readonly string[], dbPath: string, starts: ReadonlyMap<string, number>
+): Promise<Set<string>> {
   const identity = readSqliteRevision(dbPath)?.identity;
   if (!identity) return new Set();
   let cached = inProcessByDatabase.get(dbPath);
   if (cached?.identity !== identity) {
     if (inProcessByDatabase.size >= 4) inProcessByDatabase.delete(inProcessByDatabase.keys().next().value!);
-    cached = { identity, pids: new Set() };
+    cached = { identity, starts: new Map() };
     inProcessByDatabase.set(dbPath, cached);
   }
-  const inProcessTuis = cached.pids;
-  for (const pid of [...inProcessTuis]) {
-    if (!pids.includes(pid)) {
-      inProcessTuis.delete(pid);
-    }
+  const inProcessTuis = new Set<string>();
+  for (const [pid, start] of cached.starts) {
+    if (pids.includes(pid) && starts.get(pid) === start) inProcessTuis.add(pid);
+    else cached.starts.delete(pid);
   }
   // Long turns can prune every connection span. These server-only module
   // targets still prove ownership when logged by the TUI's own process;
@@ -651,19 +636,7 @@ async function findInProcessTuis(pids: readonly string[], dbPath: string): Promi
   const serverEvidence = `(feedback_log_body LIKE 'app_server.request{%app_server.connection_id=%' OR ` +
     `target IN ('codex_app_server::message_processor', 'codex_app_server::outgoing_message'))`;
   for (const pid of pids) {
-    if (!/^\d+$/.test(pid) || inProcessTuis.has(pid)) {
-      continue;
-    }
-    const where =
-      `process_uuid >= 'pid:${pid}:' AND process_uuid < 'pid:${pid};' AND thread_id IS NULL ` +
-      `AND ${serverEvidence}`;
-    // Unprompted, SQLite walks idx_logs_thread_id over every thread-less row
-    // (7-20ms on Train2); the partial per-process index takes 0.04-2ms.
-    const output =
-      (await querySqlite(dbPath, [
-        `SELECT 1 FROM logs INDEXED BY idx_logs_process_uuid_threadless_ts WHERE ${where} LIMIT 1`,
-      ])) ?? (await querySqlite(dbPath, [`SELECT 1 FROM logs WHERE ${where} LIMIT 1`]));
-    if (output) {
+    if (!inProcessTuis.has(pid) && await hasThreadlessLog(dbPath, pid, starts.get(pid), serverEvidence)) {
       inProcessTuis.add(pid);
     }
   }
@@ -671,22 +644,26 @@ async function findInProcessTuis(pids: readonly string[], dbPath: string): Promi
   // turn, only a threaded request span may still prove this TUI owns an
   // app-server. Check unresolved PIDs together over the bounded recent window;
   // ordinary TUI thread mentions are not evidence of an in-process server.
-  const unresolved = pids.filter(pid => /^\d+$/.test(pid) && !inProcessTuis.has(pid));
+  const unresolved = pids.filter(pid => !inProcessTuis.has(pid));
   if (unresolved.length > 0) {
-    const processFilter = unresolved.map(pid =>
-      `(process_uuid >= 'pid:${pid}:' AND process_uuid < 'pid:${pid};')`).join(' OR ');
+    const processFilter = unresolved.map(pid => `(${logProcessWhere(pid, starts.get(pid))})`).join(' OR ');
     const since = Math.floor((Date.now() - THREAD_CANDIDATE_WINDOW_MS) / 1000);
     const where = `ts >= ${since} AND (${processFilter}) AND thread_id IS NOT NULL ` +
       `AND ${serverEvidence}`;
     const output = (await querySqlite(dbPath, [
       `SELECT DISTINCT process_uuid FROM logs INDEXED BY idx_logs_ts WHERE ${where}`,
-    ])) ?? (await querySqlite(dbPath, [`SELECT DISTINCT process_uuid FROM logs WHERE ${where}`]));
+    ], 'metadata')) ?? (await querySqlite(dbPath, [`SELECT DISTINCT process_uuid FROM logs WHERE ${where}`], 'metadata'));
     for (const line of output?.split('\n') ?? []) {
       const pid = /^pid:(\d+):/.exec(line)?.[1];
       if (pid && unresolved.includes(pid)) inProcessTuis.add(pid);
     }
   }
-  return new Set(pids.filter((pid) => inProcessTuis.has(pid)));
+  // Without a process birth, evidence is useful only for this pass.
+  for (const pid of inProcessTuis) {
+    const start = starts.get(pid);
+    if (start !== undefined) cached.starts.set(pid, start);
+  }
+  return inProcessTuis;
 }
 
 /**
@@ -728,7 +705,7 @@ async function refreshDaemonLedger(
   // Advance across unrelated rows too. Otherwise a quiet TUI rereads all
   // traffic from busy neighbours on every poll. Bound the scan to this
   // watermark so writes during the read are picked up next time.
-  const output = await querySqlite(dbPath, ['SELECT COALESCE(MAX(id), 0) FROM logs']);
+  const output = await querySqlite(dbPath, ['SELECT COALESCE(MAX(id), 0) FROM logs'], 'metadata');
   if (output === null || !/^\d+$/.test(output)) return null;
   const watermark = Number(output);
   if (!Number.isSafeInteger(watermark)) return null;
@@ -1024,8 +1001,8 @@ LIMIT ${MAX_THREAD_CANDIDATES}
   const matches: { dbPath: string; candidates: ThreadCandidate[] }[] = [];
   for (const dbPath of databases) {
     const output =
-      (await querySqlite(dbPath, [sql])) ??
-      (await querySqlite(dbPath, [legacySql]));
+      (await querySqlite(dbPath, [sql], 'metadata')) ??
+      (await querySqlite(dbPath, [legacySql], 'metadata'));
     if (output === null) {
       continue;
     }
@@ -1115,7 +1092,7 @@ async function queryThreadFactsFromState(
   ];
 
   for (const dbPath of stateDbs) {
-    const output = await querySqlite(dbPath, statements);
+    const output = await querySqlite(dbPath, statements, 'metadata');
     if (output === null) {
       continue;
     }
@@ -1170,6 +1147,7 @@ interface PaneThreadBinding {
   threadId: string | null;
   keepCurrent: boolean;
   freshKey?: string;
+  waitingReason?: string;
   /**
    * The pane's Codex is a managed-daemon client. Its binding comes from the
    * daemon's connection ledger only: the shell-snapshot and cwd fallbacks
@@ -1230,6 +1208,7 @@ async function uniqueOpenDatabase(candidates: DatabaseOwner[]): Promise<number> 
 
 export class SessionFinder {
   private lastCheckError: string | null = null;
+  private bindingWaitReason?: string;
   private lastCheckAt = 0;
   private currentSession: SessionFile | null = null;
   private checkInterval: NodeJS.Timeout | null = null;
@@ -1311,7 +1290,11 @@ export class SessionFinder {
 
     this.checkInFlight = this.runCheck(force)
       .then(session => { this.lastCheckError=null; this.lastCheckAt=Date.now(); return session; })
-      .catch(error => { this.lastCheckError=String(error instanceof Error ? error.message : error).slice(0,240); return this.currentSession; })
+      .catch(error => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.lastCheckError = sanitizeDisplayText(message, 240) ?? 'Session lookup failed';
+        return this.currentSession;
+      })
       .finally(() => {
         this.checkInFlight = null;
         if (this.checkQueuedForce) {
@@ -1415,6 +1398,7 @@ export class SessionFinder {
     }
 
     const binding = await this.resolvePaneThreadBinding(mainPaneId, now);
+    this.bindingWaitReason = binding.waitingReason;
     if (binding.freshKey) return this.enterFreshSession(binding.freshKey);
     if (binding.threadId) {
       this.boundViaProcess = true;
@@ -1582,6 +1566,7 @@ export class SessionFinder {
     const paneChanged = this.currentPaneId !== null && mainPaneId !== null;
     this.currentPaneId = mainPaneId;
     this.currentPaneServer = server;
+    this.bindingWaitReason = undefined;
     this.acceptedScopedSnapshot = false;
     this.currentThreadId = null;
     this.acceptedSnapshotThreadId = null;
@@ -1715,6 +1700,11 @@ export class SessionFinder {
       return { threadId: null, keepCurrent: this.boundViaProcess };
     }
 
+    const databases = getLogDatabaseCandidates();
+    // A live launcher can still be starting its native TUI or daemon. Until
+    // the connection is proved, refresh the tree on each full resolve: the
+    // daemon can write a sibling's shell snapshot under this launcher pane.
+    if (databases.length && !this.daemonLink) this.processTree = null;
     const processTree = await this.getProcessTree(panePid, now);
     if (processTree) {
       const hookState = extractCodexRuntimeHookState(processTree.commands);
@@ -1722,7 +1712,6 @@ export class SessionFinder {
       this.runtimeHooksEnabled = hookState.enabled;
     }
 
-    const databases = getLogDatabaseCandidates();
     if (!databases.length) {
       // This Codex install has no logs database; use the legacy paths.
       return { threadId: null, keepCurrent: false };
@@ -1788,13 +1777,27 @@ export class SessionFinder {
     const otherRevision = (file: string) => databaseRevisions(paths.filter(candidate => candidate !== file).sort(), versions);
     let unpaired = false, unavailable = false;
     const matches: DaemonLink[] = [];
+    // Only a shared daemon needs to classify other panes. Use the same
+    // process generations for mode detection and pairing in every database.
+    const tuiPids = tree.daemonPids.length ? tree.tuiPids : [tui];
+    const starts = await getProcessStartTimesMs([...tree.daemonPids, ...tuiPids]);
     for (const file of paths) {
-      const inProcess = await findInProcessTuis(tree.tuiPids, file);
-      const result = inProcess.has(tui) ? await this.findInProcessConnection(tree, tui, file, now) :
-        tree.daemonPids.length ? await this.findDaemonConnection(tree, tui, inProcess, file, now) : null;
+      const inProcess = await findInProcessTuis(tuiPids, file, starts);
+      if (!tree.daemonPids.length && !inProcess.has(tui)) {
+        // The connect line can land after ps, before the next app-server
+        // probe. A snapshot is already unsafe, even without a visible daemon.
+        if (await hasThreadlessLog(file, tui, starts.get(tui), "feedback_log_body LIKE 'connected app-server%'")) {
+          unpaired = true;
+        }
+        continue;
+      }
+      const result = inProcess.has(tui)
+        ? await this.findInProcessConnection(tree, tui, file, now, starts.get(tui))
+        : await this.findDaemonConnection(tree, tui, inProcess, file, now, starts);
       if (result === 'ambiguous') {
         this.daemonLink = null;
-        return { threadId: null, keepCurrent: false, daemonClient: true };
+        return { threadId: null, keepCurrent: false, daemonClient: true,
+          waitingReason: 'Multiple connections match this pane' };
       }
       if (result === 'unpaired') unpaired = true;
       else if (result === 'unavailable') unavailable = true;
@@ -1811,7 +1814,11 @@ export class SessionFinder {
     if (!link) {
       if (!matches.length && unavailable && previous) return { threadId: null, keepCurrent: true, daemonClient: true };
       this.daemonLink = null;
-      if (matches.length || unpaired || unavailable) return { threadId: null, keepCurrent: false, daemonClient: true };
+      if (matches.length || unpaired || unavailable) {
+        const waitingReason = matches.length ? 'Multiple log databases match this pane'
+          : unavailable ? 'Connection logs unavailable' : 'Waiting for confirmed connection ownership';
+        return { threadId: null, keepCurrent: false, daemonClient: true, waitingReason };
+      }
       return null;
     }
     this.daemonLink = link;
@@ -1823,9 +1830,9 @@ export class SessionFinder {
   }
 
   private async findDaemonConnection(
-    tree: ProcessTreeSnapshot, tuiPid: string, inProcess: ReadonlySet<string>, dbPath: string, now: number
+    tree: ProcessTreeSnapshot, tuiPid: string, inProcess: ReadonlySet<string>, dbPath: string, now: number,
+    starts: ReadonlyMap<string, number>
   ): Promise<DaemonLink | 'ambiguous' | 'unpaired' | 'unavailable'> {
-    const starts = await getProcessStartTimesMs([...tree.daemonPids, ...tree.tuiPids]);
     const clients: DaemonClient[] = tree.tuiPids
       .filter((pid) => !inProcess.has(pid))
       .map((pid) => ({ pid, startMs: starts.get(pid) ?? Number.NaN }));
@@ -1870,9 +1877,8 @@ export class SessionFinder {
   }
 
   private async findInProcessConnection(
-    tree: ProcessTreeSnapshot, tuiPid: string, dbPath: string, now: number
+    tree: ProcessTreeSnapshot, tuiPid: string, dbPath: string, now: number, tuiStartedAt: number | undefined
   ): Promise<DaemonLink | 'ambiguous' | 'unavailable' | null> {
-    const tuiStartedAt = (await getProcessStartTimesMs([tuiPid])).get(tuiPid);
     const previous = this.daemonLink?.tuiPid === tuiPid && this.daemonLink.ledger.daemonPid === tuiPid &&
       this.daemonLink.tuiStartedAt === tuiStartedAt && this.daemonLink.ledger.dbPath === dbPath ? this.daemonLink : null;
     const sinceMs = tuiStartedAt ?? ((this.targetStartTime?.getTime() ?? now - THREAD_CANDIDATE_WINDOW_MS) - 2000);
@@ -2107,6 +2113,7 @@ export class SessionFinder {
       selected.freshKey === this.freshSessionKey)) ? this.daemonLink : null;
     return {sessionId, paneId:this.currentPaneId,
       awaitingSessionId: this.isAwaitingSessionId(),
+      waitingReason: sessionId || this.freshSessionKey ? undefined : this.bindingWaitReason,
       source: this.freshSessionKey ? 'session-ready' : !this.currentSession ? 'unbound' : this.daemonLink
         ? (this.daemonLink.ledger.scope === 'daemon' ? 'daemon-connection' : 'in-process-connection') :
         this.boundViaProcess ? 'process' : this.acceptedSnapshotThreadId===this.currentSession.sessionId ? 'pane-snapshot' : 'cwd-fallback',

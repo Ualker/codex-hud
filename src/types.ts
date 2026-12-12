@@ -114,8 +114,12 @@ export interface ContextUsage {
 // ============================================================================
 
 export type HudDisplayMode = 'single' | 'overview';
+export type OverviewFilter = 'all' | 'attention' | 'running' | 'waiting' | 'completed';
 
 export interface SessionOverviewItem {
+  /** Viewer-local decorations, never published in shared snapshots. */
+  pinned?: boolean;
+  unread?: boolean;
   pendingQuestionCount?: number;
   id: string;
   rolloutPath?: string;
@@ -667,9 +671,11 @@ export interface HudData {
   /** Page of the active-agent list while its overlay is open. */
   agentPage?: number;
   hudSession?: string;
-  bindingInfo?: { source: string; error: string | null };
+  bindingInfo?: { source: string; error: string | null; waitingReason?: string };
   uiNotice?: string;
-  overviewFilter?: 'all' | 'attention';
+  overviewFilter?: OverviewFilter;
+  overviewSearch?: string;
+  overviewSearching?: boolean;
   overviewSelectionId?: string;
   pendingBytes?: number;
   rateLimitsSource?: string;
@@ -782,7 +788,7 @@ export interface RenderOptions {
   /** Filled from the same prepared layout, without formatting a second frame. */
   measure?: {
     wantedRows: number;
-    selectedOverviewRow?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession'>; line: number };
+    overviewRows?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession'>; line: number; selected: boolean }[];
   };
   width: number;
   showDetails: boolean;

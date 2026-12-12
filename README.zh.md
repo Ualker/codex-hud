@@ -55,6 +55,10 @@ codex
 
 ## 交互、恢复与诊断
 
+新会话在分屏和连接成功后才启动 Codex。`--cloud exec`、`--env NAME exec` 等命令直接交给 CLI，保留输出和退出码。`--reload` 先确认当前 pane 的启动命令确实属于 HUD，重启后再核对新进程、主 pane、原会话绑定和采集状态。验证失败时请看 `codex-hud --doctor --json` 的 `diagnosticsStatus`、`diagnosticsAgeMs` 和 `runtime.binding`。
+
+标题和工具摘要会遮盖 Cookie、Authorization 等常见凭据。若需要共享终端，`CODEX_HUD_HIDE_TITLES=1` 可隐藏自动标题，`CODEX_HUD_TOOL_DETAILS=off` 可隐藏工具目标。手动标签仍会显示。
+
 Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根据每个前台进程的 PID、启动时间和原会话，核对新服务首次恢复的会话，再跟踪该终端后续的 `/new` 或 `/resume`。遇到两个连接同时恢复同一会话时，HUD 等待进一步的归属证据。
 
 启动参数可以按任意顺序放在 Codex 参数之前，例如 `codex-hud --new-session --label "接口调试"`。
@@ -67,15 +71,20 @@ Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根�
 | `i` | 打开／关闭完整目标与诊断详情；`j/k` 或滚轮翻页 |
 | `r` | 修改当前 HUD 短标签；`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空 |
 | `a` | 在单会话视图打开活跃子代理列表，用 `j/k`、方向键或滚轮翻页 |
-| `Esc` | 关闭当前打开的面板，或返回 Codex 主 pane |
+| `Esc` | 关闭面板、取消编辑或清除搜索。没有这些状态时返回 Codex 主 pane |
 | `Ctrl+T` | 切换单会话／overview |
 | `t` / `d` | 循环工具详情／切换 HUD 完整详情 |
 | `c` | 切换 `standard`／`coexist` 布局 |
-| `j` / `k`、方向键或滚轮 | 选择任意总览行，包括仅从日志发现的会话。有告警时，选中项也保持可见 |
+| 单击、`j` / `k`、方向键或滚轮 | 选择任意总览行，包括仅从日志发现的会话。有告警时，选中项也保持可见 |
 | `Enter` | 打开选中会话的 Codex 主 pane 或 cmux 标签。目标已变或没有在线 HUD 时，停在原终端并提示原因。按 `i` 可查看会话 ID 和日志路径 |
-| `f` | 筛选等待审批、失败、中断或日志不可用的会话；再次按下显示全部 |
+| `/` | 搜索当前筛选范围内的标题、标签、项目名、会话 ID 或 tmux 地址。`Enter` 应用并选中首项，再按一次才跳转。`Ctrl+U` 清空输入 |
+| `f` | 只看待审批、待回答、失败、中断或日志不可用的会话，再按一次显示全部 |
+| `1` / `2` / `3` / `0` | 运行中、等待审批或回答、已完成、全部。重复按当前状态键也可恢复全部 |
+| `p` | 置顶或取消置顶选中的会话。`*` 表示置顶，`[me]` 表示当前会话 |
 
-视图、详情、工具信息、布局、短标签和筛选条件按 tmux session 保存，重载 HUD 后继续使用。显式环境设置发生变化时优先采用新设置。短标签可替代长提示词标题，并同步到 overview：
+`+` 表示总览观察到其他会话有新完成的回合。单击该行、按 `i` 查看详情或成功进入目标后清除。仅滚动列表会保留标记。搜索会忽略隐藏的标题。搜索词和未读标记只存在进程内存里。
+
+视图、详情、工具信息、布局、短标签、筛选和最近 32 个置顶会话按 tmux session 保存，重载 HUD 后继续使用。显式环境设置发生变化时优先采用新设置。短标签可替代长提示词标题，并同步到 overview：
 
 ```bash
 codex-hud --label "HUD review" --layout coexist --tmux-style blue-purple
@@ -119,7 +128,7 @@ HUD 参数放在 Codex 参数或控制命令前。`standard` 保留常规布局�
 也能在 Codex pane 里直接切换——只要这个键没被占用，wrapper 就会安装它
 （`CODEX_HUD_BIND_TOGGLE=0` 跳过，`1` 强制），提示行会显示当前会话实际拥有的那一种。
 HUD 自己接收鼠标事件；滚轮在概览中选择会话、在帮助页中翻页，不改变显示模式，也不会进入 tmux copy-mode 让画面冻结。概览列出最近
-30 分钟内有活动的 session——不只是恰好正在执行回合的那些——优先显示等待审批和有待回答问题的会话。阶段相同时，先看最近活动时间，再看 Context 剩余量。概览用 `[me]` 标出当前 HUD 绑定的
+30 分钟内有活动的会话和仍然在线的 HUD。置顶会话排在前面，组内优先显示等待审批和有待回答问题的会话。阶段相同时，先看最近活动时间，再看 Context 剩余量。概览用 `[me]` 标出当前 HUD 绑定的
 session。方向键和滚轮按连续会话顺序移动。自身会话滚出窗口时，只要能同时容纳两行，就会固定显示在列表底部。各 HUD 在自己主 pane 上
 确认到的状态——等待审批、被 stream error 打断的回合、Codex 已退出——会随其发布的绑定
 一起传播，所以任何一块面板上都显示 `Approval`/`Interrupted`/`Exited`，而不是陈旧的
@@ -188,7 +197,11 @@ Codex CLI 0.147 把所有工具收敛到单个 `exec` 工具，其参数是一�
 非 JSON，命令的退出状态也只写在另一条独立记录里。HUD 同时读取这两处，因此命令、
 工作目录、被改文件名、计划步骤和非零退出在新旧两种形态下都能还原。
 
-HUD 会按终端单元格宽度处理中文、emoji、组合字符和 ANSI。默认 pane 高度取终端高度的六分之一，并限制在 5–12 行；窄终端最多再增加 3 行。显式设置 `CODEX_HUD_HEIGHT` 时保持固定，除非同时设置 `CODEX_HUD_HEIGHT_AUTO=1`。已有 Session 会在下次 attach 或执行 `codex-hud --reload` 时采用新策略。输出不会超过 pane 高度；信息过多时最后一行显示 `+N hidden`。设置 `NO_COLOR=1` 或 `TERM=dumb` 可禁用颜色，`CODEX_HUD_ASCII=1` 可使用 ASCII 状态符号；`CODEX_HUD_ANIMATION=0` 固定活动图标，减少闪动，状态仍实时更新。
+HUD 会按终端单元格宽度处理中文、emoji、组合字符和 ANSI。首次打开时按终端高度的六分之一分配 5–12 行，窄窗可额外增加最多 3 行。持续两分钟内容较少时，自动高度可收缩到标准布局 4 行、共存布局 2 行、总览 5 行。总览把 `+N hidden` 放在标题行，给会话行留出目标地址和剩余百分比。
+
+显式设置 `CODEX_HUD_HEIGHT` 会覆盖手调和已存高度，默认固定，`CODEX_HUD_HEIGHT_AUTO=1` 可启用窄窗加高。未重新指定高度时，重连或 `--reload` 会优先保留手调高度，其次沿用已保存的固定高度。旧会话存过数字下限的，可用 `CODEX_HUD_HEIGHT_MIN=auto codex-hud --reload` 改回按布局收缩。
+
+设置 `NO_COLOR=1` 或 `TERM=dumb` 可禁用颜色，`CODEX_HUD_ASCII=1` 可使用 ASCII 状态符号；`CODEX_HUD_ANIMATION=0` 固定活动图标，减少闪动，状态仍实时更新。
 
 ### Subagent 活动
 
@@ -267,7 +280,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `CODEX_HUD_POSITION` | `bottom` | HUD 面板位置（`top` / `bottom`） |
-| `CODEX_HUD_HEIGHT` | 自适应 `5–12` | 默认取终端高度的六分之一，也可显式指定固定行数 |
+| `CODEX_HUD_HEIGHT` | 初始 `5–12` | 默认取终端高度的六分之一，也可显式指定固定行数 |
 | `CODEX_HUD_MOUSE` | `1` | 为会话启用 tmux 鼠标模式；点击 `[view]` 切换视图，点击 `[?]` 打开帮助。滚轮选择概览会话，或翻阅帮助、诊断和子代理列表，不改变显示模式 |
 | `CODEX_HUD_TOOL_DETAILS` | `targets` | 工具详情：`off` / `targets` / `full`，聚焦后按 `t` 切换 |
 | `CODEX_HUD_DETAILS` | `compact` | HUD 信息量：`compact` / `full`，聚焦后按 `d` 切换 |
@@ -278,7 +291,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `CODEX_HUD_HEIGHT_AUTO` | 自适应高度：`1`；显式高度：`0` | 窄 pane 最多额外增加 3 行 |
-| `CODEX_HUD_HEIGHT_MIN` | 自适应：`5`；显式高度：`CODEX_HUD_HEIGHT` | 自动模式最小高度 |
+| `CODEX_HUD_HEIGHT_MIN` | `auto` | 自适应下限随布局变化，也可指定行数 |
 | `CODEX_HUD_HEIGHT_MAX` | `12` | 自动模式最大高度 |
 | `CODEX_HUD_HEIGHT_FIT` | `1` | 自适应高度模式下，让 HUD 把 pane 增长到内容需要的行数，并在安静两分钟后收缩；显式 `CODEX_HUD_HEIGHT` 会关闭它 |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | 即使传入 Codex CLI 参数也自动复用会话 |

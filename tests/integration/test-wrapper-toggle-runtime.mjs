@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { useControlClient } from '../helpers/attached-wrapper.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,15 +42,17 @@ for (const [name, script] of Object.entries({
   tput: 'case "$1" in lines) echo 24;; cols) echo 120;; *) echo 0;; esac',
 })) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
 
+useControlClient(bin);
+let started;
 try {
   tmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120']);
-  const started = spawnSync(path.join(project, 'bin/codex-hud'), ['--new-session'], {
+  started = spawn(path.join(project, 'bin/codex-hud'), ['--new-session'], {
     cwd: project,
     env: { ...env, PATH: `${bin}:${env.PATH}`, CODEX_HUD_HEIGHT: '5', CODEX_HUD_HEIGHT_AUTO: '0' },
-    encoding: 'utf8', timeout: 20_000,
+    stdio: ['pipe', 'ignore', 'ignore'],
   });
-  // The wrapper creates the session before its expected non-TTY attach failure.
-  assert.match(started.stdout + started.stderr, /open terminal failed: not a terminal/);
+  await waitFor(() => tmux(['list-sessions', '-F', '#{session_name} #{session_attached}'])
+    .split('\n').some(row => /^codex-hud-.* 1$/.test(row)), 'the wrapper must attach to its new session');
   const session = tmux(['list-sessions', '-F', '#{session_name}']).split('\n')
     .find((name) => name.startsWith('codex-hud-'));
   assert.ok(session, 'the wrapper must create a HUD session');
@@ -88,6 +91,7 @@ try {
     'a different session must not toggle this HUD');
   console.log('test-wrapper-toggle-runtime: PASS (Ctrl+T delivered, focus preserved, other session untouched)');
 } finally {
+  started?.stdin.destroy();
   try { tmux(['kill-server']); } catch {}
   fs.rmSync(root, { recursive: true, force: true });
 }

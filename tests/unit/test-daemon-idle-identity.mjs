@@ -35,6 +35,21 @@ assert.deepEqual(Object.fromEntries(mapConnectionsToClients(
   [{ pid: 'A', startMs: start + 10_000 }], ambiguous, new Map([['A', start + 1000]]), now
 )), {}, 'a reused PID cannot inherit a connect line older than its process');
 
+// A exited just before B started. B's connection is known but hasn't
+// selected a thread yet. The old connection falls inside B's startup slack.
+const incoming = { pid: '22', startMs: start + 1900 };
+const line = new Map([[incoming.pid, start + 3300]]);
+for (const owner of [{ pid: '11', startMs: start }, { pid: '22', startMs: start }, null]) {
+  const book = new Map([
+    [1, { ...connections.get(14), firstMs: start + 1000, lastMs: start + 1100, owner }],
+    [2, { firstMs: start + 3350, lastMs: start + 3350, client: 'codex-tui', events: [] }],
+  ]);
+  const pending = () => mapConnectionsToClients([incoming], book, line, now, undefined, lifecycle);
+  assert.equal(pending().size, 0, 'startup timing cannot claim a departed or disputed connection');
+  book.get(2).events.push({ atMs: start + 3500, method: 'thread/start', threadId: 'new' });
+  assert.equal(pending().get(incoming.pid), 2, 'B can still bind once its own selection arrives');
+}
+
 const ledger = new DaemonLedger('500');
 ledger.processUuid = 'pid:500:daemon';
 for (const [id, c] of connections) ledger.connections.set(id, { ...c, lastMs: now - 2 * 24 * 3600_000 });

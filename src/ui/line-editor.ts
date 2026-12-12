@@ -44,7 +44,7 @@ export function createPasteReader(onKeys: (keys: string) => void, onPaste: (text
 }
 
 /** A small end-of-line editor. Paste is text, never a HUD command. */
-export class LabelEditor {
+export class LineEditor {
   private pending = '';
 
   constructor(public value: string) {}

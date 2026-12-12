@@ -28,13 +28,29 @@ try {
   delete process.env.CODEX_SESSIONS_PATH;
   watcher = createSessionWatcher();
   const seen = []; watcher.onChange(file => { seen.push(file); }); watcher.start();
-  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'first-use', '-x', '120', '-y', '30', 'exec sleep 120']);
-  const { server, pane: main } = readTmuxPaneIdentity(tmux, 'first-use');
+  const session = 'codex-hud-first-use';
+  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', session, '-x', '120', '-y', '30', 'exec sleep 120']);
+  const { server, pane: main } = readTmuxPaneIdentity(tmux, session);
   const mainPid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
-  const command = `exec env CODEX_HUD_CWD=${quote(root)} CODEX_HUD_MAIN_PANE=${quote(main)} CODEX_HUD_TMUX_SESSION=first-use CODEX_HUD_HEIGHT_FIT=0 CODEX_HUD_LOG_FILE=${quote(path.join(root, 'hud.log'))} ${quote(process.execPath)} ${quote(path.join(process.cwd(), 'dist/index.js'))}`;
+  const command = `cd ${quote(root)} && exec env CODEX_HUD_CWD=${quote(root)} CODEX_HUD_MAIN_PANE=${quote(main)} CODEX_HUD_TMUX_SESSION=${session} CODEX_HUD_HEIGHT_FIT=0 CODEX_HUD_LOG_FILE=${quote(path.join(root, 'hud.log'))} bash ${quote(path.join(process.cwd(), 'bin/codex-hud-renderer'))}`;
   const hud = tmux(['split-window', '-d', '-v', '-l', '7', '-t', main, '-P', '-F', '#{pane_id}', command]);
+  tmux(['set-option', '-t', session, '@codex_hud_pane', hud]);
+  tmux(['set-option', '-t', session, '@codex_hud_main_pane', main]);
+  const snapshot = key => JSON.parse(Buffer.from(tmux(['show-option', '-qv', '-t', session, '@codex_hud_' + key]), 'base64'));
+  const reload = expected => {
+    const previous = snapshot('diagnostics').pid;
+    execFileSync(path.join(process.cwd(), 'bin/codex-hud'), ['--reload', '--target', session], { env, timeout: 15000 });
+    const next = snapshot('diagnostics');
+    assert.notEqual(next.pid, previous);
+    assert.ok(next.binding.lastCheckAt);
+    assert.equal(next.binding.sessionId, expected);
+    assert.equal(next.binding.paneId, main);
+    if (expected) assert.equal(snapshot('bound').ownerPid, next.pid);
+  };
   const capture = () => tmux(['capture-pane', '-p', '-t', hud]);
   await until(() => capture().includes('Waiting for a Codex session'), 'renderer survives missing default sessions');
+  await until(() => Boolean(tmux(['show-option', '-qv', '-t', session, '@codex_hud_diagnostics'])), 'diagnostics published');
+  reload(null);
   const id = '019f3333-3333-7333-8333-333333333333';
   fs.mkdirSync(path.join(codexHome, 'shell_snapshots'), { recursive: true });
   fs.writeFileSync(path.join(codexHome, 'shell_snapshots', `${id}.${BigInt(Date.now()) * 1000000n}.sh`),
@@ -44,9 +60,10 @@ try {
   const file = writeRolloutFile(codexHome, { sessionId: id, relativeDir: date.join('/'), timestampLabel: `${date.join('-')}T00-00-00`, records: [canonicalSessionMeta({ id, cwd: root, timestamp: today.toISOString() }), taskStarted()] });
   await until(() => seen.includes(file), 'watcher detects first sessions directory and rollout');
   await until(() => {
-    const value = tmux(['show-option', '-qv', '-t', 'first-use', '@codex_hud_bound']);
+    const value = tmux(['show-option', '-qv', '-t', session, '@codex_hud_bound']);
     try { return JSON.parse(Buffer.from(value, 'base64')).sessionId === id; } catch { return false; }
   }, 'renderer binds first rollout without restart');
+  reload(id);
   assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), mainPid);
   assert.doesNotMatch(fs.existsSync(path.join(root, 'hud.log')) ? fs.readFileSync(path.join(root, 'hud.log'), 'utf8') : '', /sessions directory not found/);
   console.log('test-first-session-runtime: PASS (missing root, watcher, real binding, main pane preserved)');

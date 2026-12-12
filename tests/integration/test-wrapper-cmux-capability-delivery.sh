@@ -93,12 +93,12 @@ if grep -Fq "$CAPABILITY_VALUE" "$WRAPPER_LOG"; then
   exit 1
 fi
 
-hud_session="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
-  tmux list-sessions -F '#{session_name}' | grep '^codex-hud-' | tail -n1)"
-if [[ -z "$hud_session" ]]; then
-  echo "Expected an isolated HUD session" >&2
+if [[ "$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux list-sessions -F '#{session_name}')" != bootstrap ]]; then
+  echo "A failed first attach left a pending Codex session" >&2
   exit 1
 fi
+source "$ROOT_DIR/tests/helpers/attached-wrapper.sh"
+SHELL=/bin/sh start_attached_wrapper
 
 session_capability="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
   tmux show-environment -t "$hud_session" CMUX_SOCKET_CAPABILITY 2>/dev/null || true)"
@@ -115,10 +115,6 @@ if [[ "$start_commands" == *"$CAPABILITY_VALUE"* ]]; then
   exit 1
 fi
 
-# Keep control-mode stdin open for the lifetime of the isolated client.
-mkfifo "$TMUX_DIR/client-input"
-exec 8<>"$TMUX_DIR/client-input"
-env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux -C attach-session -t "$hud_session" <&8 >/dev/null &
 for _ in $(seq 1 200); do
   [[ -s "$RESULT_FILE" ]] && break
   sleep 0.05

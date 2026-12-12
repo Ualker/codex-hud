@@ -41,7 +41,7 @@ const data = {
 const sessions = ['Review compact layout', 'Check async collectors', 'Release checklist'].map((title, i) => ({
   id: `session-demo-00${i + 1}`, projectName: 'codex-hud', cwd: '/work/codex-hud', title,
   model: 'gpt-6-astra', tmuxSession: `codex-hud-demo-20260909${100000 + i * 1000}-${11223 + i}`,
-  tmuxPane: `%${11 + i * 2}`,
+  tmuxPane: `%${11 + i * 2}`, pinned: i === 0, unread: i === 2,
   turnActivity: { phase: ['running-tool', 'awaiting-approval', 'idle'][i] },
   contextUsage: { used: 1, total: 2, percent: [28, 65, 12][i] }, lastActivityAt: ago([1, 45, 600][i]),
 }));
@@ -116,7 +116,7 @@ preview('single-narrow', 'Codex HUD / 60 columns', { ...data, partialHistory: tr
   turnActivity: { ...data.turnActivity, phase: 'awaiting-approval' } }, 60, 6);
 
 preview('coexist', 'Codex HUD / companion layout', { ...data, layoutPreset: 'coexist', sessionLabel: 'HUD review' });
-preview('help', 'Codex HUD / keyboard help', { ...data, helpVisible: true });
+preview('help', 'Codex HUD / keyboard help', { ...data, helpVisible: true }, 110, 7);
 
 preview('coexist-pressure', 'Codex HUD / coexist / critical context / 5 rows', {
   ...data, layoutPreset: 'coexist', contextUsage: { ...data.contextUsage, percent: 95, used: 245480 },

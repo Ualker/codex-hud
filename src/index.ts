@@ -1,6 +1,9 @@
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
 import { publishDiagnostics } from './utils/diagnostics.js';
-import { loadPreferences, savePreferences, saveWorkingDirectory, normalizePreferences, filteredSessions, moveSelection, selectedSession, focusSession } from './ui/state.js';
+import { loadPreferences, savePreferences, saveWorkingDirectory, normalizePreferences, isWorkingPhase, focusSession } from './ui/state.js';
+import { OverviewView, filterKeys } from './ui/overview.js';
+import { setupHudInput } from './ui/input.js';
+import { LineEditor } from './ui/line-editor.js';
 import { installFatalHandlers } from './utils/fatal-error.js';
 /**
  * Codex HUD - Main entry point
@@ -11,8 +14,6 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import * as crypto from 'crypto';
-import { StringDecoder } from 'node:string_decoder';
-import { createPasteReader, LabelEditor } from './ui/label-editor.js';
 import {
   collectGitStatusAsync,
   emptyGitStatus,
@@ -45,7 +46,6 @@ import { AsyncSnapshotCache } from './utils/async-snapshot-cache.js';
 import { HeightFitPolicy } from './utils/height-fit.js';
 import { slowProbes, getProbeDiagnostics } from './utils/probe-latency.js';
 import { getSqliteDiagnostics } from './utils/sqlite-probe.js';
-import { createMouseInputParser } from './utils/mouse-input.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
 import {
   readSharedSnapshot,
@@ -64,11 +64,8 @@ import { HudFileWatcher } from './collectors/file-watcher.js';
 import {
   renderToStdout,
   cleanupRenderer,
-  enableMouseReporting,
   invalidateRenderedFrame,
   renderFallbackFrame,
-  revealStatusHint,
-  headerControlAt,
   displayedOverviewRow,
 } from './render/index.js';
 import {
@@ -218,8 +215,8 @@ function noteWakeSignal(): void {
 let uiPreferences = normalizePreferences({});
 let overlay: 'help' | 'inspection' | 'agents' | undefined;
 let overlayPage = 0;
-let labelEditor: LabelEditor | undefined;
-let overviewSelectionId: string | undefined;
+let labelEditor: LineEditor | undefined;
+const overviewView = new OverviewView();
 let uiNotice: string | undefined;
 let uiNoticeUntil = 0;
 function persistUi(): void {
@@ -236,10 +233,11 @@ function toggleDisplayMode(): void {
   noteWakeSignal();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
   overlay = undefined;
+  overviewView.editor = undefined;
   persistUi();
   showUiNotice(`View: ${displayMode}`);
   if (displayMode === 'overview') {
-    void overviewCache.refresh(true).catch(() => {
+    void overviewCache.refresh(true).then(requestRender).catch(() => {
       // Keep the previous overview snapshot.
     });
   } else {
@@ -477,7 +475,7 @@ function updateWorkingDirectory(cwd: string): void {
   void Promise.allSettled([
     gitCache.refresh(true), refreshSlowProject(true),
     saveWorkingDirectory(HUD_TMUX_SESSION, HUD_CWD_REAL), publishCurrentHudBinding(),
-  ]).then(() => renderNow());
+  ]).then(requestRender);
 }
 
 const overviewCollector = new OverviewCollector();
@@ -492,8 +490,9 @@ function currentOverviewRowId(): string | undefined {
 
 async function refreshOverviewData(): Promise<SessionOverview> {
   const snapshot = await overviewCollector.refresh([
-    overviewSelectionId,
+    overviewView.selectedId,
     currentOverviewRowId(),
+    ...uiPreferences.pinned,
     ...overviewCache.get().sessions.slice(0, 8).map(row => row.id),
   ].filter((id): id is string => Boolean(id)));
   if (displayMode === 'overview' && !isShuttingDown) {
@@ -647,7 +646,7 @@ async function refreshRolloutOnly(): Promise<boolean> {
   }
   if (rolloutParser.getCached() !== before) {
     noteToolCompletions();
-    renderNow();
+    requestRender();
   }
   return true;
 }
@@ -658,7 +657,7 @@ async function refreshRolloutOnly(): Promise<boolean> {
 async function refreshRolloutAndAgents(): Promise<void> {
   if (await refreshRolloutOnly()) {
     await refreshAgents();
-    renderNow();
+    requestRender();
   }
 }
 
@@ -729,7 +728,9 @@ function collectData(): HudData {
     bindingInfo: sessionFinder.getDiagnostics(),
     uiNotice: Date.now() < uiNoticeUntil ? uiNotice : undefined,
     overviewFilter: uiPreferences.filter,
-    overviewSelectionId,
+    overviewSelectionId: overviewView.editor ? undefined : overviewView.selectedId,
+    overviewSearch: overviewView.query,
+    overviewSearching: overviewView.editor !== undefined,
     config: slowData.config,
     git: gitCache.get(),
     project: slowData.project,
@@ -781,7 +782,11 @@ function collectData(): HudData {
       pendingQuestionCount,
       ...freshness,
       displayMode,
-      overview: overviewCache.get(),
+      overview: overviewView.snapshot(overviewCache.get(), uiPreferences.pinned, currentOverviewRowId(),
+        session && rolloutData?.session?.id === session.sessionId && rolloutData.lastEventTime &&
+        turnActivity && !rolloutData.hasMore && !rolloutData.pendingBytes && !freshPromptDetector.isPaneOnFreshSession()
+          ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime }
+          : undefined),
       // Lets the overview mark the row this HUD is bound to.
       overviewSelfSessionId: currentOverviewRowId(),
       // The overview states the account quota, which belongs to every row at
@@ -837,20 +842,6 @@ function collectData(): HudData {
     contextUsage,
     displayMode,
   };
-}
-
-function isWorkingPhase(phase: string | undefined): boolean {
-  // A confirmed-interrupted turn is dead, not working: it must not pin the
-  // base cadence (or the overview's "working" rank) the way a live one does.
-  return (
-    phase !== undefined &&
-    phase !== 'awaiting-approval' &&
-    phase !== 'idle' &&
-    phase !== 'aborted' &&
-    phase !== 'failed' &&
-    phase !== 'interrupted' &&
-    phase !== 'exited'
-  );
 }
 
 /**
@@ -942,11 +933,12 @@ async function setupHeightFit(): Promise<void> {
   });
 }
 
-function fitPaneHeight(wantedRows: number, height: number): void {
+function fitPaneHeight(wantedRows: number, height: number, data: HudData): void {
   if (!heightFit || heightFitInFlight || !HUD_TMUX_SESSION || !HUD_PANE_ID) {
     return;
   }
-  const rows = heightFit.observe(wantedRows, height, Date.now());
+  const rows = heightFit.observe(wantedRows, height, Date.now(),
+    data.displayMode === 'overview' ? 'overview' : data.layoutPreset);
   if (rows === null) {
     return;
   }
@@ -996,11 +988,7 @@ async function mainLoop(): Promise<void> {
   }
 
   try {
-    const data = collectData();
-    const { wantedRows, height } = renderToStdout(data);
-    fitPaneHeight(wantedRows, height);
-    delete collectorHealth.renderer;
-    observeNotifications(data);
+    const data = paintFrame(true);
     const plan = computeCadence();
     publishDiagnostics(HUD_TMUX_SESSION, {namespace:getCodexDataNamespace(),binding:sessionFinder.getDiagnostics(),
       probes:getProbeDiagnostics(),sqlite:getSqliteDiagnostics(),overview:overviewCollector.getDiagnostics(),
@@ -1033,6 +1021,7 @@ async function shutdown(): Promise<void> {
   isRunning = false;
   stopNotifications();
 
+  if (renderTimer) clearTimeout(renderTimer);
   if (mainLoopTimer) {
     clearTimeout(mainLoopTimer);
     mainLoopTimer = null;
@@ -1139,7 +1128,7 @@ function startCollectorTimers(): void {
     lastOverviewRefreshMs = now;
     // The cadence already throttles this timer. A second success-based TTL
     // can reject the next tick by a few milliseconds and double the interval.
-    void overviewCache.refresh(true).catch(() => {
+    void overviewCache.refresh(true).then(requestRender).catch(() => {
       // Keep the previous overview snapshot.
     });
   }, 1000);
@@ -1166,41 +1155,101 @@ function startCollectorTimers(): void {
   }, 1000);
 }
 
+// File watchers often finish the rollout and agent scans in the same frame.
+// A keypress, resize or cadence tick consumes the pending update immediately.
+let renderTimer: NodeJS.Timeout | undefined;
+function requestRender(): void {
+  if (!renderTimer && !isShuttingDown) renderTimer = setTimeout(renderNow, 16);
+}
+
+function paintFrame(fit: boolean): HudData {
+  if (renderTimer) clearTimeout(renderTimer);
+  renderTimer = undefined;
+  const data = collectData();
+  const { wantedRows, height } = renderToStdout(data);
+  if (fit) fitPaneHeight(wantedRows, height, data);
+  delete collectorHealth.renderer;
+  observeNotifications(data);
+  return data;
+}
+
 function renderNow(): void {
   if (isShuttingDown) return;
   try {
-    const data = collectData();
-    renderToStdout(data);
-    observeNotifications(data);
-  } catch {
-    // The regular render loop repaints on its next tick.
+    paintFrame(false);
+  } catch (error) {
+    recordCollectorError('renderer', error);
+    renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error');
+    scheduleMainLoop(RENDER_ERROR_RETRY_INTERVAL);
   }
 }
 
-function setupKeyListener(): void {
-  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') {
+function editLine(action: ReturnType<LineEditor['input']>): void {
+  if (action === 'shutdown') { void shutdown(); return; }
+  if (action && overviewView.editor) {
+    overviewView.finishSearch(action === 'save', uiPreferences.filter);
+  } else if (action && labelEditor) {
+    if (action === 'save') {
+      uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor.value });
+      persistUi();
+      void publishCurrentHudBinding().catch(() => undefined);
+    }
+    labelEditor = undefined;
+    showUiNotice(action === 'save' ? 'Label saved' : 'Rename cancelled');
     return;
   }
+  renderNow();
+}
 
-  process.stdin.setRawMode(true);
-  // With reporting on, tmux hands the wheel to this pane instead of entering
-  // copy-mode over it, which froze the frame on screen.
-  enableMouseReporting();
-  const parseInput = createMouseInputParser(headerControlAt);
-  const decoder = new StringDecoder('utf8');
-  const editLabel = (input: string): void => {
-    const action = labelEditor?.input(input);
-    if (action === 'shutdown') { void shutdown(); return; }
-    if (action) {
-      if (action === 'save') {
-        uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor?.value ?? '' });
+function overviewKey(input: string, direction: number): boolean {
+  const filter = filterKeys[input.toLowerCase()];
+  if (filter) {
+    uiPreferences.filter = uiPreferences.filter === filter ? 'all' : filter;
+    overviewView.selectedId = undefined;
+    persistUi();
+  } else if (input === '/') {
+    overviewView.editor = new LineEditor(overviewView.search);
+  } else if (direction) {
+    overviewView.move(uiPreferences.filter, currentOverviewRowId(), direction);
+  } else if (input === '\r' || input === '\n' || input.toLowerCase() === 'p') {
+    const selected = overviewView.selection(uiPreferences.filter, currentOverviewRowId());
+    const visible = displayedOverviewRow();
+    const unavailable = () => {
+      showUiNotice('Session unavailable · refreshing overview');
+      void overviewCache.refresh(true).then(requestRender).catch(() => undefined);
+    };
+    if (!selected && overviewView.selectedId !== undefined) {
+      unavailable();
+    } else if (!selected || !visible || visible.id !== selected.id || visible.tmuxSession !== selected.tmuxSession) {
+      showUiNotice('Select a visible session with j/k');
+    } else if (input.toLowerCase() === 'p') {
+      const { pinned } = uiPreferences;
+      const ids = pinned.includes(selected.id) ? pinned.filter(id => id !== selected.id) : [selected.id, ...pinned];
+      uiPreferences = normalizePreferences({ ...uiPreferences, pinned: ids });
+      if (ids.includes(selected.id) && !uiPreferences.pinned.includes(selected.id)) {
+        showUiNotice('Send a message before pinning');
+      } else {
+        overviewView.selectedId = selected.id;
         persistUi();
-        void publishCurrentHudBinding().catch(() => undefined);
+        showUiNotice(selected.pinned ? 'Unpinned' : 'Pinned');
       }
-      labelEditor = undefined;
-      showUiNotice(action === 'save' ? 'Label saved · current HUD' : 'Rename cancelled');
-    } else renderNow();
-  };
+    } else if (!selected.tmuxSession) {
+      showUiNotice('Log only · no live HUD');
+    } else {
+      void focusSession(selected.tmuxSession, selected.id).then(ok => {
+        if (!ok) return unavailable();
+        overviewView.acknowledge(selected.id);
+        requestRender();
+      });
+    }
+    return true;
+  } else return false;
+  uiNoticeUntil = 0;
+  renderNow();
+  return true;
+}
+
+function setupKeyListener(): void {
   const handleKey = (input: string): void => {
     // Raw mode suppresses the terminal's SIGINT; handle Ctrl+C explicitly so
     // the pane stays killable and the cursor is restored on the way out.
@@ -1208,8 +1257,6 @@ function setupKeyListener(): void {
       void shutdown();
       return;
     }
-    // Any interaction with the pane re-arms the hotkey hint.
-    revealStatusHint();
     if (input === '\u001b[I') {
       renderNow();
       return;
@@ -1218,7 +1265,7 @@ function setupKeyListener(): void {
     if (input === 'r' || input === 'R') {
       overlay = undefined;
       uiNoticeUntil = 0;
-      labelEditor = new LabelEditor(uiPreferences.label);
+      labelEditor = new LineEditor(uiPreferences.label);
       renderNow();
       return;
     }
@@ -1226,6 +1273,10 @@ function setupKeyListener(): void {
       : input.toLowerCase() === 'a' && displayMode === 'single' ? 'agents' : undefined;
     if (page) {
       overlay = overlay === page ? undefined : page;
+      if (overlay === 'inspection' && displayMode === 'overview') {
+        const selected = overviewView.selection(uiPreferences.filter, currentOverviewRowId());
+        if (selected) overviewView.acknowledge(selected.id);
+      }
       overlayPage = 0;
       uiNoticeUntil = 0;
       renderNow();
@@ -1234,6 +1285,9 @@ function setupKeyListener(): void {
     if (input === '\u001b') {
       if (overlay) {
         overlay = undefined;
+        renderNow();
+      } else if (displayMode === 'overview' && overviewView.search) {
+        overviewView.clearSearch();
         renderNow();
       } else {
         void focusSession(HUD_TMUX_SESSION).then(ok => {
@@ -1258,101 +1312,41 @@ function setupKeyListener(): void {
     if (input === 'c' || input === 'C') {
       uiPreferences.layout = uiPreferences.layout === 'standard' ? 'coexist' : 'standard';
       persistUi();
-      showUiNotice(`Layout: ${uiPreferences.layout} · current HUD`);
+      showUiNotice(`Layout: ${uiPreferences.layout}`);
       return;
     }
-    if (displayMode === 'overview') {
-      const rows = filteredSessions(overviewCache.get().sessions, uiPreferences.filter);
-      if (input === 'f' || input === 'F') {
-        uiPreferences.filter = uiPreferences.filter === 'all' ? 'attention' : 'all';
-        overviewSelectionId = undefined;
-        persistUi();
-        showUiNotice(`Overview: ${uiPreferences.filter}`);
-        return;
-      }
-      if (navigation) {
-        const selected = selectedSession(rows, overviewSelectionId, currentOverviewRowId());
-        overviewSelectionId = moveSelection(rows, selected?.id, direction);
-        uiNoticeUntil = 0;
-        renderNow();
-        return;
-      }
-      if (input === '\r' || input === '\n') {
-        const unavailable = () => {
-          showUiNotice('Session unavailable · refreshing overview');
-          void overviewCache.refresh(true).catch(() => undefined);
-        };
-        const selected = selectedSession(rows, overviewSelectionId, currentOverviewRowId());
-        if (!selected && overviewSelectionId !== undefined) {
-          unavailable();
-          return;
-        }
-        const visible = displayedOverviewRow();
-        if (!selected || !visible || visible.id !== selected.id || visible.tmuxSession !== selected.tmuxSession) {
-          showUiNotice('Select a visible session with j/k');
-          return;
-        }
-        if (!selected.tmuxSession) {
-          showUiNotice('Log only · no live HUD');
-          return;
-        }
-        void focusSession(selected.tmuxSession, selected.id).then(ok => {
-          if (!ok) unavailable();
-        });
-        return;
-      }
-    }
+    if (displayMode === 'overview' && overviewKey(input, navigation ? direction : 0)) return;
     let notice: string;
     if (input === 't' || input === 'T') {
       cycleToolDetailsMode();
-      notice = `Tool text: ${toolDetailsMode()} · current HUD`;
+      notice = `Tool text: ${toolDetailsMode()}`;
     } else if (input === 'd' || input === 'D') {
       toggleHudDetails();
-      notice = `History/info: ${hudDetailsExpanded() ? 'full' : 'compact'} · current HUD`;
+      notice = `History/info: ${hudDetailsExpanded() ? 'full' : 'compact'}`;
     } else {
       return;
     }
     persistUi();
     showUiNotice(notice);
   };
-  const input = createPasteReader(chunk => {
-    const { mouse, keys } = parseInput(chunk);
-    revealStatusHint();
-    if (labelEditor) {
-      editLabel(keys);
-      return;
-    }
-    if (mouse.handled) {
-      if (mouse.click === 'view') toggleDisplayMode();
-      else if (mouse.click === 'help') handleKey('?');
-      else if (mouse.wheel && (overlay || displayMode === 'overview')) handleKey(mouse.wheel > 0 ? 'j' : 'k');
+  setupHudInput({
+    wake: noteWakeSignal,
+    editor: () => labelEditor ?? overviewView.editor,
+    edited: editLine,
+    key: handleKey,
+    mouse: ({ click, wheel }) => {
+      if (click === 'view') toggleDisplayMode();
+      else if (click === 'help') handleKey('?');
+      else if (click && !overlay && displayMode === 'overview') {
+        const row = overviewCache.get().sessions.find(item => item.id === click.id);
+        if (!row || row.tmuxSession !== click.tmuxSession) return;
+        overviewView.selectedId = row.id;
+        overviewView.acknowledge(row.id);
+        uiNoticeUntil = 0;
+        renderNow();
+      } else if (wheel && (overlay || displayMode === 'overview')) handleKey(wheel > 0 ? 'j' : 'k');
       else renderNow();
-    }
-    // Once r opens the editor, the rest of this same read is label text.
-    const renameAt = keys.search(/[rR]/);
-    const commands = renameAt < 0 ? keys : keys.slice(0, renameAt + 1);
-    const tokens = commands.match(/\u001b\[[ABIO]|[?acdtfjkriACDTFJKRI\r\n\u0003\u0014]/g) ?? [];
-    if (tokens.join('') !== commands) return;
-    for (const token of tokens) handleKey(token);
-    if (labelEditor && commands.length < keys.length) editLabel(keys.slice(commands.length));
-  }, text => {
-    if (labelEditor) {
-      labelEditor.paste(text);
-      renderNow();
-    }
-  });
-  let escapeTimer: NodeJS.Timeout | undefined;
-  process.stdin.on('data', (data: Buffer) => {
-    noteWakeSignal();
-    if (escapeTimer) clearTimeout(escapeTimer);
-    input.write(decoder.write(data));
-    escapeTimer = setTimeout(() => {
-      input.flushEscape();
-      if (parseInput.flush() === '\u001b') {
-        if (labelEditor) editLabel('\u001b');
-        else handleKey('\u001b');
-      }
-    }, 80);
+    },
   });
 }
 
@@ -1378,10 +1372,7 @@ async function main(): Promise<void> {
   // Repaint immediately: the signal is the only toggle that does not go
   // through the key handler, and without this the view flipped but the pane
   // kept the old frame until the next tick — up to three seconds when idle.
-  process.on('SIGUSR1', () => {
-    toggleDisplayMode();
-    renderNow();
-  });
+  process.on('SIGUSR1', toggleDisplayMode);
   // `codex-hud --cycle-details`: the `t` key without focusing the pane.
   process.on('SIGUSR2', () => {
     noteWakeSignal();
@@ -1413,7 +1404,7 @@ async function main(): Promise<void> {
   });
 
   // Coalesce peer appends without running the current pane's binding probes.
-  const schedulePeerRefresh = (): void => {
+  const scheduleOverviewRefresh = (): void => {
     if (displayMode !== 'overview' || isShuttingDown || overviewWakeTimer) return;
     overviewWakeTimer = setTimeout(async () => {
       overviewWakeTimer = null;
@@ -1421,8 +1412,8 @@ async function main(): Promise<void> {
       lastOverviewRefreshMs = Date.now();
       try {
         await overviewCache.refresh(true);
-        renderNow();
-        if (overviewCollector.hasPendingChanges()) schedulePeerRefresh();
+        requestRender();
+        if (overviewCollector.hasPendingChanges()) scheduleOverviewRefresh();
       } catch { /* The regular refresh retries and retains the last snapshot. */ }
     }, Math.max(100, lastOverviewRefreshMs + 1000 - Date.now()));
   };
@@ -1430,21 +1421,12 @@ async function main(): Promise<void> {
     if (displayMode !== 'overview') return;
     overviewCollector.noteRolloutChanged(rolloutPath);
     noteWakeSignal();
-    schedulePeerRefresh();
+    scheduleOverviewRefresh();
   });
 
   hudFileWatcher.onRolloutChange(async (rolloutPath, event) => {
     const wakingOverview = displayMode === 'overview' && computeCadence().deepIdle;
     overviewCollector.noteRolloutChanged(rolloutPath);
-    if (wakingOverview) {
-      noteWakeSignal();
-      // Wake the data cache as well as the render timer. A refresh already
-      // in flight may precede this append, so consume one queued invalidation.
-      void overviewCache.refresh(true).then(async () => {
-        if (overviewCollector.hasPendingChanges()) await overviewCache.refresh(true);
-        renderNow();
-      }).catch(() => undefined);
-    }
     const generation = bindingGeneration;
     const currentPath = sessionFinder.getCurrentSession()?.path;
     const trackedAgent = agentActivityCollector.noteRolloutChanged(rolloutPath, event === 'add');
@@ -1465,11 +1447,12 @@ async function main(): Promise<void> {
       void refreshPaneDetectors();
     }
     if (displayMode === 'overview') {
-      // Respect the snapshot TTL: with a working session watcher these
-      // events can arrive in bursts across every active session.
-      void overviewCache.refresh().catch(() => {
-        // Keep the previous overview snapshot.
-      });
+      // The bound row already has an incremental result. Cold, shared or
+      // missing rows still need the coalesced fleet refresh on wake.
+      const row = overviewCache.get().sessions.find(item => item.id === currentOverviewRowId());
+      if (wakingOverview || !row || (row.targets?.length ?? 0) > 1 || rolloutPath !== currentPath || event !== 'change') {
+        scheduleOverviewRefresh();
+      }
     }
   });
 
@@ -1479,7 +1462,6 @@ async function main(): Promise<void> {
   // Paint a provisional frame immediately; the initial collector round used
   // to gate the first frame (~940ms measured, longer under load) and the
   // pane stayed blank for that whole time.
-  renderNow();
   // None of the first rounds is awaited: the render loop used to wait for
   // git and the project scan, so a session bound in the meantime stayed off
   // the pane until both finished — seconds under load. Each paints on its
@@ -1491,11 +1473,16 @@ async function main(): Promise<void> {
     gitCache.refresh(true),
     refreshSlowProject(true),
     ...(displayMode === 'overview' ? [overviewCache.refresh(true)] : []),
-  ]).then(() => renderNow());
+  ]).then(requestRender);
   void setupHeightFit();
-  startCollectorTimers();
+  // Spread background polling across panes launched together. The first
+  // frame, initial collection, input and file events do not wait for it.
+  const offsetMs = (process.pid * 37) % 250;
+  setTimeout(() => {
+    if (isRunning) startCollectorTimers();
+  }, offsetMs).unref();
 
-  // Start the render loop
+  // The first tick paints synchronously, before any collector result is awaited.
   await mainLoop();
 }
 

@@ -15,6 +15,13 @@ for (const width of [28, 60, 120]) {
   assert.match(contents, /Cannot read session log/);
   assert.match(contents, /Quota: unavailable/);
   assert.match(contents, /codex-hud --doctor --json/);
+  const waiting = { ...data, bindingInfo: { source: 'unbound', error: null,
+    waitingReason: 'Waiting for confirmed connection ownership' } };
+  const explanation = Array.from({ length: 20 }, (_, inspectionPage) =>
+    renderHud({ ...waiting, inspectionPage }, { width, maxLines: 5, showDetails: true })
+      .slice(1, -1).map(stripAnsi).join('')).join('');
+  assert.match(explanation, /Waiting for confirmed connection ownership/);
+  assert.doesNotMatch(explanation, /Send a message in Codex/);
 }
 const overview = { ...data, inspectionVisible: false, displayMode: 'overview', overviewSelectionId: 'selected',
   overview: { sessions: [{ id: 'selected', tmuxSession: target, title: 'Fix important failure', projectName: 'project',

@@ -60,6 +60,22 @@ esac
   assert.deepEqual(healthy.errors, []);
   assert.equal(healthy.codexHome, path.join(home, '.codex'));
   assert.equal(healthy.sessionsDir, path.join(home, '.codex', 'sessions'));
+  const pane = tmux('display-message', '-p', '-t', 'fixture', '#{pane_id}').toString().trim();
+  const panePid = Number(tmux('display-message', '-p', '-t', pane, '#{pane_pid}'));
+  tmux('set-option', '-t', 'fixture', '@codex_hud_pane', pane);
+  const diagnostics = (fields) => {
+    const value = { pid: process.pid, parentPid: process.ppid, namespace: healthy.namespace,
+      updatedAt: new Date().toISOString(), ...fields };
+    tmux('set-option', '-t', 'fixture', '@codex_hud_diagnostics', Buffer.from(JSON.stringify(value)).toString('base64'));
+    return JSON.parse(doctor(['--json']).stdout).panes.find(item => item.pane === pane);
+  };
+  const changed = diagnostics({});
+  assert.equal(changed.diagnosticsFresh, false, 'a different live process cannot certify a reused pane');
+  assert.equal(changed.diagnosticsStatus, 'pane-changed');
+  const stale = diagnostics({ pid: panePid, updatedAt: new Date(Date.now() - 60000).toISOString() });
+  assert.equal(stale.diagnosticsStatus, 'stale');
+  assert.ok(stale.diagnosticsAgeMs >= 60000);
+  tmux('set-option', '-u', '-t', 'fixture', '@codex_hud_pane');
 
   for (const [variable, field] of [['CODEX_HOME', 'codexHome'], ['CODEX_SESSIONS_PATH', 'sessionsDir']]) {
     const missing = { [variable]: path.join(root, 'missing') };

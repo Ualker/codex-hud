@@ -11,8 +11,42 @@ function stripTerminalSequences(value: string): string {
     .replace(/[\u202A-\u202E\u2066-\u2069]/g, '');
 }
 
+/** Spaces, commas and semicolons can all be part of the same credential. */
+function redactHeaders(value: string): string {
+  const header = /(["']?)(?:(?:proxy-)?authorization|(?:set-)?cookie|(?:x-)?api-key|x-auth-token)(["']?)[ \t]*:[ \t]*/gi;
+  let result = '';
+  let cursor = 0;
+  for (let match; (match = header.exec(value));) {
+    let start = header.lastIndex;
+    // A curl argument quotes the whole header, JSON quotes its key and
+    // value separately, and a plain HTTP header extends to the line end.
+    const [, outerQuote, keyQuote] = match;
+    let quote = outerQuote;
+    if (keyQuote) {
+      quote = value[start] === '"' || value[start] === "'" ? value[start] : '';
+      if (quote) start++;
+    }
+    let end = start;
+    while (end < value.length) {
+      if (quote) {
+        if (value[end] === quote) break;
+        if (value[end] === '\\') end++;
+      } else if (value[end] === '\r' || value[end] === '\n') {
+        // A folded header continues on an indented line.
+        const next = value[end + 1];
+        if (next !== ' ' && next !== '\t' && next !== '\n') break;
+      }
+      end++;
+    }
+    result += value.slice(cursor, start) + '***';
+    cursor = end;
+    header.lastIndex = end;
+  }
+  return result + value.slice(cursor);
+}
+
 function redactSensitiveText(value: string): string {
-  let redacted = value;
+  let redacted = redactHeaders(value);
 
   redacted = redacted.replace(
     /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^@\s/]+)@/gi,
@@ -33,11 +67,7 @@ function redactSensitiveText(value: string): string {
     '$1***'
   );
   redacted = redacted.replace(
-    /((?:"|')?(?:api[-_]?key|token|access[-_]?token|password|passwd|secret|client[-_]?secret|authorization|cookie|credential)(?:"|')?\s*:\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s,;}]+)/gi,
-    '$1***'
-  );
-  redacted = redacted.replace(
-    /((?:authorization|proxy-authorization|cookie|x-api-key|api-key)\s*:\s*)(?:Bearer\s+|Basic\s+)?[^'"\s]+/gi,
+    /((?:"|')?(?:api_?key|token|access[-_]?token|password|passwd|secret|client[-_]?secret|credential)(?:"|')?\s*:\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;}'"]+)/gi,
     '$1***'
   );
 

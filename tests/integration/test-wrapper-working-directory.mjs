@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { publishDiagnostics, useControlClient } from '../helpers/attached-wrapper.mjs';
 
 const source = fileURLToPath(new URL('../..', import.meta.url));
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-cwd-')));
@@ -27,7 +28,8 @@ function writeReport(name, value) {
   fs.writeFileSync(temporary, JSON.stringify(value));
   fs.renameSync(temporary, file);
 }`;
-fs.writeFileSync(path.join(fixture, 'dist/index.js'), `${reportWriter}
+useControlClient(path.join(root, 'bin'));
+fs.writeFileSync(path.join(fixture, 'dist/index.js'), `${publishDiagnostics}${reportWriter}
 const report = {pid: process.pid, cwd: process.cwd(), hudCwd: process.env.CODEX_HUD_CWD, label: process.env.CODEX_HUD_LABEL, signals: 0};
 const save = () => writeReport('hud', report);
 for (const signal of ['SIGUSR1','SIGUSR2']) process.on(signal, () => {report.signals++; save();});
@@ -63,18 +65,17 @@ try {
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120');
   for (const args of [['--cd', '../project b'], [`--cd=${projectB}`], ['-C../project b'], ['-c', '--cd', '--', '-C', '../project b']]) {
     for (const name of ['main', 'hud']) fs.rmSync(path.join(root, `${name}.json`), { force: true });
-    const child = spawn(path.join(fixture, 'bin/codex-hud'), ['--new-session', '--label', 'Project label', '--layout', 'coexist', ...args], { cwd: projectA, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(path.join(fixture, 'bin/codex-hud'), ['--new-session', '--label', 'Project label', '--layout', 'coexist', ...args], { cwd: projectA, env, stdio: ['pipe', 'pipe', 'pipe'] });
     children.push(child);
     let output = '';
     child.stdout.on('data', chunk => output += chunk); child.stderr.on('data', chunk => output += chunk);
-    const closed = new Promise(resolve => child.once('close', resolve));
     let session;
     await until(() => { session = tmux('list-sessions', '-F', '#{session_name}').split('\n').find(name => name.startsWith('codex-hud-')); return session; }, 'session creation');
-    children.push(spawn('tmux', ['-C', 'attach-session', '-t', session], { env, stdio: ['pipe', 'ignore', 'ignore'] }));
     await until(() => {
       return fs.existsSync(path.join(root, 'main.json')) && fs.existsSync(path.join(root, 'hud.json'));
     }, `wrapper startup: ${output}`);
-    await closed; // A non-TTY attach may fail after both panes have launched.
+    assert.equal(child.exitCode, null, output);
+    assert.equal(tmux('display-message', '-p', '-t', session, '#{session_attached}'), '1', output);
     const expected = args.includes('--') ? projectA : projectB;
     assert.equal(read('main').cwd, expected, output);
     assert.equal(read('hud').hudCwd, expected);

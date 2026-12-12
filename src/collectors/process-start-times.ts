@@ -9,6 +9,14 @@ const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 8000;
 
 type StartFact = [pid: string, startedAt: number, checkedAt: number];
+const START_TTL_MS = 750;
+
+function freshStarts(key: string): StartFact[] {
+  const now = Date.now();
+  return (readSharedSnapshot(key, START_TTL_MS, reviveStarts, now) ?? [])
+    .filter(([, , checkedAt]) => checkedAt <= now && now - checkedAt <= START_TTL_MS);
+}
+
 function reviveStarts(raw: unknown): StartFact[] | null {
   return Array.isArray(raw) && raw.length <= 512 && raw.every(row =>
     Array.isArray(row) && row.length === 3 && /^\d+$/.test(row[0]) &&
@@ -56,10 +64,7 @@ export async function getProcessStartTimesMs(pids: readonly string[]): Promise<M
   // No command lines or hook arguments are persisted: only PID/birth-time
   // facts, shared briefly across panes in the same account. /proc stays local.
   const cacheKey = `process-starts-${getCodexDataNamespace()}`;
-  const now = Date.now();
-  const cached = (readSharedSnapshot(cacheKey, 750, reviveStarts) ?? [])
-    .filter(row => now - row[2] <= 750 && row[2] <= now);
-  for (const [pid, at] of cached) {
+  for (const [pid, at] of freshStarts(cacheKey)) {
     if (valid.includes(pid) && isProcessAlive(pid)) starts.set(pid, at);
   }
   const missing = valid.filter(pid => !starts.has(pid));
@@ -86,8 +91,9 @@ export async function getProcessStartTimesMs(pids: readonly string[]): Promise<M
   } finally {
     finishProbe();
   }
-  if (starts.size > 0) {
-    const merged = new Map(cached.map(row => [row[0], row]));
+  if (missing.some(pid => starts.has(pid))) {
+    // Another probe can publish a different PID while ps is running.
+    const merged = new Map(freshStarts(cacheKey).map(row => [row[0], row]));
     // Reusing another HUD's fact must not renew its original deadline.
     for (const pid of missing) {
       const at = starts.get(pid);

@@ -32,7 +32,7 @@ run_case() {
   export TMUX_HEIGHT="$base_height"
   export TMUX_AUTO="$auto_setting"
   export TMUX_ADAPTIVE="$adaptive_setting"
-  export TMUX_HEIGHT_MIN="5"
+  export TMUX_HEIGHT_MIN="${12:-5}"
   export TMUX_HEIGHT_MAX="12"
   export TMUX_PANE_WIDTH="$width"
   export TMUX_PANE_HEIGHT="$base_height"
@@ -126,6 +126,10 @@ export TMUX_FIT_HEIGHT="30"
 run_case 120 60 5 10 12 "1" "1" "" "0" "1" "%1"
 export TMUX_FIT_HEIGHT="2"
 run_case 120 60 5 10 5 "1" "1" "" "0" "1" "%1"
+run_case 120 60 5 10 2 "1" "1" "" "0" "1" "%1" auto
+export TMUX_MANUAL_HEIGHT="8"
+run_case 120 60 5 10 8 "1" "1" "" "0" "1" "%1" auto
+unset TMUX_MANUAL_HEIGHT
 export TMUX_FIT_HEIGHT="9"
 run_case 70 60 5 5 5 "0" "0" "" "0" "1" "%1"
 unset TMUX_FIT_HEIGHT

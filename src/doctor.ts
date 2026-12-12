@@ -59,17 +59,17 @@ async function printJsonReport(): Promise<void> {
     panes: [] as object[], errors };
   try {
     const noStart = await exec('tmux', ['-N', '-V'], { timeout: 3000 }).then(() => ['-N'], () => []);
-    const format = `#{session_name} #{pane_id} #{pane_dead} #{@codex_hud_pane} #{${DIAGNOSTICS_OPTION}}`;
+    const format = `#{session_name} #{pane_id} #{pane_dead} #{@codex_hud_pane} #{pane_pid} #{${DIAGNOSTICS_OPTION}}`;
     const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F', format], {
       timeout: 3000, maxBuffer: 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
     });
     for (const line of stdout.trim().split('\n')) {
-      const match = /^(\S+) (%\d+) ([01]) (%\d+)(?: (\S+))?$/.exec(line);
+      const match = /^(\S+) (%\d+) ([01]) (%\d+) (\d+)(?: (\S+))?$/.exec(line);
       if (!match || match[2] !== match[4])
         continue;
       let runtime: Record<string, unknown> | null = null;
       try {
-        const value = JSON.parse(Buffer.from(match[5] ?? '', 'base64').toString('utf8'));
+        const value = JSON.parse(Buffer.from(match[6] ?? '', 'base64').toString('utf8'));
         if (value && typeof value === 'object')
           runtime = value;
       }
@@ -77,15 +77,24 @@ async function printJsonReport(): Promise<void> {
       if (runtime?.namespace && runtime.namespace !== namespace) continue;
       const scopeVerified = runtime?.namespace === namespace;
       let alive = false;
-      if (typeof runtime?.pid === 'number')
+      if (typeof runtime?.pid === 'number' && Number.isSafeInteger(runtime.pid) && runtime.pid > 0)
         try {
           process.kill(runtime.pid, 0);
           alive = true;
         }
         catch { /* Exited owner. */ }
-      const age = typeof runtime?.updatedAt === 'string' ? Date.now() - Date.parse(runtime.updatedAt) : Infinity;
+      const age = typeof runtime?.updatedAt === 'string' ? Date.now() - Date.parse(runtime.updatedAt) : NaN;
+      // A respawn preserves session options. A current timestamp from a
+      // surviving old renderer must not certify the replacement pane.
+      const panePid = Number(match[5]);
+      const replaced = runtime?.parentPid !== undefined && runtime.pid !== panePid && runtime.parentPid !== panePid;
+      const diagnosticsStatus = match[3] === '1' ? 'dead-pane'
+        : !runtime ? 'missing' : !scopeVerified ? 'unverified-scope'
+        : replaced ? 'pane-changed' : !alive ? 'renderer-exited'
+        : age >= 0 && age < 30000 ? 'fresh' : 'stale';
       report.panes.push({ tmuxSession: match[1], pane: match[2], dead: match[3] === '1', scopeVerified,
-        diagnosticsFresh: scopeVerified && alive && match[3] === '0' && age >= 0 && age < 30000,
+        diagnosticsFresh: diagnosticsStatus === 'fresh', diagnosticsStatus,
+        diagnosticsAgeMs: scopeVerified && Number.isFinite(age) ? age : null,
         runtime: scopeVerified ? runtime : null });
     }
   }

@@ -964,6 +964,41 @@ try {
   assert.equal(reloadFrom(overlap)['%2'], null,
     'a cold HUD cannot turn an ambiguous startup into a unique pairing by dropping the unverified sibling');
 
+  // The first ps can see only a live TUI, before it launches the daemon.
+  // The daemon then writes another pane's snapshot under its launch pane.
+  const tuiOnly = `${fixturePid(200)} 1 -zsh\n${process.pid} ${fixturePid(200)} ${NATIVE}\n`;
+  fs.writeFileSync(tablePath, tuiOnly);
+  executeSql(dbPath, 'DELETE FROM logs');
+  const launching = started();
+  assert.equal((await resolve('%2', launching)).session, null);
+  fs.writeFileSync(path.join(home, 'shell_snapshots', `${THREAD_B}.${BigInt(Date.now()) * 1_000_000n}.sh`),
+    "export TMUX_PANE='%2'\n");
+  const connected = Math.floor(Date.now() / 1000);
+  executeSql(dbPath, `INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id, process_uuid) VALUES
+    (${connected}, 0, 'INFO', 't', 'connected app-server platform', NULL, 'pid:${process.pid}:runner'),
+    (${connected}, 100000000, 'INFO', 't', '${q(span('thread/start', 41))}', '${THREAD_A}', '${liveDaemonUuid}'),
+    (${connected + 3}, 0, 'INFO', 't', '${q(span('thread/start', 42))}', '${THREAD_B}', '${liveDaemonUuid}')`);
+  assert.equal((await resolve('%2', launching)).session, null,
+    'a connect line racing the process table must not expose a sibling snapshot');
+  assert.match(launching.getDiagnostics().waitingReason, /connection ownership/);
+  assert.equal(launching.getDiagnostics().error, null, 'unproven ownership is not a failed query');
+  fs.appendFileSync(tablePath, `${process.ppid} 1 ${DAEMON} app-server --listen unix:// --managed-daemon\n`);
+  assert.equal((await resolve('%2', launching)).session?.path, rolloutA,
+    'a live launcher alone cannot certify the absence of a daemon for five minutes');
+  assert.equal(launching.getDiagnostics().daemonConnectionId, 41);
+  assert.equal(launching.getDiagnostics().waitingReason, undefined);
+
+  // A prior in-process TUI used the same numeric PID. Neither kind of old
+  // server evidence can exclude today's client from the managed daemon.
+  for (const thread of ['NULL', `'${THREAD_D}'`]) {
+    executeSql(dbPath, `INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id, process_uuid)
+      VALUES (${born / 1000 - 3600}, 0, 'INFO', 't', '${q(span('thread/start', 7))}', ${thread}, 'pid:${process.pid}:retired')`);
+    const current = await resolve('%2', started());
+    assert.equal(current.session?.path, rolloutA, 'a reused PID cannot inherit a retired in-process server');
+    assert.equal(current.finder.getDiagnostics().daemonConnectionId, 41);
+    executeSql(dbPath, `DELETE FROM logs WHERE process_uuid = 'pid:${process.pid}:retired'`);
+  }
+
   console.log('test-session-finder-daemon: PASS');
 } finally {
   for (const [key, value] of Object.entries(saved)) {

@@ -20,20 +20,14 @@
  * sessions, which is exactly where the question exists.
  */
 
-import { execFile } from 'child_process';
-
 import type { TurnActivity } from '../types.js';
-import { startProbe } from '../utils/probe-latency.js';
+import { getPaneProcessId, readProcessTable } from './process-probes.js';
 import { isCodexProcessCommand } from './runtime-hooks.js';
 
 export const LIVENESS_PROBE_INTERVAL_MS = 60_000;
 /** A rollout event this recent proves Codex alive without any spawn. */
 export const LIVENESS_EVENT_GRACE_MS = 60_000;
 
-/** Matches the session-finder probe budget, set for this machine's measured
- * 0.7-2.1s spawn latency under load. */
-const SPAWN_TIMEOUT_MS = 8000;
-const PS_MAX_BUFFER = 10 * 1024 * 1024;
 /** Generous bound on one pane's descendant walk. */
 const MAX_TREE_PIDS = 64;
 
@@ -151,36 +145,9 @@ type PaneProcessProbe = (pane: string) => Promise<PaneCodexProbeResult | null>;
 async function probePaneForCodex(
   pane: string
 ): Promise<PaneCodexProbeResult | null> {
-  const run = (
-    file: string,
-    args: readonly string[]
-  ): Promise<string | null> =>
-    new Promise((resolve) => {
-      const finishProbe = startProbe(file === 'ps' ? 'ps' : 'tmux');
-      execFile(
-        file,
-        args,
-        {
-          encoding: 'utf8',
-          timeout: SPAWN_TIMEOUT_MS,
-          maxBuffer: PS_MAX_BUFFER,
-        },
-        (error, stdout) => {
-          finishProbe();
-          resolve(error ? null : stdout);
-        }
-      );
-    });
-
-  const panePid = (
-    await run('tmux', ['display-message', '-p', '-t', pane, '#{pane_pid}'])
-  )?.trim();
-  if (!panePid || !/^\d+$/.test(panePid)) {
-    return null;
-  }
-  // procps honors the HUD's COLUMNS. Keep long executable paths and launch
-  // flags intact, as the session-finder process probe already does.
-  const table = await run('ps', ['-axww', '-o', 'pid=,ppid=,command=']);
+  const panePid = await getPaneProcessId(pane);
+  if (!panePid) return null;
+  const table = await readProcessTable();
   if (table === null) {
     return null;
   }

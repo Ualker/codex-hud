@@ -33,6 +33,13 @@ try {
     fs.writeFileSync(timestamp, 'Tue Jan 2 00:00:00 2024');
     assert.notEqual((await getProcessStartTimesMs([pid])).get(pid), first, 'merging another PID must not extend a cached fact deadline');
     assert.equal(fs.readFileSync(count, 'utf8'), 'xxx');
+    now += 1000;
+    const other = String(process.ppid);
+    await Promise.all([getProcessStartTimesMs([pid]), getProcessStartTimesMs([other])]);
+    const calls = fs.readFileSync(count, 'utf8');
+    assert.equal(calls, 'xxxxx');
+    assert.equal((await getProcessStartTimesMs([pid, other])).size, 2);
+    assert.equal(fs.readFileSync(count, 'utf8'), calls, 'concurrent probes for distinct PIDs preserve both facts');
   }
   console.log('test-process-start-times: PASS');
 } finally {

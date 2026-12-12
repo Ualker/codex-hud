@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { SessionOverviewItem, HudDisplayMode } from '../types.js';
+import type { SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
+import { sessionTitle } from '../utils/privacy.js';
 import { sanitizeTerminalText } from '../render/colors.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { hudBindingRowId, isHudBindingOwnerAlive } from '../collectors/open-huds.js';
@@ -9,7 +10,6 @@ export async function saveWorkingDirectory(session: string | undefined, cwd: str
   if (!session) return;
   await exec('tmux', ['set-option', '-q', '-t', session, '@codex_hud_cwd', cwd], { timeout: 1500 });
 }
-export type OverviewFilter = 'all' | 'attention';
 export interface UiPreferences {
   mode: HudDisplayMode;
   details: 'compact' | 'full';
@@ -17,12 +17,13 @@ export interface UiPreferences {
   layout: 'standard' | 'coexist';
   label: string;
   filter: OverviewFilter;
+  pinned: string[];
 }
 const option = '@codex_hud_ui';
 const keys = { mode: 'CODEX_HUD_MODE', details: 'CODEX_HUD_DETAILS', tools: 'CODEX_HUD_TOOL_DETAILS', layout: 'CODEX_HUD_LAYOUT', label: 'CODEX_HUD_LABEL' } as const;
-const choices = { mode: ['single', 'overview'], details: ['compact', 'full'], tools: ['targets', 'full', 'off'], layout: ['standard', 'coexist'], filter: ['all', 'attention'] } as const;
+const choices = { mode: ['single', 'overview'], details: ['compact', 'full'], tools: ['targets', 'full', 'off'], layout: ['standard', 'coexist'], filter: ['all', 'attention', 'running', 'waiting', 'completed'] } as const;
 export function normalizePreferences(raw: unknown): UiPreferences {
-  const defaults: UiPreferences = { mode: 'single', details: 'compact', tools: 'targets', layout: 'standard', label: '', filter: 'all' };
+  const defaults: UiPreferences = { mode: 'single', details: 'compact', tools: 'targets', layout: 'standard', label: '', filter: 'all', pinned: [] };
   if (!raw || typeof raw !== 'object')
     return defaults;
   const values = raw as Record<string, unknown>;
@@ -32,6 +33,11 @@ export function normalizePreferences(raw: unknown): UiPreferences {
   }
   if (typeof values.label === 'string')
     defaults.label = Array.from(sanitizeTerminalText(values.label)).slice(0, 80).join('');
+  if (Array.isArray(values.pinned)) {
+    // Keep the encoded tmux preference well inside the 16 KiB read budget.
+    defaults.pinned = [...new Set(values.pinned.filter((id): id is string =>
+      typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id)))].slice(0, 32);
+  }
   return defaults;
 }
 function seeds(): Record<string, string | undefined> { return Object.fromEntries(Object.entries(keys).map(([k, v]) => [k, process.env[v]])); }
@@ -72,8 +78,23 @@ export function savePreferences(session: string | undefined, preferences: UiPref
 export function needsAttention(row: SessionOverviewItem): boolean {
   return (row.pendingQuestionCount ?? 0) > 0 || row.unavailable === true || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(row.turnActivity?.phase ?? '');
 }
-export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFilter): SessionOverviewItem[] {
-  return filter === 'attention' ? rows.filter(needsAttention) : rows;
+export function isWorkingPhase(phase?: TurnPhase): boolean {
+  return phase === 'thinking' || phase === 'running-tool' || phase === 'responding';
+}
+function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'attention') return needsAttention(row);
+  if (row.unavailable || row.neverStarted || row.freshPrompt) return false;
+  const phase = row.turnActivity?.phase;
+  if (phase === 'awaiting-approval' || (row.pendingQuestionCount ?? 0) > 0) return filter === 'waiting';
+  return filter === 'running' ? isWorkingPhase(phase) : filter === 'completed' && phase === 'idle';
+}
+export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFilter, query = ''): SessionOverviewItem[] {
+  const needle = query.trim().normalize().toLowerCase();
+  if (!needle && filter === 'all') return rows;
+  return rows.filter(row => matchesFilter(row, filter) && (!needle ||
+    [sessionTitle(row.title), row.label, row.projectName, row.tmuxSession, row.tmuxPane, row.id]
+      .some(value => value?.normalize().toLowerCase().includes(needle))));
 }
 export function moveSelection(rows: SessionOverviewItem[], selected: string | undefined, delta: number): string | undefined {
   if (!rows.length)
