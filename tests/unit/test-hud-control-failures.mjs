@@ -34,8 +34,16 @@ tmux() {
       esac ;;
     show-options) [[ "$FAILURE" != attachment ]] || return 1; printf '%s\n' DISPLAY ATTACH_TEST ;;
     display) echo 80 ;;
-    display-message) echo 12345 ;;
+    display-message)
+      if [[ "$FAILURE" == dead && "\${!#}" == '#{?pane_dead,dead,#{pane_pid}}' ]]; then
+        echo dead
+      elif [[ "$FAILURE" == missing && "$4" == %2 ]]; then
+        echo ''
+      else
+        echo 12345
+      fi ;;
     respawn-pane)
+      if [[ "$FAILURE" == dead && "$2" == -k ]]; then return 1; fi
       echo "RESPAWN $session_name" >&2
       [[ "$FAILURE" != respawn && !( "$FAILURE" == partial && "$session_name" == second ) ]] ;;
   esac
@@ -50,12 +58,13 @@ else
 fi
 `;
 for (const stored of ['yes', 'no']) {
-  for (const failure of ['none', 'respawn', 'startup', 'height', 'attachment', ...(stored === 'yes' ? ['command'] : [])]) {
+  for (const failure of ['none', 'dead', 'missing', 'respawn', 'startup', 'height', 'attachment', ...(stored === 'yes' ? ['command'] : [])]) {
     const result = spawnSync('bash', ['-c', script], { encoding: 'utf8',
       env: { ...process.env, STORED: stored, FAILURE: failure, SCOPE: 'one' } });
-    assert.equal(result.status, failure === 'none' ? 0 : 1, `${stored}/${failure}: ${result.stderr}`);
-    assert.equal(result.stdout.includes('Reloaded HUD pane'), failure === 'none', 'failure never reports success');
-    if (['height', 'command', 'attachment'].includes(failure)) {
+    const succeeds = failure === 'none' || failure === 'dead';
+    assert.equal(result.status, succeeds ? 0 : 1, `${stored}/${failure}: ${result.stderr}`);
+    assert.equal(result.stdout.includes('Reloaded HUD pane'), succeeds, 'failure never reports success');
+    if (['height', 'command', 'attachment', 'missing'].includes(failure)) {
       assert.doesNotMatch(result.stderr, /RESPAWN/, 'preparation failure must not kill the old HUD');
     }
   }

@@ -55,6 +55,9 @@ try {
   const name=list()[0], hud=option(name,'pane'), main=option(name,'main_pane');
   const mainPid=tmux('display','-pt',main,'#{pane_pid}');
   const firstCommand=tmux('display','-pt',hud,'#{pane_start_command}');
+  assert.match(firstCommand, /^bash -c "cd /, 'the quoted command must run with Bash even when the server uses /bin/sh');
+  assert.equal(tmux('display','-pt',hud,'#{pane_dead}'), '0');
+  await waitFor(() => Boolean(option(name, 'diagnostics')), 'the original renderer started in the non-ASCII checkout');
   const hook=hooks(name,'client-resized')[0];
   assert.ok(hook);
   tmux('set-hook','-t',name,'client-resized[23]','display-message user-hook');

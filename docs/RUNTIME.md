@@ -6,6 +6,8 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 ## English
 
+The wrapper passes the renderer command to Bash explicitly on split and reload. This preserves non-ASCII paths and quoted settings even when tmux uses `/bin/sh`. Reload checks `pane_dead` before considering the PID. tmux 3.8 can leave a dead pane's PID empty. A verified dead HUD is revived without `-k`, so an intervening live process cannot be replaced.
+
 For a new session, tmux queues the Codex launch after a successful attach. A failed initial attach or split can remove only this launcher's unfinished, unattached session. A later attach reuses the existing shell. Reload verifies the pane command and process generation before replacing the renderer. It then checks two consecutive readings of the new PID, main pane, scope, collector health and any previously bound session ID. A concurrent thread switch fails verification and leaves the main pane running.
 
 The first completed binding check publishes diagnostics promptly, followed by the normal ten-second interval. `--doctor --json` reports `diagnosticsAgeMs` and `diagnosticsStatus`. A report older than 30 seconds is stale. For new renderers the pane PID must match the renderer or its supervisor. A missing, dead, replaced or unverified owner cannot certify a fresh HUD.
@@ -53,6 +55,8 @@ Unexpected global exceptions stop the renderer. The wrapper restarts only that p
 The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and four concurrent long-log readers. `npm run bench:runtime` also exercises 1/5/20 full HUD processes, process binding, SQLite, tmux, Git, watchers and continuous log appends. Supported tmux tests and runtime benchmarks use private servers or substitutes. Legacy manual tmux/install entry points are retired. Runtime benchmarks clean up on success; failures retain per-HUD metrics, bounded stdout/stderr and exit details, and print their diagnostics directory.
 
 ## 中文
+
+创建分屏和重载时，启动器明确使用 Bash 解析 HUD 命令。即使 tmux 默认使用 `/bin/sh`，包含中文或引号的路径和设置也能原样传入。重载会先核对 `pane_dead`，兼容 tmux 3.8 在进程退出后不再返回 PID 的情况。已确认退出的 HUD 恢复时不使用 `-k`，避免替换期间新启动的进程。
 
 新会话的 tmux 命令队列在连接成功后才执行 Codex。分屏或初次接入失败时，只清理本次启动占有且无人连接的未完成会话。重新接入已有会话沿用原来的 shell。重载会先核对 HUD 的启动命令和进程，替换后连续两次检查新进程、主 pane、数据范围、采集状态和此前已绑定的会话 ID。若用户同时切换了会话，验证会返回失败并保留主 pane。
 

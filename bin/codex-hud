@@ -1064,8 +1064,8 @@ HUD_PASSTHROUGH_ENV_VARS=(
 # The HUD pane's launch command. Also rebuilt by --reload so a respawn bakes
 # the caller's *current* environment instead of reviving values frozen at
 # session creation. %q throughout: CODEX_HUD_NOTIFY_CMD in particular carries
-# quotes and spaces, and a value with a single quote would cut a '...'-style
-# interpolation in half.
+# quotes and spaces. Both split and respawn must use bash -c since %q may
+# emit ANSI-C quotes that the tmux default shell cannot parse.
 build_hud_pane_command() {
     local cwd="$1"
     local main_pane_id="$2"
@@ -1260,12 +1260,12 @@ create_session() {
     if [[ "$HUD_POSITION" == "top" ]]; then
         # Split at top, then swap panes
         local hud_pane_id
-        hud_pane_id=$(tmux split-window -v -t "$SESSION_NAME" -l "$HUD_HEIGHT" -b -P -F "#{pane_id}" "$hud_cmd")
+        hud_pane_id=$(tmux split-window -v -t "$SESSION_NAME" -l "$HUD_HEIGHT" -b -P -F "#{pane_id}" bash -c "$hud_cmd")
         tmux select-pane -t "$main_pane_id"
     else
         # Default: bottom
         local hud_pane_id
-        hud_pane_id=$(tmux split-window -v -t "$SESSION_NAME" -l "$HUD_HEIGHT" -P -F "#{pane_id}" "$hud_cmd")
+        hud_pane_id=$(tmux split-window -v -t "$SESSION_NAME" -l "$HUD_HEIGHT" -P -F "#{pane_id}" bash -c "$hud_cmd")
         tmux select-pane -t "$main_pane_id"
     fi
     tmux set-option -t "$SESSION_NAME" history-limit "$inherited_history_limit"
@@ -1696,9 +1696,12 @@ find_all_hud_sessions() {
 reload_hud_pane_for_session() {
     local session_name="$1"
     local hud_pane main_pane main_pid pane_pid old_node old_binding owner started
+    # tmux 3.8 leaves pane_pid empty after exit. Earlier versions retain the
+    # old PID. Use the explicit dead flag for both, including the final check.
+    local pane_state='#{?pane_dead,dead,#{pane_pid}}'
     hud_pane=$(tmux show-option -t "$session_name" -qv @codex_hud_pane) || return 1
     [[ "$hud_pane" =~ ^%[0-9]+$ ]] && pane_exists_in_session "$session_name" "$hud_pane" || return 1
-    pane_pid=$(tmux display-message -p -t "$hud_pane" '#{pane_pid}') || return 1
+    pane_pid=$(tmux display-message -p -t "$hud_pane" "$pane_state") || return 1
     owner=$(hud_session_checkout "$session_name" "$hud_pane" reload) || return 1
     if [[ ! "$owner" -ef "$HUD_DIR" ]]; then
         "$owner/bin/codex-hud" --reload --target "$session_name"
@@ -1713,7 +1716,7 @@ reload_hud_pane_for_session() {
     [[ "$main_pane" =~ ^%[0-9]+$ && "$main_pane" != "$hud_pane" ]] || return 1
     pane_exists_in_session "$session_name" "$main_pane" || return 1
     main_pid=$(tmux display-message -p -t "$main_pane" '#{pane_pid}') || return 1
-    [[ "$main_pid" =~ ^[0-9]+$ && "$pane_pid" =~ ^[0-9]+$ ]] || return 1
+    [[ "$main_pid" =~ ^[0-9]+$ && ( "$pane_pid" == dead || "$pane_pid" =~ ^[0-9]+$ ) ]] || return 1
     build_hud || return 1
     # Rebuild the pane command so the relaunch bakes the caller's *current*
     # environment (CODEX_HUD_NOTIFY_CMD and friends) instead of reviving the
@@ -1733,7 +1736,10 @@ reload_hud_pane_for_session() {
     set_fixed_hud_height "$session_name" "$hud_pane" "$HUD_HEIGHT" "$main_pane" || return 1
     stored_start=$(tmux show-option -t "$session_name" -qv @codex_hud_session_start)
     stored_toggle=$(tmux show-option -t "$session_name" -qv @codex_hud_toggle_key)
-    local respawn=(respawn-pane -k -t "$hud_pane")
+    local respawn=(respawn-pane)
+    # A dead pane can be revived without killing a racing replacement.
+    if [[ "$pane_pid" != dead ]]; then respawn+=(-k); fi
+    respawn+=(-t "$hud_pane")
     if [[ -n "$stored_cwd" && -n "$stored_start" ]]; then
         pane_width=$(tmux display -p -t "$hud_pane" "#{pane_width}" 2>/dev/null || true)
         if ! [[ "$pane_width" =~ ^[0-9]+$ ]]; then
@@ -1741,14 +1747,14 @@ reload_hud_pane_for_session() {
         fi
         local pane_command
         pane_command=$(build_hud_pane_command "$stored_cwd" "$main_pane" "$session_name" "$stored_start" "$stored_toggle" "$HUD_HEIGHT" "$pane_width") || return 1
-        respawn+=("$pane_command")
+        respawn+=(bash -c "$pane_command")
     fi
     old_node=$(resolve_hud_node_pid "$session_name" "$hud_pane") || old_node=""
     old_binding=$(tmux show-option -qv -t "$session_name" @codex_hud_bound) || return 1
     started=$(node -e 'process.stdout.write(String(Date.now()))') || return 1
     # Building can take a while. Revalidate both pane generations before -k.
     if [[ "$(tmux display-message -p -t "$main_pane" '#{pane_pid}')" != "$main_pid" ||
-          "$(tmux display-message -p -t "$hud_pane" '#{pane_pid}')" != "$pane_pid" ]]; then
+          "$(tmux display-message -p -t "$hud_pane" "$pane_state")" != "$pane_pid" ]]; then
         warn "Pane changed during reload preparation in $session_name. No pane was replaced."
         return 1
     fi

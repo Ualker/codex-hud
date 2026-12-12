@@ -3,6 +3,10 @@
 # single generated word. Nothing from pane_start_command is executed.
 hud_checkout_from_command() {
     local command="$1" word entry suffix quote="'" escaped_quote="\\'"
+    # tmux prints the argv prefix separately from the quoted command.
+    if [[ "$command" == 'bash -c "cd '* ]]; then
+        command="${command#bash -c }"
+    fi
     if [[ "$command" == \"*\" ]]; then
         command="${command:1:${#command}-2}"
         command="${command//\\\\/\\}"
