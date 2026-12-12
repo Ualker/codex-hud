@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { publishDiagnostics, useControlClient } from '../helpers/attached-wrapper.mjs';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 // Exercise both the pane command and nested tmux resize hooks in a quoted path.
@@ -40,7 +41,8 @@ fs.writeFileSync(process.env.HUD_TEST_ROOT + '/' + process.env.TMUX_PANE + '.jso
   JSON.stringify({pid: process.pid, ...Object.fromEntries(names.map(k => [k, process.env[k] ?? null]))}));
 setInterval(() => {}, 1000);
 `;
-fs.writeFileSync(path.join(fixture, 'dist/index.js'), recorder);
+useControlClient(path.join(root, 'bin'));
+fs.writeFileSync(path.join(fixture, 'dist/index.js'), publishDiagnostics + recorder);
 fs.writeFileSync(path.join(root, 'main.mjs'), recorder);
 fs.writeFileSync(path.join(root, 'bin/codex'),
   `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(path.join(root, 'main.mjs'))}\n`, { mode: 0o755 });
@@ -59,27 +61,25 @@ const children = [];
 async function launch(caller) {
   const prior = new Set(tmux('list-sessions', '-F', '#{session_name}').split('\n'));
   const child = spawn(path.join(fixture, 'bin/codex-hud'), ['--new-session'], {
-    cwd: fixture, env: caller, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: fixture, env: caller, stdio: ['pipe', 'pipe', 'pipe'],
   });
   children.push(child);
   let output = '';
   child.stdout.on('data', (chunk) => { output += chunk; });
   child.stderr.on('data', (chunk) => { output += chunk; });
-  const done = new Promise((resolve) => child.on('close', resolve));
   let session;
   await until(() => {
     session = tmux('list-sessions', '-F', '#{session_name}').split('\n')
       .find((name) => !prior.has(name));
     return session;
   }, 'wrapper did not create a session');
-  children.push(spawn('tmux', ['-C', 'attach-session', '-t', session], { env: caller, stdio: ['pipe', 'ignore', 'ignore'] }));
   await until(() => {
     const hud = option(session, '@codex_hud_pane');
     const main = option(session, '@codex_hud_main_pane');
     return hud && main && [hud, main].every((pane) => fs.existsSync(path.join(root, `${pane}.json`)));
   }, 'fake Codex and HUD did not start');
-  assert.notEqual(await done, 0, 'non-TTY attach should fail after creating live panes');
-  assert.match(output, /not a terminal/, output);
+  assert.equal(child.exitCode, null, output);
+  assert.equal(paneValue(session, '#{session_attached}'), '1', output);
   return { session, hud: option(session, '@codex_hud_pane'), main: option(session, '@codex_hud_main_pane') };
 }
 
@@ -99,6 +99,7 @@ try {
   delete caller.CODEX_HUD_DETAILS;
   delete caller.NO_COLOR;
   const first = await launch(caller);
+  assert.equal(option(first.session, '@codex_hud_height_min'), 'auto', 'new sessions use a layout-specific floor');
   for (const pane of [first.main, first.hud]) {
     assert.equal(readPane(pane).CODEX_HOME, caller.CODEX_HOME);
     assert.equal(readPane(pane).CODEX_SESSIONS_PATH, caller.CODEX_SESSIONS_PATH);
@@ -199,6 +200,26 @@ try {
   assert.equal(paneValue(first.hud, '#{pane_height}'), '7');
   assert.equal(option(first.session, '@codex_hud_manual_height'), '', 'changed content clears manual height');
   assert.equal(paneValue(first.hud, '#{pane_active}'), '1', 'content growth also preserves focus');
+
+  const reloadHeight = (height) => {
+    execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session], {
+      cwd: fixture, env: { ...caller, CODEX_HUD_HEIGHT: height }, stdio: 'pipe', timeout: 15_000,
+    });
+  };
+  reloadHeight('9');
+  reloadHeight();
+  assert.equal(option(first.session, '@codex_hud_height_adaptive'), '0');
+  assert.equal(option(first.session, '@codex_hud_base_height'), '9', 'plain reload keeps a fixed height');
+  assert.equal(paneValue(first.hud, '#{pane_height}'), '9');
+  tmux('resize-pane', '-t', first.hud, '-y', '10');
+  await until(() => option(first.session, '@codex_hud_manual_height') === '10', 'fixed pane can still be dragged');
+  reloadHeight();
+  assert.equal(paneValue(first.hud, '#{pane_height}'), '10', 'plain reload respects a manual override');
+  assert.equal(option(first.session, '@codex_hud_base_height'), '9', 'manual size does not overwrite fixed policy');
+  reloadHeight('7');
+  assert.equal(paneValue(first.hud, '#{pane_height}'), '7', 'new explicit height supersedes a drag');
+  assert.equal(option(first.session, '@codex_hud_manual_height'), '');
+  assert.equal(option(first.session, '@codex_hud_fit_height'), '');
   assert.equal(paneValue(first.main, '#{pane_pid}'), mainPid);
   assert.equal(paneValue('unrelated', '#{pane_pid}'), unrelated);
   console.log('test-wrapper-runtime-isolation: PASS (roots, unset, reload, escape-time, manual height, focus)');

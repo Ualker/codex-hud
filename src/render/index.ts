@@ -12,7 +12,6 @@ import {
   advanceSpinnerFrame,
   colors,
   padEnd,
-  stripAnsi,
   visualLength,
   truncateAnsi,
 } from './colors.js';
@@ -39,11 +38,19 @@ let hasEverRendered = false;
 // path (focus the pane first) even when the wrapper had installed a global
 // toggle that works from the Codex pane.
 const STATUS_HINT = `[view] [?] help · ${process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T'} view · t tools · d details · r rename · i info`;
+const OVERVIEW_HINT = '[view] [?] help · / search · j/k select · Enter open · p pin · i info';
 let headerButtons: { start: number; hasHelp: boolean } | undefined;
-let paintedOverviewRow: Pick<SessionOverviewItem, 'id' | 'tmuxSession'> | undefined;
+type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession'>;
+const paintedOverviewRows = new Map<number, OverviewTarget>();
+let selectedRow: number | undefined;
 
-export function displayedOverviewRow(): typeof paintedOverviewRow {
-  return paintedOverviewRow;
+/** Mouse row numbers are one-based, like SGR mouse reports. */
+export function displayedOverviewRowAt(row: number): OverviewTarget | undefined {
+  return paintedOverviewRows.get(row);
+}
+
+export function displayedOverviewRow(): OverviewTarget | undefined {
+  return selectedRow === undefined ? undefined : displayedOverviewRowAt(selectedRow);
 }
 
 export function headerControlAt(column: number, row: number): MouseControl | null {
@@ -82,7 +89,8 @@ function statusHintVisible(): boolean {
 export function invalidateRenderedFrame(): void {
   lastStdoutFrame = null;
   headerButtons = undefined;
-  paintedOverviewRow = undefined;
+  paintedOverviewRows.clear();
+  selectedRow = undefined;
 }
 
 /**
@@ -94,8 +102,7 @@ export function invalidateRenderedFrame(): void {
  * thing the failure path must do is look broken.
  */
 export function renderFallbackFrame(summary: string): void {
-  headerButtons = undefined;
-  paintedOverviewRow = undefined;
+  invalidateRenderedFrame();
   try {
     const width = getTerminalWidth();
     const height = Math.max(1, getTerminalHeight());
@@ -104,9 +111,6 @@ export function renderFallbackFrame(summary: string): void {
       colors.red(`${icon} HUD display error · retrying · ${summary}`),
       width
     );
-    // Force a full repaint once rendering recovers: this frame bypassed the
-    // frame cache, so the cached value no longer describes the screen.
-    lastStdoutFrame = null;
     let frameOut = CURSOR_HOME;
     for (let i = 0; i < height; i++) {
       frameOut += CLEAR_LINE + (i === 0 ? text : '') + (i < height - 1 ? '\n' : '');
@@ -117,36 +121,35 @@ export function renderFallbackFrame(summary: string): void {
   }
 }
 
-function applyStatusHint(lines: string[], width: number, hint: string, notice: string | null = null): string[] {
+function applyStatusHint(lines: string[], width: number, height: number, hint: string, notice: string | null): string[] {
   headerButtons = undefined;
   if (!hint || lines.length === 0 || width <= 0) {
     return lines;
   }
 
-  let firstLine = lines[0] ?? '';
+  const firstLine = lines[0] ?? '';
   const controls = compactHeaderControls(width);
   if (!controls) return lines;
-  const noticeHint = notice ? truncateAnsi(`${controls} ${notice}`, width - 1) : '';
-  const showNotice = noticeHint.length > 0 && visualLength(noticeHint) + 1 <= width;
-  const shownHint = showNotice ? noticeHint
-    : visualLength(firstLine) + 1 + visualLength(hint) <= width ? hint : controls;
+  const shownHint = !notice && visualLength(firstLine) + 1 + visualLength(hint) <= width ? hint : controls;
   const status = colors.dim(shownHint);
   const statusLen = visualLength(status);
-  if (statusLen + 1 > width) {
-    return lines;
-  }
-
-  if (showNotice) {
-    firstLine = truncateAnsi(firstLine, width - statusLen - 1);
-  }
-  if (visualLength(firstLine) + 1 + statusLen > width) {
-    return lines;
-  }
-
-  const padded = padEnd(firstLine, width - statusLen - 1);
-  headerButtons = { start: width - statusLen + 1, hasHelp: shownHint.startsWith('[view] [?]') };
   const nextLines = [...lines];
-  nextLines[0] = `${padded} ${status}`;
+  // Transient feedback must not erase the access badge or a jump target.
+  // Use an empty row first, otherwise use spare cells on the shortest row.
+  if (notice) {
+    if (lines.length < height) {
+      nextLines.push(colors.dim(truncateAnsi(notice, width)));
+    } else {
+      const free = lines.map((line, index) => width - visualLength(line) - 2 - (index === 0 ? statusLen + 1 : 0));
+      const room = Math.max(...free);
+      const row = free.indexOf(room);
+      if (room >= 4) nextLines[row] += '  ' + colors.dim(truncateAnsi(notice, room));
+    }
+  }
+  if (visualLength(nextLines[0]) + 1 + statusLen <= width) {
+    headerButtons = { start: width - statusLen + 1, hasHelp: shownHint.startsWith('[view] [?]') };
+    nextLines[0] = padEnd(nextLines[0], width - statusLen) + status;
+  }
   return nextLines;
 }
 
@@ -262,7 +265,8 @@ export function renderToStdout(data: HudData): RenderedFrame {
   
   const maxLines = Math.max(1, height);
   const hintVisible = statusHintVisible();
-  const hint = data.labelDraft !== undefined ? '' : hintVisible ? STATUS_HINT : compactHeaderControls(width);
+  const activeHint = data.displayMode === 'overview' ? OVERVIEW_HINT : STATUS_HINT;
+  const hint = data.labelDraft !== undefined || data.overviewSearching ? '' : hintVisible ? activeHint : compactHeaderControls(width);
   const options: RenderOptions = {
     measure: { wantedRows: 0 },
     width,
@@ -283,13 +287,18 @@ export function renderToStdout(data: HudData): RenderedFrame {
   const headerNoticeFits = data.displayMode === 'overview' ? maxLines > 2 : maxLines > 1;
   const notice = headerNoticeFits ? data.uiNotice ?? hudDetailsNotice() : null;
   const lines = truncateLines(
-    applyStatusHint(fitted, width, hint, notice),
+    applyStatusHint(fitted, width, maxLines, hint, notice),
     width
   );
-  const selection = options.measure?.selectedOverviewRow;
-  // Width fitting and notices can still clip the marker and identity from a prepared row.
-  const visible = selection && /^(?:Current HUD: )?>\s+…?[^\s…]/u.test(stripAnsi(lines[selection.line] ?? ''));
-  paintedOverviewRow = visible ? { id: selection.session.id, tmuxSession: selection.session.tmuxSession } : undefined;
+  // Only the layout knows which columns identify a row. A clipped project or
+  // a blank group marker can still precede a fully visible title and target.
+  paintedOverviewRows.clear();
+  selectedRow = undefined;
+  for (const { session, line, selected } of options.measure?.overviewRows ?? []) {
+    if (line >= fitted.length) continue;
+    paintedOverviewRows.set(line + 1, { id: session.id, tmuxSession: session.tmuxSession });
+    if (selected) selectedRow = line + 1;
+  }
   // The layout reports its uncompressed height using the cells already
   // prepared for this frame; the height fitter needs no second render.
   const rendered: RenderedFrame = {

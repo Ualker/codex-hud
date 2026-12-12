@@ -338,8 +338,7 @@ function describeTurnError(
 }
 
 function turnPhasePresentation(
-  activity: TurnActivity,
-  nowMs: number
+  activity: TurnActivity
 ): { label: string; icon: string; color: (text: string) => string } {
   switch (activity.phase) {
     case 'awaiting-approval':
@@ -350,19 +349,19 @@ function turnPhasePresentation(
       };
     case 'thinking':
       return {
-        label: `Thinking ${formatAge(nowMs - activity.since.getTime())}`,
+        label: 'Thinking',
         icon: getSpinnerFrame(),
         color: theme.toolRunning,
       };
     case 'running-tool':
       return {
-        label: `Running tool ${formatAge(nowMs - activity.since.getTime())}`,
+        label: 'Running tool',
         icon: getSpinnerFrame(),
         color: theme.toolRunning,
       };
     case 'responding':
       return {
-        label: `Responding ${formatAge(nowMs - activity.since.getTime())}`,
+        label: 'Responding',
         icon: getSpinnerFrame(),
         color: theme.info,
       };
@@ -416,15 +415,17 @@ export function renderTurnActivityLine(
 ): string | null {
   const pending = pendingQuestions > 0 ? theme.warning(`${pendingQuestions} to answer`) : '';
   if (!activity) return pending || null;
-  const presentation = turnPhasePresentation(activity, nowMs);
+  const presentation = turnPhasePresentation(activity);
+  const elapsed = ['thinking', 'running-tool', 'responding'].includes(activity.phase)
+    ? formatAge(nowMs - activity.since.getTime()) : '';
   const eventAgeMs = Math.max(
     0,
     nowMs - activity.lastActivityAt.getTime()
   );
-  const freshness =
-    eventAgeMs >= 5000
-      ? colors.dim(` · event ${formatAge(eventAgeMs)} ago`)
-      : '';
+  // A phase often starts with the latest event. Only show a second clock
+  // when the displayed ages differ or the phase has no clock of its own.
+  const eventAge = eventAgeMs >= 5000 ? formatAge(eventAgeMs) : '';
+  const freshness = eventAge && eventAge !== elapsed ? colors.dim(` · event ${eventAge} ago`) : '';
   // The last turn's wall time is parsed from every task_complete but never
   // reached the screen: it is the anchor for "how long does a turn here
   // usually take". Idle is where that question gets asked, and the cell is
@@ -441,7 +442,7 @@ export function renderTurnActivityLine(
         ? colors.dim(` · after ${formatToolDuration(durationMs)}`)
         : '';
   const base = presentation.color(
-    `${presentation.icon} ${presentation.label}`
+    `${presentation.icon} ${presentation.label}${elapsed ? ' ' + elapsed : ''}`
   );
   const status = pending ? `${base} · ${pending}` : base;
   let line = status + lastTurn + freshness;
@@ -1000,7 +1001,8 @@ function renderToolCallDetail(
   maxWidth: number,
   nowMs: number,
   paused: boolean = false,
-  sessionCwd?: string
+  sessionCwd?: string,
+  grouped = false
 ): string {
   const status = call.status === 'running' ? 'running' : presentationStatus(call);
   const icon = status === 'running'
@@ -1018,7 +1020,8 @@ function renderToolCallDetail(
       ? theme.error
       : theme.toolCompleted;
 
-  const prefix = `${icon} ${call.name}`;
+  // A group already has one live marker next to its running/paused count.
+  const prefix = grouped && status === 'running' ? call.name : `${icon} ${call.name}`;
   // The active marker/name is accented; the command itself uses the normal
   // foreground. Completed history recedes and failed calls keep their alert.
   const colorFn = (plain: string): string => status === 'running' && plain.startsWith(prefix)
@@ -1254,7 +1257,7 @@ export function renderToolsLine(
     return joinToolParts([
       summary,
       ...(failure ? [renderToolCallDetail(failure, budget, nowMs, false, sessionCwd)] : []),
-      ...active.slice(0, detailCount).map((call) => renderToolCallDetail(call, budget, nowMs, paused, sessionCwd)),
+      ...active.slice(0, detailCount).map((call) => renderToolCallDetail(call, budget, nowMs, paused, sessionCwd, true)),
     ], null, width);
   }
   // A failed call is more actionable than a running one, so its detail is
@@ -1376,9 +1379,8 @@ export function renderTodosLine(
   const inProgressSteps = planProgress.steps.filter(s => s.status === 'in_progress');
   if (inProgressSteps.length > 0) {
     const current = inProgressSteps[0];
-    const spinner = getSpinnerFrame();
     const stepText = truncate(current.step, currentStepCap);
-    parts.push(theme.planStepInProgress(`${spinner} ${stepText}`));
+    parts.push(theme.planStepInProgress(stepText));
   }
 
   // Recent completed steps (last 2)

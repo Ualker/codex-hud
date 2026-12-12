@@ -317,6 +317,7 @@ export function padEnd(text: string, width: number): string {
  * Truncate text to specified width (accounting for ANSI codes)
  */
 export function truncate(text: string, maxWidth: number, ellipsis = '…'): string {
+  if (maxWidth <= 0) return '';
   const stripped = stripAnsi(text);
   // stripAnsi is idempotent, so the memoized visualLength gives the same
   // width as plainVisualLength here and shares its cache.

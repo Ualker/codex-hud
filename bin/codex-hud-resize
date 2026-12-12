@@ -99,7 +99,11 @@ if [[ -z "$min_height" ]]; then
     min_height="${CODEX_HUD_HEIGHT_MIN:-$base_height}"
 fi
 
-if ! is_positive_int "$min_height"; then
+# A fitted target already includes the current layout's floor. Keep the
+# terminal-based startup size until the HUD has published such a target.
+if [[ "$adaptive" == "1" && "$min_height" == "auto" ]]; then
+    min_height=1
+elif ! is_positive_int "$min_height"; then
     min_height="$base_height"
 fi
 if ! is_positive_int "$max_height"; then

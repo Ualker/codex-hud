@@ -76,6 +76,7 @@ function validPayload(type: string, payload: JsonRecord): boolean {
   if (type === 'turn_context') return validSettings(payload);
   if (type === 'response_item') {
     if (!stringFields(payload, ['name', 'call_id', 'id', 'role', 'status', 'execution'])) return false;
+    if (payload.type === 'custom_tool_call' && payload.input !== undefined && typeof payload.input !== 'string') return false;
     if (payload.type === 'configuration_update' && payload.reasoning != null) {
       const reasoning = asRecord(payload.reasoning);
       if (!reasoning || !stringFields(reasoning, ['effort'])) return false;

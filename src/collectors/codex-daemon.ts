@@ -528,7 +528,10 @@ export function mapConnectionsToClients(
       const low = Math.max(-1, ...before);
       const high = Math.min(Number.POSITIVE_INFINITY, ...after);
       possible.set(client.pid, candidates.filter(id => {
-        const firstMs = connections.get(id)?.firstMs ?? 0;
+        // A timing match cannot reclaim a known owner's connection after
+        // exit or overrule conflicting ownership (null) in a shared ledger.
+        const { firstMs, owner } = connections.get(id)!;
+        if (owner !== undefined) return false;
         return id > low && id < high && !taken(id) && !connectClaimant.has(id) &&
           firstMs >= client.startMs - START_SLACK_MS && firstMs <= client.startMs + STARTUP_WINDOW_MS;
       }));

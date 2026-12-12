@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RolloutParser } from '../../dist/collectors/rollout.js';
+import { renderHud } from '../../dist/render/header.js';
+import { stripAnsi } from '../../dist/render/colors.js';
 import { canonicalSessionMeta, taskStarted, taskComplete } from '../helpers/agent-rollout-fixture.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-parser-integrity-'));
@@ -33,11 +35,54 @@ try {
     }
   });
 
+  await test('sensitive header values are masked in both the title and tool details', async () => {
+    const commands = [
+      'curl -H "Cookie: session=SYNTH1; sid=SYNTH2; uid=SYNTH3" https://example.test',
+      `curl -H 'Authorization: Digest username="SYNTH1", response="SYNTH2"' https://example.test`,
+      'Authorization: Token SYNTH1\r\nSet-Cookie: id=SYNTH2; path=/SYNTH3',
+      'HTTP_COOKIE: a=SYNTH1;\r\n  sid=SYNTH2\r\nAuthorization: Token SYNTH3',
+      'curl -H "Authorization: Digest user=\\"SYNTH1\\", response=\\"SYNTH2\\"" https://example.test',
+      '{"Proxy-Authorization": "Custom SYNTH1", "Cookie": "name=SYNTH2; id=SYNTH3"}',
+      'curl -H "X-API-Key: SYNTH1 SYNTH2' + 'x'.repeat(5000),
+    ];
+    const previous = process.env.CODEX_HUD_TOOL_DETAILS;
+    try {
+      for (const cmd of commands) {
+        const { parser } = parserFor('headers.jsonl', [canonicalSessionMeta(),
+          response({ type: 'message', role: 'user', content: [{ type: 'input_text', text: cmd }] }),
+          response({ type: 'function_call', name: 'exec_command', call_id: 'cmd', arguments: { cmd } }),
+        ]);
+        const { session, toolActivity } = await parser.parse();
+        assert.match(session.title, /\*\*\*/);
+        assert.equal(toolActivity.recentCalls[0].summary, session.title);
+        assert.doesNotMatch(JSON.stringify({ session, toolActivity }), /SYNTH/);
+        if (cmd.endsWith('https://example.test')) assert.match(session.title, /https:\/\/example\.test$/);
+        for (const mode of ['targets', 'full']) {
+          process.env.CODEX_HUD_TOOL_DETAILS = mode;
+          const rows = renderHud({
+            session, toolActivity, project: { cwd: root, projectName: 'demo' },
+            config: {}, git: { isGitRepo: false },
+          }, { width: 128, maxLines: 8 }).map(stripAnsi);
+          assert.doesNotMatch(rows.join('\n'), /SYNTH/);
+          assert.match(rows[0], /\*\*\*/);
+          if (mode === 'full') assert.match(rows.find(row => row.includes('exec_command')), /\*\*\*/);
+        }
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HUD_TOOL_DETAILS;
+      else process.env.CODEX_HUD_TOOL_DETAILS = previous;
+    }
+  });
+
   await test('malformed nested payloads do not block a later completion', async () => {
     const bad = [
       { type: 'message', role: 'user', content: {} },
       { type: 'message', role: 'user', content: [null] },
       { type: 'function_call', name: 42, call_id: 'bad', arguments: '{}' },
+      { type: 'custom_tool_call', name: 'exec', input: {}, call_id: 'bad-object' },
+      { type: 'custom_tool_call', name: 'exec', input: [null], call_id: 'bad-array' },
+      { type: 'custom_tool_call', name: 'exec', input: 42, call_id: 'bad-number' },
+      { type: 'custom_tool_call', name: 'exec', input: null, call_id: 'bad-null' },
       { type: 'function_call_output', call_id: 'good', output: [null] },
       { type: 'function_call_output', call_id: 'good', output: { content_items: [null] } },
     ];

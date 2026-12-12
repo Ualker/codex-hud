@@ -7,7 +7,7 @@
 
 # Codex HUD
 
-> **참고:** 이 한국어 문서는 2026-08-04 시점의 내용입니다. 2026-08 이후의 변경(턴 실패 표시, `/new` 감지, 알림 훅, 할당량 예측, 마우스 조작, 내용에 맞춘 창 높이 등)은 영어 [README.md](./README.md)와 중국어 [README.zh.md](./README.zh.md)에만 반영되어 있습니다.
+> **참고** 이 문서는 조작법과 높이 설정을 일부 갱신했습니다. 전체 최신 사양은 [영어판](./README.md) 또는 [중국어판](./README.zh.md)을 확인하세요.
 
 [OpenAI Codex CLI](https://github.com/openai/codex)를 위한 실시간 상태 표시줄 HUD. 경량, 무설정, tmux 내 동작.
 
@@ -36,6 +36,8 @@ Windows 지원은 Ubuntu WSL을 통해 `feature/windows-support-dual-entry` bran
 **Q: 여러 Codex 세션을 동시에 모니터링할 수 있나요?**
 
 네. HUD pane을 클릭한 뒤 `Ctrl+T`를 누르거나 main pane에서 `codex-hud --toggle-mode`를 실행하면 **멀티 세션 개요 모드**로 전환할 수 있습니다.
+
+개요에서 클릭, `j/k`, 화살표, 휠로 선택한 뒤 `Enter` 로 이동합니다. `/` 로 검색하고 `Enter` 로 적용하며 `Esc` 로 해제합니다. `f` 는 확인이 필요한 세션을 표시하고 `1/2/3/0` 은 실행 중, 승인 또는 답변 대기, 완료, 전체를 선택합니다. `p` 로 고정하면 `*` 가 표시됩니다. 다른 세션의 새 완료 표시 `+` 는 클릭하거나 `i` 로 확인하거나 해당 세션으로 이동하면 사라집니다.
 
 ![Codex HUD — 멀티 세션 개요](./doc/fig/overview.svg)
 
@@ -102,7 +104,7 @@ Dir: ~/my-project | Session: abc12345 | CLI: 0.4.2
 
 도구 activity는 기본적으로 한 줄만 사용합니다. 명령과 patch 대상은 표시 전에 정제되고 길이가 제한되며, 원시 stdout/stderr와 원시 도구 인수는 저장하거나 표시하지 않습니다.
 
-HUD pane의 기본 높이는 터미널 높이의 1/6(5–12행)이며, 좁은 pane에서는 최대 3행을 추가합니다. `CODEX_HUD_HEIGHT`를 명시하면 고정 높이를 유지하고, `CODEX_HUD_HEIGHT_AUTO=1`도 설정한 경우에만 너비에 따라 조정합니다. 기존 Session은 다음 attach 또는 `codex-hud --reload` 때 새 정책을 적용합니다. 표시가 pane 높이를 넘으면 `+N hidden`을 표시합니다.
+초기 높이는 터미널 높이의 1/6(5–12행)이며 좁은 창에서는 최대 3행을 추가합니다. 자동 조절 하한은 표준 4행, 공존 2행, 개요 5행입니다. 다시 연결하거나 `--reload` 할 때는 새 `CODEX_HUD_HEIGHT` 설정, 수동 조절, 저장된 고정 높이 순으로 적용합니다.
 
 ### Subagent activity
 
@@ -151,7 +153,7 @@ codex-hud --self-check       # 환경 진단 실행
 | 변수 | 기본값 | 설명 |
 |------|--------|------|
 | `CODEX_HUD_HEIGHT_AUTO` | 자동 높이: `1`, 명시 높이: `0` | 좁은 pane에서 최대 3행 추가 |
-| `CODEX_HUD_HEIGHT_MIN` | 자동: `5`, 명시 높이: `CODEX_HUD_HEIGHT` | 자동 모드 최소 높이 |
+| `CODEX_HUD_HEIGHT_MIN` | `auto` | 레이아웃별 하한 또는 지정한 행 수 |
 | `CODEX_HUD_HEIGHT_MAX` | `12` | 자동 모드 최대 높이 |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | Codex 인수가 있어도 같은 디렉토리에서 가장 오래된 연결 해제 세션부터 재사용 (연결 중이거나 예약된 세션 제외) |
 | `CODEX_HUD_ALTERNATE_SCREEN` | `0` | codex 패인의 tmux alternate-screen |

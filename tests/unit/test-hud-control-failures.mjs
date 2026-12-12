@@ -17,6 +17,7 @@ warn() { echo "$*" >&2; }
 error() { echo "$*" >&2; exit 1; }
 pane_exists_in_session() { return 0; }
 get_main_pane_id_for_session() { echo %1; }
+resolve_hud_node_pid() { echo 123; }
 resolve_hud_height_for_tmux_target() { HUD_HEIGHT=6; }
 set_fixed_hud_height() { [[ "$FAILURE" != height ]]; }
 build_hud_pane_command() { [[ "$FAILURE" != command ]] || return 1; echo 'node /hud/dist/index.js'; }
@@ -33,6 +34,7 @@ tmux() {
       esac ;;
     show-options) [[ "$FAILURE" != attachment ]] || return 1; printf '%s\n' DISPLAY ATTACH_TEST ;;
     display) echo 80 ;;
+    display-message) echo 12345 ;;
     respawn-pane)
       echo "RESPAWN $session_name" >&2
       [[ "$FAILURE" != respawn && !( "$FAILURE" == partial && "$session_name" == second ) ]] ;;

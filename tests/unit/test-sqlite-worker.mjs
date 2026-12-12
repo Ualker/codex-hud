@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
+import { createHash } from 'node:crypto';
 import { executeSql } from '../helpers/sqlite.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-sqlite-worker-'));
 process.env.HOME = root;
@@ -10,6 +11,7 @@ process.env.XDG_STATE_HOME = path.join(root, 'state');
 process.env.CODEX_HUD_LOG_FILE = path.join(root, 'hud.log');
 const { querySqlite, releaseIdleSqliteWorker, getSqliteWorkerResources } = await import('../../dist/collectors/sqlite.js');
 const { getSqliteDiagnostics } = await import('../../dist/utils/sqlite-probe.js');
+const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
 const file = path.join(root, 'test.sqlite');
 
 async function checkReplacedWalFiles(DatabaseSync) {
@@ -43,6 +45,24 @@ async function checkReplacedWalFiles(DatabaseSync) {
 }
 
 try {
+  const logs = path.join(root, 'logs.sqlite');
+  executeSql(logs, "CREATE TABLE logs (feedback_log_body TEXT); INSERT INTO logs VALUES ('SYNTHETIC_QUERY_MARKER');");
+  const name = createHash('sha256').update(logs).digest('hex').slice(0, 20);
+  const shared = resolveHudStateFile(`shared-sqlite-${name}.json`);
+  const readBody = () => querySqlite(logs, ['SELECT substr(feedback_log_body, 1, 1500) FROM logs']);
+  assert.equal(await readBody(), 'SYNTHETIC_QUERY_MARKER');
+  assert.ok(!fs.existsSync(shared), 'a raw query does not create an on-disk snapshot');
+  const count = getSqliteDiagnostics().statements;
+  assert.equal(await readBody(), 'SYNTHETIC_QUERY_MARKER');
+  assert.equal(getSqliteDiagnostics().statements, count, 'sensitive queries still coalesce in memory');
+  fs.writeFileSync(shared, JSON.stringify({ writtenAt: Date.now(), value: [
+    { key: 'legacy', at: Date.now(), value: 'OLD_QUERY_MARKER' },
+  ] }));
+  assert.equal(await querySqlite(logs, ['SELECT COUNT(*) FROM logs'], 'metadata'), '1');
+  const snapshot = fs.readFileSync(shared, 'utf8');
+  assert.doesNotMatch(snapshot, /QUERY_MARKER/, 'sharing metadata must not also publish local or legacy raw entries');
+  assert.deepEqual(JSON.parse(snapshot).value.map(entry => entry.value), ['1']);
+
   executeSql(file, 'CREATE TABLE facts (value TEXT); INSERT INTO facts VALUES ("first");'.replaceAll('"', "'"));
   assert.equal(await querySqlite(file, ['SELECT value FROM facts']), 'first');
   const before = getSqliteDiagnostics().statements;

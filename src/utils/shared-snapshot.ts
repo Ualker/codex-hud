@@ -10,6 +10,8 @@
  * every failure degrades to collecting locally.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { readPrivateState, resolveHudStateFile, writePrivateState } from './state-dir.js';
 
 interface SharedEnvelope {
@@ -19,6 +21,57 @@ interface SharedEnvelope {
 
 function sharedPath(name: string): string | null {
   return resolveHudStateFile(`shared-${name}.json`);
+}
+
+/** A short-lived hint for expensive refreshes. An unavailable cache skips
+ * coordination and collects locally. */
+export function claimSharedRefresh(name: string): (() => void) | 'busy' | undefined {
+  const file = sharedPath(name);
+  if (!file) return;
+  const claim = file + '.collecting';
+  try {
+    fs.writeFileSync(claim, '', { flag: 'wx', mode: 0o600 });
+    return () => { try { fs.unlinkSync(claim); } catch { /* Already expired. */ } };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return;
+    try {
+      const stat = fs.lstatSync(claim);
+      if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return;
+      if (Math.abs(Date.now() - stat.mtimeMs) < 30_000) return 'busy';
+      fs.unlinkSync(claim); // A crashed collector cannot prevent future refreshes.
+    } catch { /* Raced a release. */ }
+  }
+}
+
+// Only disposable, short-lived snapshots. Connection ledgers, notification
+// claims and trend histories have their own retention semantics.
+const disposable = [
+  /^shared-sqlite-[a-f0-9]{20}\.json$/,
+  /^shared-git-[a-f0-9]{12}\.json$/,
+  /^shared-(?:process-starts|overview-history)-[a-f0-9]{16}\.json$/,
+  /^shared-overview-v\d+-[a-f0-9]{16}-[a-f0-9]{12}(?:-private)?\.json(?:\.collecting)?$/,
+  /^shared-account-limits-[a-f0-9]{16}-(?:[a-f0-9]{24}|unscoped)\.json$/,
+];
+const SWEEP_LIMIT = 64;
+let nextSweep = 0;
+let sweepCursor = '';
+
+function pruneOldSnapshots(directory: string): void {
+  const now = Date.now();
+  if (now < nextSweep) return;
+  nextSweep = now + 15 * 60_000;
+  const files = fs.readdirSync(directory)
+    .filter(name => name > sweepCursor && disposable.some(pattern => pattern.test(name))).sort();
+  for (const name of files.slice(0, SWEEP_LIMIT)) {
+    const file = path.join(directory, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile() && (!process.getuid || stat.uid === process.getuid()) && now - stat.mtimeMs > 86_400_000) {
+        fs.unlinkSync(file);
+      }
+    } catch { /* Another HUD can remove or replace a cache during a sweep. */ }
+  }
+  sweepCursor = files.length > SWEEP_LIMIT ? files[SWEEP_LIMIT - 1] : '';
 }
 
 /**
@@ -69,6 +122,7 @@ export function writeSharedSnapshot(
       filePath,
       JSON.stringify({ writtenAt: nowMs, value } satisfies SharedEnvelope)
     );
+    pruneOldSnapshots(path.dirname(filePath));
   } catch {
     // An unavailable cache never prevents collecting locally.
   }

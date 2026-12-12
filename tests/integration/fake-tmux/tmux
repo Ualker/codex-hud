@@ -84,6 +84,12 @@ case "$cmd" in
       "#{pane_width}")
         echo "${TMUX_PANE_WIDTH:-}"
         ;;
+      "#{pane_start_command}")
+        echo "${TMUX_PANE_START_COMMAND:-}"
+        ;;
+      "#{pane_pid}")
+        echo "${TMUX_PANE_PID:-}"
+        ;;
       "#{pane_height}")
         echo "${TMUX_PANE_HEIGHT:-}"
         ;;

@@ -2,20 +2,20 @@
  * SGR mouse reports from the HUD pane: ESC [ < button ; column ; row M
  * (press) or m (release).
  *
- * A press is matched against the displayed [view] and [?] buttons. The caller maps
+ * A press is matched against the painted buttons and overview rows. The caller maps
  * the wheel to overview selection or help paging. Motion, releases and
  * other buttons are ignored; several wheel reports in one read (terminals
  * scale a notch) count once.
  */
 
 const MOUSE_EVENT_PATTERN = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
-export type MouseControl = 'view' | 'help';
+export type MouseControl = 'view' | 'help' | { id: string; tmuxSession?: string };
 type HitTest = (column: number, row: number) => MouseControl | null;
 
 export interface MouseIntent {
   /** The input carried at least one mouse report. */
   handled: boolean;
-  /** The visible header control receiving a left-button press. */
+  /** The control or row that was actually painted at the pressed location. */
   click: MouseControl | null;
   /** 1 wheel down, -1 wheel up, 0 none. */
   wheel: 0 | 1 | -1;

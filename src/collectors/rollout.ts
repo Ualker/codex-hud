@@ -946,9 +946,9 @@ export async function parseRolloutFile(
     turnActivity = null;
   }
 
-  // codex emits one `item_completed`/CommandExecution per command a script
-  // runs, strictly between the tool call and its output, so the open call is
-  // the one they belong to — no id join is needed. This stream is the only
+  // Within a turn Codex emits a CommandExecution between the script call
+  // and its output. Never attribute a late item from a different turn to
+  // the current script just because it is open. This stream is the only
   // place an exit code appears: the `exec` script that wrapped the command
   // reports "Script completed" even when the command inside it exits 1, which
   // is why failures used to render as ✓.
@@ -1325,6 +1325,7 @@ export async function parseRolloutFile(
         planProgress = createPlanProgress(plan, timestamp);
       }
     } else if (payload.type === 'item_completed') {
+      if (!matchesActiveTurn(turnActivity, payload.turn_id, true)) continue;
       // Unified items enrich the still-open call but never create another
       // call: counting them would duplicate the response_item stream.
       const item = (payload as { item?: unknown }).item;
@@ -1359,6 +1360,15 @@ export async function parseRolloutFile(
       payload.type === 'task_started'
     ) {
       const startedAt = asValidDate(payload.started_at, timestamp);
+      if (runningCalls.size > 0) {
+        if (payload.turn_id && payload.turn_id === turnActivity?.turnId) continue;
+        // A restart can leave the preceding turn without a terminal event.
+        // Keep its call totals, without inventing an outcome for orphaned tools.
+        runningCalls.clear();
+        execFailures.clear();
+        executionState.openCallId = null;
+        toolActivity.recentCalls = toolActivity.recentCalls.filter(call => call.status !== 'running');
+      }
       turnActivity = transitionTurn(
         turnActivity,
         'thinking',
@@ -1464,6 +1474,7 @@ export async function parseRolloutFile(
       payload.type === 'mcp_tool_call_begin' ||
       payload.type === 'mcp_tool_call_end'
     ) {
+      if (!matchesActiveTurn(turnActivity, payload.turn_id, true)) continue;
       const mcpName = getMcpToolName(payload);
       const callId = getMcpCallId(payload);
       if (!mcpName || !callId) {
@@ -1716,6 +1727,8 @@ export class RolloutParser {
       const seen = new Set<string>();
       for (let i = allCalls.length - 1; i >= 0; i--) {
         const call = allCalls[i];
+        // A new turn may have retired this cached call without an output.
+        if (call.status === 'running' && !runningCalls.has(call.id)) continue;
         if (seen.has(call.id)) {
           continue;
         }

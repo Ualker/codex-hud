@@ -85,9 +85,11 @@ try {
   assert.equal(here().length, 3, 'no new session while old detached sessions remain');
   launch();
   await waitFor(() => attached(second) === 1, 'the next launch must reuse the other detached session');
-  launch();
+  launch({ ATTACH_DELAY: '1' });
   await waitFor(() => here().length === 4, 'only after both old sessions attach may a new one be created');
   const created = here().find((name) => ![oldest, second, newest].includes(name));
+  assert.match(tmux(['show-option', '-qv', '-t', created, '@codex_hud_attach_owner']), /^\d+-\d+-\d+$/,
+    'a new detached session must be reserved from its creation until attach');
   await waitFor(() => attached(created) === 1, 'new session must attach');
   assert.equal(attached(other), 0, 'another project must remain detached');
 

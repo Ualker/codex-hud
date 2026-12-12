@@ -71,7 +71,7 @@ try {
     { id: 'a', title: 'Needs input', projectName: 'Fixture', turnActivity: { phase: 'awaiting-approval' } },
     { id: 'b', title: 'Finished', projectName: 'Fixture', turnActivity: { phase: 'idle' } },
   ] } }, { width: 80, maxLines: 5 }).map(stripAnsi).join('\n');
-  assert.match(overview, /All 2.*1 need attention/);
+  assert.match(overview, /All 2.*1 needs attention/);
   assert.doesNotMatch(overview, /private|scope/);
   const titles = ['同步训练服务配置到开发容器', '同步训练服务配置到验证容器'];
   const chineseOverview = { ...data, displayMode: 'overview', overview: { namespace: 'test', sessions:

@@ -112,9 +112,11 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
   });
 }
 
-interface CachedQuery { key: string; at: number; value: string }
+type QueryScope = 'local' | 'metadata';
+interface CachedQuery { key: string; at: number; value: string; scope: QueryScope }
 function reviveQueries(raw: unknown): CachedQuery[] | null {
   return Array.isArray(raw) && raw.length <= 32 && raw.every(entry => entry &&
+    entry.scope === 'metadata' &&
     typeof entry.key === 'string' && typeof entry.value === 'string' && Number.isFinite(entry.at)) ? raw : null;
 }
 function readHeader(file: string, size: number) {
@@ -215,17 +217,18 @@ async function execute(file: string, statements: string[]): Promise<string | nul
   } catch { return null; }
 }
 
-/** Bounded, short-lived sharing; cache keys include database/WAL versions. */
-export async function querySqlite(file: string, statements: string[]): Promise<string | null> {
+/** Results stay in memory unless the caller guarantees metadata-only columns.
+ * Raw log bodies may contain prompts, commands and credentials. */
+export async function querySqlite(file: string, statements: string[], scope: QueryScope = 'local'): Promise<string | null> {
   const finish = startProbe('sqlite');
   try {
     const now = Date.now();
     const version = readSqliteRevision(file)?.version ?? null;
     if (version === null) return await execute(file, statements);
-    const key = digest(JSON.stringify([version, statements]));
+    const key = digest(JSON.stringify([version, statements, scope]));
     const cache = cacheFor(file);
     let cached = cache.entries.get(key);
-    if (!cached || now - cached.at > CACHE_MS) {
+    if (scope === 'metadata' && (!cached || now - cached.at > CACHE_MS)) {
       // A burst of related queries should read the shared file once, not once
       // per statement. Hot local results avoid disk reads altogether.
       if (now - cache.readAt >= 100) readShared(cache, now);
@@ -239,11 +242,11 @@ export async function querySqlite(file: string, statements: string[]): Promise<s
       if (value !== null && value.length < 32_000 && readSqliteRevision(file)?.version === version) {
         const at = Date.now();
         cache.entries.delete(key);
-        cache.entries.set(key, { key, at, value });
+        cache.entries.set(key, { key, at, value, scope });
         trimCache(cache, at);
-        if (at - cache.writtenAt >= 100) {
+        if (scope === 'metadata' && at - cache.writtenAt >= 100) {
           readShared(cache, at);
-          writeSharedSnapshot(cache.name, [...cache.entries.values()], at);
+          writeSharedSnapshot(cache.name, [...cache.entries.values()].filter(entry => entry.scope === 'metadata'), at);
           cache.writtenAt = at;
         }
       }

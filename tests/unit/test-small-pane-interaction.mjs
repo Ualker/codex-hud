@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { renderHud } from '../../dist/render/header.js';
-import { renderToStdout, invalidateRenderedFrame, headerControlAt, displayedOverviewRow } from '../../dist/render/index.js';
+import { renderToStdout, invalidateRenderedFrame, headerControlAt, displayedOverviewRow, displayedOverviewRowAt } from '../../dist/render/index.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
 import { moveSelection } from '../../dist/ui/state.js';
 
@@ -72,15 +72,70 @@ for (const direction of [...Array(8).fill(1), ...Array(8).fill(-1)]) {
   selected = moveSelection(sessions, selected, direction);
   const measure = { wantedRows: 0 };
   const rows = renderHud({ ...input, overviewSelectionId: selected }, { width: 80, maxLines: 5, measure }).map(stripAnsi);
-  const browsing = rows.filter(row => row.includes('Task ') && !row.startsWith('Current HUD:'));
+  const browsing = rows.filter(row => row.includes('Task ') && (!row.includes('[me]') || selected === 'H'));
   const titles = browsing.map(row => row.match(/Task ([A-H])/)[1]).join('');
   assert.ok('ABCDEFGH'.includes(titles), `sessions show a contiguous, ordered window: ${titles}`);
   assert.ok(browsing.some(row => row.startsWith('> ') && row.includes(`Task ${selected}`)));
   assert.ok(rows.some(row => row.includes('[me]') && row.includes('Task H')));
   assert.equal(measure.wantedRows, sessions.length + 1);
 }
+// A one-cell ellipsis in the project column used to disable the live row at
+// 32 columns, even when its title, phase and tmux address were all visible.
+const target = { ...sessions[1], projectName: 'very-long-project', title: 'Target label', tmuxSession: 'hud-two',
+  turnActivity: { phase: 'failed' } };
+const history = { ...sessions[2], projectName: 'history', title: 'History report', cwd: '/tmp/log',
+  tmuxSession: undefined, tmuxPane: undefined, id: '019f2222-test' };
+const brief = { ...input, overviewSelectionId: target.id, overview: { ...input.overview, sessions: [target, history] } };
+process.env.CODEX_HUD_DETAILS = 'full';
+for (const width of [32, 36]) {
+  const { lines } = paint(brief, width, 5);
+  assert.match(lines[1], /> .*Target.*Failed.*hud-two/);
+  assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: 'hud-two' });
+  assert.equal(displayedOverviewRowAt(1), undefined);
+  assert.deepEqual(displayedOverviewRowAt(2), displayedOverviewRow());
+  assert.deepEqual(displayedOverviewRowAt(3), { id: history.id, tmuxSession: undefined });
+  assert.equal(displayedOverviewRowAt(4), undefined);
+}
+delete process.env.CODEX_HUD_DETAILS;
+const long = sessions.map((session, index) => ({ ...session, title: `同步${session.id}的开发容器配置`,
+  turnActivity: { phase: 'thinking' }, contextUsage: { percent: 34 }, pinned: index === 3, unread: index === 3 }));
+const narrow = paint({ ...input, overviewSelectionId: 'D', overview: { ...input.overview, sessions: long } }, 48, 5).lines;
+assert.match(narrow[0], /\+4 hidden/);
+assert.doesNotMatch(narrow.slice(1).join('\n'), /hidden|Current HUD:/);
+assert.match(narrow[3], /> .*\*\+.*同步D.*Thinking.*66%.*%68/);
+assert.match(narrow[4], /\[me\].*同步H.*Thinking.*66%.*%72/);
+assert.equal(new Set(narrow.slice(1).map(line => visualLength(line.split('Thinking')[0]))).size, 1);
+assert.deepEqual(displayedOverviewRowAt(5), { id: 'H', tmuxSession: 'hud-H' });
+invalidateRenderedFrame();
+assert.equal(displayedOverviewRowAt(5), undefined);
+for (const width of [32, 40, 60, 80]) {
+  const updated = paint({ ...brief, hudBuildUpdated: true }, width, 5).lines.join('\n');
+  assert.match(updated, /codex-hud --reload/);
+  const notice = paint({ ...task, session: { ...task.session, sandboxMode: 'danger-full-access' }, layoutPreset: 'coexist',
+    uiNotice: 'Layout: coexist' }, width, 5).lines;
+  assert.match(notice[0], /\[FULL ACCESS\]/);
+  assert.match(notice.join('\n'), /Layout: coexist/);
+}
+const searching = paint({ ...brief, overviewSearching: true, overviewSearch: '不匹配' }, 32, 5).lines;
+assert.match(searching[0], /\/不匹配\|/);
+assert.match(searching[1], /No matching/);
+assert.equal(displayedOverviewRow(), undefined);
+assert.equal(displayedOverviewRowAt(2), undefined);
 const fleet = { ...input, overviewSelectionId: 'B', rateLimits: alerts.rateLimits,
   overview: { ...input.overview, sessions: sessions.map(row => row.id === 'G' ? { ...row, unavailable: true } : row) } };
+const draft = { ...fleet, overviewSearching: true, overviewSearch: 'Task' };
+assert.match(paint(draft, 32, 3).lines[0], /\/Task\|/);
+assert.equal(displayedOverviewRow(), undefined, 'both warnings and the editor leave no visible target');
+assert.match(paint({ ...draft, overviewSearch: '不可用' }, 32, 1).lines[0], /\/不可用\|/);
+assert.equal(displayedOverviewRow(), undefined);
+const preview = paint(draft, 80, 5).lines;
+assert.ok(preview.some(row => row.startsWith('> ') && row.includes('Task A')), 'Enter will apply the first match');
+assert.deepEqual(displayedOverviewRowAt(4), { id: 'A', tmuxSession: 'hud-A' });
+assert.equal(headerControlAt(72, 1), null, 'editing the search consumes mouse input');
+for (const filter of ['running', 'waiting', 'completed']) {
+  const { lines } = paint({ ...brief, overviewFilter: filter }, 48, 5);
+  assert.match(lines[0], new RegExp(filter, 'i'));
+}
 for (const width of [40, 80, 110]) {
   for (const height of [1, 2]) {
     const { lines, wantedRows } = paint(fleet, width, height);
@@ -104,6 +159,7 @@ paint({ ...initial, overviewSelectionId: 'B' }, 80, 5);
 assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: undefined });
 paint({ ...initial, helpVisible: true }, 80, 5);
 assert.equal(displayedOverviewRow(), undefined, 'opening an overlay clears the last actionable row');
+assert.equal(displayedOverviewRowAt(3), undefined);
 paint(fleet, 3, 1);
 assert.equal(displayedOverviewRow(), undefined, 'a pane too narrow to paint a target cannot authorize a jump');
 for (const [phase, label] of [['awaiting-approval', 'Approval'], ['failed', 'Failed'], ['aborted', 'Aborted'], ['interrupted', 'Interrupted']]) {

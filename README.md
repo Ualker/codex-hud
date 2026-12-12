@@ -55,6 +55,10 @@ After the first install, these are available in your shell:
 
 ## Interaction and recovery
 
+New sessions launch Codex once the split and attachment succeed. Commands such as `--cloud exec` and `--env NAME exec` go straight to the CLI with their output and exit status intact. `--reload` verifies the HUD entrypoint before replacement, then checks the new renderer, original main pane, binding and collector health. For a failed check, inspect `diagnosticsStatus`, `diagnosticsAgeMs` and `runtime.binding` in `codex-hud --doctor --json`.
+
+Titles and command summaries redact common credentials including Cookie and Authorization headers. For shared screens, `CODEX_HUD_HIDE_TITLES=1` hides generated titles and `CODEX_HUD_TOOL_DETAILS=off` hides tool targets. Explicit labels remain visible.
+
 Open terminals can reconnect simultaneously after a Codex daemon update. The HUD checks each foreground process's PID, start time and previous session against the new daemon's initial resume, then follows subsequent `/new` and `/resume` selections on that connection. If two connections resume the same session, the HUD waits for further ownership evidence.
 
 HUD keys work while the HUD pane has focus. `Prefix+H` still switches views from the main pane.
@@ -65,15 +69,20 @@ HUD keys work while the HUD pane has focus. `Prefix+H` still switches views from
 | `i` | Open/close target and diagnostic details; `j/k` or wheel changes pages |
 | `r` | Rename this HUD; `Enter` saves, `Esc` cancels, `Ctrl+U` clears |
 | `a` | Open the active agents in the current single-session view. Page with `j/k`, arrow keys or the wheel |
-| `Esc` | Close the open panel or return to the main Codex pane |
+| `Esc` | Close a panel, cancel editing or clear an applied search. Otherwise return to Codex |
 | `Ctrl+T` | Switch single/overview |
 | `t` / `d` | Cycle tool detail / toggle full HUD detail |
 | `c` | Switch `standard` / `coexist` layout |
-| `j` / `k`, arrows, wheel | Select any overview row, including sessions found only in logs. The selected row stays visible alongside alerts |
+| Click, `j` / `k`, arrows, wheel | Select any overview row, including sessions found only in logs. The selected row stays visible alongside alerts |
 | `Enter` | Open the selected session's live Codex pane or cmux tab. If the target changed or has no live HUD, the current terminal shows the reason. Use `i` for the session ID and rollout path |
-| `f` | Filter overview to sessions needing attention, or show all |
+| `/` | Search visible titles, labels, projects, session IDs or tmux targets within the filter. `Enter` applies the search and selects the first match. Press it again to open. `Ctrl+U` clears the input |
+| `f` | Toggle attention for approvals, unanswered questions, failures, interruptions and unavailable logs |
+| `1` / `2` / `3` / `0` | Running / waiting for approval or a reply / completed / all. Repeat a filter key to show all |
+| `p` | Pin or unpin the selected session. `*` marks a pin and `[me]` identifies this HUD |
 
-View, detail level, tool detail, layout, label and filter are saved per tmux session and survive HUD reloads. Changed explicit environment settings override saved defaults. A short label replaces the long prompt title in both views:
+A `+` marks a peer turn that finished while this HUD was tracking it. Click the row, inspect it with `i` or open its live pane to acknowledge it. Scrolling preserves the marker. Search respects title privacy. Queries and unread markers stay in memory.
+
+View, detail level, tool detail, layout, label, filter and the latest 32 pins are saved per tmux session and survive reloads. Changed explicit environment settings override saved defaults. A short label replaces the long prompt title in both views:
 
 ```bash
 codex-hud --label "HUD review" --layout coexist --tmux-style blue-purple
@@ -118,18 +127,14 @@ Yes. Click the visible `[view]` button, or run `codex-hud --toggle-mode` from th
 binding whenever the key is unbound (`CODEX_HUD_BIND_TOGGLE=0` skips it, `1`
 forces it), and the hint line names what this session actually has. The HUD
 reports mouse events itself: the wheel selects rows in overview and turns help pages,
-without changing display modes or entering tmux copy-mode. Overview lists sessions worked
-in the last 30 minutes — not only those mid-turn at that instant — with approval requests and unanswered questions shown first. Within each phase, recent activity takes priority, then context remaining breaks ties. It marks the session this HUD is bound to with `[me]`, and keeps that row
+without changing display modes or entering tmux copy-mode. Overview lists open HUDs and sessions active in the last 30 minutes. Pins come first. Each group puts approvals and unanswered questions ahead of other work. Within each phase, recent activity takes priority, then context remaining breaks ties. It marks the session this HUD is bound to with `[me]`, and keeps that row
 visible in a pinned footer when it leaves the scrolling window and both fit. Arrow keys and the wheel follow consecutive session rows. Pane findings the owning
 HUD confirms — an approval wait, a stream-error-interrupted turn, an exited
 Codex — travel with its published binding, so every dashboard shows
 `Approval`/`Interrupted`/`Exited` instead of a stale `Thinking` or `Idle`;
 exited sessions sort below idle ones. A confirmed `/clear` or `/new` session
 travels the same way: the row reads `Ready` and drops the previous task's
-title, context and activity. When multiple HUDs share a thread, approval and interruption signals are combined. Its row opens the current HUD’s own pane when available, otherwise it prefers the pane needing attention. Each live row ends with the
-tmux session hosting it — the name `tmux ls` and the session chooser use, so a
-row you want to reach is one you can address; sessions found by the rollout scan
-alone fall back to their session ID. A model column appears when the listed sessions use different models. Both views title a session from its first substantive prompt and give manual labels priority. A narrow overview shows a shared project name once when the rows have the same working directory.
+title, context and activity. When multiple HUDs share a thread, approval and interruption signals are combined. Its row opens the current HUD’s own pane when available, otherwise it prefers the pane needing attention. Each live row shows its pane ID or the tail of its tmux session name. Log-only rows use their session ID. A model column appears when the listed sessions use different models. Both views title a session from its first substantive prompt and give manual labels priority. A narrow overview shows a shared project name once when the rows have the same working directory.
 
 Delivered async questions appear alongside the live phase as `1 to answer` (`Q1` in narrow overview) and qualify for the `f` attention filter. A structured reply settles its exact item. A reply that quotes a question's full title and adds an answer below it also settles that item when the title matches exactly one outstanding question. When Agent Fleet is installed, the HUD also honors individual questions Fleet has confirmed as answered, cancelled or superseded for the current transcript, including while the session is idle. Aborting the originating turn clears its outstanding questions. The count survives continued work and turn completion. Enter is scoped to the active view while help or diagnostics is open.
 
@@ -234,12 +239,11 @@ patched file names, plan steps, and non-zero exits are recovered from that shape
 as well as from the older one.
 
 The renderer measures terminal cells for CJK text, emoji, combining characters,
-and ANSI. By default, the pane uses one sixth of the terminal height (bounded to
-5–12 rows) and adds up to three rows on narrow terminals. Explicit
-`CODEX_HUD_HEIGHT` values remain fixed unless `CODEX_HUD_HEIGHT_AUTO=1` is also
-set. Existing sessions adopt the new sizing policy on the next attach or
-`codex-hud --reload`. The renderer never emits more rows than the pane height
-and marks overflow as `+N hidden`. Set `NO_COLOR=1` or use `TERM=dumb` to
+and ANSI. Initial height is one sixth of the terminal (5–12 rows), with up to three extra rows for narrow panes. After two quiet minutes the fitted minimum is four rows in standard, two in coexist and five in overview. Overview keeps `+N hidden` in the heading to leave room for the destination and remaining percentage.
+
+An explicit `CODEX_HUD_HEIGHT` overrides a manual resize and saved height. It is fixed unless `CODEX_HUD_HEIGHT_AUTO=1` allows narrow-pane growth. Without a new height, reattach and `--reload` preserve a manual resize first, then the saved fixed height. Use `CODEX_HUD_HEIGHT_MIN=auto codex-hud --reload` to move an adaptive session with a saved numeric minimum to layout defaults.
+
+Set `NO_COLOR=1` or use `TERM=dumb` to
 disable color, and set `CODEX_HUD_ASCII=1` for ASCII status glyphs.
 
 ### Subagent activity
@@ -333,7 +337,7 @@ shell's, so the wrapper bakes every consumed variable into the pane command.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CODEX_HUD_POSITION` | `bottom` | HUD pane position (`top` / `bottom`) |
-| `CODEX_HUD_HEIGHT` | adaptive `5–12` | One sixth of terminal height, or an explicit fixed row count |
+| `CODEX_HUD_HEIGHT` | initial `5–12` | One sixth of terminal height, or an explicit fixed row count |
 | `CODEX_HUD_MOUSE` | `1` | Enable tmux mouse mode for the session; click `[view]` to switch views or `[?]` for help. The wheel selects overview rows or pages through help, diagnostics and agents without changing modes |
 | `CODEX_HUD_TOOL_DETAILS` | `targets` | Tool detail: `off`, `targets`, or `full`; press `t` with the HUD focused |
 | `CODEX_HUD_DETAILS` | `compact` | HUD density: `compact` or `full`; press `d` with the HUD focused |
@@ -344,7 +348,7 @@ shell's, so the wrapper bakes every consumed variable into the pane command.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CODEX_HUD_HEIGHT_AUTO` | adaptive: `1`; explicit height: `0` | Add up to three rows on narrow panes |
-| `CODEX_HUD_HEIGHT_MIN` | adaptive: `5`; explicit height: `CODEX_HUD_HEIGHT` | Min height in auto mode |
+| `CODEX_HUD_HEIGHT_MIN` | `auto` | Follow the current layout minimum or set a row count |
 | `CODEX_HUD_HEIGHT_MAX` | `12` | Max height in auto mode |
 | `CODEX_HUD_HEIGHT_FIT` | `1` | In adaptive height mode, let the HUD grow the pane to the rows its content needs and shrink it back after two quiet minutes; an explicit `CODEX_HUD_HEIGHT` disables it |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | Auto-attach even when Codex CLI args are provided |

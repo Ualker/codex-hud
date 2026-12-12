@@ -11,6 +11,6 @@ const result = spawnSync(process.execPath, [
 assert.equal(result.status, 0, result.stderr || String(result.error));
 const report = JSON.parse(result.stdout);
 assert.equal(report.runs.length, 1);
-assert.ok(report.runs[0].wakeLatencyMs < 8000);
+assert.ok(report.runs[0].wakeLatencyMs < 2500, `bound row took ${report.runs[0].wakeLatencyMs}ms to wake`);
 assert.equal(report.runs[0].metrics[0].sqlite.failures, 0);
 console.log(`test-overview-idle-wake: PASS (wake=${report.runs[0].wakeLatencyMs}ms)`);

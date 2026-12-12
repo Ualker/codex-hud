@@ -15,7 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$TMUX_DIR" "$(dirname "$HELPER_FILE")" "$TEST_ROOT/control project"
+mkdir -p "$TMUX_DIR" "$(dirname "$HELPER_FILE")" "$TEST_ROOT/control project" "$TEST_ROOT/bin"
 PROJECT_DIR="$(cd "$TEST_ROOT/control project" && pwd -P)"
 # The standalone fixture uses ESM like the real HUD, including on Node 22.5
 # before automatic syntax detection became the default.
@@ -23,6 +23,8 @@ printf '%s\n' '{"type":"module"}' > "$TEST_ROOT/package.json"
 
 cat > "$HELPER_FILE" <<'EOF'
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+await import(pathToFileURL(process.env.HUD_TEST_DIAGNOSTICS).href);
 
 const counterFile = process.env.HUD_TEST_COUNTER;
 const signalFile = process.env.HUD_TEST_SIGNAL;
@@ -73,23 +75,23 @@ wait_for_count() {
 
 session_hash="$(hash_cwd "$PROJECT_DIR")"
 session_name="codex-hud-control-project-${session_hash}-20990101000000-test"
-node_path="$(command -v node)"
-helper_escaped="$(printf '%q' "$HELPER_FILE")"
-counter_escaped="$(printf '%q' "$COUNTER_FILE")"
-signal_escaped="$(printf '%q' "$SIGNAL_FILE")"
-node_escaped="$(printf '%q' "$node_path")"
-# Keep a shell parent to cover sessions created before the HUD command started
-# using exec. --toggle-mode must find the exact Node descendant, not signal sh.
-fixture_command="env HUD_TEST_COUNTER=$counter_escaped HUD_TEST_SIGNAL=$signal_escaped $node_escaped $helper_escaped & wait"
-
-env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux -f /dev/null \
-  new-session -d -s "$session_name" "$fixture_command"
-hud_pane="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
-  tmux list-panes -t "$session_name" -F '#{pane_id}' | head -n1)"
+cat > "$TEST_ROOT/bin/node" <<'EOF'
+#!/bin/sh
+exec "$HUD_TEST_NODE" "$HUD_TEST_HELPER"
+EOF
+chmod +x "$TEST_ROOT/bin/node"
+# Keep the actual renderer supervisor as parent. The old-style pane command
+# is recognizable even though it lacks the stored cwd and start-time options.
+main_pane="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" HUD_TEST_NODE="$(command -v node)" \
+  HUD_TEST_HELPER="$HELPER_FILE" HUD_TEST_DIAGNOSTICS="$ROOT_DIR/tests/helpers/fixture-diagnostics.mjs" \
+  HUD_TEST_COUNTER="$COUNTER_FILE" HUD_TEST_SIGNAL="$SIGNAL_FILE" PATH="$TEST_ROOT/bin:$PATH" \
+  CODEX_HUD_TMUX_SESSION="$session_name" HUD_TEST_THREAD_ID=original tmux -f /dev/null \
+  new-session -d -s "$session_name" -P -F '#{pane_id}' 'exec sleep 120')"
+fixture_command="cd / && exec env CODEX_HUD_MAIN_PANE=$main_pane PATH=$(printf '%q' "$TEST_ROOT/bin:$PATH") bash $(printf '%q' "$ROOT_DIR/bin/codex-hud-renderer")"
+hud_pane="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux split-window -d -t "$session_name" -P -F '#{pane_id}' "$fixture_command")"
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
   tmux set-option -t "$session_name" -q @codex_hud_pane "$hud_pane"
 
-main_pane="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux split-window -d -t "$session_name" -P -F '#{pane_id}' 'sleep 120')"
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-option -t "$session_name" @codex_hud_main_pane "$main_pane"
 main_pid="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux display-message -p -t "$main_pane" '#{pane_pid}')"
 
@@ -160,9 +162,34 @@ if ! env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
 fi
 
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux has-session -t "$other_session"
-# An accepted respawn whose command immediately exits must fail readiness.
+# A dead HUD remains recoverable through its original entrypoint.
 env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-window-option -t "$session_name" remain-on-exit on
-env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux respawn-pane -k -t "$hud_pane" 'exit 17'
+env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux send-keys -t "$hud_pane" C-c
+for _ in $(seq 1 200); do
+  [[ "$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux display-message -pt "$hud_pane" '#{pane_dead}')" == 1 ]] && break
+  sleep 0.05
+done
+[[ "$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux display-message -pt "$hud_pane" '#{pane_dead}')" == 1 ]]
+(cd "$PROJECT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
+  "$ROOT_DIR/bin/codex-hud" --reload --target "$session_name" >/dev/null)
+wait_for_count 3
+
+# A new healthy Node process that selected the wrong thread is not ready.
+env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-environment -t "$session_name" HUD_TEST_THREAD_ID different
+if (cd "$PROJECT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
+  "$ROOT_DIR/bin/codex-hud" --reload --target "$session_name" >"$TEST_ROOT/wrong-thread.log" 2>&1); then
+  echo "A HUD that switched threads must not report reload success" >&2
+  exit 1
+fi
+wait_for_count 4
+grep -q 'different thread' "$TEST_ROOT/wrong-thread.log"
+if grep -q 'Reloaded HUD pane' "$TEST_ROOT/wrong-thread.log"; then
+  echo "Wrong-thread reload printed success" >&2
+  exit 1
+fi
+
+# An accepted respawn whose command immediately exits must fail readiness.
+printf '%s\n' 'process.exit(17);' > "$HELPER_FILE"
 if (cd "$PROJECT_DIR" && env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
   "$ROOT_DIR/bin/codex-hud" --reload --target "$session_name" >"$TEST_ROOT/failed-start.log" 2>&1); then
   echo "A HUD that exits on startup must not report reload success" >&2

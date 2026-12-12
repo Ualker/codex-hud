@@ -14,15 +14,38 @@ process.env.HOME = home;
 process.env.XDG_STATE_HOME = path.join(home, 'state');
 
 try {
-  const { readSharedSnapshot, writeSharedSnapshot } = await import(
+  const { readSharedSnapshot, writeSharedSnapshot, claimSharedRefresh } = await import(
     '../../dist/utils/shared-snapshot.js'
   );
+  const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
+  const stateDir = path.dirname(resolveHudStateFile('probe'));
   const revive = (raw) =>
     typeof raw === 'object' && raw !== null && typeof raw.value === 'number' ? raw : null;
 
   const t0 = 1_800_000_000_000;
   assert.equal(readSharedSnapshot('probe', 5000, revive, t0), null, 'nothing shared yet');
+  const stale = name => {
+    const file = path.join(stateDir, name);
+    fs.writeFileSync(file, '{}');
+    fs.utimesSync(file, 1, 1);
+    return file;
+  };
+  const expired = Array.from({ length: 70 }, (_, i) => stale(`shared-sqlite-${i.toString(16).padStart(20, '0')}.json`));
+  const keep = [
+    stale('shared-daemon-ledger-0123456789abcdef.json'),
+    stale('quota-trend-0123456789abcdef-unscoped.json'),
+    stale('shared-sqlite-user-notes.json'),
+    stale('shared-process-starts-1234567890abcdef.json.bak'),
+    path.join(stateDir, 'shared-git-0123456789ab.json'),
+    path.join(stateDir, 'shared-overview-history-1234567890abcdef.json'),
+  ];
+  fs.writeFileSync(keep[4], '{}');
+  fs.symlinkSync(keep[0], keep[5]);
   writeSharedSnapshot('probe', { value: 42 }, t0);
+  const remaining = () => expired.filter(file => fs.existsSync(file)).length;
+  const afterSweep = remaining();
+  assert.ok(afterSweep > 0 && afterSweep < expired.length, 'one maintenance pass removes only a bounded batch');
+  assert.ok(keep.every(file => fs.existsSync(file)), 'leave ledgers, user files, symlinks and fresh caches alone');
   assert.deepEqual(readSharedSnapshot('probe', 5000, revive, t0 + 1000), { value: 42 });
   assert.equal(
     readSharedSnapshot('probe', 5000, revive, t0 + 6000),
@@ -39,10 +62,24 @@ try {
 
   // The write is atomic: no temp file is left behind. The state directory
   // follows utils/state-dir.ts (Application Support on macOS, XDG elsewhere).
-  const stateDir =
-    process.platform === 'darwin'
-      ? path.join(home, 'Library', 'Application Support', 'codex-hud')
-      : path.join(home, 'state', 'codex-hud');
+  assert.equal(remaining(), afterSweep, 'repeated writes do not repeatedly scan or delete files');
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 16 * 60_000;
+    writeSharedSnapshot('probe', { value: 42 }, t0);
+    assert.equal(remaining(), 0, 'the next batch resumes past earlier, still-live snapshots');
+    assert.ok(keep.every(file => fs.existsSync(file)));
+  } finally { Date.now = realNow; }
+  const release = claimSharedRefresh('probe');
+  assert.equal(typeof release, 'function');
+  assert.equal(claimSharedRefresh('probe'), 'busy');
+  release();
+  const crashed = stale('shared-probe.json.collecting');
+  assert.equal(claimSharedRefresh('probe'), undefined, 'a crashed leader falls back to local collection');
+  assert.equal(fs.existsSync(crashed), false);
+  assert.equal(stateDir, process.platform === 'darwin'
+    ? path.join(home, 'Library', 'Application Support', 'codex-hud')
+    : path.join(home, 'state', 'codex-hud'));
   const dir = fs.readdirSync(stateDir);
   assert.ok(dir.includes('shared-probe.json'));
   assert.equal(dir.some((name) => name.endsWith('.tmp')), false);

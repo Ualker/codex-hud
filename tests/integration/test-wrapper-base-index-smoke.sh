@@ -86,26 +86,18 @@ if [[ "$status" -eq 0 ]]; then
   exit 1
 fi
 
-# The failed non-interactive attach leaves the isolated HUD session running.
-# Attach a client, then prove the real tmux pane does not contain
-# the injected launch command and becomes an interactive shell after Codex exits.
-hud_session=$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux list-sessions -F '#{session_name}' \
-  | grep '^codex-hud-' | tail -n1 || true)
-if [[ -z "$hud_session" ]]; then
-  echo "Expected the isolated HUD session to survive the failed attach" >&2
+if [[ "$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux list-sessions -F '#{session_name}')" != bootstrap ]]; then
+  echo "A failed first attach must leave no pending Codex session" >&2
   exit 1
 fi
+source "$ROOT_DIR/tests/helpers/attached-wrapper.sh"
+SHELL="$fixture_shell" start_attached_wrapper
 
 main_pane=$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux show-option -t "$hud_session" -qv @codex_hud_main_pane)
 if [[ -z "$main_pane" ]]; then
   echo "Expected the isolated HUD session to record its main pane" >&2
   exit 1
 fi
-
-# Keep control-mode stdin open for the lifetime of the isolated client.
-mkfifo "$TMUX_DIR/client-input"
-exec 8<>"$TMUX_DIR/client-input"
-env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux -C attach-session -t "$hud_session" <&8 >/dev/null &
 
 pane_output=""
 for _ in $(seq 1 100); do

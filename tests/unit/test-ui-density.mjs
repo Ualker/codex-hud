@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 
 import { hudDetailsExpanded, toggleHudDetails } from '../../dist/render/detail-level.js';
 import { renderHud } from '../../dist/render/header.js';
-import { renderTokenLine, cycleToolDetailsMode, toolDetailsMode } from '../../dist/render/lines/activity-line.js';
-import { stripAnsi, visualLength } from '../../dist/render/colors.js';
+import { renderTokenLine, renderToolsLine, renderTodosLine, renderTurnActivityLine, cycleToolDetailsMode, toolDetailsMode } from '../../dist/render/lines/activity-line.js';
+import { stripAnsi, truncate, visualLength } from '../../dist/render/colors.js';
 
 const now = Date.now();
 const data = {
@@ -18,6 +18,13 @@ const data = {
   turnActivity: { phase: 'awaiting-approval', since: new Date(now), lastActivityAt: new Date(now) },
 };
 const layout = { mode: 'expanded', showSeparators: false, showDuration: true, showContextBreakdown: true, barWidth: 12 };
+assert.equal(truncate('任务', 0), '', 'a zero-width cell cannot leave a stray ellipsis');
+const tools = ['npm test', 'git diff'].map((target, id) =>
+  ({ id: String(id), name: 'exec', target, status: 'running', timestamp: new Date(now - 500) }));
+assert.match(stripAnsi(renderToolsLine({ recentCalls: tools, totalCalls: 2 }, 112, now)),
+  /2 tools running · exec: npm test .* · exec: git diff /, 'one active indicator for the group');
+assert.match(stripAnsi(renderTodosLine({ totalSteps: 2, completedSteps: 1, steps: [{ step: 'Verify', status: 'in_progress' }] })),
+  /1\/2 · Verify/, 'the count and task use one separator');
 
 // Numeric capacity and compactions outrank the gauge and its token equivalent.
 // Cover the entire interval: testing only common breakpoints missed elision
@@ -78,8 +85,29 @@ const crowded = { ...data,
     title: '/work/project，修复布局并检查窄窗口下的操作按钮' } };
 const heading = renderHud(crowded, { width: 80, maxLines: 8, showDetails: true, layout,
   reservedRow1Width: 7 }).map(stripAnsi)[0];
-assert.match(heading, /修复布局/, 'useful task text survives a long branch at 80 columns');
+assert.match(heading, /^修复布局/, 'task identity precedes project and model metadata');
 assert.doesNotMatch(heading, /up 1h|\/work\/project/, 'uptime and redundant path yield to the title');
 assert.ok(visualLength(heading) <= 73);
+const single = stripAnsi(renderHud(crowded, { width: 80, maxLines: 1, reservedRow1Width: 11 })[0]);
+assert.match(single, /^修复布局.*72% left/, 'one-line mode keeps task and remaining context ahead of Git metadata');
+assert.ok(visualLength(single) <= 69);
+
+for (const layoutPreset of ['standard', 'coexist']) {
+  const current = { ...crowded, layoutPreset, hudBuildUpdated: true };
+  const [narrow] = renderHud(current, { width: 32, maxLines: 2, reservedRow1Width: 11 }).map(stripAnsi);
+  assert.match(narrow, /^修复.*\[FULL ACCESS\]/, 'tiny panes keep task and permission badge together');
+  const visible = renderHud(current, { width: 110, maxLines: 12 }).map(stripAnsi);
+  assert.ok(visible.some(row => row.includes('HUD updated on disk · codex-hud --reload')));
+  assert.match(visible[0], /^修复布局/, 'path prefixes do not hide the task');
+}
+
+for (const phase of ['thinking', 'responding', 'running-tool']) {
+  const since = new Date(now - 11_000);
+  const line = stripAnsi(renderTurnActivityLine({ phase, since, lastActivityAt: since }, 80, now));
+  assert.match(line, /11s$/);
+  assert.doesNotMatch(line, /event/, 'one duration is enough when the last event started this phase');
+  const changed = stripAnsi(renderTurnActivityLine({ phase, since, lastActivityAt: new Date(now - 7000) }, 80, now));
+  assert.match(changed, /11s · event 7s ago/, 'distinct phase and event ages remain visible');
+}
 
 console.log('test-ui-density: PASS');

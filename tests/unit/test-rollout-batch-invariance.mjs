@@ -7,7 +7,7 @@ import { canonicalSessionMeta } from '../helpers/agent-rollout-fixture.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-batch-invariance-'));
 const file = path.join(root, 'rollout.jsonl');
-const record = (type, payload, second) => ({ timestamp: `2026-10-29T00:00:0${second}.000Z`, type, payload });
+const record = (type, payload, second) => ({ timestamp: new Date(Date.UTC(2026, 9, 29, 0, 0, second)).toISOString(), type, payload });
 const records = [
   canonicalSessionMeta(),
   record('response_item', { type: 'custom_tool_call', call_id: 'exec-1', name: 'exec', input: 'const r = await tools.exec_command({cmd:"false"}); text(r.output);' }, 1),
@@ -57,5 +57,49 @@ try {
     parser.setRolloutPath(null); parser.setRolloutPath(file);
     assert.equal((await parser.parse()).toolActivity.recentCalls[0].status, 'completed');
   }
-  console.log('test-rollout-batch-invariance: PASS (64 partitions, terminal/reset paths)');
+  let second = 0;
+  const start = turn_id => record('event_msg', { type: 'task_started', turn_id }, ++second);
+  const command = (turn_id, exit_code) => record('event_msg', {
+    type: 'item_completed', turn_id, item: { type: 'CommandExecution', exit_code },
+  }, ++second);
+  const call = (call_id, cmd) => record('response_item', {
+    type: 'custom_tool_call', name: 'exec', call_id, input: `text(await tools.exec_command({cmd:"${cmd}"}));`,
+  }, ++second);
+  const output = call_id => record('response_item', {
+    type: 'custom_tool_call_output', call_id, output: 'Script completed',
+  }, ++second);
+
+  // A missing terminal record must not keep old calls live in a new turn.
+  // Repeated start records for the same turn must preserve its parallel calls.
+  const batches = [
+    [canonicalSessionMeta(), start('old'), call('abandoned', 'git fetch')],
+    [start('new'), call('npm', 'npm test'), start('new'), call('git', 'git status')],
+    [
+      command('old', 7),
+      record('event_msg', {
+        type: 'mcp_tool_call_end', turn_id: 'old', call_id: 'git',
+        invocation: { server: 'old', tool: 'stale' }, result: { Err: {} },
+      }, ++second),
+      command('new', 0), output('npm'), output('git'),
+    ],
+  ];
+  fs.writeFileSync(file, '');
+  const live = new RolloutParser();
+  live.setRolloutPath(file);
+  for (const [index, batch] of batches.entries()) {
+    fs.appendFileSync(file, encode(batch));
+    const result = await live.parse();
+    const cold = new RolloutParser();
+    cold.setRolloutPath(file);
+    assert.deepEqual((await cold.parse()).toolActivity, result.toolActivity);
+    assert.deepEqual(result.toolActivity.runningCalls.map(c => c.id),
+      [['abandoned'], ['npm', 'git'], []][index]);
+    if (index === 2) {
+      assert.equal(result.turnActivity.phase, 'thinking');
+      assert.equal(result.toolActivity.totalCalls, 3);
+      assert.deepEqual(result.toolActivity.recentCalls.map(c => [c.id, c.status]),
+        [['npm', 'completed'], ['git', 'completed']]);
+    }
+  }
+  console.log('test-rollout-batch-invariance: PASS (64 partitions, terminal/reset paths, turn isolation)');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

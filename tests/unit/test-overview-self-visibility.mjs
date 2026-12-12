@@ -57,14 +57,14 @@ function view(sessions, selfSessionId, height = HEIGHT) {
   const pending = { ...session(8), pendingQuestionCount: 1 };
   const self = session(9);
   const rows = view([...sessions, self, pending].sort(compareOverviewSessions), self.id, 5);
-  assert.match(rows[0], /proj-8.*1 to answer/, 'an older question stays visible above busy peers');
+  assert.match(rows[1], /proj-8.*1 to answer/, 'an older question stays visible above busy peers');
   assert.ok(rows.some(row => row.includes('[me]') && row.includes('proj-9')));
-  assert.match(rows.at(-2), /\+3 hidden/, 'the window count stays with its final peer');
-  assert.match(rows.at(-1), /Current HUD:.*\[me\]/, 'the pinned current HUD is separate from navigation');
+  assert.match(rows[0], /\+4 hidden/, 'the heading carries the count without clipping a destination');
+  assert.match(rows.at(-1), /^> \[me\]/, 'the pinned current HUD has the same aligned marker as every other row');
 }
 
 // The current HUD stays in its own footer when it falls outside the window.
-// Keep the hidden-count stamp with the scrolling rows so it never clips that footer.
+// The hidden count lives in the heading so it cannot clip the selected peer.
 {
   const sessions = Array.from({ length: 12 }, (_, index) => session(index));
   const self = sessions[11].id;
@@ -80,8 +80,8 @@ function view(sessions, selfSessionId, height = HEIGHT) {
     'the rescued row is not the one the indicator truncates'
   );
   assert.match(
-    lines[lines.length - 2],
-    /\+5 hidden/,
+    lines[0],
+    /\+6 hidden/,
     'the count of what is still hidden stays honest'
   );
 }
@@ -104,7 +104,7 @@ function view(sessions, selfSessionId, height = HEIGHT) {
     ...Array.from({ length: 11 }, (_, index) => session(index + 1)),
   ];
   const lines = view(sessions, sessions[11].id);
-  assert.match(lines[0], /proj-0/, 'the working session keeps the top row');
+  assert.match(lines[1], /proj-0/, 'the working session keeps the first session row');
   assert.ok(
     lines.some((line) => line.includes('proj-11') && line.includes('[me]')),
     'and the bound session is still rescued below it'
@@ -115,7 +115,7 @@ function view(sessions, selfSessionId, height = HEIGHT) {
 {
   const sessions = Array.from({ length: 12 }, (_, index) => session(index));
   const lines = view(sessions, undefined);
-  assert.match(lines[0], /proj-0/);
+  assert.match(lines[1], /proj-0/);
   assert.equal(
     lines.some((line) => line.includes('[me]')),
     false,

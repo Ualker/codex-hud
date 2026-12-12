@@ -17,7 +17,8 @@ export const FIT_HEIGHT_OPTION = '@codex_hud_fit_height';
 export interface PaneHeightSettings {
   /** The wrapper's adaptive policy is on (no explicit CODEX_HUD_HEIGHT). */
   adaptive: boolean;
-  minRows: number;
+  /** Absent for the wrapper's layout-dependent automatic minimum. */
+  minRows?: number;
   maxRows: number;
   initialRows?: number;
   manualRows?: number;
@@ -53,20 +54,21 @@ export function parsePaneHeightSettings(
   if (adaptive === undefined) {
     return null;
   }
-  const minRows = Number(values.get('@codex_hud_height_min') ?? '5');
+  const minimum = values.get('@codex_hud_height_min');
+  const minRows = minimum === 'auto' ? undefined : Number(minimum ?? '5');
   const maxRows = Number(values.get('@codex_hud_height_max') ?? '12');
   if (
-    !Number.isInteger(minRows) ||
     !Number.isInteger(maxRows) ||
-    minRows < 1 ||
-    maxRows < minRows
+    maxRows < 1 ||
+    (minRows !== undefined && (!Number.isInteger(minRows) || minRows < 1 || maxRows < minRows))
   ) {
     return null;
   }
   const initialRows = Number(values.get('@codex_hud_height'));
   const manualRows = Number(values.get('@codex_hud_manual_height'));
   return {
-    adaptive: adaptive === '1', minRows, maxRows,
+    adaptive: adaptive === '1', maxRows,
+    ...(minRows === undefined ? {} : { minRows }),
     ...(Number.isInteger(initialRows) && initialRows > 0 ? { initialRows } : {}),
     ...(Number.isInteger(manualRows) && manualRows > 0 ? { manualRows } : {}),
   };
