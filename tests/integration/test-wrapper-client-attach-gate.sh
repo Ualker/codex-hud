@@ -46,7 +46,7 @@ assert_cancelled() {
   [[ "$(tmux list-sessions -F '#{session_name}')" == bootstrap ]]
   [[ "$(tmux display-message -pt bootstrap '#{pane_pid}')" == "$initial_pid" ]]
 }
-assert_cancelled 2 'no space for a new pane|pane too small|size|too small'
+assert_cancelled 2 'no space for (a )?new pane|pane too small|size|too small'
 assert_cancelled 24 'not a terminal'
 
 source "$ROOT_DIR/tests/helpers/attached-wrapper.sh"
