@@ -94,7 +94,7 @@ case "$cmd" in
       "#{pane_start_command}")
         echo "${TMUX_PANE_START_COMMAND:-}"
         ;;
-      "#{pane_pid}")
+      "#{pane_pid}"|"#{?pane_dead,dead,#{pane_pid}}")
         echo "${TMUX_PANE_PID:-}"
         ;;
       "#{pane_height}")

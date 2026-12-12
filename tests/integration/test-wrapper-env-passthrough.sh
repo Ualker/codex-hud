@@ -93,7 +93,7 @@ run_pane_command() {
   # Re-execute the logged pane command the way tmux would; the node stub
   # prints the environment it received.
   local line="$1"
-  local pane_cmd="${line#* -P -F #\{pane_id\} }"
+  local pane_cmd="${line#* -P -F #\{pane_id\} bash -c }"
   if [[ "$pane_cmd" == "$line" ]]; then
     echo "could not extract pane command from: $line" >&2
     return 1
@@ -152,7 +152,7 @@ respawn_line="$(grep '^respawn-pane ' "$log_file" | head -n1 || true)"
 if [[ -z "$respawn_line" ]]; then
   fail "no respawn-pane recorded for --reload"
 else
-  pane_cmd="${respawn_line#respawn-pane -k -t %2 }"
+  pane_cmd="${respawn_line#respawn-pane -k -t %2 bash -c }"
   if [[ "$pane_cmd" == "$respawn_line" || -z "$pane_cmd" ]]; then
     fail "--reload did not rebuild the pane command: $respawn_line"
   else
