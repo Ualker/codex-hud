@@ -30,7 +30,7 @@ When connection ownership is uncertain, the single-session info panel (`i`) and 
 
 On macOS the process table also supplies birth times. Compatible lookups share a batch. Only requested PIDs and timestamps enter shared state. Birth evidence expires after 750 ms. Up to 512 recent participants from the last minute help form batches but expired evidence cannot certify ownership. Linux uses `/proc`. A cold lookup checks the latest 2,048 log IDs first. Only unresolved TUIs need the historical query covering up to 24 hours. Readers with matching database commits, process generations and compatible time windows can reuse that result for up to 30 seconds. The next pass reuses an unchanged database version or checks only new IDs after validating the earlier tail. A replaced database, cursor rewind, unreliable version or new process requires fresh evidence. This assumes Codex appends by ID and prunes older rows.
 
-A warm binding can use an index of the last 64 log IDs. For up to three seconds, HUDs in the same namespace can share the watermark and matching numeric process IDs for the exact database version. A matching request, daemon connection, cursor gap or unreliable index falls back to the normal log reader. No log bodies are shared. A passive WAL checkpoint alone does not invalidate the process history scan.
+A warm binding can use an index of the last 64 log IDs. For up to three seconds, HUDs in the same namespace can share the watermark and matching numeric process IDs for the exact database version. A matching request, daemon connection, cursor gap or unreliable index falls back to the normal log reader. No log bodies are shared. A passive checkpoint or a change only to WAL inode status time (ctime) on Linux preserves the process history result. The WAL headers still identify new commits, including updates to existing IDs.
 
 On Unix, closing a second descriptor for an SQLite file can release another thread’s locks in the same process. See [SQLite’s locking notes](https://www.sqlite.org/howtocorrupt.html#posix_advisory_locks_canceled_by_a_separate_thread_doing_close_). Header readers keep up to 24 descriptors by file identity until the native worker exits. When that limit is reached, additional files use uncached SQL until the worker retires.
 
@@ -102,7 +102,7 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 macOS 读取进程表时一并提取启动时间，合并同批次的查询。共享状态只存请求过的 PID 与时间，启动时间证据 750 毫秒过期。最近一分钟内最多 512 个参与进程用于组织复查批次，过期证据不参与归属判断。Linux 继续使用 `/proc`。首次查找进程内服务端证据时先检查最近 2,048 个日志 ID，只为缺少证据的进程回溯最多 24 小时。数据库提交与进程代次一致且时间范围相容时，历史结果最多复用 30 秒。若未找到，数据库版本不变时复用结果，追加时核对上一条尾记录后只查新增 ID。数据库替换、游标回退、版本不可靠或进程换代时重新核验。此优化依赖 Codex 按 ID 追加和淘汰旧日志的行为。
 
-已有绑定先检查最后 64 个日志 ID。同一数据范围的 HUD 在数据库版本完全一致时，可共享最多 3 秒的水位和匹配的数字 PID，不共享日志正文。涉及当前进程、daemon 连接、游标超出覆盖范围或索引不可靠时，仍走常规读取。只有被动 WAL checkpoint 时，进程历史查找可以复用上一次结果。
+已有绑定先检查最后 64 个日志 ID。同一数据范围的 HUD 在数据库版本完全一致时，可共享最多 3 秒的水位和匹配的数字 PID，不共享日志正文。涉及当前进程、daemon 连接、游标超出覆盖范围或索引不可靠时，仍走常规读取。被动 checkpoint 或 Linux 上仅 WAL 文件状态时间（ctime）变化时，进程历史查找仍可复用上一次结果。同一日志 ID 的更新会改变 WAL 提交记录，仍会触发复查。
 
 Unix 上关闭同一文件的另一个描述符，可能释放进程内其他线程持有的 SQLite 锁。探测文件头时按文件身份复用描述符，直到原生 Worker 退出后才关闭。上限为 24 个，达到上限后，其他文件暂时走无缓存查询。
 

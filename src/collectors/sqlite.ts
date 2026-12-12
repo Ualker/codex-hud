@@ -168,7 +168,8 @@ function readHeader(file: string, size: number) {
   try {
     const stat = fs.statSync(file, { bigint: true });
     const identity = fileIdentity(stat);
-    const version = `${identity}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const contentVersion = `${identity}:${stat.size}:${stat.mtimeNs}`;
+    const version = `${contentVersion}:${stat.ctimeNs}`;
     fd = files?.get(identity);
     if (fd === undefined) {
       // During repeated file rotation, bypass caching rather than closing
@@ -184,7 +185,7 @@ function readHeader(file: string, size: number) {
     }
     const bytes = Buffer.alloc(size);
     const count = fs.readSync(fd, bytes, 0, size, 0);
-    return { identity, version, bytes: bytes.subarray(0, count) };
+    return { identity, version, contentVersion, bytes: bytes.subarray(0, count) };
   } catch { return null; }
   finally { if (!files && fd !== undefined) fs.closeSync(fd); }
 }
@@ -214,10 +215,15 @@ export function readSqliteRevision(file: string): { identity: string; version: s
     !index.bytes.subarray(0, 48).equals(index.bytes.subarray(48))) {
     return { identity, version: null };
   }
-  const frames = `${wal.version}:${wal.bytes.toString('hex')}|${index.bytes.toString('hex')}`;
-  // A passive checkpoint changes the main database's file metadata but
-  // leaves this committed WAL generation and its transaction counter intact.
-  return { identity, version: `${version}|${frames}`, walCommit: `${identity}|${index.identity}|${frames}` };
+  const frames = `${wal.bytes.toString('hex')}|${index.bytes.toString('hex')}`;
+  // Keep the general cache conservative. For process history, a passive
+  // checkpoint or a Linux reader changing only WAL ctime preserves the
+  // committed generation, salts and transaction counter.
+  return {
+    identity,
+    version: `${version}|${wal.version}:${frames}`,
+    walCommit: `${identity}|${index.identity}|${wal.contentVersion}:${frames}`,
+  };
 }
 
 interface QueryCache {
