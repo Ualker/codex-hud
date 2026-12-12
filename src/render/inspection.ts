@@ -1,5 +1,5 @@
 import type { HudData } from '../types.js';
-import { filteredSessions, selectedSession } from '../ui/state.js';
+import { filteredSessions, isLiveOverviewTarget, selectedSession } from '../ui/state.js';
 import { sanitizeTerminalText, visualLength } from './colors.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderPagedRows } from './viewport.js';
@@ -21,7 +21,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
       ...(!selected.tmuxSession && selected.rolloutPath ? [`Rollout: ${selected.rolloutPath}`] : []),
       `Selected state: ${selected.unavailable ? 'session log unavailable' : selected.turnActivity?.phase ?? 'waiting for first turn'}`,
       ...(selected.refreshing ? ['Updating session log'] : []),
-      ...(selected.tmuxSession ? ['Enter in overview: open this target'] : []),
+      ...(isLiveOverviewTarget(selected) ? ['Enter in overview: open this target'] : []),
     ] : inOverview ? [
       'No available overview target',
       'Return to overview and select a session with j/k.',

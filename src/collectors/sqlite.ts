@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mergeSqliteDiagnostics, SQLITE_BUSY_TIMEOUT_MS } from '../utils/sqlite-probe.js';
+import { mergeSqliteDiagnostics, SQLITE_BUSY_TIMEOUT_MS, statementKind } from '../utils/sqlite-probe.js';
 import { startProbe } from '../utils/probe-latency.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { logHudError } from '../utils/hud-log.js';
@@ -15,11 +15,18 @@ const WORKER_IDLE_MS = 30_000;
 interface Reply { value: string | null; supported: boolean }
 interface Pending { resolve: (reply: Reply) => void; timer: NodeJS.Timeout }
 let worker: Worker | undefined;
+// POSIX close() drops locks on the same inode held by any thread in
+// this process. Keep header probes open while SQLite may own a WAL map.
+// Allow two generations of all four databases and their two sidecars.
+const MAX_HEADER_FILES = 4 * 3 * 2;
+let headerFiles: Map<string, number> | undefined;
 let retiringWorker: Worker | undefined;
 let nativeSupported = Number(process.versions.node.split('.')[0]) >= 22;
 let sequence = 0;
 let deepIdle = false;
 let workerStarts = 0;
+let lastQueryAt: number | undefined;
+let lastQueryKind: string | undefined;
 
 /** A busy neighbour can keep our log checks active even when our own pane
  * has been quiet for hours. Limit private page caches without delaying checks. */
@@ -66,6 +73,9 @@ function scheduleIdleRelease(): void {
 export function getSqliteWorkerResources(refresh: boolean = false) {
   if (refresh && worker) worker.postMessage({ type: 'resources' });
   return { active: Boolean(worker), pending: pending.size, starts: workerStarts,
+    reason: !nativeSupported ? 'cli' : pending.size ? 'query' : worker ? 'idle-timeout'
+      : retiringWorker || idleRetirement ? 'stopping' : 'stopped',
+    lastQueryAt, lastQueryKind,
     cacheEntries: [...caches.values()].reduce((total, cache) => total + cache.entries.size, 0),
     ...(worker ? workerResources : {}) };
 }
@@ -96,6 +106,8 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
     // main thread and may otherwise overwrite its diagnostic snapshot.
     const created = new Worker(new URL('./sqlite-worker.js', import.meta.url), { execArgv: [], stdout: true, stderr: true });
     worker = created;
+    const files = new Map<string, number>();
+    headerFiles = files;
     workerStarts++;
     if (deepIdle) created.postMessage({ type: 'idle', idle: true });
     created.on('message', message => {
@@ -116,7 +128,13 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
       }
     });
     created.on('error', error => { logHudError('sqlite-worker', error); releaseWorker(created); });
-    created.on('exit', () => releaseWorker(created));
+    created.once('exit', () => {
+      // terminate() is asynchronous. Only the exit event proves that the
+      // thread can no longer be inside SQLite, including timeout recovery.
+      if (headerFiles === files) headerFiles = undefined;
+      for (const fd of files.values()) fs.closeSync(fd);
+      releaseWorker(created);
+    });
   }
   const active = worker;
   active.ref();
@@ -127,6 +145,8 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
       releaseWorker(active);
     }, TIMEOUT_MS);
     pending.set(id, { resolve, timer });
+    lastQueryAt = Date.now();
+    lastQueryKind = statementKind(statements.at(-1) ?? '');
     active.postMessage({ id, file, statements });
   });
 }
@@ -138,31 +158,45 @@ function reviveQueries(raw: unknown): CachedQuery[] | null {
     entry.scope === 'metadata' &&
     typeof entry.key === 'string' && typeof entry.value === 'string' && Number.isFinite(entry.at)) ? raw : null;
 }
+function fileIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
 function readHeader(file: string, size: number) {
+  const files = headerFiles;
   let fd: number | undefined;
   try {
-    fd = fs.openSync(file, 'r');
-    const stat = fs.fstatSync(fd, { bigint: true });
+    const stat = fs.statSync(file, { bigint: true });
+    const identity = fileIdentity(stat);
+    const version = `${identity}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    fd = files?.get(identity);
+    if (fd === undefined) {
+      // During repeated file rotation, bypass caching rather than closing
+      // a descriptor early or retaining unbounded generations of the WAL.
+      if (files && files.size >= MAX_HEADER_FILES) return { identity, version, bytes: undefined };
+      fd = fs.openSync(file, 'r');
+      // A rename can race open(). Keep an unverified descriptor until
+      // worker exit too, but never reuse it as the original inode.
+      files?.set(String(fd), fd);
+      if (fileIdentity(fs.fstatSync(fd, { bigint: true })) !== identity) return null;
+      files?.delete(String(fd));
+      files?.set(identity, fd);
+    }
     const bytes = Buffer.alloc(size);
     const count = fs.readSync(fd, bytes, 0, size, 0);
-    const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-    return {
-      identity,
-      version: `${identity}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
-      bytes: bytes.subarray(0, count),
-    };
+    return { identity, version, bytes: bytes.subarray(0, count) };
   } catch { return null; }
-  finally { if (fd !== undefined) fs.closeSync(fd); }
+  finally { if (!files && fd !== undefined) fs.closeSync(fd); }
 }
 
 /** Identity survives commits; version is present only with reliable commit evidence. */
-export function readSqliteRevision(file: string): { identity: string; version: string | null } | null {
+export function readSqliteRevision(file: string): { identity: string; version: string | null; walCommit?: string } | null {
   // Rapid commits on overlayfs can have identical size and timestamps.
   // SQLite's header includes the rollback-journal change counter (offset 24).
   const database = readHeader(file, 32);
   if (!database) return null;
   const identity = database.identity;
-  if (database.bytes.length !== 32) return { identity, version: null };
+  if (database.bytes?.length !== 32) return { identity, version: null };
   const version = `${database.version}:${database.bytes.toString('hex')}`;
   try {
     fs.statSync(`${file}-wal`);
@@ -171,16 +205,19 @@ export function readSqliteRevision(file: string): { identity: string; version: s
   }
   const wal = readHeader(`${file}-wal`, 32);
   // SQLite can keep a zero-length WAL after a checkpoint. No frame is committed.
-  if (wal?.bytes.length === 0) return { identity, version: `${version}|${wal.version}:empty` };
+  if (wal?.bytes?.length === 0) return { identity, version: `${version}|${wal.version}:empty` };
   // The first two 48-byte wal-index headers contain the transaction counter,
   // committed frame and generation salts. Readers' locks follow these headers.
   // A missing or partially updated index is safe to query, but not to cache.
   const index = readHeader(`${file}-shm`, 96);
-  if (wal?.bytes.length !== 32 || index?.bytes.length !== 96 ||
+  if (wal?.bytes?.length !== 32 || index?.bytes?.length !== 96 ||
     !index.bytes.subarray(0, 48).equals(index.bytes.subarray(48))) {
     return { identity, version: null };
   }
-  return { identity, version: `${version}|${wal.version}:${wal.bytes.toString('hex')}|${index.bytes.toString('hex')}` };
+  const frames = `${wal.version}:${wal.bytes.toString('hex')}|${index.bytes.toString('hex')}`;
+  // A passive checkpoint changes the main database's file metadata but
+  // leaves this committed WAL generation and its transaction counter intact.
+  return { identity, version: `${version}|${frames}`, walCommit: `${identity}|${index.identity}|${frames}` };
 }
 
 interface QueryCache {

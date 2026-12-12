@@ -3,9 +3,12 @@ import { promisify } from 'node:util';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { readPss, RuntimeWatch } from './utils/runtime-samples.js';
 import { getCodexDataNamespace, getCodexHome, getSessionsDir } from './utils/codex-path.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './utils/diagnostics.js';
 import { buildState, formatRuntime, summarizeRuntime } from './utils/runtime-summary.js';
+import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -59,7 +62,8 @@ async function printJsonReport(): Promise<void> {
   if (live.error) errors.push(live.error);
   const report = { schemaVersion: 1, generatedAt: new Date().toISOString(), node: process.version, namespace,
     sqlite,
-    hud: { root, version: attempt(() => JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version),
+    hud: { root, buildId: live.buildId, buildPending: !matchesBuild(root),
+      version: attempt(() => JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version),
       buildModifiedAt: live.mtime === null ? null : new Date(live.mtime).toISOString() },
     codexHome, sessionsDir,
     notifyConfigured: Boolean(process.env.CODEX_HUD_NOTIFY_CMD),
@@ -69,6 +73,7 @@ async function printJsonReport(): Promise<void> {
 
 async function inspectRuntime(namespace: string) {
   const mtime = attempt(() => fs.statSync(path.join(root, 'dist/index.js')).mtimeMs);
+  const buildId = currentBuildId(root);
   const panes = [];
   let errorMessage: string | undefined;
   try {
@@ -108,7 +113,8 @@ async function inspectRuntime(namespace: string) {
         : !runtime ? 'missing' : !scopeVerified ? 'unverified-scope'
         : replaced ? 'pane-changed' : !alive ? 'renderer-exited'
         : age >= 0 && age < DIAGNOSTICS_TTL_MS ? 'fresh' : 'stale';
-      panes.push({ buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, mtime) : 'unknown',
+      const pssBytes = diagnosticsStatus === 'fresh' && typeof runtime?.pid === 'number' ? readPss(runtime.pid) : undefined;
+      panes.push({ pssBytes, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
         tmuxSession: match[1], pane: match[2], dead: match[3] === '1', scopeVerified,
         diagnosticsFresh: diagnosticsStatus === 'fresh', diagnosticsStatus,
         diagnosticsAgeMs: scopeVerified && Number.isFinite(age) ? age : null,
@@ -120,10 +126,42 @@ async function inspectRuntime(namespace: string) {
     const noServer = /(?:no server running|(?:error connecting to|connect failed).*\((?:No such file or directory|Connection refused)\))/.test(stderr ?? '');
     if (!noServer) errorMessage = `tmux: ${error instanceof Error ? error.message : String(error)}`;
   }
-  return { mtime, panes, summary: summarizeRuntime(panes, root, mtime), error: errorMessage };
+  return { mtime, buildId, panes, summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
+}
+
+async function watchRuntime(seconds: number) {
+  const namespace = getCodexDataNamespace();
+  const watch = new RuntimeWatch();
+  const until = performance.now() + seconds * 1000;
+  let first = true;
+  for (;;) {
+    const live = await inspectRuntime(namespace);
+    if (live.error || errors.length) {
+      for (const message of [...errors, live.error]) if (message) console.error(message);
+      process.exitCode = 1;
+      return;
+    }
+    const delta = watch.update(live.panes);
+    const summary = live.summary;
+    const lines = [new Date().toISOString(), `${summary.fresh}/${summary.total} fresh`,
+      `${summary.bound} bound`, `${summary.deepIdle} idle`, `${summary.sqliteWorkers} workers`,
+      `${summary.pendingBytes} B backlog`];
+    if (summary.memorySamples) lines.push(`RSS ${(summary.rssBytes / 1048576).toFixed(1)} MiB`);
+    if (summary.pssSamples) lines.push(`PSS ${(summary.pssBytes / 1048576).toFixed(1)} MiB (${summary.pssSamples})`);
+    if (delta.pairs) {
+      lines.push(`Δ ${delta.pairs} HUDs · ${delta.statements} native SQL, ${delta.slow} slow, ${delta.failures} failed`);
+      if (delta.cpuPairs) lines.push(`${delta.cpuMs.toFixed(1)} ms CPU (${delta.cpuPairs})`);
+    } else lines.push(first ? 'baseline' : 'no comparable new samples');
+    console.log(lines.join(' · '));
+    first = false;
+    const remaining = until - performance.now();
+    if (remaining <= 0) return;
+    await delay(Math.min(10_000, remaining));
+  }
 }
 
 // JSON consumers use errors[] to inspect a completed report. The text
 // self-check also conveys failed path checks through its process status.
 if (process.argv[2] === '--text-paths') await printPathChecks();
+else if (process.argv[2] === '--watch') await watchRuntime(Number(process.argv[3] ?? Infinity));
 else await printJsonReport();

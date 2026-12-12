@@ -1,6 +1,7 @@
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
-import { attentionFor, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
-import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, isWorkingPhase, isLiveOverviewTarget, needsAttention, focusSession } from './ui/state.js';
+import { attentionFor, peerAttention, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
+import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences,
+  isWorkingPhase, isLiveOverviewTarget, focusSession } from './ui/state.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
 import { setupHudInput } from './ui/input.js';
 import { LineEditor } from './ui/line-editor.js';
@@ -19,6 +20,8 @@ import {
   emptyGitStatus,
 } from './collectors/git.js';
 import { SessionFinder } from './collectors/session-finder.js';
+import { getInProcessTuiDiagnostics } from './collectors/in-process-tuis.js';
+import { getLedgerTailDiagnostics } from './collectors/ledger-tail.js';
 import {
   AgentActivityCollector,
   AGENT_INACTIVITY_TIMEOUT_ENV,
@@ -46,7 +49,8 @@ import { AsyncSnapshotCache } from './utils/async-snapshot-cache.js';
 import { HeightFitPolicy } from './utils/height-fit.js';
 import { slowProbes, getProbeDiagnostics } from './utils/probe-latency.js';
 import { getSqliteWorkerResources, setSqliteDeepIdle } from './collectors/sqlite.js';
-import { getSqliteDiagnostics } from './utils/sqlite-probe.js';
+import { getSqliteDiagnostics, recentSqliteActivity } from './utils/sqlite-probe.js';
+import { sampleCpu } from './utils/runtime-samples.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
 import {
   readSharedSnapshot,
@@ -80,6 +84,7 @@ import { HudNotifier, isCompletedTurnNotifiable, rateLimitNotificationScope, sto
 import { logHudError } from './utils/hud-log.js';
 import { recordCollectorFailure } from './utils/collector-health.js';
 import { buildContextUsage } from './context-usage.js';
+import { currentBuildId } from '../scripts/build-identity.mjs';
 import type {
   HudData,
   CodexConfig,
@@ -95,14 +100,11 @@ import type {
 // Session start time
 const SESSION_START = new Date();
 
-/**
- * The build this process is running, frozen at spawn. Nine rounds of
- * rebuilds made "are the running HUDs current?" a literal user question that
- * took process-age-versus-mtime forensics to answer; a slow mtime poll on
- * this file answers it on the pane instead. A failed initial stat disables
- * the check rather than ever guessing.
- */
+// Freeze the running JavaScript at startup. Keep the entry timestamp only
+// for display, since a clean rebuild can emit exactly the same code.
 const HUD_ENTRY_PATH = fileURLToPath(import.meta.url);
+const HUD_BUILD_ROOT = path.dirname(path.dirname(HUD_ENTRY_PATH));
+const initialBuildId = currentBuildId(HUD_BUILD_ROOT);
 const initialBuildMtimeMs: number | null = (() => {
   try {
     return fs.statSync(HUD_ENTRY_PATH).mtimeMs;
@@ -115,16 +117,10 @@ const BUILD_CHECK_INTERVAL_MS = 60_000;
 let lastBuildCheckMs = Date.now();
 
 function checkBuildFreshness(): void {
-  if (initialBuildMtimeMs === null) {
-    return;
-  }
-  try {
-    hudBuildUpdated =
-      fs.statSync(HUD_ENTRY_PATH).mtimeMs !== initialBuildMtimeMs;
-  } catch {
-    // Mid-rebuild the file can be briefly absent; that proves nothing about
-    // which build is newer, so keep the previous answer.
-  }
+  if (!initialBuildId) return;
+  const id = currentBuildId(HUD_BUILD_ROOT);
+  // The installer briefly moves dist away during activation.
+  if (id) hudBuildUpdated = id !== initialBuildId;
 }
 
 // Refresh intervals come from the cadence policy (utils/idle-policy.ts);
@@ -219,10 +215,12 @@ let overlay: 'help' | 'inspection' | 'agents' | undefined;
 let overlayPage = 0;
 let labelEditor: LineEditor | undefined;
 const overviewView = new OverviewView();
+const currentFilter = () => overviewView.peersOnly ? 'attention' : uiPreferences.filter;
 let uiNotice: string | undefined;
 let uiNoticeUntil = 0;
 function persistUi(): void {
-  uiPreferences = { ...uiPreferences, mode: displayMode, details: hudDetailsExpanded() ? 'full' : 'compact', tools: toolDetailsMode() };
+  uiPreferences = { ...uiPreferences, mode: overviewView.peersOnly ? 'single' : displayMode,
+    details: hudDetailsExpanded() ? 'full' : 'compact', tools: toolDetailsMode() };
   void savePreferences(HUD_TMUX_SESSION, uiPreferences);
 }
 function showUiNotice(message: string): void {
@@ -235,10 +233,12 @@ function toggleDisplayMode(): void {
   noteWakeSignal();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
   overviewHiddenAt = displayMode === 'single' ? Date.now() : 0;
+  if (displayMode === 'single') overviewView.closePeers();
   overlay = undefined;
+  labelEditor = undefined;
   overviewView.editor = undefined;
   persistUi();
-  showUiNotice(`View: ${displayMode}`);
+  showUiNotice(overviewView.peersOnly ? 'Esc return · n/N next/prev' : `View: ${displayMode}`);
   if (displayMode === 'overview') {
     void overviewCache.refresh(true).then(requestRender).catch(() => {
       // Keep the previous overview snapshot.
@@ -497,16 +497,12 @@ function currentOverviewRowId(): string | undefined {
 async function refreshOverviewData(): Promise<SessionOverview> {
   const snapshot = await overviewCollector.refresh([
     overviewView.selectedId,
+    ...overviewView.peerIds,
     currentOverviewRowId(),
     ...uiPreferences.pinned,
     ...overviewCache.get().sessions.slice(0, 8).map(row => row.id),
   ].filter((id): id is string => Boolean(id)));
   if (displayMode === 'overview' && !isShuttingDown) {
-    if (uiPreferences.filter === 'attention' && !overviewView.selectedId && !overviewView.query && !overviewView.editor) {
-      const self = currentOverviewRowId();
-      const candidates = snapshot.sessions.filter(row => row.id !== self && needsAttention(row));
-      overviewView.selectedId = (candidates.find(isLiveOverviewTarget) ?? candidates[0])?.id;
-    }
     hudFileWatcher.setOverviewRolloutPaths(snapshot.sessions.flatMap(row => typeof row.rolloutPath === 'string' ? [row.rolloutPath] : []));
   }
   return snapshot;
@@ -738,7 +734,8 @@ function collectData(): HudData {
     hudSession: HUD_TMUX_SESSION,
     bindingInfo: sessionFinder.getDiagnostics(),
     uiNotice: Date.now() < uiNoticeUntil ? uiNotice : undefined,
-    overviewFilter: uiPreferences.filter,
+    overviewFilter: currentFilter(),
+    overviewPeersOnly: overviewView.peersOnly,
     overviewGroup: uiPreferences.group,
     overviewSelectionId: overviewView.editor ? undefined : overviewView.selectedId,
     overviewSearch: overviewView.query,
@@ -1009,17 +1006,19 @@ async function mainLoop(): Promise<void> {
     setSqliteDeepIdle(plan.deepIdle);
     const binding = sessionFinder.getDiagnostics();
     publishDiagnostics(HUD_TMUX_SESSION, {
-      namespace: CODEX_DATA_NAMESPACE, binding: { ...binding, lastChange: lastBindingChange },
+      namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START, binding: { ...binding, lastChange: lastBindingChange },
       attention: binding.sessionId && !binding.error && !sessionFinder.isAwaitingSessionId() &&
         !freshPromptDetector.isPaneOnFreshSession() ? attentionFor(data) : undefined,
-      build: { root: path.dirname(path.dirname(HUD_ENTRY_PATH)), mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
+      build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
       probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
+      processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
       rollout: rolloutParser.getDiagnostics(), cliVersion: data.session?.cliVersion,
       collectors: data.collectorHealth, protocol: data.protocolHealth,
       quota: { source: data.rateLimitsSource, observedAt: data.rateLimitsObservedAt },
       cadence: plan, preferences: uiPreferences, mainPane: process.env.CODEX_HUD_MAIN_PANE,
       resources: () => ({
         rssBytes: process.memoryUsage.rss(),
+        cpu: sampleCpu(), recentSqlite: recentSqliteActivity(),
         sqliteWorker: getSqliteWorkerResources(true),
         subscriptions: hudFileWatcher.getDiagnostics(),
       }),
@@ -1217,7 +1216,7 @@ function renderNow(): void {
 function editLine(action: ReturnType<LineEditor['input']>): void {
   if (action === 'shutdown') { void shutdown(); return; }
   if (action && overviewView.editor) {
-    overviewView.finishSearch(action === 'save', uiPreferences.filter);
+    overviewView.finishSearch(action === 'save', currentFilter());
   } else if (action && labelEditor) {
     if (action === 'save') {
       uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor.value });
@@ -1234,7 +1233,16 @@ function editLine(action: ReturnType<LineEditor['input']>): void {
 function overviewKey(input: string, direction: number): boolean {
   const filter = filterKeys[input.toLowerCase()];
   if (filter) {
-    uiPreferences.filter = uiPreferences.filter === filter ? 'all' : filter;
+    if (overviewView.peersOnly) {
+      if (filter === 'attention') {
+        toggleDisplayMode();
+        return true;
+      }
+      overviewView.closePeers();
+      uiPreferences.filter = filter;
+    } else {
+      uiPreferences.filter = uiPreferences.filter === filter ? 'all' : filter;
+    }
     overviewView.selectedId = undefined;
     persistUi();
   } else if (input.toLowerCase() === 'g') {
@@ -1246,9 +1254,14 @@ function overviewKey(input: string, direction: number): boolean {
   } else if (input === '/') {
     overviewView.editor = new LineEditor(overviewView.search);
   } else if (direction) {
-    overviewView.move(uiPreferences.filter, currentOverviewRowId(), direction);
-  } else if (input === '\r' || input === '\n' || input.toLowerCase() === 'p') {
-    const selected = overviewView.selection(uiPreferences.filter, currentOverviewRowId());
+    overviewView.move(currentFilter(), currentOverviewRowId(), direction);
+  } else if (input === 'n' || input === 'N') {
+    if (!overviewView.moveAttention(currentFilter(), currentOverviewRowId(), input === 'n' ? 1 : -1)) {
+      showUiNotice('No pending items in this view');
+      return true;
+    }
+  } else if (['\r', '\n', 'p', 'm'].includes(input.toLowerCase())) {
+    const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
     const visible = displayedOverviewRow();
     const unavailable = () => {
       showUiNotice('Session unavailable · refreshing overview');
@@ -1258,6 +1271,12 @@ function overviewKey(input: string, direction: number): boolean {
       unavailable();
     } else if (!selected || !visible || visible.id !== selected.id || visible.tmuxSession !== selected.tmuxSession) {
       showUiNotice('Select a visible session with j/k');
+    } else if (input.toLowerCase() === 'm') {
+      if (overviewView.toggleUnread(selected, currentFilter())) {
+        showUiNotice(selected.unread ? 'Marked read' : 'Marked unread');
+      } else {
+        showUiNotice('Send a message before marking');
+      }
     } else if (input.toLowerCase() === 'p') {
       const { pinned } = uiPreferences;
       const ids = pinned.includes(selected.id) ? pinned.filter(id => id !== selected.id) : [selected.id, ...pinned];
@@ -1269,12 +1288,12 @@ function overviewKey(input: string, direction: number): boolean {
         persistUi();
         showUiNotice(selected.pinned ? 'Unpinned' : 'Pinned');
       }
-    } else if (!selected.tmuxSession) {
-      showUiNotice('Log only · no live HUD');
+    } else if (!isLiveOverviewTarget(selected)) {
+      showUiNotice(selected.tmuxSession ? 'Codex exited · no live HUD' : 'Log only · no live HUD');
     } else {
       void focusSession(selected.tmuxSession, selected.id).then(ok => {
         if (!ok) return unavailable();
-        overviewView.acknowledge(selected.id, selected.turnActivity?.turnId);
+        overviewView.acknowledge(selected.id, selected.turnActivity?.turnId, false);
         requestRender();
       });
     }
@@ -1310,8 +1329,8 @@ function setupKeyListener(): void {
     if (page) {
       overlay = overlay === page ? undefined : page;
       if (overlay === 'inspection' && displayMode === 'overview') {
-        const selected = overviewView.selection(uiPreferences.filter, currentOverviewRowId());
-        if (selected) overviewView.acknowledge(selected.id);
+        const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
+        if (selected && displayedOverviewRow()?.id === selected.id) overviewView.acknowledge(selected.id);
       }
       overlayPage = 0;
       uiNoticeUntil = 0;
@@ -1319,12 +1338,17 @@ function setupKeyListener(): void {
       return;
     }
     if (input === '\u001b') {
+      uiNoticeUntil = 0;
       if (overlay) {
         overlay = undefined;
         renderNow();
       } else if (displayMode === 'overview' && overviewView.search) {
         overviewView.clearSearch();
         renderNow();
+      } else if (overviewView.peersOnly) {
+        toggleDisplayMode();
+      } else if (displayMode === 'overview' && uiPreferences.filter !== 'all') {
+        overviewKey('0', 0);
       } else {
         void focusSession(HUD_TMUX_SESSION).then(ok => {
           if (!ok) showUiNotice('Main pane unavailable');
@@ -1352,9 +1376,7 @@ function setupKeyListener(): void {
       return;
     }
     if (displayMode === 'single' && input.toLowerCase() === 'f') {
-      overviewView.clearSearch();
-      uiPreferences.filter = 'attention';
-      overviewView.selectedId = undefined;
+      overviewView.openPeers(peerAttention(currentOverviewRowId()).keys());
       toggleDisplayMode();
       return;
     }

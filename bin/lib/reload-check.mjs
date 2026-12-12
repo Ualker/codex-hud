@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { buildState, currentBuildId } from '../../scripts/build-identity.mjs';
 
 const inspectOnly = process.argv[2] === '--inspect';
 const [session, hud, main, mainPid, oldPanePid, oldNode, oldBinding, timestamp, root, expectedNamespace] =
@@ -35,17 +36,30 @@ function registeredHud() {
   return row;
 }
 
-// The renderer polls for updates infrequently. Compare its original mtime
-// with disk now, including for a build made seconds before this invocation.
-function buildStatus(build) {
+// Never authorize a restart across checkouts, even for identical code.
+function buildStatus(runtime) {
+  const { build } = runtime;
   if (!build?.root) return 'unknown';
   if (!path.isAbsolute(build.root) || fs.realpathSync(build.root) !== fs.realpathSync(root)) {
     throw new Error('The running HUD belongs to a different checkout.');
   }
-  if (!Number.isFinite(build.mtimeMs) || build.mtimeMs <= 0) return 'unknown';
-  const entry = fs.statSync(path.join(root, 'dist/index.js'), { throwIfNoEntry: false });
-  if (!entry) return 'unknown';
-  return entry.mtimeMs === build.mtimeMs ? 'current' : 'outdated';
+  return buildState(runtime, root, currentBuildId(root));
+}
+
+// One disk read for the entire server inventory. The wrapper independently
+// matches each candidate PID to the pane's live renderer process.
+function listOutdated(checkout) {
+  const id = currentBuildId(checkout);
+  if (!id) return;
+  for (const line of fs.readFileSync(0, 'utf8').split('\n')) {
+    const [pane, state, , data] = line.split('|', 4);
+    if (state !== 'live' || !data) continue;
+    let runtime;
+    try { runtime = decode(data); } catch { continue; }
+    if (Number.isSafeInteger(runtime?.pid) && buildState(runtime, checkout, id) === 'outdated') {
+      console.log(pane, runtime.pid);
+    }
+  }
 }
 
 function inspect() {
@@ -64,7 +78,7 @@ function inspect() {
   if (!runtime) return 'unknown';
   if (String(runtime.pid) !== oldNode || runtime.mainPane !== main || runtime.binding?.paneId !== main ||
       runtime.namespace !== namespace) throw new Error('HUD diagnostics do not match the running pane.');
-  return buildStatus(runtime.build);
+  return buildStatus(runtime);
 }
 
 // Diagnostic and binding writes are independent. Wait for the same new
@@ -88,8 +102,10 @@ function observe(expected) {
   }
   // A ready session may not have a rollout or even a thread ID yet.
   if (!current && (check.sessionId || check.awaitingSessionId || expected?.freshPrompt)) return null;
-  if (root && buildStatus(runtime.build) !== 'current') {
-    throw new Error('The reloaded HUD did not start from the current build.');
+  if (root) {
+    const state = buildStatus(runtime);
+    if (state === 'unknown') return null;
+    if (state !== 'current') throw new Error('The reloaded HUD did not start from the current build.');
   }
   return runtime.pid;
 }
@@ -108,7 +124,8 @@ async function verify() {
 }
 
 try {
-  process.stdout.write(String(inspectOnly ? inspect() : await verify()));
+  if (process.argv[2] === '--list') listOutdated(process.argv[3]);
+  else process.stdout.write(String(inspectOnly ? inspect() : await verify()));
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

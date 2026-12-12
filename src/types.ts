@@ -114,7 +114,7 @@ export interface ContextUsage {
 // ============================================================================
 
 export type HudDisplayMode = 'single' | 'overview';
-export type OverviewFilter = 'all' | 'attention' | 'running' | 'waiting' | 'completed' | 'live' | 'active';
+export type OverviewFilter = 'all' | 'attention' | 'running' | 'waiting' | 'completed' | 'live' | 'active' | 'unread';
 
 export interface PeerSummary {
   approvals: number;
@@ -682,6 +682,8 @@ export interface HudData {
   bindingInfo?: { source: string; error: string | null; waitingReason?: string };
   uiNotice?: string;
   overviewFilter?: OverviewFilter;
+  /** A temporary single-view shortcut. Never saved as the user's default. */
+  overviewPeersOnly?: boolean;
   overviewGroup?: 'status' | 'project';
   peerSummary?: PeerSummary;
   overviewSearch?: string;
@@ -798,7 +800,9 @@ export interface RenderOptions {
   /** Filled from the same prepared layout, without formatting a second frame. */
   measure?: {
     wantedRows: number;
+    /** Zero-based row and starting terminal column of the peer action. */
     peerSummaryRow?: number;
+    peerSummaryColumn?: number;
     peerSummaryWidth?: number;
     overviewRows?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession'>; line: number; selected: boolean }[];
   };

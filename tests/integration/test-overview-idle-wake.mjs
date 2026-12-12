@@ -11,6 +11,14 @@ const result = spawnSync(process.execPath, [
 assert.equal(result.status, 0, result.stderr || String(result.error));
 const report = JSON.parse(result.stdout);
 assert.equal(report.runs.length, 1);
-assert.ok(report.runs[0].wakeLatencyMs < 2500, `bound row took ${report.runs[0].wakeLatencyMs}ms to wake`);
-assert.equal(report.runs[0].metrics[0].sqlite.failures, 0);
-console.log(`test-overview-idle-wake: PASS (wake=${report.runs[0].wakeLatencyMs}ms)`);
+const [run] = report.runs;
+assert.equal(report.mode, 'overview');
+assert.equal(run.overviewInstances, run.instances);
+assert.equal(run.activeInstances, run.instances);
+assert.equal(run.metrics[0].bindingSource, 'in-process-connection');
+assert.ok(run.phases.startup.probes.psTable.count > 0);
+assert.ok(run.phases.active.durationMs >= 11_500);
+assert.ok(run.phases.idle.durationMs >= 14_500);
+assert.ok(run.wakeLatencyMs < 2500, `bound row took ${run.wakeLatencyMs}ms to wake`);
+assert.equal(run.metrics[0].sqlite.failures, 0);
+console.log(`test-overview-idle-wake: PASS (wake=${run.wakeLatencyMs}ms)`);

@@ -14,7 +14,7 @@ const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 for (const dir of ['home', 'bin', 'tmux', 'project-a', 'project b', 'codex-hud/src', 'codex-hud/dist/utils', 'codex-hud/scripts']) fs.mkdirSync(path.join(root, dir), { recursive: true });
 fs.cpSync(path.join(source, 'bin'), path.join(fixture, 'bin'), { recursive: true });
-for (const file of ['install.sh', 'package-lock.json', 'scripts/build-lock.sh', 'scripts/shell-rc.sh', 'scripts/runtime-dependencies.mjs']) {
+for (const file of ['install.sh', 'package-lock.json', 'scripts/build-lock.sh', 'scripts/build-identity.mjs', 'scripts/build.mjs', 'scripts/shell-rc.sh', 'scripts/runtime-dependencies.mjs']) {
   fs.copyFileSync(path.join(source, file), path.join(fixture, file));
 }
 fs.symlinkSync(path.join(source, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');

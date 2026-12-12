@@ -18,8 +18,8 @@ for (const dir of [home, env.TMUX_TMPDIR, env.TMPDIR, path.join(root, 'bin')]) f
 fs.writeFileSync(path.join(home, '.zshrc'), '# codex-hud alias\n');
 fs.writeFileSync(path.join(root, 'bin/codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 const tmux = (...args) => execFileSync('tmux', args, { env, cwd: root, stdio: 'pipe' });
-function doctor(args = [], overrides = {}) {
-  const result = spawnSync(wrapper, ['--doctor', ...args], { cwd: root, env: { ...env, ...overrides }, encoding: 'utf8', timeout: 12000 });
+function doctor(args = [], overrides = {}, program = wrapper) {
+  const result = spawnSync(program, ['--doctor', ...args], { cwd: root, env: { ...env, ...overrides }, encoding: 'utf8', timeout: 12000 });
   if (result.error) throw result.error;
   return { status: result.status, stdout: result.stdout, text: result.stdout + result.stderr };
 }
@@ -28,10 +28,42 @@ try {
   const fresh = doctor();
   assert.equal(fresh.status, 0, fresh.text);
   assert.match(fresh.text, /Self-check passed/);
+
+  const copy = path.join(root, 'codex-hud');
+  fs.mkdirSync(copy);
+  for (const entry of ['bin', 'scripts', 'dist', 'src', 'tsconfig.json', 'package.json', 'package-lock.json', '.npmrc']) {
+    const from = path.join(repo, entry);
+    if (fs.existsSync(from)) fs.cpSync(from, path.join(copy, entry), { recursive: true });
+  }
+  fs.symlinkSync(path.join(repo, 'node_modules'), path.join(copy, 'node_modules'), 'dir');
+  const check = (args = []) => doctor(args, {}, path.join(copy, 'bin/codex-hud'));
+  const build = () => JSON.parse(check(['--json']).stdout).hud;
+  const source = path.join(copy, 'src/index.ts');
+  const future = new Date(Date.now() + 60_000);
+  fs.utimesSync(source, future, future);
+  assert.match(check().text, /HUD build output is current/, 'source timestamps do not invalidate unchanged code');
+  const before = build();
+  assert.equal(before.buildPending, false);
+  fs.appendFileSync(source, '\n// changed after checkout\n');
+  fs.utimesSync(source, new Date(0), new Date(0));
+  const outdated = check();
+  assert.equal(outdated.status, 1, outdated.text);
+  assert.match(outdated.text, /HUD build output is stale/, 'older timestamps do not mask changed code');
+  const after = build();
+  assert.equal(after.buildPending, true);
+  assert.equal(after.buildId, before.buildId, 'pending edits do not change the installed runtime');
   assert.match(fresh.text, /No HUD diagnostics logged/);
   const freshJson = JSON.parse(doctor(['--json']).stdout);
   assert.deepEqual(freshJson.errors, [], 'a stopped tmux server is healthy in JSON mode too');
   assert.deepEqual(freshJson.panes, []);
+  const watched = doctor(['--watch', '1']);
+  assert.equal(watched.status, 0, watched.text);
+  assert.match(watched.stdout, /0\/0 fresh.*baseline\n.*no comparable new samples/);
+  for (const args of [['--watch', '0'], ['--watch', 'abc'], ['--watch', '1', '--json'], ['--watch', '--json']]) {
+    const invalid = doctor(args);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.text, /Usage/);
+  }
   assert.equal(fs.existsSync(path.join(home, '.codex')), false, 'first-run data roots remain uncreated');
   const fallback = path.join(env.TMPDIR, 'codex-hud-' + process.getuid(), 'hud.log');
   for (const dir of [path.join(home, 'Library'), env.XDG_STATE_HOME, path.dirname(fallback)]) {
@@ -89,8 +121,12 @@ esac
   assert.equal(stale.diagnosticsStatus, 'stale');
   assert.ok(stale.diagnosticsAgeMs >= 60000);
   assert.equal(JSON.parse(doctor(['--json']).stdout).summary.fresh, 0, 'exclude retained samples from stale renderers');
+  assert.match(healthy.hud.buildId, /^[0-9a-f]{64}$/);
+  const legacy = { pid: panePid, build: { root: healthy.hud.root, mtimeMs: 123 } };
+  assert.equal(diagnostics(legacy).buildStatus, 'unknown', 'a timestamp alone cannot identify executable code');
+  assert.equal(diagnostics({ ...legacy, build: { ...legacy.build, id: healthy.hud.buildId } }).buildStatus, 'current');
   const runtime = diagnostics({
-    pid: panePid, build: { root: healthy.hud.root, mtimeMs: 123 }, binding: { sessionId: 'self' },
+    pid: panePid, build: { root: healthy.hud.root, id: '0'.repeat(64) }, binding: { sessionId: 'self' },
     resources: { rssBytes: 1024 * 1024 }, probes: { psStart: { count: 2, totalMs: 1200, maxMs: 900 } },
   });
   assert.equal(runtime.buildStatus, 'outdated');

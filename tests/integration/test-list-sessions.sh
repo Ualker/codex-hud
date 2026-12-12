@@ -35,15 +35,10 @@ case "\$cmd" in
     fi
     ;;
   list-panes)
-    # The -a form is the session list's bulk query; the -t form is the
-    # pane-pid resolve the staleness marker walks. Two shapes, one stub.
-    # (No backquotes here: this heredoc is unquoted.)
-    if [[ "\$*" == *"-t"* ]]; then
-      if [[ -n "\${STUB_PANE_PIDS:-}" ]]; then
-        printf '%s\n' "\$STUB_PANE_PIDS"
-      fi
-    elif [[ -n "\${STUB_PANES:-}" ]]; then
-      printf '%s\n' "\$STUB_PANES"
+    if [[ -n "\${STUB_PANES:-}" ]]; then
+      printf '%s\n' "\$STUB_PANES" |
+        awk -F'|' -v diagnostic="\${STUB_DIAGNOSTICS:-}" 'BEGIN { OFS = "|" }
+          { prefix = \$1 "|" \$2 "|" \$3 "|"; print \$1, \$2, \$3, (\$1 == "%2" ? diagnostic : ""), substr(\$0, length(prefix)+1) }'
     fi
     ;;
 esac
@@ -51,8 +46,7 @@ exit 0
 FAKE
 chmod +x "$FAKE_BIN_DIR/tmux"
 
-# The staleness probe compares the HUD process age against dist mtime; both
-# sides are stubbed through ps (the full-table walk and the etime query).
+# Match a published build only to the renderer below this actual pane.
 cat > "$FAKE_BIN_DIR/ps" <<FAKE
 #!/usr/bin/env bash
 if [[ -n "\${STUB_QUERY_LOG:-}" ]]; then printf 'ps %s\n' "\${1:-}" >> "\$STUB_QUERY_LOG"; fi
@@ -60,11 +54,6 @@ case "\${1:-}" in
   -axww)
     if [[ -n "\${STUB_PS_TABLE:-}" ]]; then
       printf '%s\n' "\$STUB_PS_TABLE"
-    fi
-    ;;
-  -p)
-    if [[ -n "\${STUB_ETIME:-}" ]]; then
-      printf '%s\n' "\$STUB_ETIME"
     fi
     ;;
 esac
@@ -177,31 +166,31 @@ assert_contains "$out" "codex-hud-prj-2a51592d-20260812135511-57225  ?  [attache
   "an unknown directory is marked, not guessed"
 assert_contains "$out" "HUD: missing" "and an unknown HUD pane is reported as such"
 
-# A live HUD pane whose process predates dist/index.js is running a stale
-# build — the exact question asked after every rebuild. The probe walks the
-# pane's process tree for the HUD entrypoint and compares its age with the
-# build's mtime; five days of elapsed time is unambiguously older than a
-# dist built by this test run.
+# An old process can run the current build. A very recent process can be
+# stale. An older renderer without a content ID cannot be classified.
 session_row="codex-hud-prj-2a51592d-20260812135511-57225|%1|%2|attached"
 panes_live="%1|live|4100|$TEST_HOME/Desktop/prj
 %2|live|4200|$TEST_HOME/Desktop/prj"
-pane_pids="%1 4100
-%2 4200"
 ps_table="4200 1 05-00:00:00 node node $ROOT_DIR/dist/index.js"
-
-if [[ -f "$ROOT_DIR/dist/index.js" ]]; then
-  out="$(STUB_PANE_PIDS="$pane_pids" STUB_PS_TABLE="$ps_table"     run_list "$session_row" "$panes_live")"
-  assert_contains "$out" "HUD: outdated (codex-hud --reload)"     "a HUD older than the build on disk is marked stale"
-
-  out="$(STUB_PANE_PIDS="$pane_pids" STUB_PS_TABLE="${ps_table/05-00:00:00/0:01}"     run_list "$session_row" "$panes_live")"
-  assert_missing "$out" "HUD: outdated"     "a HUD younger than the build is not marked"
-else
-  echo "SKIP: dist/index.js missing; staleness marker cases need a build" >&2
-fi
+diagnostic() {
+  node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const [root, pid, state] = process.argv.slice(1);
+    const { currentBuildId } = await import(pathToFileURL(root + "/scripts/build-identity.mjs"));
+    const id = state === "current" ? currentBuildId(root) : state === "legacy" ? undefined : "0".repeat(64);
+    console.log(Buffer.from(JSON.stringify({ pid: Number(pid), build: { root, id, mtimeMs: 123 } })).toString("base64"));
+  ' "$ROOT_DIR" "$1" "$2"
+}
+out="$(STUB_DIAGNOSTICS="$(diagnostic 4200 outdated)" STUB_PS_TABLE="${ps_table/05-00:00:00/0:01}" run_list "$session_row" "$panes_live")"
+assert_contains "$out" "HUD: outdated (codex-hud --reload)" "a fresh process with different code is stale"
+for state in current legacy; do
+  out="$(STUB_DIAGNOSTICS="$(diagnostic 4200 "$state")" STUB_PS_TABLE="$ps_table" run_list "$session_row" "$panes_live")"
+  assert_missing "$out" "HUD: outdated" "$state builds are never marked by age"
+done
 
 # A probe that cannot resolve the HUD process stays silent: unmarked means
 # "not known stale", never "verified fresh".
-out="$(run_list "$session_row" "$panes_live")"
+out="$(STUB_DIAGNOSTICS="$(diagnostic 4200 outdated)" run_list "$session_row" "$panes_live")"
 assert_missing "$out" "HUD: outdated" "an unresolvable probe never marks"
 
 # Every row shares one tmux pane snapshot and one process snapshot.
@@ -227,7 +216,7 @@ codex-hud-other|%5|%6|attached|103|\$7|0000000000000000|$PWD" "")
 )
 
 # A shell parent is supported, and unrelated Node/lookalike script names are excluded.
-out="$(STUB_PS_TABLE="4200 1 05-00:00:00 zsh /bin/zsh
+out="$(STUB_DIAGNOSTICS="$(diagnostic 4202 outdated)" STUB_PS_TABLE="4200 1 05-00:00:00 zsh /bin/zsh
 4201 4200 05-00:00:00 node node $ROOT_DIR/dist/index.js.bak
 4202 4200 05-00:00:00 node node $ROOT_DIR/dist/index.js
 4300 1 00:01 node node $ROOT_DIR/dist/index.js" run_list "$session_row" "$panes_live")"

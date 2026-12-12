@@ -62,8 +62,23 @@ try {
   fs.writeFileSync(path.join(a, 'dist/namespace.js'), '');
   const entry = path.join(a, 'dist/index.js');
   fs.writeFileSync(entry, 'import "@iarna/toml"; import "chokidar"; console.log("old build ready");\n');
+  // A build-script-only update must not require a full npm ci for a
+  // previously stamped dependency tree, including with an empty npm cache.
+  success('bash', ['-c', 'source scripts/build-lock.sh; record_dependency_inputs "$PWD"'], { cwd: a });
+  const installedStamp = path.join(a, 'node_modules/.codex-hud-inputs/package.json');
+  const prior = JSON.parse(fs.readFileSync(installedStamp, 'utf8'));
+  prior.scripts.build = 'tsc';
+  fs.writeFileSync(installedStamp, JSON.stringify(prior));
   const ids = () => ['dist', 'node_modules'].map(dir => fs.statSync(path.join(a, dir)).ino);
   const before = ids();
+  success(path.join(a, 'install.sh'), ['--ensure-runtime']);
+  const verified = path.join(a, '.cache/legacy-dependency-inputs/package.json');
+  assert.equal(fs.readFileSync(verified, 'utf8'), fs.readFileSync(path.join(a, 'package.json'), 'utf8'));
+  assert.equal(fs.readFileSync(installedStamp, 'utf8'), JSON.stringify(prior), 'never overwrite the installed stamp');
+  const checked = fs.statSync(verified).ino;
+  success(path.join(a, 'install.sh'), ['--ensure-runtime']);
+  assert.equal(fs.statSync(verified).ino, checked, 'the verified dependency tree is reused');
+  assert.deepEqual(ids(), before);
   for (const command of [installA, path.join(a, 'bin/codex-hud-sync')]) {
     const failure = run(command, []);
     assert.notEqual(failure.status, 0);

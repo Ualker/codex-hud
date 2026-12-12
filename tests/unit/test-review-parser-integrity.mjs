@@ -125,9 +125,15 @@ try {
     fs.appendFileSync(file, completed.slice(0, -1));
     const partial = await parser.parse();
     assert.ok(partial.pendingBytes > 0);
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 12_000;
+      assert.ok(parser.getDiagnostics().backlogMs >= 12_000);
+    } finally { Date.now = now; }
     assert.strictEqual(await parser.parse(), partial);
     fs.appendFileSync(file, '}\n');
     assert.equal((await parser.parse()).turnActivity.phase, 'idle');
+    assert.equal(parser.getDiagnostics().backlogMs, 0, 'completed tail clears the backlog clock');
   });
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

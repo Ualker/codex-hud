@@ -31,6 +31,9 @@ try {
     return file;
   };
   const expired = Array.from({ length: 70 }, (_, i) => stale(`shared-sqlite-${i.toString(16).padStart(20, '0')}.json`));
+  for (const type of ['ledger-tail', 'process-history']) {
+    for (const suffix of ['', '.collecting']) expired.push(stale(`shared-${type}-v1-12345678901234567890.json${suffix}`));
+  }
   const keep = [
     stale('shared-daemon-ledger-0123456789abcdef.json'),
     stale('quota-trend-0123456789abcdef-unscoped.json'),

@@ -44,7 +44,7 @@ record_dependency_inputs() {
 runtime_dependencies_present() {
     local root="$1" stamp="$1/node_modules/.codex-hud-inputs" file identity
     [[ -d "$root/node_modules" ]] || return 1
-    if [[ ! -d "$stamp" ]]; then
+    if ! cmp -s "$root/package.json" "$stamp/package.json"; then
         stamp="$root/.cache/legacy-dependency-inputs"
         if [[ ! -f "$stamp/identity" ]] &&
             { [[ -d "$root/.cache" && ! -w "$root/.cache" ]] || [[ ! -d "$root/.cache" && ! -w "$root" ]]; }; then
@@ -55,25 +55,30 @@ runtime_dependencies_present() {
         [[ -f "$stamp/identity" ]] || return 1
         identity=$(<"$stamp/identity")
         [[ "$(dependency_tree_identity "$root")" == "$identity" ]] || return 1
+        cmp -s "$root/package.json" "$stamp/package.json" || return 1
     fi
-    cmp -s "$root/package.json" "$stamp/package.json" &&
-        cmp -s "$root/package-lock.json" "$stamp/package-lock.json" &&
+    cmp -s "$root/package-lock.json" "$stamp/package-lock.json" &&
         [[ -f "$stamp/required" ]] || return 1
     while IFS= read -r -d '' file; do
         [[ -f "$root/$file" ]] || return 1
     done < "$stamp/required"
 }
 
-# A pre-stamp checkout may have a healthy install and no npm cache. Prove it
-# once under the build lock. Store this evidence in the checkout, never through
-# a node_modules symlink shared with another installation.
+# A pre-stamp install or one built before a package script changed may
+# already have the exact dependencies. Prove this once under the lock,
+# without writing through a node_modules symlink shared by other checkouts.
 adopt_legacy_dependencies() (
-    local root="$1" stamp="$1/.cache/legacy-dependency-inputs" temp identity old
-    [[ -d "$root/node_modules" && ! -e "$root/node_modules/.codex-hud-inputs" ]] || return 1
+    local root="$1" stamp="$1/.cache/legacy-dependency-inputs" temp identity
+    local prior="$1/node_modules/.codex-hud-inputs"
+    [[ -d "$root/node_modules" ]] || return 1
     identity=$(dependency_tree_identity "$root") || return 1
-    if [[ -f "$stamp/identity" ]]; then
-        old=$(<"$stamp/identity")
-        [[ "$old" != "$identity" ]] || return 1
+    if [[ -f "$stamp/identity" && "$(<"$stamp/identity")" == "$identity" ]]; then
+        prior="$stamp"
+    fi
+    if [[ -d "$prior" ]]; then
+        # A different lock or missing required files must still trigger ci.
+        cmp -s "$root/package-lock.json" "$prior/package-lock.json" || return 1
+        if cmp -s "$root/package.json" "$prior/package.json"; then return 1; fi
     fi
     temp=$(mktemp -d "$root/.cache/.legacy-inputs.XXXXXX") || return 1
     trap 'rm -rf "$temp"' EXIT
@@ -86,7 +91,17 @@ adopt_legacy_dependencies() (
 )
 
 runtime_needs_build() {
-    local checkout="$1" entry="$1/dist/index.js"
-    [[ ! -f "$entry" || ! -f "$checkout/dist/namespace.js" ]] ||
-        find "$checkout/src" -type f \( -name '*.ts' -o -name '*.tsx' \) -newer "$entry" -print -quit | grep -q .
+    local checkout="$1" namespace
+    [[ -f "$checkout/dist/index.js" && -f "$checkout/dist/namespace.js" ]] || return 0
+    # A legacy runtime-only distribution has no compiler inputs to rebuild.
+    # A source checkout without a manifest is rebuilt once under the lock.
+    [[ -f "$checkout/tsconfig.json" || -f "$checkout/src/index.ts" ||
+       -f "$checkout/dist/.codex-hud-build.json" ]] || return 1
+    if [[ "${2:-}" == namespace ]]; then
+        # Reuse the launcher's namespace process for the content check.
+        namespace=$(node "$checkout/scripts/build.mjs" check "$checkout" --namespace) || return 0
+        if [[ "$namespace" =~ ^[a-f0-9]{16}$ ]]; then DATA_NAMESPACE="$namespace"; fi
+        return 1
+    fi
+    ! node "$checkout/scripts/build.mjs" check "$checkout" >/dev/null
 }

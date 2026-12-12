@@ -12,8 +12,10 @@ const BUDGET_MS = 50;
 const loggedAt = new Map<string, number>();
 // Keep this vocabulary finite. Neither SQL text nor literal-derived keys
 // belong in live diagnostics shared with tmux.
-function statementKind(sql: string): string {
+export function statementKind(sql: string): string {
   if (/\bFROM\s+logs\b/i.test(sql)) {
+    if (sql.includes('/* processRecent */')) return 'processRecent';
+    if (sql.includes('/* ledgerTail */')) return 'ledgerTail';
     if (/\bDISTINCT\s+substr\(process_uuid/i.test(sql)) {
       return /\bNOT INDEXED\b/i.test(sql) ? 'processDelta' : 'processHistory';
     }
@@ -69,9 +71,44 @@ export function runSqliteStatement(db: Database, sql: string, now: () => number 
 
 export function getSqliteDiagnostics() { return { ...diagnostics, slowQueries: { ...slowQueries } }; }
 
+// Keep only nonempty seconds. Worker counters reset on retirement, so
+// account for deltas in the renderer, which survives worker replacement.
+function bucket(at: number) {
+  return { at, statements: 0, failures: 0, overBudget: 0, slowQueries: {} as Record<string, number> };
+}
+const recent: ReturnType<typeof bucket>[] = [];
+function trim(now: number): void {
+  while (recent.length && recent[0].at <= now - 60) recent.shift();
+}
+
+export function recentSqliteActivity() {
+  trim(Math.floor(performance.now() / 1000));
+  const total = bucket(0);
+  for (const entry of recent) {
+    total.statements += entry.statements;
+    total.failures += entry.failures;
+    total.overBudget += entry.overBudget;
+    for (const [kind, count] of Object.entries(entry.slowQueries)) {
+      total.slowQueries[kind] = (total.slowQueries[kind] ?? 0) + count;
+    }
+  }
+  return { statements: total.statements, failures: total.failures, overBudget: total.overBudget, slowQueries: total.slowQueries };
+}
+
 /** Aggregate worker deltas without losing doctor/runtime metrics on the main thread. */
 export function mergeSqliteDiagnostics(delta: ReturnType<typeof getSqliteDiagnostics>): void {
+  const now = Math.floor(performance.now() / 1000);
+  if (recent.at(-1)?.at !== now) {
+    trim(now);
+    recent.push(bucket(now));
+  }
+  const current = recent.at(-1)!;
+  current.statements += delta.statements;
+  current.overBudget += delta.overBudget;
+  current.failures += delta.failures;
   for (const [kind, count] of Object.entries(delta.slowQueries)) {
+    if (!count) continue;
+    current.slowQueries[kind] = (current.slowQueries[kind] ?? 0) + count;
     slowQueries[kind] = (slowQueries[kind] ?? 0) + count;
   }
   diagnostics.statements += delta.statements;

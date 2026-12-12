@@ -47,6 +47,7 @@ export function claimSharedRefresh(name: string): (() => void) | 'busy' | undefi
 // claims and trend histories have their own retention semantics.
 const disposable = [
   /^shared-sqlite-[a-f0-9]{20}\.json$/,
+  /^shared-(?:process-history|ledger-tail)-v1-[a-f0-9]{20}\.json(?:\.collecting)?$/,
   /^shared-git-[a-f0-9]{12}\.json$/,
   /^shared-(?:process-starts|overview-history)-[a-f0-9]{16}\.json$/,
   /^shared-process-starts-[a-f0-9]{16}-[a-f0-9]{16}\.json\.collecting$/,

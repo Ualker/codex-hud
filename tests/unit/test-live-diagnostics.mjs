@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { attentionFor, peerSummary, readPeerSignals } from '../../dist/utils/diagnostics.js';
+import { attentionFor, peerAttention, peerSummary, readPeerSignals } from '../../dist/utils/diagnostics.js';
 import { buildState, formatRuntime, summarizeRuntime } from '../../dist/utils/runtime-summary.js';
 import { renderPeerSummary } from '../../dist/render/lines/peer-summary.js';
 import { visualLength } from '../../dist/render/colors.js';
@@ -21,6 +21,8 @@ const signals = readPeerSignals([
 assert.equal(signals.length, 5);
 const summary = peerSummary('self', signals, now);
 assert.deepEqual(summary, { approvals: 1, questions: 1, issues: 1 });
+assert.deepEqual([...peerAttention('self', signals, now)], [['peer', 'approvals'], ['second', 'questions'], ['third', 'issues']]);
+assert.equal(peerAttention('self', signals, now + 30000).size, 0);
 assert.equal(peerSummary('self', signals, now + 30000), undefined);
 assert.equal(attentionFor({ turnActivity: { phase: 'awaiting-approval' }, pendingQuestionCount: 1 }), 'approvals');
 assert.equal(attentionFor({ pendingQuestionCount: 2 }), 'questions');
@@ -39,22 +41,24 @@ for (let width = 1; width <= 120; width++) {
   if (text) assert.ok(visualLength(text) <= width);
 }
 
+const first = 'a'.repeat(64), second = 'b'.repeat(64);
 const sample = {
   binding: { sessionId: 'a' }, cadence: { deepIdle: true },
-  build: { root: '/app', mtimeMs: 12.34 }, rollout: { pendingBytes: 21 },
+  build: { root: '/app', id: first, mtimeMs: 12.34 }, rollout: { pendingBytes: 21 },
   probes: { ps: { count: 2, totalMs: 30, maxMs: 20 }, psTable: { count: 1, totalMs: 20, maxMs: 20 } },
   sqlite: { statements: 20, failures: 1, overBudget: 2, maxMs: 55 },
   resources: { rssBytes: 128 * 1048576, sqliteWorker: { active: true } },
 };
 const live = runtime => ({ diagnosticsFresh: true, runtime });
 const report = summarizeRuntime([
-  live(sample), live({ build: { root: '/app', mtimeMs: 15 }, binding: { awaitingSessionId: true } }),
-  live({ build: { root: '/other', mtimeMs: 15 }, binding: { error: 'test' } }),
+  live(sample), live({ build: { root: '/app', id: second, mtimeMs: 12.34 }, binding: { awaitingSessionId: true } }),
+  live({ build: { root: '/other', id: second }, binding: { error: 'test' } }),
   { diagnosticsFresh: false, runtime: sample }, { diagnosticsFresh: false, runtime: null },
-], '/app', 15);
+], '/app', second);
 assert.deepEqual(report.builds, { current: 1, outdated: 1, unknown: 1 });
-assert.equal(buildState(sample, '/app', 12.34), 'current');
-assert.equal(buildState(sample, '/other', 12.34), 'unknown');
+assert.equal(buildState(sample, '/app', first), 'current');
+assert.equal(buildState(sample, '/other', first), 'unknown');
+assert.equal(buildState({ build: { root: '/app', mtimeMs: 12.34 } }, '/app', first), 'unknown');
 assert.equal(buildState(sample, '/app', null), 'unknown');
 assert.equal(report.total, 5);
 assert.equal(report.fresh, 3);
@@ -70,5 +74,5 @@ const text = formatRuntime(report).join('\n');
 assert.match(text, /128\.0 MiB/);
 assert.match(text, /ps 2x 15\/20/);
 assert.match(text, /--outdated --dry-run/);
-assert.doesNotMatch(formatRuntime(summarizeRuntime([], '/a', 3)).join('\n'), /0 MiB/);
+assert.doesNotMatch(formatRuntime(summarizeRuntime([], '/a', second)).join('\n'), /0 MiB/);
 console.log('test-live-diagnostics: PASS');

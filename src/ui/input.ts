@@ -19,12 +19,19 @@ export function setupHudInput(handlers: InputHandlers): void {
   const parseInput = createMouseInputParser((column, row) =>
     headerControlAt(column, row) ?? displayedOverviewRowAt(row) ?? null);
   const decoder = new StringDecoder('utf8');
+  const edit = (editor: LineEditor, keys: string): void => {
+    if (!keys) return;
+    // A view switch cancels the draft. Trailing Enter belongs to the old
+    // editor and must never activate a target in the newly painted view.
+    if (/^[^\r\n\u0003\u001b]*\u0014/.test(keys)) handlers.key('\u0014');
+    else handlers.edited(editor.input(keys));
+  };
   const input = createPasteReader(chunk => {
     const { mouse, keys } = parseInput(chunk);
     revealStatusHint();
     const editor = handlers.editor();
     if (editor) {
-      if (keys) handlers.edited(editor.input(keys));
+      edit(editor, keys);
       return;
     }
     if (mouse.handled) handlers.mouse(mouse);
@@ -33,11 +40,16 @@ export function setupHudInput(handlers: InputHandlers): void {
     // Reject unknown escape sequences as a unit so their suffix is never a key.
     const start = keys.search(/[rR/]/);
     const commands = start < 0 ? keys : keys.slice(0, start + 1);
-    const tokens = commands.match(/\u001b\[[ABIO]|[?acdtfgjkpriACDTFGJKPRI/0-5\r\n\u0003\u0014]/g) ?? [];
+    const tokens = commands.match(/\u001b\[[ABIO]|[?acdtfgjkprimnuACDTFGJKPRIMNU/0-5\r\n\u0003\u0014]/g) ?? [];
     if (tokens.join('') !== commands) return;
-    for (const token of tokens) handlers.key(token);
+    let switched = mouse.handled;
+    for (const token of tokens) {
+      if (switched && (token === '\r' || token === '\n')) continue;
+      handlers.key(token);
+      if (/^[?afgium0-5\u0014\r\n]$/i.test(token)) switched = true;
+    }
     const opened = handlers.editor();
-    if (opened && commands.length < keys.length) handlers.edited(opened.input(keys.slice(commands.length)));
+    if (opened) edit(opened, keys.slice(commands.length));
   }, text => {
     const editor = handlers.editor();
     if (editor) {

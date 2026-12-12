@@ -16,19 +16,21 @@ const modulePath = path.join(
 );
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-open-huds-'));
+const fixtureEnv = { ...process.env, CODEX_HOME: tempRoot, CODEX_SESSIONS_PATH: path.join(tempRoot, 'sessions') };
 
 /**
  * Run the collector with a stub `tmux` first on PATH, so the test exercises
  * the parsing and failure handling rather than a live tmux server.
  */
-function withStubTmux(script, body) {
+function withStubTmux(script, body, ps) {
   const binDir = fs.mkdtempSync(path.join(tempRoot, 'bin-'));
   const stub = path.join(binDir, 'tmux');
   fs.writeFileSync(stub, `#!/bin/sh\n${script}\n`, 'utf8');
   fs.chmodSync(stub, 0o755);
+  if (ps) fs.writeFileSync(path.join(binDir, 'ps'), `#!/bin/sh\n${ps}\n`, { mode: 0o755 });
 
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', body], {
-    env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+    env: { ...fixtureEnv, HOME: binDir, XDG_STATE_HOME: binDir, PATH: `${binDir}:${process.env.PATH}` },
     encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr);
@@ -49,7 +51,7 @@ function emitStub(lines) {
 }
 
 const encode = (payload) =>
-  Buffer.from(JSON.stringify({ namespace: getCodexDataNamespace(), ...payload }), 'utf8').toString('base64');
+  Buffer.from(JSON.stringify({ namespace: getCodexDataNamespace(fixtureEnv), ...payload }), 'utf8').toString('base64');
 
 const listBody = `
   const { listOpenHudBindings } = await import(${JSON.stringify(modulePath)});
@@ -234,6 +236,36 @@ try {
   }
 
   {
+    const calls = path.join(tempRoot, 'order.log');
+    const probe = new URL('../../dist/utils/probe-latency.js', import.meta.url).href;
+    const output = withStubTmux(`printf '%s\\n' "$*" >> ${calls}`, `
+      const { publishHudBinding } = await import(${JSON.stringify(modulePath)});
+      const { getProbeDiagnostics } = await import(${JSON.stringify(probe)});
+      const publish = id => publishHudBinding('codex-hud-a', id, null, '/work');
+      await publish(null);
+      process.stdout.write(String(getProbeDiagnostics().ps?.count ?? 0));
+      await Promise.all([publish('first'), publish(null), publish('second')]);
+    `);
+    assert.equal(output, '0', 'nothing to clear at startup must not force a process birth probe');
+    const lines = fs.readFileSync(calls, 'utf8').trim().split('\n');
+    assert.deepEqual(lines.map(line => line.split(' ')[0]), ['show-option', 'set-option', 'if-shell', 'set-option']);
+    const encoded = lines[1].split(' ').at(-1);
+    assert.equal(JSON.parse(Buffer.from(encoded, 'base64')).sessionId, 'first');
+    assert.ok(lines[2].includes(encoded), 'the intervening unbind must only target the first advertisement');
+    assert.equal(JSON.parse(Buffer.from(lines[3].split(' ').at(-1), 'base64')).sessionId, 'second');
+  }
+  if (process.platform === 'darwin') {
+    const old = encode({ tmuxSession: 'codex-hud-a', sessionId: 'previous', ownerPid: process.pid, ownerStartedAt: 1 });
+    const calls = path.join(tempRoot, 'unknown.log');
+    withStubTmux(`printf '%s\\n' "$1" >> ${calls}; echo ${old}`, `
+      const { publishHudBinding } = await import(${JSON.stringify(modulePath)});
+      await publishHudBinding('codex-hud-a', null, null, '/work');
+    `, 'exit 1');
+    assert.equal(fs.readFileSync(calls, 'utf8').trim(), 'show-option',
+      'a failed birth probe does not prove a live predecessor can be cleared');
+  }
+
+  {
     // A binding change lands as one option write, and an unbind clears the
     // whole advertisement rather than leaving half of it behind.
     const log = path.join(tempRoot, 'publish.log');
@@ -257,7 +289,7 @@ try {
     delete published.ownerPid;
     assert.ok(Number.isFinite(published.ownerStartedAt) && published.ownerStartedAt > 0);
     delete published.ownerStartedAt;
-    assert.equal(published.namespace, getCodexDataNamespace());
+    assert.equal(published.namespace, getCodexDataNamespace(fixtureEnv));
     delete published.namespace;
     assert.deepEqual(
       published,

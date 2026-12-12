@@ -5,7 +5,7 @@ import { isWorkingPhase } from './state.js';
 // A full 128-row checkpoint is below the 16 KiB tmux option read budget.
 const LIMIT = 128;
 const RETENTION = 7 * 24 * 60 * 60_000;
-type Status = 'working' | 'unread' | 'read';
+type Status = 'working' | 'unread' | 'marked' | 'read';
 interface Receipt {
   turn: string;
   status: Status;
@@ -14,6 +14,16 @@ interface Receipt {
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 16);
 const validHash = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{16}$/.test(value);
+const isUnread = (receipt?: Receipt) => receipt?.status === 'unread' || receipt?.status === 'marked';
+function turnKey(row: SessionOverviewItem): string {
+  const activity = row.turnActivity;
+  if (activity?.turnId) return digest(activity.turnId);
+  return activity?.turnStartedAtMs ? digest('start:' + activity.turnStartedAtMs) : '';
+}
+function isWorking(row: SessionOverviewItem): boolean {
+  const phase = row.turnActivity?.phase;
+  return isWorkingPhase(phase) || phase === 'awaiting-approval';
+}
 
 /** The first idle observation is only a baseline. A prior working turn or a
  * change of turn ID is evidence that a completion happened in this viewer. */
@@ -21,12 +31,16 @@ function observe(row: SessionOverviewItem, previous: Receipt | undefined, now: n
   if (row.neverStarted || row.freshPrompt) return;
   const activity = row.turnActivity;
   if (row.unavailable || row.refreshing || !activity) return previous;
-  const turn = activity.turnId ? digest(activity.turnId) :
-    activity.turnStartedAtMs ? digest('start:' + activity.turnStartedAtMs) : '';
+  const turn = turnKey(row);
+  // The user owns an explicit mark, even if a pane closes or starts a turn.
+  if (previous?.status === 'marked') {
+    if (turn) previous.turn = turn;
+    return previous;
+  }
+  if (activity.phase === 'exited' && previous?.status === 'unread') return previous;
   const completed = activity.phase === 'idle' && previous &&
     (previous.status !== 'read' || (turn && previous.turn && turn !== previous.turn));
-  const status: Status = completed ? 'unread' :
-    isWorkingPhase(activity.phase) || activity.phase === 'awaiting-approval' ? 'working' : 'read';
+  const status: Status = completed ? 'unread' : isWorking(row) ? 'working' : 'read';
   if (previous?.status === status) {
     if (previous.turn === turn) return previous;
     // A second completion is still unread. Keep its exact ID for race-safe
@@ -54,7 +68,7 @@ export class CompletionHistory {
       if (!Array.isArray(row)) continue;
       const [id, turn, status, at] = row;
       if (validHash(id) && (turn === '' || validHash(turn)) &&
-          (status === 'working' || status === 'read' || status === 'unread') &&
+          (status === 'working' || status === 'read' || status === 'unread' || status === 'marked') &&
           Number.isSafeInteger(at) && now - at < RETENTION && at <= now + 60_000) {
         this.records.set(id, { turn, status, at });
       }
@@ -64,40 +78,60 @@ export class CompletionHistory {
   update(snapshot: SessionOverview, self?: string, viewer?: string): boolean {
     const now = Date.now();
     const current = new Map<string, Receipt>();
-    const seen = new Set<string>();
+    const seen = new Map<string, string>();
     this.unread.clear();
     for (const row of snapshot.sessions) {
       const id = digest(row.id);
-      seen.add(id);
-      if (row.id === self || (viewer && row.tmuxSession === viewer)) continue;
+      seen.set(id, row.id);
       const old = this.records.get(id);
-      const next = observe(row, old && now - old.at < RETENTION ? old : undefined, now);
+      const previous = old && now - old.at < RETENTION ? old : undefined;
+      if (previous?.status !== 'marked' && (row.id === self || (viewer && row.tmuxSession === viewer))) continue;
+      const next = observe(row, previous, now);
       if (!next) continue;
       current.set(id, next);
-      if (next.status === 'unread') this.unread.add(row.id);
     }
     // Discovery and binding snapshots can temporarily omit an existing
     // session during a reload. Missing rows cannot acknowledge a completion.
     for (const [id, receipt] of this.records) {
-      if (current.size >= LIMIT) break;
       if (!seen.has(id) && now - receipt.at < RETENTION) current.set(id, receipt);
     }
-    // Keep completions and running baselines ahead of already-read history.
-    if (current.size > LIMIT) {
-      const priority = { unread: 0, working: 1, read: 2 };
-      const byPriority = [...current].sort((a, b) => priority[a[1].status] - priority[b[1].status]);
-      for (const [id] of byPriority.slice(LIMIT)) current.delete(id);
+    // Merge first. A full page of quiet rows cannot displace an absent mark.
+    this.trim(current);
+    for (const [id, receipt] of current) {
+      const row = seen.get(id);
+      if (row && isUnread(receipt)) this.unread.add(row);
     }
     if (current.size === this.records.size && [...current].every(([id, receipt]) => this.records.get(id) === receipt)) return false;
     this.records = current;
     return true;
   }
 
-  acknowledge(id: string, expectedTurnId?: string): boolean {
+  private trim(records: Map<string, Receipt>): void {
+    if (records.size <= LIMIT) return;
+    const priority = { marked: 0, unread: 1, working: 2, read: 3 };
+    const ordered = [...records].sort(([, a], [, b]) =>
+      priority[a.status] - priority[b.status] || (isUnread(a) ? b.at - a.at : 0));
+    for (const [id] of ordered.slice(LIMIT)) records.delete(id);
+  }
+
+  mark(row: SessionOverviewItem): boolean {
+    if (row.freshPrompt || row.neverStarted || row.id.startsWith('hud:')) return false;
+    const id = digest(row.id);
+    // Prefer the most recent user action even for a same-millisecond tie.
+    const marked: Receipt = { turn: turnKey(row), status: 'marked', at: Date.now() };
+    this.records.delete(id);
+    this.records = new Map([[id, marked], ...this.records]);
+    this.trim(this.records);
+    for (const key of this.unread) if (!this.records.has(digest(key))) this.unread.delete(key);
+    this.unread.add(row.id);
+    return true;
+  }
+
+  acknowledge(id: string, expectedTurnId?: string, row?: SessionOverviewItem): boolean {
     const receipt = this.records.get(digest(id));
-    if (receipt?.status !== 'unread' || (expectedTurnId && receipt.turn !== digest(expectedTurnId))) return false;
+    if (!receipt || !isUnread(receipt) || (expectedTurnId && receipt.turn !== digest(expectedTurnId))) return false;
     this.unread.delete(id);
-    receipt.status = 'read';
+    receipt.status = row && isWorking(row) ? 'working' : 'read';
     receipt.at = Date.now();
     return true;
   }

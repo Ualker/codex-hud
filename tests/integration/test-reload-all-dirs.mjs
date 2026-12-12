@@ -84,16 +84,23 @@ try {
 
   const a = await launch(local, here), b = await launch(local, there);
   tmux('detach-client', '-s', '=' + b.name);
-  // The entry changes within a single second. A process-age estimate would miss it.
+  // Reinstalling the same code is a no-op. Then change a non-entry module
+  // while leaving the entry untouched and the module timestamp unchanged.
   const entry = path.join(local, 'dist/index.js');
-  const mtime = fs.statSync(entry).mtimeMs / 1000 + 0.01;
+  const mtime = fs.statSync(entry).mtimeMs / 1000 + 10;
   fs.utimesSync(entry, mtime, mtime);
+  const all = ['--reload', '--all-dirs'], filtered = [...all, '--outdated'];
+  assert.match(run([...filtered, '--dry-run']), /0 would reload, 0 failed, 2 skipped/);
+  const module = path.join(local, 'dist/namespace.js');
+  const original = fs.statSync(module);
+  fs.appendFileSync(module, '// changed build\n');
+  fs.utimesSync(module, original.atime, original.mtime);
   const c = await launch(local, there), d = await launch(foreign, there);
   const sessions = [a, b, c, d];
   const snapshot = () => sessions.map(s => [pid(s.main), pid(s.hud), pane(s.hud, 'pane_start_command'),
     option(s.name, 'root'), option(s.name, 'height'), option(s.name, 'bound')]);
   const initial = snapshot();
-  const all = ['--reload', '--all-dirs'], filtered = [...all, '--outdated'];
+  assert.equal(run(['--list']).match(/HUD: outdated/g)?.length, 2, 'the live list agrees with selective reload');
   const preview = run([...filtered, '--dry-run']);
   assert.match(preview, /2 would reload, 0 failed, 2 skipped/);
   for (const s of [a, b]) assert.ok(preview.includes('Would reload ' + s.name + ' (build: outdated)'));
@@ -101,7 +108,7 @@ try {
   assert.ok(preview.includes('Skipped ' + d.name));
   assert.ok(preview.includes(there));
   assert.match(run(['--reload', '--all', '--dry-run']), /1 would reload, 0 failed, 0 skipped/);
-  const source = path.join(local, 'src/pending.ts');
+  const source = path.join(local, 'src/index.ts');
   fs.writeFileSync(source, '// pending');
   assert.match(run([...filtered, '--dry-run']), /Build pending/);
   fs.unlinkSync(source);
@@ -121,6 +128,7 @@ try {
   }
   for (const s of [c, d]) assert.equal(pid(s.hud), s.hudPid);
   const after = snapshot();
+  assert.doesNotMatch(run(['--list']), /HUD: outdated/);
   assert.match(run(filtered), /0 succeeded, 0 failed, 4 skipped/);
   assert.deepEqual(snapshot(), after);
 
@@ -132,7 +140,7 @@ try {
   assert.deepEqual(snapshot(), after);
 
   const unknown = decode(option(c.name, 'diagnostics'));
-  delete unknown.build;
+  delete unknown.build.id;
   set(c.name, 'diagnostics', Buffer.from(JSON.stringify(unknown)).toString('base64'));
   assert.match(run(['--reload', '--outdated', '--target', c.name]), /build: unknown/);
   assert.equal(pid(c.hud), c.hudPid);

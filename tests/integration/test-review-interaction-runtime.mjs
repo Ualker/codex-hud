@@ -198,6 +198,38 @@ try {
  tmux(['send-keys','-t',hud,'g','0']);
  await waitFor(() => capture().includes('History report') && !unread() && !capture().includes('By project'),
    'status grouping restores the acknowledged completion without a marker');
+ clickRow('History report');
+ await waitFor(() => selected('History report'), 'select a read completion to mark explicitly');
+ tmux(['send-keys','-t',hud,'m','u']);
+ await waitFor(() => capture().includes('Unread 1/2') && unread() && !capture().includes('Target label'),
+   'u narrows the overview to marked or completed unread rows');
+ const prefs = () => JSON.parse(Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_ui']),'base64')).preferences;
+ await waitFor(() => prefs().filter === 'unread' && receipts().includes('"marked"'), 'manual mark and filter persisted');
+ reload();
+ await waitFor(() => capture().includes('Unread 1/2') && unread(), 'a manually marked log survives reload');
+ tmux(['send-keys','-H','-t',hud,...Buffer.from('/umnN').toString('hex').match(/../g)]);
+ await waitFor(() => capture().includes('/umnN|') && capture().includes('No matching'), 'navigation keys stay text in the editor');
+ tmux(['send-keys','-t',hud,'Escape']);
+ await waitFor(() => selected('History report') && unread(), 'editor cancel keeps the unread filter');
+ tmux(['send-keys','-t',hud,'m']);
+ await waitFor(() => capture().includes('No unread sessions') && !receipts().includes('"marked"'),
+   'marking the last unread row read empties the filter');
+ tmux(['send-keys','-t',hud,'Escape']);
+ await waitFor(() => prefs().filter === 'all' && capture().includes('Target label') && capture().includes('History report'),
+   'Esc clears the filter before attempting to focus the main pane');
+ for (const key of ['n', 'N']) {
+   clickRow('History report');
+   await waitFor(() => selected('History report'), 'navigation starts on a quiet row');
+   tmux(['send-keys','-t',hud,key]);
+   await waitFor(() => selected('Target label'), key + ' selects the outstanding issue without opening it');
+   assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one');
+ }
+ tmux(['send-keys','-H','-t',hud,...Buffer.from('/draft\x14\r').toString('hex').match(/../g)]);
+ await waitFor(() => prefs().mode === 'single' && !capture().includes('/draft'), 'a view switch cancels the search draft');
+ tmux(['send-keys','-H','-t',hud,'14','0d']);
+ await waitFor(() => prefs().mode === 'overview' && selected('Target label'), 'coalesced view switch does not consume Enter as navigation');
+ await delay(200);
+ assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one','the switch did not jump to the selected peer');
  clickRow('Target label');
  await waitFor(() => selected('Target label'), 'click on the live row selects without jumping');
  assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one');

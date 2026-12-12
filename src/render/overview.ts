@@ -38,10 +38,12 @@ function overviewHeading(
   const filter = data.overviewFilter ?? 'all';
   const all = data.overview?.sessions ?? [];
   const query = sanitizeTerminalText(data.overviewSearch ?? '', true);
-  const matches = `${sessions.length}/${all.length}`;
+  const unread = sessions.reduce((count, row) => row.unread ? count + 1 : count, 0);
+  const matchingCount = filter === 'unread' ? unread : sessions.length;
+  const matches = `${matchingCount}/${all.length}`;
   const overflow = hidden ? ` · +${hidden} hidden` : '';
-  const group = filter[0].toUpperCase() + filter.slice(1);
-  const count = filter === 'all' && !query ? String(sessions.length) : matches;
+  const group = data.overviewPeersOnly ? 'Peer attention' : filter[0].toUpperCase() + filter.slice(1);
+  const count = (filter === 'all' || data.overviewPeersOnly) && !query ? String(sessions.length) : matches;
   const projectMode = data.overviewGroup === 'project';
   let heading = group + ' ' + count;
   if (query || data.overviewSearching) {
@@ -69,11 +71,11 @@ function overviewHeading(
   const append = (text: string) => {
     if (visualLength(heading + ' · ' + text) <= width) heading += ' · ' + text;
   };
-  const unread = sessions.filter(row => row.unread).length;
-  if (unread) append(`${unread} unread`);
+  if (unread && filter !== 'unread') append(`${unread} unread`);
   const attention = filter === 'all' && all.filter(needsAttention).length;
   if (attention) append(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`);
-  append(filter === 'all' ? 'f filter' : filter === 'attention' ? 'f show all' : '0 show all');
+  append(data.overviewPeersOnly ? 'Esc return' : filter === 'all' ? 'f filter' :
+    filter === 'attention' ? 'f show all' : filter === 'unread' ? 'u show all' : '0 show all');
   return { line: colors.dim(truncateAnsi(heading, width)), sharedProject: Boolean(project) };
 }
 
@@ -147,7 +149,7 @@ export function renderOverviewLayout(
   const scanned = (data.overview?.updatedAt?.getTime() ?? 0) > 0;
   const sessions = data.overview?.sessions ?? [];
   // The bound task has an identity even before the first fleet scan finishes.
-  const fallback = !scanned && !sessions.length ? boundSessionAsOverviewItem(data) : null;
+  const fallback = !data.overviewPeersOnly && !scanned && !sessions.length ? boundSessionAsOverviewItem(data) : null;
   const scanning = Boolean(fallback);
   const filter = data.overviewFilter ?? 'all';
   const searching = data.overviewSearching === true;
@@ -167,11 +169,13 @@ export function renderOverviewLayout(
   if (!allSessions.length) {
     const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns).line : null;
     const message = !scanned ? 'Looking for sessions…'
+      : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : 'No live peers need attention · Esc return')
       : !sessions.length ? (healthLine ? null : 'No active sessions')
       : data.overviewSearch ? 'No matching sessions · Esc clear'
       : filter === 'attention' ? 'No sessions need attention · f show all'
       : filter === 'live' ? 'No live targets · 0 show all'
       : filter === 'active' ? 'All quiet · 0 show all'
+      : filter === 'unread' ? 'No unread sessions · u show all'
       : 'No matching sessions · 0 show all';
     const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(healthLine));
     const room = maxLines - warnings - Number(Boolean(message));

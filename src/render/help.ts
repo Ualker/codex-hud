@@ -10,13 +10,14 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   const details = hudDetailsExpanded() ? 'full' : 'compact';
   if (width >= 90 && maxLines >= 7) {
     return [
-      theme.info('HUD help · ? close · Esc: close / return to Codex'),
+      theme.info('HUD help · ? close · Esc: close, clear search or filter, return to Codex'),
       `${toggle}: switch view · t: tool text (${toolDetailsMode()}) · d: history/info (${details})`,
       'Overview: j/k, arrows, click or wheel select · Enter: open live HUD · [me] current',
-      '/ search · Esc clear · p pin (*) · + unread completion · i inspect',
-      'f attention · 1 running · 2 waiting · 3 completed · 4 live · 5 active · 0 all',
-      `c: native-status companion (${data.layoutPreset ?? 'standard'}) · i: target / diagnostics · a: agents`,
-      'g: group by project / status · r: rename this HUD · Enter save · Esc cancel · Ctrl+U clear',
+      data.overviewPeersOnly ? 'f: return to single view · n/N: next/previous issue' :
+        'f: other live issues in single view, all issues in overview · n/N: next/previous issue',
+      '1 running · 2 waiting · 3 completed · 4 live · 5 active · u unread · m toggle read · 0 all',
+      '/ search · p pin (*) · + unread · g project/status · i inspect · a agents · c layout',
+      'r: rename this HUD · Enter save · Esc cancel · Ctrl+U clear',
     ].map(row => truncateAnsi(row, width));
   }
   const entries = [
@@ -25,18 +26,20 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
     `t: tool text (${toolDetailsMode()})`,
     `d: history/info (${details})`,
     `c: layout (${data.layoutPreset ?? 'standard'})`,
-    'coexist: companion to native status',
-    'Overview: j/k, arrows, click or wheel select',
+    'j/k, arrows, click or wheel select',
     '[me]: current session',
     'i: target / diagnostics',
     'a: active agents in single view',
     'Enter: open live HUD · i: inspect log',
-    'f: open attention / show all',
+    data.overviewPeersOnly ? 'f: return to single view' :
+      data.displayMode === 'overview' ? 'f: all issues / show all' : 'f: issues in live peers',
+    'n/N: next/previous issue',
+    'u unread · m toggle read',
     '1 running · 2 waiting · 3 completed · 0 all',
     '4 live · 5 active · g project / status',
     '/ search · Enter apply · Esc clear',
-    'p pin (*) · + unread completion',
-    'Esc: close / return to Codex',
+    'p pin (*) · + unread',
+    'Esc: close / clear / return',
     'r: rename this HUD',
     'Enter: save · Ctrl+U: clear label',
     'Choices saved for this HUD',
