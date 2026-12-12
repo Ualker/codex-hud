@@ -35,7 +35,7 @@ const data = {
   contextUsage: { used: 71_093, total: 258400, percent: 28, compactCount: 3 },
   rateLimits: { primary: { used_percent: 35, window_minutes: 300, resets_at: now / 1000 + 3600 } },
   turnActivity: { phase: 'running-tool', since: ago(42), lastActivityAt: ago(1) },
-  toolActivity: { recentCalls: calls, runningCalls: calls, totalCalls: 28, callsByType: {}, lastUpdateTime: ago(1) },
+  toolActivity: { turn: { calls: 13, partial: false }, recentCalls: calls, runningCalls: calls, totalCalls: 28, callsByType: {}, lastUpdateTime: ago(1) },
   planProgress: { totalSteps: 7, completedSteps: 4, steps: [{ step: 'Verify layout and control regressions', status: 'in_progress' }] },
 };
 const sessions = ['Review compact layout', 'Check async collectors', 'Release checklist'].map((title, i) => ({
@@ -104,7 +104,9 @@ function preview(name, title, value, columns = 140, rows = 6, light = false) {
   fs.writeFileSync(output, svg);
   console.log(output);
 }
-preview('single', 'Codex HUD / single session / rendered fixture', data);
+preview('single', 'Codex HUD / single session / rendered fixture', {
+  ...data, peerSummary: { approvals: 1, questions: 1, issues: 0 },
+}, 140, 7);
 preview('overview', 'Codex HUD / overview / rendered fixture', { ...data, displayMode: 'overview', overviewSelfSessionId: sessions[0].id, overviewSelectionId: sessions[1].id, overview: { sessions, updatedAt: ago(0), namespace: 'fixture1234567890' } });
 preview('single-light', 'Codex HUD / light terminal / rendered fixture', data, 140, 6, true);
 const overviewData = { ...data, displayMode: 'overview', overviewSelfSessionId: sessions[0].id, overviewSelectionId: sessions[0].id,

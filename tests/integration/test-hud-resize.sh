@@ -104,6 +104,8 @@ run_case 90 60 5 10 11 "1" "1" "" "0" "1" "%1"
 run_case 70 60 5 10 12 "1" "1" "" "0" "1" "%1"
 run_case 50 60 5 10 12 "1" "1" "" "0" "1" "%1"
 run_case 120 120 5 12 12 "1" "1" "" "0" "1" "%1"
+run_case 120 24 5 5 8 "0" "1" "" "0" "1" "%1" 8
+run_case 120 10 9 9 8 "0" "0" "" "0" "1" "%1"
 
 # Explicit auto mode preserves the previous width-only behavior.
 run_case 70 60 5 5 7 "1" "0" "" "0" "1" "%1"
@@ -122,6 +124,7 @@ run_case 70 60 5 5 5 "0" "0" "" "0" "1" "%9"
 # (non-adaptive) ignores it.
 export TMUX_FIT_HEIGHT="9"
 run_case 50 60 5 10 9 "1" "1" "" "0" "1" "%1"
+run_case 120 10 5 5 8 "1" "1" "" "0" "1" "%1"
 export TMUX_FIT_HEIGHT="30"
 run_case 120 60 5 10 12 "1" "1" "" "0" "1" "%1"
 export TMUX_FIT_HEIGHT="2"
@@ -133,5 +136,16 @@ unset TMUX_MANUAL_HEIGHT
 export TMUX_FIT_HEIGHT="9"
 run_case 70 60 5 5 5 "0" "0" "" "0" "1" "%1"
 unset TMUX_FIT_HEIGHT
+
+# A fitted size above the physical limit is clipped by tmux. Treating
+# that clip as a drag would keep it pinned after enlarging the terminal.
+export TMUX_LOG_FILE="$(mktemp)"
+export TMUX_HEIGHT=9 TMUX_PANE_HEIGHT=8 TMUX_WINDOW_HEIGHT=10
+"$ROOT_DIR/bin/codex-hud-resize" "session-1" pane-resized
+grep -q '^@codex_hud_height=8$' "$TMUX_LOG_FILE"
+if grep -q '@codex_hud_manual_height' "$TMUX_LOG_FILE"; then
+  echo "A physical height clamp must not be recorded as a drag" >&2
+  exit 1
+fi
 
 echo "test-hud-resize: PASS"

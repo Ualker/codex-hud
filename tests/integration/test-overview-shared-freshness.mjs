@@ -81,6 +81,12 @@ try {
   fs.writeFileSync(bindings, [pane('hud-root', '%2', { codexExited: true }), pane('hud-peer', '%4', {})].join('\n'));
   now += 1600;
   assert.equal(phase(await a.refresh()), 'running-tool', 'one exited copy cannot mark a still-live session exited');
+  process.env.CODEX_HUD_TMUX_SESSION = 'hud-root';
+  const stillLive = (await b.refresh()).sessions[0];
+  assert.equal(stillLive.tmuxSession, 'hud-peer', 'the exited copy cannot take priority over a live sibling');
+  assert.ok(stillLive.targets.find(target => target.tmuxSession === 'hud-root').codexExited,
+    'peer snapshots preserve per-pane liveness');
+  delete process.env.CODEX_HUD_TMUX_SESSION;
   fs.appendFileSync(file, record('event_msg', { type: 'task_complete', turn_id: 'tool' }));
   now += 1600;
   const discarded = a.refresh();
@@ -91,6 +97,17 @@ try {
   now += 1600;
   assert.equal(phase(await a.refresh()), 'idle');
   assert.equal(a.getDiagnostics().parsedLastRefresh, 0, 'the accepted revision remains reusable');
+  assert.equal(a.getDiagnostics().parserCount, 1);
+  a.releaseIdleParsers();
+  assert.equal(a.getDiagnostics().parserCount, 0);
+  assert.equal(a.getDiagnostics().sessionCount, 1, 'compact rows survive releasing parsers');
+  now += 1600;
+  assert.equal(phase(await a.refresh()), 'idle');
+  assert.equal(a.getDiagnostics().parsedLastRefresh, 0, 'unchanged compact rows do not need parser reconstruction');
+  fs.appendFileSync(file, record('event_msg', { type: 'task_started', turn_id: 'after-release' }));
+  a.noteRolloutChanged(file);
+  now += 1600;
+  assert.equal(phase(await a.refresh()), 'thinking', 'next append can recreate a retired parser');
   setBinding({ rolloutPath: undefined, codexExited: true, freshPrompt: true });
   now += 1600;
   const exited = (await b.refresh()).sessions[0];

@@ -1,7 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [session, hud, main, mainPid, oldPanePid, oldNode, oldBinding, timestamp] = process.argv.slice(2);
+const inspectOnly = process.argv[2] === '--inspect';
+const [session, hud, main, mainPid, oldPanePid, oldNode, oldBinding, timestamp, root, expectedNamespace] =
+  process.argv.slice(inspectOnly ? 3 : 2);
 const started = Number(timestamp);
 const format = [
   '#{pane_id}', '#{pane_pid}', '#{pane_dead}', '#{@codex_hud_main_pane}', '#{@codex_hud_pane}',
@@ -17,9 +21,7 @@ function decode(value) {
   }
 }
 
-// Diagnostic and binding writes are independent. Wait for the same new
-// renderer to own both, including the first completed session lookup.
-function observe(expected) {
+function registeredHud() {
   const rows = execFileSync('tmux', ['list-panes', '-s', '-t', session, '-F', format], {
     encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
   }).trimEnd().split('\n').map(row => row.split('|'));
@@ -27,9 +29,49 @@ function observe(expected) {
     throw new Error('Main pane changed during reload.');
   }
   const row = rows.find(([pane]) => pane === hud);
-  if (!row || row[2] !== '0') throw new Error('HUD pane exited during reload.');
-  const [, pid, , registeredMain, registeredHud, namespace, binding, diagnostics] = row;
-  if (registeredMain !== main || registeredHud !== hud) throw new Error('HUD pane registration changed.');
+  if (!row || row[3] !== main || row[4] !== hud || (expectedNamespace && row[5] !== expectedNamespace)) {
+    throw new Error('HUD pane registration changed.');
+  }
+  return row;
+}
+
+// The renderer polls for updates infrequently. Compare its original mtime
+// with disk now, including for a build made seconds before this invocation.
+function buildStatus(build) {
+  if (!build?.root) return 'unknown';
+  if (!path.isAbsolute(build.root) || fs.realpathSync(build.root) !== fs.realpathSync(root)) {
+    throw new Error('The running HUD belongs to a different checkout.');
+  }
+  if (!Number.isFinite(build.mtimeMs) || build.mtimeMs <= 0) return 'unknown';
+  const entry = fs.statSync(path.join(root, 'dist/index.js'), { throwIfNoEntry: false });
+  if (!entry) return 'unknown';
+  return entry.mtimeMs === build.mtimeMs ? 'current' : 'outdated';
+}
+
+function inspect() {
+  const [, pid, dead, , , namespace, binding, diagnostics] = registeredHud();
+  if ((dead === '1' ? 'dead' : pid) !== oldPanePid || binding !== oldBinding) {
+    throw new Error('HUD changed during reload preparation.');
+  }
+  const current = decode(binding);
+  if (current && (current.tmuxSession !== session || current.namespace !== namespace)) {
+    throw new Error('HUD binding belongs to a different session.');
+  }
+  if (dead === '1') return 'unknown';
+  if (!oldNode) throw new Error('Cannot verify the running HUD process.');
+  const runtime = decode(diagnostics);
+  if (current && String(current.ownerPid) !== oldNode) throw new Error('Stale HUD binding.');
+  if (!runtime) return 'unknown';
+  if (String(runtime.pid) !== oldNode || runtime.mainPane !== main || runtime.binding?.paneId !== main ||
+      runtime.namespace !== namespace) throw new Error('HUD diagnostics do not match the running pane.');
+  return buildStatus(runtime.build);
+}
+
+// Diagnostic and binding writes are independent. Wait for the same new
+// renderer to own both, including the first completed session lookup.
+function observe(expected) {
+  const [, pid, dead, , , namespace, binding, diagnostics] = registeredHud();
+  if (dead !== '0') throw new Error('HUD pane exited during reload.');
   const runtime = decode(diagnostics);
   if (pid === oldPanePid || !runtime || String(runtime.pid) === oldNode) return null;
   const updated = Date.parse(runtime.updatedAt);
@@ -46,6 +88,9 @@ function observe(expected) {
   }
   // A ready session may not have a rollout or even a thread ID yet.
   if (!current && (check.sessionId || check.awaitingSessionId || expected?.freshPrompt)) return null;
+  if (root && buildStatus(runtime.build) !== 'current') {
+    throw new Error('The reloaded HUD did not start from the current build.');
+  }
   return runtime.pid;
 }
 
@@ -63,7 +108,7 @@ async function verify() {
 }
 
 try {
-  process.stdout.write(String(await verify()));
+  process.stdout.write(String(inspectOnly ? inspect() : await verify()));
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

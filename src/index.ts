@@ -1,6 +1,6 @@
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
-import { publishDiagnostics } from './utils/diagnostics.js';
-import { loadPreferences, savePreferences, saveWorkingDirectory, normalizePreferences, isWorkingPhase, focusSession } from './ui/state.js';
+import { attentionFor, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
+import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, isWorkingPhase, isLiveOverviewTarget, needsAttention, focusSession } from './ui/state.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
 import { setupHudInput } from './ui/input.js';
 import { LineEditor } from './ui/line-editor.js';
@@ -45,6 +45,7 @@ import { createParseQueue } from './utils/parse-queue.js';
 import { AsyncSnapshotCache } from './utils/async-snapshot-cache.js';
 import { HeightFitPolicy } from './utils/height-fit.js';
 import { slowProbes, getProbeDiagnostics } from './utils/probe-latency.js';
+import { getSqliteWorkerResources, setSqliteDeepIdle } from './collectors/sqlite.js';
 import { getSqliteDiagnostics } from './utils/sqlite-probe.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
 import {
@@ -164,6 +165,7 @@ let gitRefreshTimer: NodeJS.Timeout | null = null;
 let projectRefreshTimer: NodeJS.Timeout | null = null;
 let accountLimitsRefreshTimer: NodeJS.Timeout | null = null;
 let lastOverviewRefreshMs = 0;
+let overviewHiddenAt = 0;
 let overviewWakeTimer: NodeJS.Timeout | null = null;
 let overviewRefreshTimer: NodeJS.Timeout | null = null;
 let agentRefreshTimer: NodeJS.Timeout | null = null;
@@ -232,6 +234,7 @@ function showUiNotice(message: string): void {
 function toggleDisplayMode(): void {
   noteWakeSignal();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
+  overviewHiddenAt = displayMode === 'single' ? Date.now() : 0;
   overlay = undefined;
   overviewView.editor = undefined;
   persistUi();
@@ -297,6 +300,7 @@ const freshPromptDetector = new FreshPromptDetector({
 const notifier = new HudNotifier();
 
 let bindingGeneration = 0;
+let lastBindingChange: { at: Date; reason: string } | undefined;
 let notificationBaselineReady = false;
 const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
   if (isShuttingDown) return;
@@ -304,6 +308,8 @@ const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
   notificationBaselineReady = false;
   const rolloutSession = session && fs.existsSync(session.path) ? session : null;
   const freshSession = sessionFinder.isAwaitingSessionId();
+  lastBindingChange = { at: new Date(), reason: freshSession ? 'session-ready' :
+    session ? sessionFinder.getDiagnostics().source : 'unbound' };
   approvalDetector.reset();
   stallDetector.reset();
   codexLiveness.reset();
@@ -496,6 +502,11 @@ async function refreshOverviewData(): Promise<SessionOverview> {
     ...overviewCache.get().sessions.slice(0, 8).map(row => row.id),
   ].filter((id): id is string => Boolean(id)));
   if (displayMode === 'overview' && !isShuttingDown) {
+    if (uiPreferences.filter === 'attention' && !overviewView.selectedId && !overviewView.query && !overviewView.editor) {
+      const self = currentOverviewRowId();
+      const candidates = snapshot.sessions.filter(row => row.id !== self && needsAttention(row));
+      overviewView.selectedId = (candidates.find(isLiveOverviewTarget) ?? candidates[0])?.id;
+    }
     hudFileWatcher.setOverviewRolloutPaths(snapshot.sessions.flatMap(row => typeof row.rolloutPath === 'string' ? [row.rolloutPath] : []));
   }
   return snapshot;
@@ -728,6 +739,7 @@ function collectData(): HudData {
     bindingInfo: sessionFinder.getDiagnostics(),
     uiNotice: Date.now() < uiNoticeUntil ? uiNotice : undefined,
     overviewFilter: uiPreferences.filter,
+    overviewGroup: uiPreferences.group,
     overviewSelectionId: overviewView.editor ? undefined : overviewView.selectedId,
     overviewSearch: overviewView.query,
     overviewSearching: overviewView.editor !== undefined,
@@ -786,7 +798,7 @@ function collectData(): HudData {
         session && rolloutData?.session?.id === session.sessionId && rolloutData.lastEventTime &&
         turnActivity && !rolloutData.hasMore && !rolloutData.pendingBytes && !freshPromptDetector.isPaneOnFreshSession()
           ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime }
-          : undefined),
+          : undefined, uiPreferences.group),
       // Lets the overview mark the row this HUD is bound to.
       overviewSelfSessionId: currentOverviewRowId(),
       // The overview states the account quota, which belongs to every row at
@@ -823,6 +835,7 @@ function collectData(): HudData {
     pendingQuestionCount,
     ...freshness,
     session: boundSession,
+    peerSummary: peerSummary(session?.sessionId),
     toolActivity: rolloutData?.toolActivity ?? undefined,
     agentActivity: cachedAgentActivity,
     planProgress: rolloutData?.planProgress ?? undefined,
@@ -943,7 +956,7 @@ function fitPaneHeight(wantedRows: number, height: number, data: HudData): void 
     return;
   }
   heightFitInFlight = true;
-  void applyPaneHeight(HUD_TMUX_SESSION, HUD_PANE_ID, rows)
+  void applyPaneHeight(HUD_TMUX_SESSION, HUD_PANE_ID, rows, height)
     .catch(() => false)
     .finally(() => {
       heightFitInFlight = false;
@@ -988,14 +1001,29 @@ async function mainLoop(): Promise<void> {
   }
 
   try {
-    const data = paintFrame(true);
+    const data = paintFrame();
     const plan = computeCadence();
-    publishDiagnostics(HUD_TMUX_SESSION, {namespace:getCodexDataNamespace(),binding:sessionFinder.getDiagnostics(),
-      probes:getProbeDiagnostics(),sqlite:getSqliteDiagnostics(),overview:overviewCollector.getDiagnostics(),
-      rollout:rolloutParser.getDiagnostics(),cliVersion:data.session?.cliVersion,
-      collectors:data.collectorHealth,protocol:data.protocolHealth,
-      quota:{source:data.rateLimitsSource,observedAt:data.rateLimitsObservedAt},
-      cadence:plan,preferences:uiPreferences,mainPane:process.env.CODEX_HUD_MAIN_PANE});
+    if (overviewHiddenAt && Date.now() - overviewHiddenAt >= 30_000 && overviewCollector.releaseIdleParsers()) {
+      overviewHiddenAt = 0;
+    }
+    setSqliteDeepIdle(plan.deepIdle);
+    const binding = sessionFinder.getDiagnostics();
+    publishDiagnostics(HUD_TMUX_SESSION, {
+      namespace: CODEX_DATA_NAMESPACE, binding: { ...binding, lastChange: lastBindingChange },
+      attention: binding.sessionId && !binding.error && !sessionFinder.isAwaitingSessionId() &&
+        !freshPromptDetector.isPaneOnFreshSession() ? attentionFor(data) : undefined,
+      build: { root: path.dirname(path.dirname(HUD_ENTRY_PATH)), mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
+      probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
+      rollout: rolloutParser.getDiagnostics(), cliVersion: data.session?.cliVersion,
+      collectors: data.collectorHealth, protocol: data.protocolHealth,
+      quota: { source: data.rateLimitsSource, observedAt: data.rateLimitsObservedAt },
+      cadence: plan, preferences: uiPreferences, mainPane: process.env.CODEX_HUD_MAIN_PANE,
+      resources: () => ({
+        rssBytes: process.memoryUsage.rss(),
+        sqliteWorker: getSqliteWorkerResources(true),
+        subscriptions: hudFileWatcher.getDiagnostics(),
+      }),
+    }, displayMode === 'single', requestRender);
     sessionFinder.setDeepIdle(plan.deepIdle);
     scheduleMainLoop(plan.renderMs);
   } catch (error) {
@@ -1049,7 +1077,7 @@ async function shutdown(): Promise<void> {
     clearInterval(approvalRefreshTimer);
   }
   sessionFinder.stop();
-  await Promise.allSettled([hudFileWatcher.stop()]);
+  await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush()]);
   await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
   cleanupRenderer();
   process.exit(0);
@@ -1162,12 +1190,14 @@ function requestRender(): void {
   if (!renderTimer && !isShuttingDown) renderTimer = setTimeout(renderNow, 16);
 }
 
-function paintFrame(fit: boolean): HudData {
+function paintFrame(): HudData {
   if (renderTimer) clearTimeout(renderTimer);
   renderTimer = undefined;
   const data = collectData();
   const { wantedRows, height } = renderToStdout(data);
-  if (fit) fitPaneHeight(wantedRows, height, data);
+  if (!data.helpVisible && !data.inspectionVisible && data.agentPage === undefined && data.labelDraft === undefined) {
+    fitPaneHeight(wantedRows, height, data);
+  }
   delete collectorHealth.renderer;
   observeNotifications(data);
   return data;
@@ -1176,7 +1206,7 @@ function paintFrame(fit: boolean): HudData {
 function renderNow(): void {
   if (isShuttingDown) return;
   try {
-    paintFrame(false);
+    paintFrame();
   } catch (error) {
     recordCollectorError('renderer', error);
     renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error');
@@ -1207,6 +1237,12 @@ function overviewKey(input: string, direction: number): boolean {
     uiPreferences.filter = uiPreferences.filter === filter ? 'all' : filter;
     overviewView.selectedId = undefined;
     persistUi();
+  } else if (input.toLowerCase() === 'g') {
+    overviewView.selectedId ??= displayedOverviewRow()?.id;
+    uiPreferences.group = uiPreferences.group === 'project' ? 'status' : 'project';
+    persistUi();
+    showUiNotice(`Group: ${uiPreferences.group}`);
+    return true;
   } else if (input === '/') {
     overviewView.editor = new LineEditor(overviewView.search);
   } else if (direction) {
@@ -1238,7 +1274,7 @@ function overviewKey(input: string, direction: number): boolean {
     } else {
       void focusSession(selected.tmuxSession, selected.id).then(ok => {
         if (!ok) return unavailable();
-        overviewView.acknowledge(selected.id);
+        overviewView.acknowledge(selected.id, selected.turnActivity?.turnId);
         requestRender();
       });
     }
@@ -1315,6 +1351,13 @@ function setupKeyListener(): void {
       showUiNotice(`Layout: ${uiPreferences.layout}`);
       return;
     }
+    if (displayMode === 'single' && input.toLowerCase() === 'f') {
+      overviewView.clearSearch();
+      uiPreferences.filter = 'attention';
+      overviewView.selectedId = undefined;
+      toggleDisplayMode();
+      return;
+    }
     if (displayMode === 'overview' && overviewKey(input, navigation ? direction : 0)) return;
     let notice: string;
     if (input === 't' || input === 'T') {
@@ -1337,6 +1380,7 @@ function setupKeyListener(): void {
     mouse: ({ click, wheel }) => {
       if (click === 'view') toggleDisplayMode();
       else if (click === 'help') handleKey('?');
+      else if (click === 'attention') handleKey('f');
       else if (click && !overlay && displayMode === 'overview') {
         const row = overviewCache.get().sessions.find(item => item.id === click.id);
         if (!row || row.tmuxSession !== click.tmuxSession) return;
@@ -1354,11 +1398,13 @@ function setupKeyListener(): void {
  * Main entry point
  */
 async function main(): Promise<void> {
-  uiPreferences=await loadPreferences(HUD_TMUX_SESSION);
-  displayMode=uiPreferences.mode;
-  setHudDetails(uiPreferences.details==='full');
+  const { preferences, receipts } = await loadUiState(HUD_TMUX_SESSION);
+  uiPreferences = preferences;
+  overviewView.restore(HUD_TMUX_SESSION, receipts);
+  displayMode = uiPreferences.mode;
+  setHudDetails(uiPreferences.details === 'full');
   setToolDetailsMode(uiPreferences.tools);
-  await savePreferences(HUD_TMUX_SESSION,uiPreferences);
+  await savePreferences(HUD_TMUX_SESSION, uiPreferences);
   const inactivityTimeoutMs = parseAgentInactivityTimeoutMs(
     process.env[AGENT_INACTIVITY_TIMEOUT_ENV]
   );

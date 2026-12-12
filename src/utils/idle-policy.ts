@@ -35,6 +35,8 @@ export interface CadenceInputs {
 }
 
 export interface CadencePlan {
+  idleReason: 'working' | 'recent-activity' | 'deep-idle';
+  idleForMs: number;
   deepIdle: boolean;
   renderMs: number;
   gitMs: number;
@@ -94,6 +96,8 @@ export function planCadence(inputs: CadenceInputs): CadencePlan {
 
   return {
     deepIdle,
+    idleForMs: Math.max(0, idleForMs),
+    idleReason: inputs.hasActiveWork ? 'working' : deepIdle ? 'deep-idle' : 'recent-activity',
     renderMs,
     gitMs,
     agentsMs: deepIdle ? AGENTS_DEEP_IDLE_MS : AGENTS_BASE_MS,

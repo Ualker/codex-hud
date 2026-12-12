@@ -1,15 +1,13 @@
 import { runtimePermissions } from '../utils/runtime-permissions.js';
 import { renderOverviewLayout } from './overview.js';
-import { rateLimitAlertKind, renderCompactAlerts } from './lines/activity-line.js';
+import { rateLimitAlertKind, renderCompactAlerts, visibleToolActivity } from './lines/activity-line.js';
 /**
  * Header line renderer
  * 
  * Layout:
  * Row 1: task title  project-name git:(branch *)  model effort  [view]
- * Row 2: permissions and Fast mode (inventory in full details)
- * Row 3: collector/protocol health warnings when needed
- * Row 4: context remaining, compactions and rate-limit pressure
- * Row 5+: live turn/tool/agent activity and plan; diagnostics/history in full details
+ * Next: required actions, quota pressure and warnings, then current work.
+ * Remaining space: capacity, other sessions, agents, plan and details.
  */
 
 import type {
@@ -49,6 +47,7 @@ import {
 } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle } from './session-title.js';
+import { renderPeerSummary } from './lines/peer-summary.js';
 import { renderHelp } from './help.js';
 import { renderInspection } from './inspection.js';
 import { renderLabelEditor } from './label-editor.js';
@@ -203,13 +202,42 @@ function taskTitle(data: HudData): string {
 /** Cells joining the environment content to row 1 when it rides there. */
 const ENV_MERGE_SEPARATOR = '  ';
 
+function renderCurrentPlan(data: HudData, width: number): string | null {
+  const plan = data.planProgress;
+  if (!plan) return null;
+  const complete = plan.totalSteps > 0 && plan.completedSteps === plan.totalSteps;
+  if (complete && data.turnActivity?.phase === 'idle' && !hudDetailsExpanded()) return null;
+  return renderTodosLine(plan, width);
+}
+
+/** Report only a peer row that survived compression, never a trial layout. */
+function finishSingleLayout(
+  rows: string[], data: HudData, width: number, maxLines: number,
+  peers: string | null, measure: RenderOptions['measure']
+): string[] {
+  // In a two-line pane the header already owns one row. Combine a quota
+  // stop with the action the user can take before viewport clipping.
+  if (maxLines === 2 && data.rateLimits) {
+    const quota = renderCompactAlerts({ ...data, turnActivity: undefined, pendingQuestionCount: 0 }, width);
+    if (quota) return [rows[0], renderCompactAlerts(data, width) ?? quota];
+  }
+  if (measure && peers) {
+    const row = rows.indexOf(peers, 1);
+    if (row >= 0 && row < maxLines) {
+      measure.peerSummaryRow = row;
+      measure.peerSummaryWidth = visualLength(peers);
+    }
+  }
+  return rows;
+}
+
 function renderExpandedLayout(
   data: HudData,
   layout: LayoutConfig,
   width: number,
   maxLines: number = Number.POSITIVE_INFINITY,
   reservedRow1Width: number = 0,
-  measure?: { wantedRows: number }
+  measure?: RenderOptions['measure']
 ): string[] {
   const separator = layout.showSeparators ? inlineSeparator() : '  ';
   // The small view button stays reachable even with a long project/model.
@@ -272,12 +300,8 @@ function renderExpandedLayout(
 
   const envOptions = { compact: !fullDetails };
   const envLine = renderEnvironmentLine(data, width, envOptions);
-  // Row 1 can host the environment cells when every one of them fits beside
-  // it (minus the hotkey hint's reservation while that is on screen). The
-  // environment row is static for the whole session, and at the live 146x7
-  // geometry row 1 had about a hundred columns to spare, so merging it frees
-  // a row for live state without dropping a single cell. Only a complete
-  // merge counts: a partial one would trade cells for the row.
+  // Only merge complete permission cells. The temporary keyboard hint may
+  // use spare space, but must never change the measured height.
   const envFull = renderEnvironmentLine(data, Number.POSITIVE_INFINITY, envOptions);
   const row1Plain = buildRow1(null);
   const mergedRow1 =
@@ -285,10 +309,11 @@ function renderExpandedLayout(
     visualLength(row1Plain) +
       ENV_MERGE_SEPARATOR.length +
       visualLength(envFull) <=
-      width - reservedRow1Width
+      headingWidth
       ? `${row1Plain}${ENV_MERGE_SEPARATOR}${envFull}`
       : null;
   const canMergeEnv = mergedRow1 !== null;
+  const peers = renderPeerSummary(data, width);
 
   // Collector/protocol warnings outrank ordinary usage details.
   const healthLine = renderHealthLine(data, width);
@@ -308,8 +333,6 @@ function renderExpandedLayout(
           width
         )
       : null;
-  // renderHud removes the previous session's data while this hint stands.
-  const staleSessionRows = paneFreshLine !== null;
 
   // Context capacity is actionable and remains ahead of activity history.
   const tokenLine = renderTokenLine(data, width);
@@ -362,39 +385,28 @@ function renderExpandedLayout(
     return rows;
   };
 
-  const exited = data.turnActivity?.phase === 'exited';
-  const runningCalls = exited ? [] : (data.toolActivity?.runningCalls ??
-    data.toolActivity?.recentCalls.filter((call) => call.status === 'running') ?? []);
-  const hasRunningTool = runningCalls.length > 0;
+  // The variant ladder can try several layouts. Format each capacity row
+  // only once and reuse it in all candidates.
+  const usage = buildUsageRows(urgentQuota ? null : rateLimitAlertLine);
+  const calmUsage = !urgentQuota && rateLimitCalmLine && rateLimitCalmLine !== rateLimitAlertLine
+    ? buildUsageRows(rateLimitCalmLine) : usage;
+  const capacityPressure = (data.contextUsage?.percent ?? 0) >= 70 || Boolean(rateLimitAlertLine);
   const nowMs = Date.now();
-  const finishedCalls = data.toolActivity?.recentCalls.filter((call) => call.status !== 'running') ?? [];
-  // Default: live calls and actionable recent failures. Old completed/error
-  // history is still available explicitly, without looking like current work.
-  const recentCalls = fullDetails ? [...finishedCalls, ...runningCalls] : [
-    ...finishedCalls.filter((call) => call.status === 'error' && !staleSessionRows &&
-      !exited && data.turnActivity?.phase !== 'idle' &&
-      (data.turnActivity?.phase === 'failed' || nowMs - call.timestamp.getTime() - (call.duration ?? 0) < 60_000)),
-    ...runningCalls,
-  ];
-  const visibleTools = data.toolActivity ? {
-    ...data.toolActivity, runningCalls, recentCalls,
-    totalCalls: fullDetails ? data.toolActivity.totalCalls : recentCalls.length,
-  } : undefined;
+  const visibleTools = visibleToolActivity(data, nowMs);
+  const hasRunningTool = Boolean(visibleTools?.runningCalls?.length);
   const toolsLine = renderToolsLine(
     visibleTools, width, nowMs, data.partialHistory,
     data.turnActivity?.phase === 'awaiting-approval',
     data.session?.cwd ?? data.project.cwd
   );
-  const turnLine = renderTurnActivityLine(data.turnActivity, width, Date.now(), data.pendingQuestionCount);
+  const turnLine = renderTurnActivityLine(data.turnActivity, width, nowMs, data.pendingQuestionCount, visibleTools?.turn);
   const turnLineShown = paneFreshLine ?? turnLine;
-  const awaitingApproval =
-    data.turnActivity?.phase === 'awaiting-approval';
   const urgentTurn = Boolean(turnLineShown &&
     ((data.pendingQuestionCount ?? 0) > 0 || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(data.turnActivity?.phase ?? '')) &&
     !paneFreshLine);
   const agentLines = renderAgentLines(data.agentActivity, width);
   const agentSummaryLine = renderAgentSummaryLine(data.agentActivity, width);
-  const planLine = renderTodosLine(data.planProgress, width);
+  const planLine = renderCurrentPlan(data, width);
   const sessionLine = renderSessionDetailLine(data, width);
   // Nothing bound yet: say so instead of rendering three rows and letting the
   // blank remainder read as a broken HUD.
@@ -408,6 +420,8 @@ function renderExpandedLayout(
   const fullAccess = runtimeSandbox === 'danger-full-access';
   const movedAccessBadge = fullAccess ? theme.info('[FULL ACCESS]') : accessUnknown ? colors.dim('[ACCESS ?]') : null;
   const compactHeading = mergedRow1 ?? (movedAccessBadge ? buildRow1(movedAccessBadge) : row1Plain);
+  const mergeIdle = !fullDetails && canMergeEnv && !hasRunningTool &&
+    (!data.turnActivity || data.turnActivity.phase === 'idle');
 
   /**
    * The rows the budget can hand out, each independent of the others. The
@@ -415,6 +429,7 @@ function renderExpandedLayout(
    * added back by value, so a taller pane only ever shows more.
    */
   interface LayoutVariant {
+    showPeers: boolean;
     /** One row per agent instead of the `N agents` count. */
     expandAgents: boolean;
     /** The turn row beside the running-tool row: it counts a different thing. */
@@ -431,7 +446,7 @@ function renderExpandedLayout(
 
   const assemble = (variant: LayoutVariant): string[] => {
     const lines: string[] = [];
-    const envOnRow = Boolean(envLine) && variant.envRow;
+    const envOnRow = Boolean(envLine) && variant.envRow && !mergeIdle;
     // Without its own row the environment content rides on row 1 when it
     // fits; otherwise only the sandbox badge moves up, so the permission mode
     // never disappears with the row.
@@ -443,16 +458,8 @@ function renderExpandedLayout(
     if (healthLine) {
       lines.push(healthLine);
     }
-    if (buildLine && variant.showBuild) {
-      lines.push(buildLine);
-    }
-    lines.push(
-      ...buildUsageRows(
-        urgentQuota ? null : variant.showCalmQuota
-          ? rateLimitCalmLine ?? rateLimitAlertLine
-          : rateLimitAlertLine
-      )
-    );
+    const capacity = variant.showCalmQuota ? calmUsage : usage;
+    if (capacityPressure) lines.push(...capacity);
 
     // `turnActivity.since` is the phase start, not the current tool's start,
     // so the two rows carry different numbers: "executing tools for 4m" versus
@@ -465,18 +472,13 @@ function renderExpandedLayout(
         turnLineShown &&
         toolsLine
     );
-    if (urgentTurn) {
-      // Already pinned above; paused tool details can use any spare row.
-    } else if (hasRunningTool && toolsLine && !showTurnWithTool) {
-      // A suspended call is detail about the approval wait, not the primary
-      // state. When one row must win, keep the action the user can take and
-      // drop the paused tool detail instead of showing a fake running spinner.
-      lines.push(awaitingApproval && turnLineShown ? turnLineShown : toolsLine);
-    } else if (turnLineShown) {
-      lines.push(turnLineShown);
-    } else if (bindingHintLine) {
-      lines.push(bindingHintLine);
+    if (!urgentTurn && (!hasRunningTool || !toolsLine || showTurnWithTool)) {
+      const state = turnLineShown ?? bindingHintLine;
+      if (state) lines.push(state);
     }
+    if (hasRunningTool && toolsLine && (!urgentTurn || showTurnWithTool)) lines.push(toolsLine);
+    if (!capacityPressure) lines.push(...capacity);
+    if (peers && variant.showPeers) lines.push(peers);
 
     if (!variant.expandAgents && agentSummaryLine) {
       lines.push(agentSummaryLine);
@@ -486,12 +488,13 @@ function renderExpandedLayout(
     if (planLine) {
       lines.push(planLine);
     }
-    if ((!hasRunningTool || showTurnWithTool) && toolsLine) {
+    if (!hasRunningTool && toolsLine) {
       lines.push(toolsLine);
     } else if (toolDetailsNotice) {
       lines.push(toolDetailsNotice);
     }
     if (envOnRow && envLine) lines.push(envLine);
+    if (buildLine && variant.showBuild) lines.push(buildLine);
     // Static identity (Dir/Session/CLI) never changes mid-session; keep it
     // last so small panes hide it before live plan/tool state.
     if (fullDetails && sessionLine && variant.showSession) {
@@ -505,6 +508,7 @@ function renderExpandedLayout(
   };
 
   const everything: LayoutVariant = {
+    showPeers: true,
     expandAgents: true,
     keepTurnWithTool: true,
     showCalmQuota: true,
@@ -513,9 +517,11 @@ function renderExpandedLayout(
     showNote: true,
     showBuild: true,
   };
-  if (measure) measure.wantedRows = assemble(everything).length;
+  const complete = assemble(everything);
+  if (measure) measure.wantedRows = complete.length - (toolDetailsNotice ? 1 : 0);
+  const finish = (rows: string[]) => finishSingleLayout(rows, data, width, maxLines, peers, measure);
   if (!Number.isFinite(maxLines)) {
-    return assemble(everything);
+    return finish(complete);
   }
 
   // Start from the most compressed frame and add rows back by value, keeping
@@ -529,9 +535,10 @@ function renderExpandedLayout(
   // comes last; when it cannot be merged it still yields to live turn state
   // but outranks the static session row it used to outlive.
   const order: (keyof LayoutVariant)[] = canMergeEnv
-    ? ['expandAgents', 'keepTurnWithTool', 'showCalmQuota', 'showSession', 'envRow', 'showBuild', 'showNote']
-    : ['expandAgents', 'keepTurnWithTool', 'showCalmQuota', 'envRow', 'showSession', 'showBuild', 'showNote'];
+    ? ['showPeers', 'expandAgents', 'keepTurnWithTool', 'showCalmQuota', 'showSession', 'envRow', 'showBuild', 'showNote']
+    : ['showPeers', 'expandAgents', 'keepTurnWithTool', 'showCalmQuota', 'envRow', 'showSession', 'showBuild', 'showNote'];
   let variant: LayoutVariant = {
+    showPeers: false,
     expandAgents: false,
     keepTurnWithTool: false,
     showCalmQuota: false,
@@ -543,7 +550,7 @@ function renderExpandedLayout(
   let rendered = assemble(variant);
   if (rendered.length > maxLines) {
     // Nothing left to give back; the viewport clips what remains.
-    return rendered;
+    return finish(rendered);
   }
   for (const feature of order) {
     const candidate = { ...variant, [feature]: true };
@@ -553,7 +560,7 @@ function renderExpandedLayout(
       rendered = lines;
     }
   }
-  return rendered;
+  return finish(rendered);
 }
 
 /**
@@ -575,19 +582,13 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     }
   }
   const identity = [label, environment].filter(Boolean).join('  ');
-  const suppressTools = data.paneFreshSession || data.turnActivity?.phase === 'exited';
   const phase = data.turnActivity?.phase;
   const now = Date.now();
-  const liveTools = data.toolActivity && !suppressTools ? {
-    ...data.toolActivity,
-    recentCalls: data.toolActivity.recentCalls.filter(call =>
-      call.status === 'running' || (call.status === 'error' && phase !== 'idle' &&
-        (phase === 'failed' || now - call.timestamp.getTime() - (call.duration ?? 0) < 60_000))),
-  } : undefined;
+  const liveTools = visibleToolActivity(data, now);
   // Actionable state and capacity precede expandable agent/history rows.
   const state = data.paneFreshSession
     ? colors.dim('Session ready · no turns yet')
-    : renderTurnActivityLine(data.turnActivity, width, Date.now(), data.pendingQuestionCount) ?? renderBindingHintLine(data, width);
+    : renderTurnActivityLine(data.turnActivity, width, now, data.pendingQuestionCount, liveTools?.turn) ?? renderBindingHintLine(data, width);
   const rows = [
     identity, state,
     rateLimitAlertKind(data.rateLimits, now) !== null ? renderRateLimitLine(data, width, now) : null,
@@ -599,8 +600,10 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     rows.push(renderTokenLine(data, width));
   }
   rows.push(renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', data.project.cwd));
+  const peers = renderPeerSummary(data, width);
+  if (peers) rows.push(peers);
   const agents = renderAgentLines(data.agentActivity, width);
-  const tail = [renderTodosLine(data.planProgress, width), renderBuildNotice(data.hudBuildUpdated, width)];
+  const tail = [renderCurrentPlan(data, width), renderBuildNotice(data.hudBuildUpdated, width)];
   if (hudDetailsExpanded()) tail.push(renderSessionDetailLine(data, width), renderNoteLine(data, width));
   if (measure) measure.wantedRows = rows.filter(Boolean).length + agents.length + tail.filter(Boolean).length;
   if (maxLines === 1) return [renderCompactAlerts(data, headingWidth, now) ?? truncateAnsi(identity, headingWidth)];
@@ -612,10 +615,15 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     rows.push(...agents);
   }
   rows.push(...tail);
-  return rows.filter((row): row is string => Boolean(row)).map(row => truncateAnsi(row, width));
+  const visible = rows.filter((row): row is string => Boolean(row)).map(row => truncateAnsi(row, width));
+  return finishSingleLayout(visible, data, width, maxLines, peers, measure);
 }
 
 export function renderHud(data: HudData, options: RenderOptions): string[] {
+  if (options.measure) {
+    delete options.measure.peerSummaryRow;
+    delete options.measure.peerSummaryWidth;
+  }
   if (process.env.CODEX_HUD_HIDE_TITLES === '1') {
     data = { ...data,
       session: data.session ? { ...data.session, title: undefined } : undefined,
@@ -658,6 +666,14 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
     return renderCoexistLayout(data, width, height, options.reservedRow1Width ?? 0, options.measure);
   } else if (layout.mode === 'compact' || (!options.layout && height === 1)) {
     rows = renderCompactLayout(data, layout, headingWidth);
+    if (height === 1 && options.measure) {
+      // Compact output always has one row. Use the expanded demand so
+      // changes in content can release a one-row manual override.
+      const expanded = { wantedRows: 0 };
+      renderExpandedLayout(data, layout, width, Infinity, options.reservedRow1Width, expanded);
+      options.measure.wantedRows = expanded.wantedRows;
+      return rows;
+    }
   } else {
     return renderExpandedLayout(data,layout,width,options.maxLines ?? Infinity,options.reservedRow1Width ?? 0,options.measure);
   }

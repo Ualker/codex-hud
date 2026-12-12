@@ -122,6 +122,7 @@ run_case default-120-capped 12 12 "" 120 120 "" 1 1
 run_case default-narrow 10 12 "" 60 70 "" 1 1
 run_case default-auto-disabled 10 10 "" 60 70 0 0 1
 run_case explicit-fixed 7 7 7 60 50 "" 0 0
+run_case explicit-short-window 8 8 9 10 120 "" 0 0
 run_case explicit-auto 7 9 7 60 70 1 1 0
 
 echo "test-default-hud-height: PASS (adaptive=5..12 explicit=7)"

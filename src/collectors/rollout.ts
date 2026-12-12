@@ -103,7 +103,9 @@ export interface RolloutParseOutput {
 interface ExecutionState {
   questions: PendingQuestions;
   openCallId: string | null;
+  sawCommand?: boolean;
   failures: Map<string, number>;
+  turn?: ToolActivity['turn'];
   namedSandbox?: { mode: string; profile: PermissionProfilePayload };
 }
 
@@ -443,6 +445,8 @@ interface RolloutBatch {
   pendingBytes?: number;
   hasMore?: boolean;
   records: BatchRecord[];
+  /** Recovered state before the fully replayed tail. Its tool calls were skipped. */
+  historyRecords?: number;
   nextOffset: number;
   truncated: boolean;
   malformedLines: number;
@@ -822,6 +826,7 @@ async function readRolloutBatch(
   }
 
   return {
+    historyRecords: headState.length + middleState.records.length,
     records: [
       ...headState,
       ...middleState.records,
@@ -892,7 +897,7 @@ export async function parseRolloutFile(
   const buildResult = (): RolloutParseResult => ({
     pendingQuestionCount: reconcilePendingQuestions(executionState.questions, session),
     session,
-    toolActivity: { ...toolActivity, runningCalls: [...runningCalls.values()] },
+    toolActivity: { ...toolActivity, turn: executionState.turn, runningCalls: [...runningCalls.values()] },
     planProgress,
     tokenUsage,
     rateLimits,
@@ -953,6 +958,7 @@ export async function parseRolloutFile(
   // reports "Script completed" even when the command inside it exits 1, which
   // is why failures used to render as ✓.
   const execFailures = executionState.failures;
+  if (executionState.turn && batch.malformedLines) executionState.turn.partial = true;
 
   const recordCommandExecution = (item: Record<string, unknown>): void => {
     const callId = executionState.openCallId;
@@ -965,13 +971,13 @@ export async function parseRolloutFile(
     }
 
     const exitCode = item.exit_code;
-    if (typeof exitCode === 'number' && exitCode !== 0) {
+    if (execFailures.has(callId)) return;
+    const firstFailure = typeof exitCode === 'number' && exitCode !== 0;
+    if (firstFailure) {
       // Keep the first failure: it is the one that explains the rest. The
       // exit code belongs to whichever call was open — a `wait` whose cell
       // failed did fail — even when the command text below does not.
-      if (!execFailures.has(callId)) {
-        execFailures.set(callId, exitCode);
-      }
+      execFailures.set(callId, exitCode);
     }
 
     if (!runsShellCommand(call.name)) {
@@ -979,22 +985,28 @@ export async function parseRolloutFile(
     }
 
     const parsedCommands = Array.isArray(item.parsed_cmd) ? item.parsed_cmd : [];
-    const firstParsed = parsedCommands.find(isRecord);
-    const rawCommand =
-      stringValue(firstParsed?.cmd) ??
-      (Array.isArray(item.command)
-        ? item.command.filter((part): part is string => typeof part === 'string').pop()
-        : undefined);
-    if (rawCommand && !call.summary) {
+    const [program, flags, script] = Array.isArray(item.command) ? item.command : [];
+    // Only a shell's -c argument contains executable source. The last
+    // arbitrary argv element could be a path, a URL or a credential.
+    const shellScript = typeof program === 'string' && /(?:^|\/)(?:bash|sh|dash|zsh|fish|ksh)$/.test(program) &&
+      typeof flags === 'string' && /^-[A-Za-z]*c[A-Za-z]*$/.test(flags) ? stringValue(script) : undefined;
+    const rawCommand = shellScript ?? stringValue(parsedCommands.find(isRecord)?.cmd) ?? stringValue(item.command);
+    // A script may run several commands. Its first failure is more useful
+    // than the first successful command or the wrapper's invocation count.
+    if (firstFailure && executionState.sawCommand) {
+      // Do not attribute the new exit code to a preceding successful command
+      // if this command has no reliable text or working directory.
+      call.target = call.summary = call.workdir = undefined;
+    }
+    executionState.sawCommand = true;
+    if (rawCommand && (firstFailure || !call.summary)) {
       call.summary = sanitizeDisplayText(rawCommand, MAX_TOOL_SUMMARY_LENGTH);
     }
-    if (rawCommand && !call.target) {
+    if (rawCommand && (firstFailure || !call.target)) {
       const head = extractCommandHead(rawCommand);
-      if (head) {
-        call.target = sanitizeDisplayText(head, MAX_TOOL_TARGET_LENGTH);
-      }
+      call.target = head ? sanitizeDisplayText(head, MAX_TOOL_TARGET_LENGTH) : undefined;
     }
-    if (!call.workdir) {
+    if (firstFailure || !call.workdir) {
       // `cwd` arrives as a file URL.
       const cwd = stringValue(item.cwd);
       const decoded = cwd?.startsWith('file://')
@@ -1038,6 +1050,28 @@ export async function parseRolloutFile(
     call.target = sanitizeDisplayText(query, MAX_TOOL_TARGET_LENGTH);
   };
 
+  const rememberCall = (call: ToolCall, event: 'new' | 'output' | 'turn-end', at = call.timestamp): void => {
+    const isNew = event === 'new';
+    if (isNew) {
+      toolActivity.totalCalls++;
+      incrementCounter(toolActivity.callsByType, call.name);
+      if (executionState.turn) executionState.turn.calls++;
+    }
+    // A failed/aborted turn closes outstanding calls, but alone cannot
+    // prove that a particular command failed.
+    if (call.status === 'error' && executionState.turn &&
+        (event !== 'turn-end' || call.result?.exitCode !== undefined)) {
+      executionState.turn.lastFailure = { ...call, endedAtMs: at.getTime() };
+    }
+    const index = isNew ? -1 : toolActivity.recentCalls.findIndex(previous => previous.id === call.id);
+    if (index >= 0) {
+      toolActivity.recentCalls[index] = call;
+    } else {
+      toolActivity.recentCalls.push(call);
+      if (toolActivity.recentCalls.length > maxRecentCalls) toolActivity.recentCalls.shift();
+    }
+  };
+
   const addToolCall = (
     toolName: string,
     callId: string,
@@ -1054,13 +1088,7 @@ export async function parseRolloutFile(
       workdir: details.workdir,
     };
     runningCalls.set(callId, toolCall);
-    toolActivity.totalCalls++;
-    toolActivity.callsByType[toolName] =
-      (toolActivity.callsByType[toolName] ?? 0) + 1;
-    toolActivity.recentCalls.push(toolCall);
-    if (toolActivity.recentCalls.length > maxRecentCalls) {
-      toolActivity.recentCalls.shift();
-    }
+    rememberCall(toolCall, 'new');
     return toolCall;
   };
 
@@ -1091,17 +1119,7 @@ export async function parseRolloutFile(
         : completion.result;
     runningCalls.delete(callId);
 
-    const index = toolActivity.recentCalls.findIndex(
-      (call) => call.id === callId
-    );
-    if (index >= 0) {
-      toolActivity.recentCalls[index] = runningCall;
-    } else {
-      toolActivity.recentCalls.push(runningCall);
-      if (toolActivity.recentCalls.length > maxRecentCalls) {
-        toolActivity.recentCalls.shift();
-      }
-    }
+    rememberCall(runningCall, 'output', timestamp);
   };
 
   const finishRunningCalls = (timestamp: Date, status: 'completed' | 'error'): void => {
@@ -1119,17 +1137,7 @@ export async function parseRolloutFile(
       );
       runningCalls.delete(callId);
 
-      const index = toolActivity.recentCalls.findIndex(
-        (call) => call.id === callId
-      );
-      if (index >= 0) {
-        toolActivity.recentCalls[index] = runningCall;
-      } else {
-        toolActivity.recentCalls.push(runningCall);
-        if (toolActivity.recentCalls.length > maxRecentCalls) {
-          toolActivity.recentCalls.shift();
-        }
-      }
+      rememberCall(runningCall, 'turn-end', timestamp);
     }
   };
 
@@ -1138,7 +1146,7 @@ export async function parseRolloutFile(
     if (event.kind === 'quotedReply') reconcilePendingQuestions(executionState.questions, session, event.repliedAtMs);
     executionState.questions.apply(event);
   };
-  for (const raw of batch.records) {
+  for (const [recordIndex, raw] of batch.records.entries()) {
     if (historyQuestion in raw) { applyQuestion(raw[historyQuestion]); continue; }
     const entry = normalizeRolloutRecord(raw);
     if (!entry) { protocolHealth.malformedLines++; continue; }
@@ -1259,6 +1267,7 @@ export async function parseRolloutFile(
           payload.call_id ?? payload.id ?? `call_${timestamp.getTime()}`;
         addToolCall(toolName, callId, timestamp, details);
         executionState.openCallId = callId;
+        executionState.sawCommand = false;
         turnActivity = transitionTurn(
           turnActivity,
           'running-tool',
@@ -1360,6 +1369,12 @@ export async function parseRolloutFile(
       payload.type === 'task_started'
     ) {
       const startedAt = asValidDate(payload.started_at, timestamp);
+      if (!payload.turn_id || payload.turn_id !== turnActivity?.turnId || !executionState.turn) {
+        executionState.turn = {
+          calls: 0,
+          partial: recordIndex < (batch.historyRecords ?? 0) || batch.malformedLines > 0,
+        };
+      }
       if (runningCalls.size > 0) {
         if (payload.turn_id && payload.turn_id === turnActivity?.turnId) continue;
         // A restart can leave the preceding turn without a terminal event.
@@ -1516,17 +1531,7 @@ export async function parseRolloutFile(
         runningCalls.delete(callId);
         execFailures.delete(callId);
         if (executionState.openCallId === callId) executionState.openCallId = null;
-        const index = toolActivity.recentCalls.findIndex(
-          (call) => call.id === callId
-        );
-        if (index >= 0) {
-          toolActivity.recentCalls[index] = existingCall;
-        } else {
-          toolActivity.recentCalls.push(existingCall);
-          if (toolActivity.recentCalls.length > maxRecentCalls) {
-            toolActivity.recentCalls.shift();
-          }
-        }
+        rememberCall(existingCall, 'output', timestamp);
       } else {
         const toolCall: ToolCall = {
           id: callId,
@@ -1535,13 +1540,7 @@ export async function parseRolloutFile(
           status,
           duration,
         };
-        toolActivity.totalCalls++;
-        toolActivity.callsByType[mcpName] =
-          (toolActivity.callsByType[mcpName] ?? 0) + 1;
-        toolActivity.recentCalls.push(toolCall);
-        if (toolActivity.recentCalls.length > maxRecentCalls) {
-          toolActivity.recentCalls.shift();
-        }
+        rememberCall(toolCall, 'new');
       }
       if (
         turnActivity?.phase === 'running-tool' &&
@@ -1643,6 +1642,7 @@ export class RolloutParser {
       this.cachedResult?.turnActivity ?? null,
       this.cachedResult?.rateLimits ?? null,
       { ...this.executionState, failures: new Map(this.executionState.failures),
+        turn: this.executionState.turn && { ...this.executionState.turn },
         questions: new PendingQuestions(this.executionState.questions) }
     );
 

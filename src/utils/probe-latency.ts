@@ -10,6 +10,7 @@
  */
 
 export type ProbeName = 'tmux' | 'ps' | 'git' | 'sqlite';
+type DiagnosticProbeName = ProbeName | 'psTable' | 'psStart';
 
 export interface SlowProbe {
   name: ProbeName;
@@ -33,14 +34,20 @@ interface ProbeTotals {
 }
 
 const latest = new Map<ProbeName, Sample>();
-const totals = new Map<ProbeName, ProbeTotals>();
+const totals = new Map<DiagnosticProbeName, ProbeTotals>();
+
+function recordDuration(name: DiagnosticProbeName, ms: number): void {
+  const previous = totals.get(name);
+  totals.set(name, { count: (previous?.count ?? 0) + 1, totalMs: (previous?.totalMs ?? 0) + ms,
+    maxMs: Math.max(previous?.maxMs ?? 0, ms), lastMs: ms });
+}
 
 /**
  * Start timing one probe; call the returned function when it finishes
  * (success or failure — a timeout is the slowest sample of all).
  */
 export function startProbe(
-  name: ProbeName,
+  name: DiagnosticProbeName,
   now: () => number = Date.now
 ): () => void {
   const startedAt = now();
@@ -52,10 +59,10 @@ export function startProbe(
     done = true;
     const finishedAt = now();
     const ms = Math.max(0, finishedAt - startedAt);
-    latest.set(name, { ms, atMs: finishedAt });
-    const previous = totals.get(name);
-    totals.set(name, { count: (previous?.count ?? 0) + 1, totalMs: (previous?.totalMs ?? 0) + ms,
-      maxMs: Math.max(previous?.maxMs ?? 0, ms), lastMs: ms });
+    const group = name === 'psTable' || name === 'psStart' ? 'ps' : name;
+    latest.set(group, { ms, atMs: finishedAt });
+    recordDuration(group, ms);
+    if (group !== name) recordDuration(name, ms);
   };
 }
 
@@ -80,6 +87,6 @@ export function resetProbeLatency(): void {
   totals.clear();
 }
 
-export function getProbeDiagnostics(): Partial<Record<ProbeName, ProbeTotals>> {
+export function getProbeDiagnostics(): Partial<Record<DiagnosticProbeName, ProbeTotals>> {
   return Object.fromEntries([...totals].map(([name, sample]) => [name, { ...sample }]));
 }

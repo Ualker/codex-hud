@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
 import {
+  getProbeDiagnostics,
   resetProbeLatency,
   slowProbes,
   startProbe,
@@ -46,6 +47,24 @@ resetProbeLatency();
   clock += 100;
   c();
   assert.deepEqual(slowProbes(clock).map((probe) => probe.name), ['ps']);
+}
+
+// Doctor separates process walks from birth checks while the HUD stays concise.
+{
+  resetProbeLatency();
+  const table = startProbe('psTable', now);
+  clock += 100;
+  table();
+  const start = startProbe('psStart', now);
+  clock += 2400;
+  start();
+  start();
+  assert.deepEqual(getProbeDiagnostics(), {
+    psTable: { count: 1, totalMs: 100, maxMs: 100, lastMs: 100 },
+    psStart: { count: 1, totalMs: 2400, maxMs: 2400, lastMs: 2400 },
+    ps: { count: 2, totalMs: 2500, maxMs: 2400, lastMs: 2400 },
+  });
+  assert.deepEqual(slowProbes(clock), [{ name: 'ps', ms: 2400 }], 'show one user-facing name for both ps probes');
 }
 
 // ---- the note row names the slowest probe --------------------------------------

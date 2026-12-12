@@ -67,6 +67,13 @@ if [[ "$reason" == "pane-resized" ]]; then
     # A different height therefore comes from a user resize, not content fit.
     # Record it without undoing the drag or changing the selected pane.
     if is_positive_int "$current" && is_positive_int "$height" && [[ "$current" != "$height" ]]; then
+        # tmux may have clipped a program request in a short window. That
+        # does not create a manual override when more rows become available.
+        window_height=$(tmux display -p -t "$pane" "#{window_height}" 2>/dev/null || true)
+        if is_positive_int "$window_height" && (( current + 2 == window_height && height > current )); then
+            tmux set-option -t "$session_name" -q @codex_hud_height "$current"
+            exit 0
+        fi
         tmux set-option -t "$session_name" -q @codex_hud_manual_height "$current" \
             \; set-option -t "$session_name" -q @codex_hud_height "$current"
     fi
@@ -136,12 +143,6 @@ if [[ "$auto" != "0" ]]; then
         fi
     fi
     target=$((base_height + extra_lines))
-    if [[ "$target" -lt "$min_height" ]]; then
-        target="$min_height"
-    fi
-    if [[ "$target" -gt "$max_height" ]]; then
-        target="$max_height"
-    fi
 fi
 
 # The HUD publishes the rows its content needs (src/utils/height-fit.ts);
@@ -150,6 +151,9 @@ fi
 fit_height=$(tmux show-option -t "$session_name" -qv @codex_hud_fit_height)
 if [[ "$adaptive" == "1" ]] && is_positive_int "$fit_height"; then
     target="$fit_height"
+fi
+# Disabling narrow-pane compensation does not disable adaptive bounds.
+if [[ "$adaptive" == "1" || "$auto" == "1" ]]; then
     if [[ "$target" -lt "$min_height" ]]; then
         target="$min_height"
     fi
@@ -165,8 +169,8 @@ if is_positive_int "$manual_height"; then
     target="$manual_height"
 fi
 
-if is_positive_int "$window_height" && [[ "$target" -ge "$window_height" ]]; then
-    target=$((window_height - 1))
+if is_positive_int "$window_height" && (( target > window_height - 2 )); then
+    target=$((window_height - 2))
 fi
 if [[ "$target" -lt 1 ]]; then
     target="1"

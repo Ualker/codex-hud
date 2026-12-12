@@ -52,6 +52,19 @@ esac
   const deniedJson = JSON.parse(doctor(['--json'], { PATH: blockedBin + path.delimiter + env.PATH }).stdout);
   assert.ok(deniedJson.errors.some(message => message.includes('Permission denied')));
 
+  const exitedBin = path.join(root, 'exited-bin');
+  fs.mkdirSync(exitedBin);
+  fs.writeFileSync(path.join(exitedBin, 'tmux'), `#!/bin/sh
+case "$*" in
+  *-V) echo 'tmux 3.8' ;;
+  *) echo 'codex-hud-quiet task %9 1 %9  ' ;;
+esac
+`, { mode: 0o755 });
+  const exited = JSON.parse(doctor(['--json'], { PATH: exitedBin + path.delimiter + env.PATH }).stdout);
+  assert.equal(exited.panes[0]?.diagnosticsStatus, 'dead-pane', 'tmux 3.8 clears pane_pid on exit');
+  assert.equal(exited.panes[0].tmuxSession, 'codex-hud-quiet task');
+  assert.equal(exited.summary.fresh, 0);
+
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', 'exec sleep 60');
   serverStarted = true;
   tmux('set-window-option', '-g', 'pane-base-index', '2');
@@ -75,6 +88,19 @@ esac
   const stale = diagnostics({ pid: panePid, updatedAt: new Date(Date.now() - 60000).toISOString() });
   assert.equal(stale.diagnosticsStatus, 'stale');
   assert.ok(stale.diagnosticsAgeMs >= 60000);
+  assert.equal(JSON.parse(doctor(['--json']).stdout).summary.fresh, 0, 'exclude retained samples from stale renderers');
+  const runtime = diagnostics({
+    pid: panePid, build: { root: healthy.hud.root, mtimeMs: 123 }, binding: { sessionId: 'self' },
+    resources: { rssBytes: 1024 * 1024 }, probes: { psStart: { count: 2, totalMs: 1200, maxMs: 900 } },
+  });
+  assert.equal(runtime.buildStatus, 'outdated');
+  const live = JSON.parse(doctor(['--json']).stdout).summary;
+  assert.equal(live.builds.outdated, 1);
+  assert.equal(live.bound, 1);
+  assert.equal(live.rssBytes, 1024 * 1024);
+  const diagnosticText = doctor().text;
+  assert.match(diagnosticText, /psStart 2x 600\/900/);
+  assert.match(diagnosticText, /--reload --all-dirs --outdated --dry-run/);
   tmux('set-option', '-u', '-t', 'fixture', '@codex_hud_pane');
 
   for (const [variable, field] of [['CODEX_HOME', 'codexHome'], ['CODEX_SESSIONS_PATH', 'sessionsDir']]) {

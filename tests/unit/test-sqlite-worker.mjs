@@ -9,7 +9,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-sqlite-worker-'));
 process.env.HOME = root;
 process.env.XDG_STATE_HOME = path.join(root, 'state');
 process.env.CODEX_HUD_LOG_FILE = path.join(root, 'hud.log');
-const { querySqlite, releaseIdleSqliteWorker, getSqliteWorkerResources } = await import('../../dist/collectors/sqlite.js');
+const { querySqlite, releaseIdleSqliteWorker, getSqliteWorkerResources, setSqliteDeepIdle } = await import('../../dist/collectors/sqlite.js');
 const { getSqliteDiagnostics } = await import('../../dist/utils/sqlite-probe.js');
 const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
 const file = path.join(root, 'test.sqlite');
@@ -157,5 +157,18 @@ try {
       writer.close();
     }
   }
+  const query = sql => querySqlite(file, [sql]);
+  const activePages = Number(await query('PRAGMA cache_size'));
+  const worker = getSqliteWorkerResources();
+  setSqliteDeepIdle(true);
+  assert.equal(getSqliteWorkerResources().cacheEntries, 0, 'idle transition releases prior local results');
+  if (worker.active) {
+    assert.equal(await query('PRAGMA cache_size /* idle */'), '-256', 'per-connection idle page budget');
+    assert.equal(getSqliteWorkerResources().starts, worker.starts, 'frequent idle checks do not churn workers');
+    await releaseIdleSqliteWorker();
+    assert.equal(await query('PRAGMA cache_size /* restarted */'), '-256', 'newly created workers inherit idle mode');
+  }
+  setSqliteDeepIdle(false);
+  assert.equal(Number(await query('PRAGMA cache_size /* awake */')), activePages, 'wake restores the original connection default');
   console.log(`test-sqlite-worker: PASS (UI heartbeats=${beats})`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

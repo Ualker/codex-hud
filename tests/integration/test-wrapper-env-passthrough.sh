@@ -62,9 +62,11 @@ chmod +x "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_B
 export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
 export CODEX_HUD_HEIGHT="5"
 export CODEX_HUD_HEIGHT_AUTO="0"
-unset TMUX
+# The caller clears these values before reload, even when the developer's
+# shell has them exported. The simulated tmux server below still has them.
+unset TMUX NO_COLOR CODEX_HUD_DETAILS CODEX_HUD_TOOL_DETAILS CODEX_HUD_LOG_FILE
 
-log_file="$(mktemp)"
+log_file="$FAKE_BIN_DIR/tmux.log"
 export TMUX_LOG_FILE="$log_file"
 export TMUX_MAIN_PANE_ID="%1"
 export TMUX_PANE_ID="%2"

@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import type { SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { sanitizeTerminalText } from '../render/colors.js';
+import { attentionKind } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { hudBindingRowId, isHudBindingOwnerAlive } from '../collectors/open-huds.js';
 const exec = promisify(execFile);
@@ -17,13 +18,19 @@ export interface UiPreferences {
   layout: 'standard' | 'coexist';
   label: string;
   filter: OverviewFilter;
+  group: 'status' | 'project';
   pinned: string[];
 }
 const option = '@codex_hud_ui';
 const keys = { mode: 'CODEX_HUD_MODE', details: 'CODEX_HUD_DETAILS', tools: 'CODEX_HUD_TOOL_DETAILS', layout: 'CODEX_HUD_LAYOUT', label: 'CODEX_HUD_LABEL' } as const;
-const choices = { mode: ['single', 'overview'], details: ['compact', 'full'], tools: ['targets', 'full', 'off'], layout: ['standard', 'coexist'], filter: ['all', 'attention', 'running', 'waiting', 'completed'] } as const;
+const choices = {
+  mode: ['single', 'overview'], details: ['compact', 'full'], tools: ['targets', 'full', 'off'],
+  layout: ['standard', 'coexist'], group: ['status', 'project'],
+  filter: ['all', 'attention', 'running', 'waiting', 'completed', 'live', 'active'],
+} as const;
 export function normalizePreferences(raw: unknown): UiPreferences {
-  const defaults: UiPreferences = { mode: 'single', details: 'compact', tools: 'targets', layout: 'standard', label: '', filter: 'all', pinned: [] };
+  const defaults: UiPreferences = { mode: 'single', details: 'compact', tools: 'targets', layout: 'standard', label: '',
+    filter: 'all', group: 'status', pinned: [] };
   if (!raw || typeof raw !== 'object')
     return defaults;
   const values = raw as Record<string, unknown>;
@@ -41,58 +48,95 @@ export function normalizePreferences(raw: unknown): UiPreferences {
   return defaults;
 }
 function seeds(): Record<string, string | undefined> { return Object.fromEntries(Object.entries(keys).map(([k, v]) => [k, process.env[v]])); }
-export async function loadPreferences(session?: string): Promise<UiPreferences> {
+
+export const receiptsOption = '@codex_hud_read';
+type UiOption = typeof option | typeof receiptsOption;
+function decodeOption(encoded?: string): unknown {
+  if (!encoded || encoded.length > 16384) return;
+  try { return JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')); }
+  catch { return; } // Ignore a malformed option without discarding its sibling.
+}
+
+/** Coalesce identical writes without confusing preferences and read receipts. */
+const savedValues = new Map<string, string>();
+let saves = Promise.resolve();
+export function writeUiState(session: string | undefined, name: UiOption, state: unknown): Promise<void> {
+  if (!session) return Promise.resolve();
+  const key = name + ':' + session;
+  const value = Buffer.from(JSON.stringify(state)).toString('base64');
+  if (savedValues.get(key) === value) return saves;
+  savedValues.set(key, value);
+  saves = saves.then(async () => {
+    if (savedValues.get(key) !== value) return;
+    try {
+      await exec('tmux', ['set-option', '-q', '-t', session, name, value], { timeout: 1500, maxBuffer: 16384 });
+    } catch {
+      if (savedValues.get(key) === value) savedValues.delete(key);
+    }
+  });
+  return saves;
+}
+
+/** A single startup snapshot. Both options are base64 so an empty field stays unambiguous. */
+export async function loadUiState(session?: string): Promise<{ preferences: UiPreferences; receipts: unknown }> {
+  let preferences: unknown;
+  let receipts: unknown;
+  if (session) {
+    const format = `#{${option}}\t#{${receiptsOption}}`;
+    try {
+      const { stdout } = await exec('tmux', ['display-message', '-p', '-t', session, format],
+        { timeout: 1500, maxBuffer: 2 * 16384 + 2 });
+      const [ui, read] = stdout.trimEnd().split('\t');
+      preferences = decodeOption(ui);
+      receipts = decodeOption(read);
+      if (preferences) savedValues.set(option + ':' + session, ui);
+      else savedValues.delete(option + ':' + session);
+    } catch { /* An unavailable tmux session uses the launch defaults. */ }
+  }
   const env = seeds();
-  let saved: {
+  const saved = preferences as {
     preferences?: unknown;
     seeds?: Record<string, string>;
-  } = {};
-  if (session) {
-    try {
-      const { stdout } = await exec('tmux', ['show-option', '-qv', '-t', session, option], { timeout: 1500, maxBuffer: 16384 });
-      saved = JSON.parse(Buffer.from(stdout.trim(), 'base64').toString('utf8'));
-    }
-    catch { /* Missing or older preference data uses environment defaults. */ }
-  }
+  } | undefined;
   const values = { ...normalizePreferences(saved?.preferences) };
   for (const [key, value] of Object.entries(env)) {
     if (value !== undefined && (!saved?.seeds || saved.seeds[key] !== value))
       Object.assign(values, { [key]: value });
   }
-  return normalizePreferences(values);
+  return { preferences: normalizePreferences(values), receipts };
 }
-const savedValues = new Map<string, string>();
-let saves: Promise<unknown> = Promise.resolve();
 export function savePreferences(session: string | undefined, preferences: UiPreferences): Promise<void> {
-  if (!session)
-    return Promise.resolve();
-  const value = Buffer.from(JSON.stringify({ version: 1, preferences, seeds: seeds() })).toString('base64');
-  if (savedValues.get(session) === value)
-    return Promise.resolve();
-  savedValues.set(session, value);
-  const next = saves.then(() => exec('tmux', ['set-option', '-q', '-t', session, option, value], { timeout: 1500, maxBuffer: 16384 }));
-  saves = next.catch(() => undefined);
-  return next.then(() => undefined, () => { if (savedValues.get(session) === value)
-    savedValues.delete(session); });
+  return writeUiState(session, option, { version: 1, preferences, seeds: seeds() });
 }
 export function needsAttention(row: SessionOverviewItem): boolean {
-  return (row.pendingQuestionCount ?? 0) > 0 || row.unavailable === true || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(row.turnActivity?.phase ?? '');
+  return attentionKind(row.turnActivity?.phase, row.pendingQuestionCount, row.unavailable) !== undefined;
 }
 export function isWorkingPhase(phase?: TurnPhase): boolean {
   return phase === 'thinking' || phase === 'running-tool' || phase === 'responding';
 }
-function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter): boolean {
+/** Open bindings already passed the collector's owner and pane checks. */
+export function isLiveOverviewTarget(row: SessionOverviewItem): boolean {
+  if (!row.tmuxSession || row.turnActivity?.phase === 'exited') return false;
+  return !row.targets || row.targets.some(target => target.tmuxSession === row.tmuxSession && !target.codexExited);
+}
+function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter, selected?: string): boolean {
   if (filter === 'all') return true;
   if (filter === 'attention') return needsAttention(row);
+  if (filter === 'live') return isLiveOverviewTarget(row);
+  if (filter === 'active') {
+    // Reading a completion should not remove the row under the user's cursor.
+    if (row.id === selected || row.pinned || row.unread) return true;
+    return needsAttention(row) || (!row.freshPrompt && !row.neverStarted && isWorkingPhase(row.turnActivity?.phase));
+  }
   if (row.unavailable || row.neverStarted || row.freshPrompt) return false;
   const phase = row.turnActivity?.phase;
   if (phase === 'awaiting-approval' || (row.pendingQuestionCount ?? 0) > 0) return filter === 'waiting';
   return filter === 'running' ? isWorkingPhase(phase) : filter === 'completed' && phase === 'idle';
 }
-export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFilter, query = ''): SessionOverviewItem[] {
+export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFilter, query = '', selected?: string): SessionOverviewItem[] {
   const needle = query.trim().normalize().toLowerCase();
   if (!needle && filter === 'all') return rows;
-  return rows.filter(row => matchesFilter(row, filter) && (!needle ||
+  return rows.filter(row => matchesFilter(row, filter, selected) && (!needle ||
     [sessionTitle(row.title), row.label, row.projectName, row.tmuxSession, row.tmuxPane, row.id]
       .some(value => value?.normalize().toLowerCase().includes(needle))));
 }

@@ -40,6 +40,7 @@ let hasEverRendered = false;
 const STATUS_HINT = `[view] [?] help · ${process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T'} view · t tools · d details · r rename · i info`;
 const OVERVIEW_HINT = '[view] [?] help · / search · j/k select · Enter open · p pin · i info';
 let headerButtons: { start: number; hasHelp: boolean } | undefined;
+let peerButton: { row: number; width: number } | undefined;
 type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession'>;
 const paintedOverviewRows = new Map<number, OverviewTarget>();
 let selectedRow: number | undefined;
@@ -54,6 +55,7 @@ export function displayedOverviewRow(): OverviewTarget | undefined {
 }
 
 export function headerControlAt(column: number, row: number): MouseControl | null {
+  if (peerButton?.row === row && column >= 1 && column <= peerButton.width) return 'attention';
   if (row !== 1 || !headerButtons) return null;
   const offset = column - headerButtons.start;
   if (offset >= 0 && offset < '[view]'.length) return 'view';
@@ -89,6 +91,7 @@ function statusHintVisible(): boolean {
 export function invalidateRenderedFrame(): void {
   lastStdoutFrame = null;
   headerButtons = undefined;
+  peerButton = undefined;
   paintedOverviewRows.clear();
   selectedRow = undefined;
 }
@@ -282,7 +285,11 @@ export function renderToStdout(data: HudData): RenderedFrame {
 
   // One spinner step per painted frame, whatever the render cadence.
   advanceSpinnerFrame();
-  const fitted = fitLinesToViewport(renderHud(data, options), maxLines, width);
+  const prepared = renderHud(data, options);
+  const fitted = fitLinesToViewport(prepared, maxLines, width);
+  const { peerSummaryRow: peerRow, peerSummaryWidth: peerWidth } = options.measure!;
+  peerButton = peerRow !== undefined && peerWidth && peerRow < fitted.length && fitted[peerRow] === prepared[peerRow]
+    ? { row: peerRow + 1, width: Math.min(peerWidth, width) } : undefined;
   // The one/two-row overview composes notices with the target and quota itself.
   const headerNoticeFits = data.displayMode === 'overview' ? maxLines > 2 : maxLines > 1;
   const notice = headerNoticeFits ? data.uiNotice ?? hudDetailsNotice() : null;

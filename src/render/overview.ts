@@ -42,6 +42,7 @@ function overviewHeading(
   const overflow = hidden ? ` · +${hidden} hidden` : '';
   const group = filter[0].toUpperCase() + filter.slice(1);
   const count = filter === 'all' && !query ? String(sessions.length) : matches;
+  const projectMode = data.overviewGroup === 'project';
   let heading = group + ' ' + count;
   if (query || data.overviewSearching) {
     const cursor = data.overviewSearching ? '|' : '';
@@ -53,6 +54,11 @@ function overviewHeading(
   if (overflow) {
     if (visualLength(heading + overflow) > width) heading = group;
     heading = visualLength(heading + overflow) <= width ? heading + overflow : group + ' +' + hidden;
+  }
+  if (projectMode) {
+    const prefix = visualLength(heading) + 13 <= width ? 'By project · ' : 'Proj · ';
+    if (visualLength(prefix + heading) <= width) heading = prefix + heading;
+    else if (visualLength('Proj · ' + group) <= width) heading = 'Proj · ' + group + (hidden ? ' +' + hidden : '');
   }
   const first = sessions[0];
   const room = width - visualLength(heading) - 3;
@@ -145,8 +151,9 @@ export function renderOverviewLayout(
   const scanning = Boolean(fallback);
   const filter = data.overviewFilter ?? 'all';
   const searching = data.overviewSearching === true;
-  const showFilters = Boolean(data.overview?.namespace || filter !== 'all' || data.overviewSearch || searching);
-  const allSessions = filteredSessions(fallback ? [fallback] : sessions, filter, data.overviewSearch);
+  const showFilters = Boolean(data.overview?.namespace || data.overviewGroup === 'project' ||
+    filter !== 'all' || data.overviewSearch || searching);
+  const allSessions = filteredSessions(fallback ? [fallback] : sessions, filter, data.overviewSearch, data.overviewSelectionId);
   const compactColumns = width < 72;
   const now = Date.now();
   const quotaAlert = renderRateLimitLine(data, width, now);
@@ -163,6 +170,8 @@ export function renderOverviewLayout(
       : !sessions.length ? (healthLine ? null : 'No active sessions')
       : data.overviewSearch ? 'No matching sessions · Esc clear'
       : filter === 'attention' ? 'No sessions need attention · f show all'
+      : filter === 'live' ? 'No live targets · 0 show all'
+      : filter === 'active' ? 'All quiet · 0 show all'
       : 'No matching sessions · 0 show all';
     const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(healthLine));
     const room = maxLines - warnings - Number(Boolean(message));

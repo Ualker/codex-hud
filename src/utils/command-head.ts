@@ -104,6 +104,34 @@ const MAX_SEGMENTS = 3;
 const MAX_RECURSION = 2;
 const SAFE_SUBCOMMAND_PATTERN = /^[\w@.:+-]+$/;
 
+// Only skip global options with known arity. Guessing how many arguments
+// an unrecognized flag takes could expose its value as the operation name.
+const GLOBAL_OPTIONS: Record<string, { flag: RegExp; value: RegExp }> = {
+  git: {
+    flag: /^(?:--no-pager|--paginate|--no-optional-locks|--bare|-p)$/,
+    value: /^(?:-C|-c|--git-dir|--work-tree|--config-env)$/,
+  },
+  npm: {
+    flag: /^(?:--silent|-s|--offline|--ignore-scripts|--workspaces)$/,
+    value: /^(?:--prefix|--workspace|-w|--registry|--loglevel)$/,
+  },
+  docker: {
+    flag: /^(?:--debug|-D|--tls|--tlsverify)$/,
+    value: /^(?:--config|--context|-c|--host|-H|--log-level|-l)$/,
+  },
+};
+
+function subcommandIndex(name: string, tokens: string[], index: number): number {
+  const options = GLOBAL_OPTIONS[name];
+  while (options && tokens[index]?.startsWith('-')) {
+    const option = tokens[index];
+    if (options.flag.test(option)) index++;
+    else if (options.value.test(option.split('=', 1)[0])) index += option.includes('=') ? 1 : 2;
+    else break;
+  }
+  return index;
+}
+
 /** Split into whitespace-delimited tokens, honoring quotes and backslashes. */
 function tokenize(text: string): string[] {
   const tokens: string[] = [];
@@ -531,14 +559,15 @@ function segmentHead(segment: string, depth: number): string | undefined {
     }
 
     if (SUBCOMMAND_TOOLS.has(lowerName)) {
-      const subcommand = tokens[index + 1];
+      const operation = subcommandIndex(lowerName, tokens, index + 1);
+      const subcommand = tokens[operation];
       if (
         subcommand &&
         !subcommand.startsWith('-') &&
         SAFE_SUBCOMMAND_PATTERN.test(subcommand)
       ) {
         // `npm run build` is only informative with the script name attached.
-        const runTarget = tokens[index + 2];
+        const runTarget = tokens[operation + 1];
         if (
           subcommand === 'run' &&
           runTarget &&
@@ -557,6 +586,11 @@ function segmentHead(segment: string, depth: number): string | undefined {
       while (scriptIndex < tokens.length) {
         const candidate = tokens[scriptIndex];
         if (candidate.startsWith('-')) {
+          // Inline source and stdin arguments are never a script basename.
+          if (candidate === '-' || /^--(?:eval|print)(?:=|$)/.test(candidate) ||
+              (lowerName.startsWith('python') ? /^-[A-Za-z]*c/.test(candidate) : /^-[A-Za-z]*[epE]/.test(candidate))) {
+            return name;
+          }
           scriptIndex++;
           continue;
         }

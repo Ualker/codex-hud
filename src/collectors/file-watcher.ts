@@ -192,6 +192,8 @@ export class FileWatcher extends FileChanges {
     await watcher?.close();
   }
 
+  get targetCount(): number { return this.paths.length; }
+
   /** Change an exact subscription set without reopening the paths it retains. */
   setPaths(next: ReadonlySet<string>): void {
     if ((this.watcher || !next.size) && next.size === this.paths.length &&
@@ -232,6 +234,8 @@ class SessionDirectoryWatcher extends FileChanges {
   private midnight?: NodeJS.Timeout;
   private readonly polling = !['', '0', 'false'].includes((process.env.CHOKIDAR_USEPOLLING ?? '').toLowerCase());
   private readonly interval = Math.max(1, Number.parseInt(process.env.CHOKIDAR_INTERVAL ?? '', 10) || 1000);
+
+  get directoryCount(): number { return this.directories.size; }
 
   constructor(private readonly root: string) { super(); }
 
@@ -461,6 +465,14 @@ export class HudFileWatcher {
   setOverviewRolloutPaths(paths: readonly string[]): void {
     const next = new Set(paths.filter(file => file !== this.currentRolloutPath));
     this.overviewWatcher.setPaths(next);
+  }
+
+  getDiagnostics() {
+    return {
+      directories: this.sessionWatcher?.directoryCount ?? 0,
+      trackedRollouts: this.rolloutWatcher.targetCount,
+      overviewRollouts: this.overviewWatcher.targetCount,
+    };
   }
 
   private startSessionWatcher(): void {

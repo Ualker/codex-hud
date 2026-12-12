@@ -49,6 +49,7 @@ const disposable = [
   /^shared-sqlite-[a-f0-9]{20}\.json$/,
   /^shared-git-[a-f0-9]{12}\.json$/,
   /^shared-(?:process-starts|overview-history)-[a-f0-9]{16}\.json$/,
+  /^shared-process-starts-[a-f0-9]{16}-[a-f0-9]{16}\.json\.collecting$/,
   /^shared-overview-v\d+-[a-f0-9]{16}-[a-f0-9]{12}(?:-private)?\.json(?:\.collecting)?$/,
   /^shared-account-limits-[a-f0-9]{16}-(?:[a-f0-9]{24}|unscoped)\.json$/,
 ];

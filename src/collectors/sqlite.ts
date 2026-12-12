@@ -18,6 +18,17 @@ let worker: Worker | undefined;
 let retiringWorker: Worker | undefined;
 let nativeSupported = Number(process.versions.node.split('.')[0]) >= 22;
 let sequence = 0;
+let deepIdle = false;
+let workerStarts = 0;
+
+/** A busy neighbour can keep our log checks active even when our own pane
+ * has been quiet for hours. Limit private page caches without delaying checks. */
+export function setSqliteDeepIdle(idle: boolean): void {
+  if (idle === deepIdle) return;
+  deepIdle = idle;
+  if (idle) for (const cache of caches.values()) cache.entries.clear();
+  worker?.postMessage({ type: 'idle', idle });
+}
 const pending = new Map<number, Pending>();
 
 interface WorkerResources {
@@ -54,7 +65,9 @@ function scheduleIdleRelease(): void {
 /** Optional resource sampling for diagnostics/benchmarks, never query work. */
 export function getSqliteWorkerResources(refresh: boolean = false) {
   if (refresh && worker) worker.postMessage({ type: 'resources' });
-  return { active: Boolean(worker), pending: pending.size, ...(worker ? workerResources : {}) };
+  return { active: Boolean(worker), pending: pending.size, starts: workerStarts,
+    cacheEntries: [...caches.values()].reduce((total, cache) => total + cache.entries.size, 0),
+    ...(worker ? workerResources : {}) };
 }
 
 function releaseWorker(failedWorker: Worker): void {
@@ -83,6 +96,8 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
     // main thread and may otherwise overwrite its diagnostic snapshot.
     const created = new Worker(new URL('./sqlite-worker.js', import.meta.url), { execArgv: [], stdout: true, stderr: true });
     worker = created;
+    workerStarts++;
+    if (deepIdle) created.postMessage({ type: 'idle', idle: true });
     created.on('message', message => {
       if (message.type === 'resources') {
         if (worker === created) workerResources = message.resources;
@@ -94,7 +109,11 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
       clearTimeout(request.timer);
       mergeSqliteDiagnostics(message.diagnostics);
       request.resolve(message);
-      if (pending.size === 0) { created.unref(); scheduleIdleRelease(); }
+      if (pending.size === 0) {
+        created.unref();
+        if (message.supported) scheduleIdleRelease();
+        else void releaseIdleSqliteWorker();
+      }
     });
     created.on('error', error => { logHudError('sqlite-worker', error); releaseWorker(created); });
     created.on('exit', () => releaseWorker(created));

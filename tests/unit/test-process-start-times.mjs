@@ -10,12 +10,18 @@ const timestamp = path.join(root, 'timestamp');
 fs.writeFileSync(timestamp, 'Mon Jan 1 00:00:00 2024');
 fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh
 printf x >> "$HUD_TEST_PS_COUNT"
+if [ "$1" = -axww ]; then
+  printf '%s %s %s codex --config hooks.example=PRIVATE_ARGUMENT\\n' "$HUD_TEST_PS_PID" "$HUD_TEST_PS_PARENT" "$(cat "$HUD_TEST_PS_TIME")"
+  exit 0
+fi
 IFS=,
 for pid in $4; do printf '%s %s\\n' "$pid" "$(cat "$HUD_TEST_PS_TIME")"; done
 `, { mode: 0o755 });
 Object.assign(process.env, { HOME: root, CODEX_HOME: root, XDG_STATE_HOME: path.join(root, 'state'), PATH: `${bin}:${process.env.PATH}`, HUD_TEST_PS_COUNT: count, HUD_TEST_PS_TIME: timestamp });
 try {
   const { getProcessStartTimesMs } = await import('../../dist/collectors/process-start-times.js');
+  const { readProcessTable } = await import('../../dist/collectors/process-probes.js');
+  const { getProbeDiagnostics } = await import('../../dist/utils/probe-latency.js');
   const pid = String(process.pid);
   assert.equal((await getProcessStartTimesMs(['bad', ''])).size, 0);
   let now = originalNow(); Date.now = () => now;
@@ -37,9 +43,31 @@ try {
     const other = String(process.ppid);
     await Promise.all([getProcessStartTimesMs([pid]), getProcessStartTimesMs([other])]);
     const calls = fs.readFileSync(count, 'utf8');
-    assert.equal(calls, 'xxxxx');
+    assert.equal(calls, 'xxxx', 'distinct PIDs requested in the same turn share one ps invocation');
     assert.equal((await getProcessStartTimesMs([pid, other])).size, 2);
     assert.equal(fs.readFileSync(count, 'utf8'), calls, 'concurrent probes for distinct PIDs preserve both facts');
+    if (process.platform === 'darwin') {
+      Object.assign(process.env, { HUD_TEST_PS_PID: pid, HUD_TEST_PS_PARENT: other });
+      fs.writeFileSync(timestamp, 'Wed Jan 3 00:00:00 2024');
+      const [tree, births] = await Promise.all([readProcessTable(), getProcessStartTimesMs([pid])]);
+      assert.equal(tree.trim(), `${pid} ${other} codex --config hooks.example=PRIVATE_ARGUMENT`);
+      assert.equal(births.get(pid), Date.parse('Wed Jan 3 00:00:00 2024'),
+        'a fresh tree supersedes an earlier cached process generation');
+      assert.equal(fs.readFileSync(count, 'utf8'), calls + 'x', 'one full walk also supplies lstart');
+      fs.writeFileSync(timestamp, 'Thu Jan 4 00:00:00 2024');
+      await readProcessTable();
+      assert.equal((await getProcessStartTimesMs([pid])).get(pid), Date.parse('Thu Jan 4 00:00:00 2024'),
+        'a forced walk sees a new PID generation immediately');
+      const diagnostics = getProbeDiagnostics();
+      assert.equal(diagnostics.psTable.count, 2);
+      assert.equal(diagnostics.psStart.count, 4);
+      assert.equal(diagnostics.ps.count, 6);
+      const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
+      const dir = path.dirname(resolveHudStateFile('probe'));
+      for (const name of fs.readdirSync(dir)) {
+        assert.doesNotMatch(fs.readFileSync(path.join(dir, name), 'utf8'), /PRIVATE_ARGUMENT|hooks\.example/);
+      }
+    }
   }
   console.log('test-process-start-times: PASS');
 } finally {

@@ -14,7 +14,7 @@ export function overviewKey(namespace: string): string {
   // the per-session index, so only valid navigation targets are shared.
   const server = process.env.TMUX?.split(',').slice(0, 2).join(',') ?? process.env.TMUX_TMPDIR ?? 'default';
   const privacy = process.env.CODEX_HUD_HIDE_TITLES === '1' ? '-private' : '';
-  return `overview-v5-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
+  return `overview-v6-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
 }
 
 export function overviewRevision(file: FileVersion): string {
@@ -35,6 +35,7 @@ function reviveOverview(value: unknown): SharedOverview | null {
     if (row.targets === undefined) continue;
     if (!Array.isArray(row.targets) || !row.targets.every(target => target && typeof target.tmuxSession === 'string' &&
       (target.tmuxPane === undefined || typeof target.tmuxPane === 'string') &&
+      (target.codexExited === undefined || typeof target.codexExited === 'boolean') &&
       (target.label === undefined || typeof target.label === 'string'))) return null;
   }
   const date = (value: unknown): Date | undefined => {

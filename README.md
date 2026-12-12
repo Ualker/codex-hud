@@ -31,6 +31,8 @@ This fork is maintained on `main` for macOS/Linux. Use `74server` when container
 
 For an existing checkout, `codex-hud-upgrade` updates its current tracking branch; `codex-hud-sync` only builds the current source and refreshes aliases. Install/sync preserves RC symlinks, file modes and user overrides after the managed block; repeated runs do not accumulate blank lines. After building, use `codex-hud --reload --target EXACT_SESSION_NAME` for one HUD, or `--reload --all` for every HUD in the current directory. If the saved project directory is inaccessible, reload reports its path and keeps the original HUD running. Reload checks that the HUD Node process starts and stays alive; any failure, including partial failure, returns nonzero. Main Codex panes are preserved.
 
+Cross-directory reloads keep each pane’s own command, directory, notification hook, label and layout. Preview with `codex-hud --reload --all-dirs --dry-run`. The preview checks the installed build and leaves the running panes and build untouched. A real reload builds pending source changes before comparing timestamps. For the first upgrade from a renderer without build metadata, use `codex-hud --reload --all-dirs`. Later, add `--outdated` to skip current, dead and unknown builds.
+
 Install and sync build the working tree, including local edits, in a staging directory. Automatic rebuilds reuse healthy dependencies when the package manifest and lockfile match the installed dependency tree. A failed dependency install or compilation preserves the previous dependencies and renderer. After an offline sync failure on an otherwise up-to-date checkout, you can open or reload a HUD. Bash integration uses the first login profile Bash actually reads and preserves its existing startup chain. The installer adds its own marked block and leaves existing aliases in place, including multiline declarations. A checkout taking over that block inherits any backups left by older installers.
 
 Install, sync, upgrade and automatic rebuilds share one build lock. Upgrade verifies that the active revision, dependencies and renderer match its staged build. If runtime activation fails after the source fast-forward, upgrade attempts to restore the old dependencies and build. If recovery also fails, it retains the staging directory and backups, reports their paths and prints guarded restore commands. Resolve the filesystem error and recover the missing directories before running `codex-hud-sync`.
@@ -48,6 +50,8 @@ After the first install, these are available in your shell:
 | `codex-hud --kill` | Kill the current tmux session, or the unique session in this directory when outside tmux (`--all`: every session here) |
 | `codex-hud --reload` | Rebuild when needed, then restart the current/unique HUD pane; `--target NAME` or `--target %ID` selects explicitly |
 | `codex-hud --reload --all` | Same, but reload every codex-hud session in this directory |
+| `codex-hud --reload --all-dirs` | Reload across directories on this tmux server for this checkout and Codex data scope |
+| `--dry-run` / `--outdated` | Preview a reload or select only verified build mismatches. Combine either or both with `--reload` |
 | `codex-hud --toggle-mode` | Toggle single/overview mode without moving focus |
 | `codex-hud --cycle-details` | Cycle the tool-detail level without moving focus |
 | `codex-hud --list` | List every codex-hud session with its working directory, attach state, and whether its HUD pane is still alive — a HUD process older than the build on disk is marked `HUD: outdated`, and the newest session of the current directory is marked `(newest here)` |
@@ -76,13 +80,17 @@ HUD keys work while the HUD pane has focus. `Prefix+H` still switches views from
 | Click, `j` / `k`, arrows, wheel | Select any overview row, including sessions found only in logs. The selected row stays visible alongside alerts |
 | `Enter` | Open the selected session's live Codex pane or cmux tab. If the target changed or has no live HUD, the current terminal shows the reason. Use `i` for the session ID and rollout path |
 | `/` | Search visible titles, labels, projects, session IDs or tmux targets within the filter. `Enter` applies the search and selects the first match. Press it again to open. `Ctrl+U` clears the input |
-| `f` | Toggle attention for approvals, unanswered questions, failures, interruptions and unavailable logs |
+| `f` | Open the attention view from single mode. In overview, toggle approvals, unanswered questions, failures, interruptions and unavailable logs |
+| `4` / `5` | Show live HUDs only / collapse quiet sessions. Active keeps working, actionable, pinned and unread rows |
+| `g` | Group by project or return to status order, with pins first |
 | `1` / `2` / `3` / `0` | Running / waiting for approval or a reply / completed / all. Repeat a filter key to show all |
 | `p` | Pin or unpin the selected session. `*` marks a pin and `[me]` identifies this HUD |
 
-A `+` marks a peer turn that finished while this HUD was tracking it. Click the row, inspect it with `i` or open its live pane to acknowledge it. Scrolling preserves the marker. Search respects title privacy. Queries and unread markers stay in memory.
+A `+` marks a peer turn that finished while this HUD was tracking it. Click the row, inspect it with `i` or open its live pane to acknowledge it. Scrolling preserves the marker. Search respects title privacy. Search text stays in memory. Read and unread markers survive renderer reloads in the same tmux session for up to seven days and 128 sessions. Previously completed turns start as read.
 
-View, detail level, tool detail, layout, label, filter and the latest 32 pins are saved per tmux session and survive reloads. Changed explicit environment settings override saved defaults. A short label replaces the long prompt title in both views:
+In single view, click `[f] Other sessions` or press `f` for the attention list. The line counts distinct other threads with recent live signals in this tmux server and data scope. It disappears when quiet and can yield space to the current task. Its refresh can lag the overview by a polling interval.
+
+View, detail level, tool detail, layout, label, filter, grouping and the latest 32 pins are saved per tmux session and survive reloads. Changed explicit environment settings override saved defaults. A short label replaces the long prompt title in both views:
 
 ```bash
 codex-hud --label "HUD review" --layout coexist --tmux-style blue-purple
@@ -99,7 +107,7 @@ Compact permissions use short cells such as `Approval: ask · [workspace-write]`
 
 HUD options precede Codex arguments or control commands. `--layout standard` retains the regular layout. `coexist` prioritizes work, agents and warnings alongside Codex's native footer; calm context metrics move to full details, while context pressure stays visible. Static full-access badges use the information accent, distinct from yellow action warnings. Use `--tmux-style blue-purple` on a dark terminal or `--tmux-style blue-purple-light` on a light terminal. Each coordinates the HUD and tmux accents and preserves yellow warnings and red errors. `--tmux-style default` restores the default accents and clears those local tmux overrides. `CODEX_HUD_THEME=blue-purple` sets HUD accents independently and takes precedence over the tmux style. The session style survives reload from a shell without the style variable. Environment equivalents are `CODEX_HUD_LABEL`, `CODEX_HUD_LAYOUT`, and `CODEX_HUD_TMUX_STYLE`.
 
-Protocol warnings are grouped by type in compact detail; `d` exposes the type names and unreadable-record count. Full details also identify the quota source and observation age. `--doctor --json` includes live binding evidence, CLI/Node versions, parser offsets/backlog, collector health and preferences. Doctor also checks explicit `CODEX_HOME` and `CODEX_SESSIONS_PATH` with no tmux server running. Text mode returns a failure status for errors. JSON mode returns 0 after producing a report, with faults listed in its `errors` array. Runtime snapshots refresh at most every 10 seconds; the report marks dead owners or old snapshots as not fresh. It does not include prompt bodies or authentication data.
+Protocol warnings are grouped by type in compact detail; `d` exposes the type names and unreadable-record count. Full details also identify the quota source and observation age. `--doctor --json` includes live binding evidence, CLI/Node versions, parser offsets/backlog, collector health and preferences. Doctor also checks explicit `CODEX_HOME` and `CODEX_SESSIONS_PATH` with no tmux server running. Text mode returns a failure status for errors. JSON mode returns 0 after producing a report, with faults listed in its `errors` array. Runtime snapshots refresh roughly every ten seconds and on attention changes. `--doctor` summarizes fresh panes, bindings, builds, deep idle, RSS, parser backlog, probe latencies and native SQLite counters. RSS includes shared pages. Counters cover each process's lifetime.
 
 Quota discovery includes recently active indexed rollouts and live bindings, even when their creation directory is old. When the session identifies a quota pool (`limit_id`), it reads the latest matching usage across sessions. The shared cache and forecast baseline are separate per pool. HUDs share a completed empty quota scan for up to one minute. Failed reads can be retried immediately. A new forecast needs two observations of the same window. Quota notifications are shared across HUD processes for the same data scope, quota window and notification command; windowless limits use a daily scope. The first observation still seeds silently. A delivery failure is logged and does not automatically repeat the same claimed window.
 
@@ -193,22 +201,9 @@ rather than rendering a short frame that could be mistaken for a failure.
 | **Activity** | Thinking/Running tool/Responding/Idle, tool duration/result, plan progress, and active subagents. An idle session also states how long its last turn took. A turn Codex itself ends on an error (`task_complete.error`: a usage-limit hit, a model at capacity, a stream that died) reads `✗ Turn failed · usage limit · after 16m17s` — the provider's verdict and the work it cost, never a completion: measured 2026-08-31, four of twelve turns across two live sessions ended this way, one after 35 minutes, and each had read `✓ Idle · waiting for you` and paged as a completed turn. Every wrapped shell command reads `exec` — one name for one kind of activity, whether Codex sent a single command or a script of several (a wrapped tool that is not a shell command, `web_search` or `update_plan`, still surfaces its own name). The `@dir` tag appears only on a command that ran outside the session's own directory; Codex sends a workdir on every call, and tagging the session cwd itself said nothing. A command that exits non-zero is marked `✗` with its exit code, including when Codex ran it inside a script that itself succeeded. A stream error is drawn only on the Codex TUI and never written to the session log, so a turn it kills would spin as `Thinking` forever; after minutes of silence the HUD checks the Codex pane for the error banner and, only if it is there, reads `✗ Turn likely interrupted`. When Codex itself exits — quit, crash, or a declined trust prompt — the wrapper hands the pane back to your shell and nothing on disk says so; a quiet session's pane is probed for a live Codex process (Codex runs as a grandchild, so tmux's own pane command still reads as the shell), and a pane without one reads `○ Codex exited · run codex to restart` instead of claiming to wait for input nothing will consume. After `/clear` or `/new`, the HUD follows successful thread creation on the current pane's process and connection. It shows `Session ready · no turns yet` even before the new thread ID or rollout arrives, independently of custom status-line fields. Incremental lifecycle checks run every two seconds; delayed old-request logs cannot restore the previous task. The previous title, context/tokens, tools, agents, plan and duration are cleared together, while the directory and account quota remain. Ordinary completion and `Ctrl+L` retain the current task. Older CLIs without lifecycle evidence keep the conservative `Context 100% left · Ready` footer fallback |
 | **Session** | Working directory, session ID, and CLI version; shown after plan and tool history so small panes keep live state visible. The ID is printed in full whenever the row has room, because it is what `codex resume`, `fork`, `archive`, and `delete` take; narrower panes fall back to the abbreviated form |
 
-The layout adapts in both directions. With rows to spare it keeps the turn row
-alongside the running-tool row, because they count different things: the turn
-row measures how long Codex has been executing tools without pause, the tool row
-how long the call in flight has run. When the pane cannot show every row, the
-frame is built from its most compressed shape — agents collapsed into one
-`● N agents` count, no turn row beside the tool row, no calm quota, the
-environment cells merged onto row 1 (or just the `[FULL ACCESS]` badge when
-they do not fit there), no session row — and rows are handed back by value
-while they fit: expanded agents first, then the turn row, then the calm quota,
-then the environment row, then the session row, and last the dim
-unknown-record note. Nothing is left blank while there is state to show, and a
-taller pane only ever shows more. In adaptive height mode the pane itself
-follows the content: it grows to the rows the unclipped layout wants (up to
-`CODEX_HUD_HEIGHT_MAX`, at most once per ten seconds) and shrinks back after
-the content has stayed smaller for two minutes; a height you set by dragging is
-respected until the content changes (`CODEX_HUD_HEIGHT_FIT=0` turns this off).
+Adaptive panes grow as soon as the task needs space, up to `CODEX_HUD_HEIGHT_MAX` and the physical window limit. A smaller target and its layout must stay stable for two minutes before the pane shrinks. Help, inspection and rename overlays leave the height unchanged. A manual height remains in effect until the content needs a different row count. Set `CODEX_HUD_HEIGHT_FIT=0` to disable automatic fitting.
+
+Small panes prioritize the current task, approvals and questions. Completed plans move to `d` details while idle. The tool count covers the current turn, with `≥` for incomplete history. The latest tool failure remains visible for up to 60 seconds during that turn. Expanded history groups consecutive calls with the same target and outcome. Group times sum the displayed calls and can exceed elapsed time when calls overlap.
 Terminal resizes preserve that manual height within the available window. Layout
 updates keep the selected pane. New sessions initially focus the Codex pane.
 The wrapper also inherits the existing tmux server's `escape-time` setting.
@@ -299,6 +294,7 @@ codex-hud --new-session      # Force a new session
 codex-hud --doctor           # Run diagnostics (--self-check alias)
 codex-hud --reload           # Restart the current/unique HUD pane
 codex-hud --reload --all     # Restart the HUD pane of every session here
+codex-hud --reload --all-dirs --outdated --dry-run  # Preview confirmed build mismatches
 codex-hud --toggle-mode      # Toggle single/overview mode
 codex-hud --cycle-details    # Cycle the tool-detail level
 codex-hud --hud-version      # Print version and revision

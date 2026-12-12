@@ -14,9 +14,9 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
       `${toggle}: switch view · t: tool text (${toolDetailsMode()}) · d: history/info (${details})`,
       'Overview: j/k, arrows, click or wheel select · Enter: open live HUD · [me] current',
       '/ search · Esc clear · p pin (*) · + unread completion · i inspect',
-      'f attention · 1 running · 2 waiting · 3 completed · 0 all',
+      'f attention · 1 running · 2 waiting · 3 completed · 4 live · 5 active · 0 all',
       `c: native-status companion (${data.layoutPreset ?? 'standard'}) · i: target / diagnostics · a: agents`,
-      'r: rename this HUD · Enter save · Esc cancel · Ctrl+U clear',
+      'g: group by project / status · r: rename this HUD · Enter save · Esc cancel · Ctrl+U clear',
     ].map(row => truncateAnsi(row, width));
   }
   const entries = [
@@ -31,8 +31,9 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
     'i: target / diagnostics',
     'a: active agents in single view',
     'Enter: open live HUD · i: inspect log',
-    'f: all / attention filter',
+    'f: open attention / show all',
     '1 running · 2 waiting · 3 completed · 0 all',
+    '4 live · 5 active · g project / status',
     '/ search · Enter apply · Esc clear',
     'p pin (*) · + unread completion',
     'Esc: close / return to Codex',

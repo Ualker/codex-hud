@@ -281,12 +281,10 @@ export function renderBindingHintLine(
 
 type ToolGroupStatus = 'completed' | 'error' | 'yielded';
 
-interface ToolCallGroup {
-  name: string;
+interface ToolCallGroup extends ToolCall {
   count: number;
-  status: ToolGroupStatus;
-  /** Command head of the group's most recent execution call, if any. */
   detail?: string;
+  combinedDuration?: number;
 }
 
 function formatToolDuration(durationMs: number): string {
@@ -411,7 +409,8 @@ export function renderTurnActivityLine(
   activity: TurnActivity | undefined,
   width: number = Number.POSITIVE_INFINITY,
   nowMs: number = Date.now(),
-  pendingQuestions = 0
+  pendingQuestions = 0,
+  tools?: ToolActivity['turn']
 ): string | null {
   const pending = pendingQuestions > 0 ? theme.warning(`${pendingQuestions} to answer`) : '';
   if (!activity) return pending || null;
@@ -448,6 +447,12 @@ export function renderTurnActivityLine(
   let line = status + lastTurn + freshness;
   if (lastTurn && Number.isFinite(width) && visualLength(line) > width) {
     line = status + freshness;
+  }
+  if (tools?.calls && activity.phase !== 'exited') {
+    const scope = activity.phase !== 'idle' ? ' this turn'
+      : lastTurn && line.includes(lastTurn) ? '' : ' last turn';
+    const count = ` · ${tools.partial ? '≥' : ''}${tools.calls} tool ${plural(tools.calls, 'call')}${scope}`;
+    if (visualLength(line) + visualLength(count) <= width) line += colors.dim(count);
   }
   return truncateAnsi(line, width);
 }
@@ -934,6 +939,27 @@ export function renderNoteLine(
   return truncateAnsi(colors.dim(`${healthIcon()} ${notes.join(' · ')}`), width);
 }
 
+/** Compact layouts share one failure window, even if later calls fill the history. */
+export function visibleToolActivity(data: HudData, nowMs: number): ToolActivity | undefined {
+  const activity = data.toolActivity;
+  const phase = data.turnActivity?.phase;
+  if (!activity || data.paneFreshSession || phase === 'exited') return;
+  const { turn, recentCalls } = activity;
+  const runningCalls = activity.runningCalls ?? recentCalls.filter(call => call.status === 'running');
+  const current = turn ? recentCalls.slice(Math.max(0, recentCalls.length - turn.calls)) : recentCalls;
+  const full = hudDetailsExpanded();
+  const history = full ? current.filter(call => call.status !== 'running') : [];
+  // Older logs without a start marker can only supply the bounded history.
+  const failure = turn ? turn.lastFailure : [...current].reverse().find(call => call.status === 'error');
+  if (failure && phase !== 'idle' &&
+      nowMs - (turn?.lastFailure?.endedAtMs ?? failure.timestamp.getTime() + (failure.duration ?? 0)) < 60_000 &&
+      !history.some(call => call.id === failure.id)) {
+    history.unshift(failure);
+  }
+  const visible = [...history, ...runningCalls];
+  return { ...activity, recentCalls: visible, runningCalls, totalCalls: full ? activity.totalCalls : visible.length };
+}
+
 function formatToolWorkdir(workdir: string): string {
   const normalized = workdir.replace(/\\/g, '/').replace(/\/+$/, '');
   if (!normalized) {
@@ -968,6 +994,12 @@ function executionDisplayHead(call: ToolCall): string | undefined {
   return head ? sanitizeTerminalText(head) : undefined;
 }
 
+function toolDisplayDetail(call: ToolCall, mode: ToolDetailsMode): string | undefined {
+  if (mode === 'off') return undefined;
+  if (mode === 'full') return call.summary ?? call.target;
+  return isExecutionTool(call.name) ? executionDisplayHead(call) : call.target ?? call.summary;
+}
+
 function toolCallHasDetail(call: ToolCall): boolean {
   return Boolean(
     call.summary ??
@@ -997,7 +1029,7 @@ function isSessionCwd(
 }
 
 function renderToolCallDetail(
-  call: ToolCall,
+  call: ToolCall | ToolCallGroup,
   maxWidth: number,
   nowMs: number,
   paused: boolean = false,
@@ -1021,26 +1053,20 @@ function renderToolCallDetail(
       : theme.toolCompleted;
 
   // A group already has one live marker next to its running/paused count.
-  const prefix = grouped && status === 'running' ? call.name : `${icon} ${call.name}`;
+  const repeated = 'count' in call && call.count > 1;
+  const name = repeated ? `${call.name} ${icons.multiply}${call.count}` : call.name;
+  const prefix = grouped && status === 'running' ? name : `${icon} ${name}`;
   // The active marker/name is accented; the command itself uses the normal
   // foreground. Completed history recedes and failed calls keep their alert.
   const colorFn = (plain: string): string => status === 'running' && plain.startsWith(prefix)
     ? (paused ? theme.warning : statusColor)(prefix) + plain.slice(prefix.length)
     : statusColor(plain);
   const detailsMode = toolDetailsMode();
-  const executionTool = isExecutionTool(call.name);
   // In `targets` mode execution tools show only a command head (`npm test`,
   // `sed && rg`); the full summary stays exclusive to `full` mode. The head
   // is re-derived here as defense in depth: even if a raw command ends up in
   // `target`, only program names and known subcommands reach the screen.
-  const detail =
-    detailsMode === 'off'
-      ? undefined
-      : detailsMode === 'full'
-      ? call.summary ?? call.target
-      : executionTool
-        ? executionDisplayHead(call)
-        : call.target ?? call.summary;
+  const detail = toolDisplayDetail(call, detailsMode);
   // The workdir tag earns its slot only when it says something: codex sends
   // a workdir on every exec, and nearly every one is the session's own cwd,
   // so an unconditional `@prj` stood in the row's most detailed slot as a
@@ -1051,10 +1077,10 @@ function renderToolCallDetail(
       : undefined;
   const durationMs = call.status === 'running'
     ? Math.max(0, nowMs - call.timestamp.getTime())
-    : call.result?.wallTimeMs ?? call.duration;
+    : repeated ? call.combinedDuration : call.result?.wallTimeMs ?? call.duration;
   const duration =
     durationMs !== undefined && Number.isFinite(durationMs)
-      ? formatToolDuration(durationMs)
+    ? formatToolDuration(durationMs) + (repeated ? ' total' : '')
       : undefined;
   const result = call.result?.kind === 'exited' && call.result.exitCode !== undefined
     ? `exit ${call.result.exitCode}`
@@ -1102,37 +1128,33 @@ function renderToolCallDetail(
     plain = buildPlain(shortened);
   }
 
+  if (status === 'error' && result && visualLength(plain) > maxWidth) {
+    const short = `${prefix} ${result}`;
+    plain = visualLength(short) <= maxWidth ? short : `${icon} ${result}`;
+  }
   return truncateAnsi(colorFn(plain), maxWidth);
 }
 
-/**
- * Group consecutive calls by tool name and count them
- * Returns array of { name, count, status }
- */
+/** Share a group only when the visible operation and outcome agree. */
 function groupToolCalls(calls: ToolCall[]): ToolCallGroup[] {
   const groups: ToolCallGroup[] = [];
-  
-  // Completed wait calls are low-signal orchestration noise; running waits
-  // remain visible. update_plan already surfaces through the plan line.
-  const finishedCalls = calls.filter(
-    c =>
-      (c.status === 'completed' || c.status === 'error') &&
-      !(c.status === 'completed' && c.name.toLowerCase() === 'wait') &&
-      c.name.toLowerCase() !== 'update_plan'
-  );
-
-  for (const call of finishedCalls) {
+  const mode = toolDetailsMode();
+  for (const call of calls) {
+    if (call.status === 'running' || call.name.toLowerCase() === 'update_plan' ||
+        (call.status === 'completed' && call.name.toLowerCase() === 'wait')) continue;
     const last = groups[groups.length - 1];
-    const status = presentationStatus(call);
-    const detail = isExecutionTool(call.name)
-      ? executionDisplayHead(call)
-      : undefined;
-
-    if (last && last.name === call.name && last.status === status) {
+    const detail = toolDisplayDetail(call, mode);
+    const duration = call.result?.wallTimeMs ?? call.duration;
+    if (last && last.name === call.name && last.workdir === call.workdir &&
+        presentationStatus(last) === presentationStatus(call) &&
+        last.result?.exitCode === call.result?.exitCode && last.result?.sessionId === call.result?.sessionId &&
+        last.detail === detail) {
       last.count++;
-      last.detail = detail ?? last.detail;
+      // Report a sum only when every invocation has a known duration.
+      last.combinedDuration = last.combinedDuration !== undefined && duration !== undefined
+        ? last.combinedDuration + duration : undefined;
     } else {
-      groups.push({ name: call.name, count: 1, status, detail });
+      groups.push({ ...call, detail, count: 1, combinedDuration: duration });
     }
   }
 
@@ -1140,19 +1162,23 @@ function groupToolCalls(calls: ToolCall[]): ToolCallGroup[] {
 }
 
 function renderToolGroup(group: ToolCallGroup): string {
-  const icon = group.status === 'error'
+  const status = presentationStatus(group);
+  const icon = status === 'error'
     ? icons.cross
-    : group.status === 'yielded'
+    : status === 'yielded'
       ? icons.refresh
       : icons.check;
-  const colorFn = group.status === 'error'
+  const colorFn = status === 'error'
     ? theme.error
-    : group.status === 'yielded'
+    : status === 'yielded'
       ? theme.toolRunning
       : theme.toolCompleted;
   const count = group.count > 1 ? ` ${icons.multiply}${group.count}` : '';
-  const detail = group.detail ? ` (${truncate(group.detail, 24)})` : '';
-  return colorFn(`${icon} ${group.name}${count}`) + (detail ? colors.dim(detail) : '');
+  const head = isExecutionTool(group.name) ? executionDisplayHead(group) : undefined;
+  const detail = head ? ` (${truncate(head, 24)})` : '';
+  const duration = group.count > 1 && group.combinedDuration !== undefined
+    ? ` ${formatToolDuration(group.combinedDuration)} total` : '';
+  return colorFn(`${icon} ${group.name}${count}`) + colors.dim(detail + duration);
 }
 
 function joinToolParts(
@@ -1224,13 +1250,7 @@ export function renderToolsLine(
   const runningColor = paused ? theme.warning : theme.toolRunning;
   const running = toolActivity.runningCalls ?? toolActivity.recentCalls.filter(c => c.status === 'running');
   const current = running.length > 0 ? running[running.length - 1] : undefined;
-  const finishedCalls = toolActivity.recentCalls.filter(
-    (call) =>
-      call.status !== 'running' &&
-      !(call.status === 'completed' && call.name.toLowerCase() === 'wait') &&
-      call.name.toLowerCase() !== 'update_plan'
-  );
-  const reversedFinished = [...finishedCalls].reverse();
+  const reversedFinished = groupToolCalls(toolActivity.recentCalls).reverse();
   const detailedFinished =
     reversedFinished.find(
       (call) => call.status === 'error' && toolCallHasDetail(call)
@@ -1271,7 +1291,7 @@ export function renderToolsLine(
       width >= 100)
   );
   const totalPart =
-    toolActivity.totalCalls > toolActivity.recentCalls.length
+    toolActivity.totalCalls > toolActivity.recentCalls.length && (width >= 60 || detailedFinished?.status !== 'error')
       ? colors.dim(
           `(${partialHistory ? '≥' : ''}${toolActivity.totalCalls} total)`
         )
@@ -1282,15 +1302,9 @@ export function renderToolsLine(
     const totalReserve = totalPart
       ? visualLength(totalPart) + separatorWidth
       : 0;
-    const detailArea = Number.isFinite(width)
-      ? Math.max(40, width - totalReserve - separatorWidth)
-      : Number.POSITIVE_INFINITY;
-    const currentWidth = Number.isFinite(detailArea)
-      ? Math.max(20, Math.floor(detailArea * 0.54))
-      : Number.POSITIVE_INFINITY;
-    const finishedWidth = Number.isFinite(detailArea)
-      ? Math.max(20, detailArea - currentWidth)
-      : Number.POSITIVE_INFINITY;
+    const detailArea = Math.max(16, width - totalReserve - separatorWidth);
+    const currentWidth = Math.floor(detailArea * 0.54);
+    const finishedWidth = Number.isFinite(detailArea) ? detailArea - currentWidth : detailArea;
     parts.push(
       renderToolCallDetail(current, currentWidth, nowMs, paused, sessionCwd)
     );
@@ -1332,13 +1346,7 @@ export function renderToolsLine(
 
   // Group the remaining completed calls so a detailed result does not also
   // appear in its aggregate count.
-  const remainingCalls = showDetailedFinished && detailedFinished
-    ? toolActivity.recentCalls.filter((call) => call.id !== detailedFinished.id)
-    : toolActivity.recentCalls;
-  const groups = groupToolCalls(remainingCalls);
-
-  // Render grouped calls (limit to last 5 groups)
-  const recentGroups = groups.slice(-5);
+  const recentGroups = reversedFinished.filter(group => !showDetailedFinished || group !== detailedFinished).slice(0, 5);
   for (const group of recentGroups) {
     parts.push(renderToolGroup(group));
   }

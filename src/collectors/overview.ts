@@ -49,13 +49,15 @@ function panePriority(binding: OpenHudBinding): number {
 function forCurrentHud(snapshot: SessionOverview): SessionOverview {
   const current = process.env.CODEX_HUD_TMUX_SESSION;
   return { ...snapshot, sessions: snapshot.sessions.map(row => {
-    const target = row.targets?.find(pane => pane.tmuxSession === current) ?? row.targets?.[0];
+    const own = row.targets?.find(pane => pane.tmuxSession === current);
+    const target = own && !own.codexExited ? own : row.targets?.find(pane => !pane.codexExited) ?? own ?? row.targets?.[0];
     return target ? { ...row, ...target, title: sessionTitle(row.title, target.label) } : row;
   }) };
 }
 
 function paneTargets(bindings: OpenHudBinding[] | undefined): SessionOverviewItem['targets'] {
-  return bindings?.map(({ tmuxSession, tmuxPane, label }) => ({ tmuxSession, tmuxPane, label }));
+  return bindings?.map(({ tmuxSession, tmuxPane, label, codexExited }) =>
+    ({ tmuxSession, tmuxPane, label, ...(codexExited ? { codexExited: true } : {}) }));
 }
 
 function applyPaneState(row: SessionOverviewItem, bindings: OpenHudBinding[] | undefined, now: number): SessionOverviewItem {
@@ -96,6 +98,14 @@ export class OverviewCollector {
     this.noteRolloutChanged();
   }
   hasPendingChanges(): boolean { return this.changedFiles === null || this.changedFiles.size > 0; }
+
+  /** Keep compact rows and revision checks. A changed file can recreate its
+   * parser on demand, as it would after normal LRU eviction. */
+  releaseIdleParsers(): boolean {
+    if (this.inFlight) return false;
+    this.parsers.clear();
+    return true;
+  }
 
   getDiagnostics(): { parserCount: number; parsedLastRefresh: number; sessionCount: number } {
     return { parserCount: this.parsers.size, parsedLastRefresh: this.lastParseCount, sessionCount: this.previous.sessions.length };
