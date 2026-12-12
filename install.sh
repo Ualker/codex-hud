@@ -244,6 +244,11 @@ build_project_at() {
     
     step "Building TypeScript project..."
     (cd "$project_dir" && npm run build) || return 2
+    # Reject incomplete output before an upgrade can move the active HEAD.
+    if runtime_needs_build "$project_dir"; then
+        warn "Staged build verification failed."
+        return 2
+    fi
     
     if [[ "${2:-install}" == install ]]; then
         record_dependency_inputs "$project_dir" || return 2
@@ -276,13 +281,6 @@ build_local_checkout() {
         1) error "Failed to install dependencies in staging; current runtime preserved." ;;
         *) error "Failed to build the staged checkout; current runtime preserved." ;;
     esac
-    local input
-    for input in package.json package-lock.json tsconfig.json .npmrc src; do
-        if [[ -e "$SCRIPT_DIR/$input" || -e "$BUILD_CANDIDATE/$input" ]]; then
-            diff -qr "$SCRIPT_DIR/$input" "$BUILD_CANDIDATE/$input" >/dev/null ||
-                error "Build input changed during staging: $input. Retry the build."
-        fi
-    done
     if ! stage_build_artifacts "" "$dependencies"; then
         error "Could not activate the staged runtime; check recovery diagnostics."
     fi
@@ -373,6 +371,12 @@ stage_build_artifacts() {
         return 1
     fi
     if [[ -z "$target_commit" ]]; then preserve_tracked_runtime_files "$dependencies" || return 1; fi
+    # Compare the staged outputs to the actual checkout, including after a
+    # fast-forward that rewrote timestamps without changing the source bytes.
+    if [[ -f "$BUILD_CANDIDATE/tsconfig.json" || -f "$BUILD_CANDIDATE/dist/.codex-hud-build.json" ]]; then
+        node "$BUILD_CANDIDATE/scripts/build.mjs" check "$SCRIPT_DIR" "$BUILD_CANDIDATE" ||
+            { warn "Build inputs or compiled files changed during staging. Retry the build."; return 1; }
+    fi
     deps_id=$(directory_identity "$BUILD_CANDIDATE/node_modules") || return 1
     dist_id=$(directory_identity "$BUILD_CANDIDATE/dist") || return 1
 

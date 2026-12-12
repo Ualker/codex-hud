@@ -87,12 +87,14 @@ self_check() {
         info "Notify hook not configured: set CODEX_HUD_NOTIFY_CMD to be paged for approval / failed-turn / limit events (see --help)"
     fi
 
+    source "$HUD_DIR/scripts/build-lock.sh"
     if [[ ! -f "$HUD_DIR/dist/index.js" ]]; then
         warn "HUD build output not found: $HUD_DIR/dist/index.js"
         failures=$((failures + 1))
-    elif find "$HUD_DIR/src" -type f \( -name '*.ts' -o -name '*.tsx' \) \
-        -newer "$HUD_DIR/dist/index.js" -print -quit | grep -q .; then
-        warn "HUD build output is stale; run codex-hud --reload."
+    elif ! command_exists node; then
+        warn "Cannot check HUD build output without Node.js."
+    elif runtime_needs_build "$HUD_DIR"; then
+        warn "HUD build output is stale. Run codex-hud --reload."
         failures=$((failures + 1))
     else
         info "HUD build output is current"

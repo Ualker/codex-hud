@@ -4,15 +4,51 @@ import os from 'node:os';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { executeSql } from '../helpers/sqlite.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-sqlite-worker-'));
 process.env.HOME = root;
 process.env.XDG_STATE_HOME = path.join(root, 'state');
 process.env.CODEX_HUD_LOG_FILE = path.join(root, 'hud.log');
-const { querySqlite, releaseIdleSqliteWorker, getSqliteWorkerResources, setSqliteDeepIdle } = await import('../../dist/collectors/sqlite.js');
+const { querySqlite, readSqliteRevision, releaseIdleSqliteWorker, getSqliteWorkerResources, setSqliteDeepIdle } = await import('../../dist/collectors/sqlite.js');
 const { getSqliteDiagnostics } = await import('../../dist/utils/sqlite-probe.js');
 const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
 const file = path.join(root, 'test.sqlite');
+
+async function checkReaderLock() {
+  const dbPath = path.join(root, 'reader-lock.sqlite');
+  executeSql(dbPath, 'PRAGMA journal_mode=WAL; CREATE TABLE facts(value); INSERT INTO facts VALUES (1);');
+  const exclusive = () => execFileSync(process.execPath, ['--no-warnings', '-e', `
+    const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+    try {
+      db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK');
+      console.log('acquired');
+    } catch (error) {
+      if (error.errcode !== 5) throw error;
+      console.log('busy');
+    } finally { db.close(); }
+  `, dbPath], { encoding: 'utf8' }).trim();
+  await releaseIdleSqliteWorker();
+  assert.equal(await querySqlite(dbPath, ['SELECT value FROM facts']), '1');
+  try {
+    for (let i = 0; i < 10; i++) assert.ok(readSqliteRevision(dbPath)?.version);
+    assert.equal(exclusive(), 'busy', 'a header probe cannot release another thread’s live WAL reader lock');
+    const extra = path.join(root, 'overflow.sqlite');
+    executeSql(extra, 'CREATE TABLE facts(value); INSERT INTO facts VALUES (2);');
+    for (let i = 0; i < 30; i++) {
+      const copy = path.join(root, 'copy-' + i);
+      fs.copyFileSync(extra, copy);
+      readSqliteRevision(copy);
+    }
+    assert.equal(readSqliteRevision(extra).version, null, 'header retention is bounded');
+    assert.equal(await querySqlite(extra, ['SELECT value FROM facts']), '2', 'uncached SQL remains available');
+    assert.equal(exclusive(), 'busy', 'file pressure cannot evict a locked descriptor');
+  } finally {
+    await releaseIdleSqliteWorker();
+  }
+  assert.equal(exclusive(), 'acquired', 'retiring the worker releases file locks');
+  assert.ok(readSqliteRevision(dbPath).version);
+}
 
 async function checkReplacedWalFiles(DatabaseSync) {
   const dbPath = path.join(root, 'rotated.sqlite');
@@ -122,6 +158,7 @@ try {
   try { ({ DatabaseSync } = await import('node:sqlite')); }
   catch (error) { if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error; }
   if (DatabaseSync) {
+    await checkReaderLock();
     const locked = path.join(root, 'brief-lock.sqlite');
     const holder = new DatabaseSync(locked);
     try {
@@ -160,12 +197,18 @@ try {
   const query = sql => querySqlite(file, [sql]);
   const activePages = Number(await query('PRAGMA cache_size'));
   const worker = getSqliteWorkerResources();
+  if (worker.active) {
+    assert.equal(worker.reason, 'idle-timeout');
+    assert.equal(worker.lastQueryKind, 'other');
+    assert.ok(worker.lastQueryAt > 0);
+  }
   setSqliteDeepIdle(true);
   assert.equal(getSqliteWorkerResources().cacheEntries, 0, 'idle transition releases prior local results');
   if (worker.active) {
     assert.equal(await query('PRAGMA cache_size /* idle */'), '-256', 'per-connection idle page budget');
     assert.equal(getSqliteWorkerResources().starts, worker.starts, 'frequent idle checks do not churn workers');
     await releaseIdleSqliteWorker();
+    assert.equal(getSqliteWorkerResources().reason, 'stopped');
     assert.equal(await query('PRAGMA cache_size /* restarted */'), '-256', 'newly created workers inherit idle mode');
   }
   setSqliteDeepIdle(false);

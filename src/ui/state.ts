@@ -26,7 +26,7 @@ const keys = { mode: 'CODEX_HUD_MODE', details: 'CODEX_HUD_DETAILS', tools: 'COD
 const choices = {
   mode: ['single', 'overview'], details: ['compact', 'full'], tools: ['targets', 'full', 'off'],
   layout: ['standard', 'coexist'], group: ['status', 'project'],
-  filter: ['all', 'attention', 'running', 'waiting', 'completed', 'live', 'active'],
+  filter: ['all', 'attention', 'running', 'waiting', 'completed', 'live', 'active', 'unread'],
 } as const;
 export function normalizePreferences(raw: unknown): UiPreferences {
   const defaults: UiPreferences = { mode: 'single', details: 'compact', tools: 'targets', layout: 'standard', label: '',
@@ -122,6 +122,7 @@ export function isLiveOverviewTarget(row: SessionOverviewItem): boolean {
 function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter, selected?: string): boolean {
   if (filter === 'all') return true;
   if (filter === 'attention') return needsAttention(row);
+  if (filter === 'unread') return Boolean(row.unread) || row.id === selected;
   if (filter === 'live') return isLiveOverviewTarget(row);
   if (filter === 'active') {
     // Reading a completion should not remove the row under the user's cursor.
@@ -153,6 +154,17 @@ export function selectedSession(
 ): SessionOverviewItem | undefined {
   if (selected !== undefined) return rows.find(row => row.id === selected);
   return rows.find(row => row.id === current) ?? rows.find(row => row.tmuxSession) ?? rows[0];
+}
+
+/** Scan from the actual cursor, including when it is on a quiet row.
+ * Looking up the cursor in an already filtered list would restart at row 1. */
+export function nextAttention(rows: SessionOverviewItem[], selected: string | undefined, delta: 1 | -1): string | undefined {
+  let index = rows.findIndex(row => row.id === selected);
+  if (index === -1 && delta < 0) index = 0;
+  for (let remaining = rows.length; remaining > 0; remaining--) {
+    index = (index + delta + rows.length) % rows.length;
+    if (needsAttention(rows[index])) return rows[index].id;
+  }
 }
 
 interface CmuxTerminal {
@@ -199,7 +211,7 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
   if (expected) {
     if (!/^[A-Za-z0-9+/]+=*$/.test(encoded)) return null;
     const value = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
-    if (value.tmuxSession !== tmuxSession || value.namespace !== getCodexDataNamespace() ||
+    if (value.tmuxSession !== tmuxSession || value.namespace !== getCodexDataNamespace() || value.codexExited === true ||
       !(typeof value.sessionId === 'string' || (value.sessionId === null && value.freshPrompt === true)) ||
       hudBindingRowId(value) !== expected || !await isHudBindingOwnerAlive(value)) return null;
     ownerPid = value.ownerPid;

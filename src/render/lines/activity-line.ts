@@ -304,6 +304,7 @@ function formatToolDuration(durationMs: number): string {
 }
 
 const formatAge = formatCompactAge;
+const COMPLETION_VISIBLE_MS = 8000;
 
 /** Codex's error codes in the words a user would act on. */
 const TURN_ERROR_LABELS: Record<string, string> = {
@@ -415,6 +416,14 @@ export function renderTurnActivityLine(
   const pending = pendingQuestions > 0 ? theme.warning(`${pendingQuestions} to answer`) : '';
   if (!activity) return pending || null;
   const presentation = turnPhasePresentation(activity);
+  const durationMs = activity.lastTurnDurationMs;
+  const hasDuration =
+    durationMs !== undefined && Number.isFinite(durationMs) && durationMs >= 0;
+  // Use the end of the completed turn, not the most recent log append. A
+  // replayed session or a later background event must not restart the cue.
+  const idleMs = hasDuration && activity.phase === 'idle' ? nowMs - activity.since.getTime() : -1;
+  const justCompleted = hasDuration && !pending && !activity.lastTurnError &&
+    idleMs >= 0 && idleMs < COMPLETION_VISIBLE_MS;
   const elapsed = ['thinking', 'running-tool', 'responding'].includes(activity.phase)
     ? formatAge(nowMs - activity.since.getTime()) : '';
   const eventAgeMs = Math.max(
@@ -423,36 +432,45 @@ export function renderTurnActivityLine(
   );
   // A phase often starts with the latest event. Only show a second clock
   // when the displayed ages differ or the phase has no clock of its own.
-  const eventAge = eventAgeMs >= 5000 ? formatAge(eventAgeMs) : '';
+  const eventAge = !justCompleted && eventAgeMs >= 5000 ? formatAge(eventAgeMs) : '';
   const freshness = eventAge && eventAge !== elapsed ? colors.dim(` · event ${eventAge} ago`) : '';
   // The last turn's wall time is parsed from every task_complete but never
   // reached the screen: it is the anchor for "how long does a turn here
   // usually take". Idle is where that question gets asked, and the cell is
   // the first to go when the row is too narrow.
-  const durationMs = activity.lastTurnDurationMs;
-  const hasDuration =
-    durationMs !== undefined && Number.isFinite(durationMs) && durationMs >= 0;
   // A failed turn's wall time is how much work was lost, not how long a turn
   // here usually takes — stated, but never as "last turn".
   const lastTurn =
-    hasDuration && activity.phase === 'idle'
+    hasDuration && activity.phase === 'idle' && !justCompleted
       ? colors.dim(` · last turn ${formatToolDuration(durationMs)}`)
       : hasDuration && activity.phase === 'failed'
         ? colors.dim(` · after ${formatToolDuration(durationMs)}`)
         : '';
-  const base = presentation.color(
-    `${presentation.icon} ${presentation.label}${elapsed ? ' ' + elapsed : ''}`
-  );
-  const status = pending ? `${base} · ${pending}` : base;
+  const label = pending && activity.phase === 'idle' ? 'Idle' : presentation.label;
+  const base = justCompleted
+    ? theme.success(`${icons.check} Completed in ${formatToolDuration(durationMs)} · Idle`)
+    : presentation.color(`${presentation.icon} ${label}${elapsed ? ' ' + elapsed : ''}`);
+  const questions = pending && visualLength(base) + 3 + visualLength(pending) > width
+    ? theme.warning(`Q${pendingQuestions}`) : pending;
+  const status = questions ? `${base} · ${questions}` : base;
   let line = status + lastTurn + freshness;
   if (lastTurn && Number.isFinite(width) && visualLength(line) > width) {
     line = status + freshness;
   }
+  if (freshness && visualLength(line) > width) line = status;
   if (tools?.calls && activity.phase !== 'exited') {
     const scope = activity.phase !== 'idle' ? ' this turn'
-      : lastTurn && line.includes(lastTurn) ? '' : ' last turn';
-    const count = ` · ${tools.partial ? '≥' : ''}${tools.calls} tool ${plural(tools.calls, 'call')}${scope}`;
-    if (visualLength(line) + visualLength(count) <= width) line += colors.dim(count);
+      : justCompleted || (lastTurn && line.includes(lastTurn)) ? '' : ' last turn';
+    const number = `${tools.partial ? '≥' : ''}${tools.calls}`;
+    const count = `${number} tool ${plural(tools.calls, 'call')}${scope}`;
+    const room = width - visualLength(line) - visualLength(count) - 3;
+    if (room >= 0) {
+      // Do not shift the count column as elapsed time crosses 9s → 10s.
+      const pad = (elapsed ? Math.max(0, 3 - elapsed.length) : 0)
+        + (freshness && line.includes(freshness) ? Math.max(0, 3 - eventAge.length) : 0)
+        + Math.max(0, 2 - number.length);
+      line += colors.dim(' · ' + ' '.repeat(Math.min(room, pad)) + count);
+    }
   }
   return truncateAnsi(line, width);
 }
@@ -1088,7 +1106,11 @@ function renderToolCallDetail(
       ? `session ${call.result.sessionId}`
       : undefined;
 
-  let suffixParts = [workdir, duration, result].filter(
+  // Up through 99m59s, a six-cell live clock keeps the next operation
+  // aligned across milliseconds, seconds and minutes. Details win on a
+  // narrow pane, so retry without padding before shortening anything.
+  const timer = status === 'running' && Number.isFinite(maxWidth) ? duration?.padStart(6) : duration;
+  let suffixParts = [workdir, timer, result].filter(
     (part): part is string => Boolean(part)
   );
   const buildPlain = (summary: string | undefined): string => {
@@ -1102,6 +1124,10 @@ function renderToolCallDetail(
   }
 
   let plain = buildPlain(detail);
+  if (duration && timer !== duration && visualLength(plain) > maxWidth) {
+    suffixParts = suffixParts.map(part => part === timer ? duration : part);
+    plain = buildPlain(detail);
+  }
   if (visualLength(plain) <= maxWidth) {
     return colorFn(plain);
   }
@@ -1256,19 +1282,17 @@ export function renderToolsLine(
       (call) => call.status === 'error' && toolCallHasDetail(call)
     ) ??
     reversedFinished.find((call) => toolCallHasDetail(call));
-  if (toolDetailsMode() === 'off') {
-    const failure = reversedFinished.find((call) => call.status === 'error');
+  const hideDetails = toolDetailsMode() === 'off';
+  if (hideDetails || running.length > 1) {
+    const count = String(running.length).padStart(running.length > 1 && width >= 60 ? 2 : 1);
     const summary = running.length
-      ? runningColor(`${paused ? icons.pause : getSpinnerFrame()} ${running.length} ${running.length === 1 ? 'tool' : 'tools'} ${paused ? 'paused' : 'running'}`)
-      : null;
-    return joinToolParts([
+      ? runningColor(`${paused ? icons.pause : getSpinnerFrame()} ${count} ${plural(running.length, 'tool')} ${paused ? 'paused' : 'running'}`)
+      : '';
+    const failure = reversedFinished.find((call) => call.status === 'error');
+    if (hideDetails) return joinToolParts([
       ...(summary ? [summary] : []),
       ...(failure ? [renderToolCallDetail(failure, width, nowMs, false, sessionCwd)] : []),
     ], null, width);
-  }
-  if (running.length > 1) {
-    const summary = runningColor(`${paused ? icons.pause : getSpinnerFrame()} ${running.length} tools ${paused ? 'paused' : 'running'}`);
-    const failure = reversedFinished.find((call) => call.status === 'error');
     const detailCount = !Number.isFinite(width) || width >= 100 ? 2 : 1;
     const budget = Number.isFinite(width)
       ? Math.max(12, Math.floor((width - visualLength(summary) - 3) / (detailCount + (failure ? 1 : 0))) - 3)

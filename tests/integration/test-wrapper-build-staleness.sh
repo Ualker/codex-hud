@@ -17,21 +17,22 @@ mkdir -p "$TEMP_ROOT/bin" "$TEMP_ROOT/src/collectors" "$TEMP_ROOT/dist" "$TEMP_R
 cp "$ROOT_DIR/bin/codex-hud" "$TEMP_ROOT/bin/codex-hud"
 cp -R "$ROOT_DIR/bin/lib" "$TEMP_ROOT/bin/"
 mkdir -p "$TEMP_ROOT/scripts"
-cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/shell-rc.sh" "$ROOT_DIR/scripts/runtime-dependencies.mjs" "$TEMP_ROOT/scripts/"
+cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/build.mjs" "$ROOT_DIR/scripts/build-identity.mjs" "$ROOT_DIR/scripts/build-identity.d.mts" \
+  "$ROOT_DIR/scripts/shell-rc.sh" "$ROOT_DIR/scripts/runtime-dependencies.mjs" "$TEMP_ROOT/scripts/"
 cp "$ROOT_DIR/install.sh" "$TEMP_ROOT/"
 touch "$TEMP_ROOT/node_modules/.package-lock.json"
 cp "$ROOT_DIR/package.json" "$TEMP_ROOT/package.json"
 cp "$ROOT_DIR/package-lock.json" "$TEMP_ROOT/package-lock.json"
-mkdir -p "$TEMP_ROOT/dist/utils"
-cp "$ROOT_DIR/dist/namespace.js" "$TEMP_ROOT/dist/namespace.js"
-cp "$ROOT_DIR/dist/utils/codex-path.js" "$TEMP_ROOT/dist/utils/codex-path.js"
-
-: > "$TEMP_ROOT/dist/index.js"
+ln -s "$ROOT_DIR/node_modules/typescript" "$TEMP_ROOT/node_modules/typescript"
+ln -s "$ROOT_DIR/node_modules/@types" "$TEMP_ROOT/node_modules/@types"
+cp "$ROOT_DIR/tsconfig.json" "$TEMP_ROOT/tsconfig.json"
 : > "$TEMP_ROOT/src/index.ts"
+echo "console.log('0123456789abcdef')" > "$TEMP_ROOT/src/namespace.ts"
+mkdir -p "$TEMP_ROOT/src/utils"
+echo "export const getCodexDataNamespace = () => '0123456789abcdef'" > "$TEMP_ROOT/src/utils/codex-path.ts"
 : > "$TEMP_ROOT/src/collectors/session-finder.ts"
-touch -t 202606010000 "$TEMP_ROOT/dist/index.js"
-touch -t 202605010000 "$TEMP_ROOT/src/index.ts"
-touch -t 202606020000 "$TEMP_ROOT/src/collectors/session-finder.ts"
+(cd "$TEMP_ROOT" && "$HUD_TEST_REAL_NODE" scripts/build.mjs)
+touch "$TEMP_ROOT/src/collectors/session-finder.ts"
 
 cat > "$FAKE_BIN_DIR/codex" <<'FAKE'
 #!/usr/bin/env bash
@@ -40,7 +41,10 @@ FAKE
 
 cat > "$FAKE_BIN_DIR/node" <<'FAKE'
 #!/usr/bin/env bash
-if [[ "${1:-}" == */dist/namespace.js ]]; then exec "$HUD_TEST_REAL_NODE" "$@"; fi
+if [[ "${1:-}" == */dist/namespace.js || "${1:-}" == */scripts/build.mjs ]]; then
+  echo "$*" >> "$HUD_TEST_LAUNCH_LOG"
+  exec "$HUD_TEST_REAL_NODE" "$@"
+fi
 if [[ "${1:-}" == "--version" ]]; then
   echo "v20.19.0"
   exit 0
@@ -52,7 +56,7 @@ npm_log="$TEMP_ROOT/npm.log"
 cat > "$FAKE_BIN_DIR/npm" <<FAKE
 #!/usr/bin/env bash
 echo "npm \$*" >> "$npm_log"
-if [[ "\$*" == "run build" ]]; then mkdir -p dist; cp -R "$TEMP_ROOT/dist/." dist/; fi
+if [[ "\$*" == "run build" ]]; then exec "$HUD_TEST_REAL_NODE" scripts/build.mjs; fi
 exit 0
 FAKE
 
@@ -72,6 +76,7 @@ FAKE
 chmod +x "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_BIN_DIR/tput"
 
 export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
+export HUD_TEST_LAUNCH_LOG="$TEMP_ROOT/launch.log"
 export CODEX_HUD_HEIGHT="5"
 export CODEX_HUD_HEIGHT_AUTO="0"
 export TMUX_LOG_FILE="$TEMP_ROOT/tmux.log"
@@ -90,14 +95,28 @@ export TMUX_MAIN_PANE_IN_MODE="0"
 export TMUX_REJECT_TARGET_0="1"
 
 "$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
+[[ ! -s "$npm_log" ]] || { echo "unchanged source unexpectedly rebuilt" >&2; exit 1; }
+# The first invocation adopted an existing dependency tree under the lock.
+# A normal launch now shares one process for both check and namespace.
+: > "$HUD_TEST_LAUNCH_LOG"
+"$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
+[[ "$(wc -l < "$HUD_TEST_LAUNCH_LOG")" -eq 1 ]]
+grep -q 'build.mjs check .* --namespace' "$HUD_TEST_LAUNCH_LOG"
+
+echo 'export const changed = true;' > "$TEMP_ROOT/src/collectors/session-finder.ts"
+touch -r "$TEMP_ROOT/dist/index.js" "$TEMP_ROOT/src/collectors/session-finder.ts"
+"$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
 
 if ! grep -q '^npm run build$' "$npm_log"; then
-  echo "expected wrapper to rebuild when any src TypeScript file is newer than dist/index.js" >&2
+  echo "expected a rebuild for a changed nested module with an identical timestamp" >&2
   echo "npm log:" >&2
   cat "$npm_log" >&2
   echo "wrapper output:" >&2
   cat "$TEMP_ROOT/wrapper.log" >&2
   exit 1
 fi
+grep -q 'changed' "$TEMP_ROOT/dist/collectors/session-finder.js"
+"$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
+[[ "$(grep -c '^npm run build$' "$npm_log")" == 1 ]]
 
 echo "test-wrapper-build-staleness: PASS"

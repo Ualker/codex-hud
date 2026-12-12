@@ -67,6 +67,7 @@ try {
   // Register this renderer exactly as the wrapper would. Exercise the
   // selective batch guard against real diagnostics, including a live binding.
   const current = snapshot('diagnostics');
+  assert.match(current.build.id, /^[a-f0-9]{64}$/);
   assert.equal(current.build.mtimeMs, fs.statSync(path.join(process.cwd(), 'dist/index.js')).mtimeMs);
   for (const [key, value] of Object.entries({ root: process.cwd(), namespace: current.namespace, cwd: root })) {
     tmux(['set-option', '-t', session, '@codex_hud_' + key, value]);

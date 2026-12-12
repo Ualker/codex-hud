@@ -25,6 +25,7 @@ try {
   const tools = path.join(root, 'bin');
   fs.mkdirSync(tools);
   const probes = path.join(root, 'dependency-checks');
+  const verificationCount = () => fs.readFileSync(probes, 'utf8').split('\n').filter(mode => mode === 'verify').length;
   env.HUD_TEST_PROBES = probes;
   env.HUD_TEST_NODE = process.execPath;
   env.PATH = tools + path.delimiter + env.PATH;
@@ -52,6 +53,9 @@ try {
   write('package.json', JSON.stringify(manifest));
   const before = fs.statSync(path.join(checkout, 'dist')).ino;
   ensure(false); // npm ci rejects the outdated lock in staging.
+  assert.equal(verificationCount(), 1, 'changed package fields are checked against the old lock before reuse');
+  assert.equal(fs.existsSync(path.join(checkout, '.cache/legacy-dependency-inputs')), false,
+    'a changed dependency declaration must not certify the old installation');
   assert.equal(fs.statSync(path.join(checkout, 'dist')).ino, before);
   assert.equal(fs.readFileSync(entry, 'utf8'), 'initial');
   resolveLock();
@@ -62,6 +66,7 @@ try {
   ensure();
   assert.ok(fs.existsSync(path.join(dep, 'package.json')), 'a stamp cannot mask a missing installed package');
   // Upgrading from a pre-stamp checkout with a valid npm tree needs no fetch.
+  const beforeLegacy = verificationCount();
   fs.rmSync(stamp, { recursive: true });
   const modules = path.join(checkout, 'node_modules');
   const installed = fs.statSync(modules).ino;
@@ -69,7 +74,7 @@ try {
   ensure();
   ensure();
   assert.equal(fs.statSync(modules).ino, installed);
-  assert.equal(fs.readFileSync(probes, 'utf8').split('\n').filter(mode => mode === 'verify').length, 1,
+  assert.equal(verificationCount() - beforeLegacy, 1,
     'healthy legacy dependencies are verified only once across repeated launches');
   // A lock-only change must invalidate even a markerless installation.
   const lock = JSON.parse(fs.readFileSync(path.join(checkout, 'package-lock.json')));

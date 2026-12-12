@@ -23,6 +23,8 @@ assert.deepEqual(matched('running'), ['alpha']);
 assert.deepEqual(matched('completed'), ['idle']);
 assert.equal(filterKeys['4'], 'live');
 assert.equal(filterKeys['5'], 'active');
+assert.equal(filterKeys.u, 'unread');
+assert.equal(normalizePreferences({ filter: 'unread' }).filter, 'unread');
 assert.deepEqual(matched('live'), ['alpha']);
 assert.deepEqual(matched('active'), ['alpha', 'approve', 'question', 'broken', 'missing']);
 assert.deepEqual(filteredSessions([
@@ -164,4 +166,83 @@ assert.equal(after.update(sample([...many, done])), false, 'a large steady fleet
 const crowded = restore(bounded);
 crowded.update(sample([done]));
 assert.ok(crowded.unread.has('alpha'), 'unread entries outlive a flood of old history');
+const vanished = restore(checkpoint);
+vanished.update(sample(many.slice(0, 128)));
+const returned = restore(vanished.checkpoint(namespace));
+returned.update(sample([done, ...many]));
+assert.ok(returned.unread.has('alpha'), '128 visible read rows must not evict a temporarily absent unread task');
+assert.equal(returned.checkpoint(namespace).rows.length, 128);
+
+const manual = new CompletionHistory();
+assert.equal(manual.mark({ id: 'hud:pending', freshPrompt: true }), false);
+assert.equal(manual.mark(idle), true);
+manual.update(sample([idle]), idle.id);
+assert.ok(manual.unread.has(idle.id), 'only an explicit mark can make the current task unread');
+assert.ok(manual.acknowledge(idle.id));
+assert.equal(manual.mark(active), true);
+manual.update(sample([active]));
+assert.ok(manual.unread.has(active.id), 'an explicit mark survives refresh during a running turn');
+manual.update(sample(many));
+const marked = restore(manual.checkpoint(namespace));
+const closed = { ...done, turnActivity: activity('exited', 'turn-a') };
+marked.update(sample([closed]));
+assert.ok(marked.unread.has(active.id), 'closing the active pane is not a read receipt');
+marked.update(sample([active]));
+assert.ok(marked.acknowledge(active.id, 'turn-a', active));
+marked.update(sample([active]));
+assert.equal(marked.unread.size, 0);
+marked.update(sample([done]));
+assert.ok(marked.unread.has(active.id), 'reading an in-progress task still allows a completion notification');
+marked.update(sample([closed]));
+assert.ok(marked.unread.has(active.id), 'closing a pane preserves the unread completion in history');
+
+const navigation = new OverviewView();
+const items = sample([rows[2], idle, active, rows[3], rows[4]]);
+navigation.snapshot(items, []);
+navigation.selectedId = idle.id;
+assert.ok(navigation.moveAttention('all', undefined, 1));
+assert.equal(navigation.selectedId, 'question', 'start after the cursor, even when it is on a quiet row');
+assert.ok(navigation.moveAttention('all', undefined, -1));
+assert.equal(navigation.selectedId, 'approve');
+assert.ok(navigation.moveAttention('all', undefined, -1));
+assert.equal(navigation.selectedId, 'broken', 'N wraps to the final issue');
+assert.ok(navigation.moveAttention('all', undefined, 1));
+assert.equal(navigation.selectedId, 'approve', 'n wraps to the first issue');
+assert.equal(navigation.moveAttention('completed', undefined, 1), false);
+assert.equal(navigation.selectedId, 'approve', 'no matching issues leaves the cursor untouched');
+assert.ok(navigation.toggleUnread(idle, 'all'));
+assert.ok(navigation.toggleUnread(active, 'all'));
+const flagged = navigation.snapshot(items, []);
+assert.deepEqual(filteredSessions(flagged.sessions, 'unread').map(row => row.id), [idle.id, active.id]);
+navigation.selectedId = idle.id;
+assert.ok(navigation.toggleUnread(navigation.selection('unread'), 'unread'));
+navigation.snapshot(items, []);
+assert.equal(navigation.selection('unread')?.id, active.id, 'manually reading advances to the next unread task');
+assert.ok(navigation.toggleUnread(navigation.selection('unread'), 'unread'));
+navigation.snapshot(items, []);
+assert.equal(navigation.selection('unread'), undefined);
+
+const shortcut = new OverviewView();
+shortcut.search = '归档';
+shortcut.selectedId = idle.id;
+shortcut.openPeers(['important']);
+const peerRows = sample([
+  { ...rows[2], id: 'my-task', tmuxSession: 'mine' },
+  { ...rows[4], id: 'old-history' },
+  { ...rows[4], id: 'closed', tmuxSession: 'closed', targets: [{ tmuxSession: 'closed', codexExited: true }] },
+  { ...rows[2], id: 'another', tmuxSession: 'another' },
+  { ...rows[4], id: 'important', tmuxSession: 'important' },
+  { ...idle, tmuxSession: 'done' },
+]);
+const peerList = shortcut.snapshot(peerRows, ['another'], 'my-task');
+assert.deepEqual(peerList.sessions.map(row => row.id), ['important', 'another'],
+  'the advertised live issue comes before other live work, stale and self targets excluded');
+assert.equal(shortcut.query, '');
+assert.equal(shortcut.selection('attention')?.id, 'important');
+shortcut.moveAttention('attention', 'my-task', 1);
+assert.equal(shortcut.selectedId, 'another');
+shortcut.closePeers();
+assert.equal(shortcut.query, '归档');
+assert.equal(shortcut.selectedId, idle.id);
+assert.equal(shortcut.peersOnly, false);
 console.log('test-overview-view: PASS');

@@ -12,6 +12,7 @@ fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh
 printf x >> "$HUD_TEST_PS_COUNT"
 if [ "$1" = -axww ]; then
   printf '%s %s %s codex --config hooks.example=PRIVATE_ARGUMENT\\n' "$HUD_TEST_PS_PID" "$HUD_TEST_PS_PARENT" "$(cat "$HUD_TEST_PS_TIME")"
+  printf '%s 1 %s shell\\n' "$HUD_TEST_PS_PARENT" "$(cat "$HUD_TEST_PS_TIME")"
   exit 0
 fi
 IFS=,
@@ -50,7 +51,7 @@ try {
       Object.assign(process.env, { HUD_TEST_PS_PID: pid, HUD_TEST_PS_PARENT: other });
       fs.writeFileSync(timestamp, 'Wed Jan 3 00:00:00 2024');
       const [tree, births] = await Promise.all([readProcessTable(), getProcessStartTimesMs([pid])]);
-      assert.equal(tree.trim(), `${pid} ${other} codex --config hooks.example=PRIVATE_ARGUMENT`);
+      assert.equal(tree.trim(), `${pid} ${other} codex --config hooks.example=PRIVATE_ARGUMENT\n${other} 1 shell`);
       assert.equal(births.get(pid), Date.parse('Wed Jan 3 00:00:00 2024'),
         'a fresh tree supersedes an earlier cached process generation');
       assert.equal(fs.readFileSync(count, 'utf8'), calls + 'x', 'one full walk also supplies lstart');
@@ -62,6 +63,14 @@ try {
       assert.equal(diagnostics.psTable.count, 2);
       assert.equal(diagnostics.psStart.count, 4);
       assert.equal(diagnostics.ps.count, 6);
+      now += 1900;
+      fs.writeFileSync(timestamp, 'Fri Jan 5 00:00:00 2024');
+      assert.equal((await getProcessStartTimesMs([pid])).get(pid), Date.parse('Thu Jan 4 00:00:00 2024'),
+        'a slow startup can still identify this running HUD from its own table walk');
+      assert.equal(fs.readFileSync(count, 'utf8'), calls + 'xx', 'no late self-only ps process');
+      assert.equal((await getProcessStartTimesMs([other])).get(other), Date.parse('Fri Jan 5 00:00:00 2024'),
+        'the exemption does not extend the TTL for another live PID');
+      assert.equal(fs.readFileSync(count, 'utf8'), calls + 'xxx');
       const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
       const dir = path.dirname(resolveHudStateFile('probe'));
       for (const name of fs.readdirSync(dir)) {

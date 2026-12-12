@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
+import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
 
 // A TUI hosting its own app-server must never take a managed daemon's
@@ -23,6 +26,21 @@ export async function hasThreadlessLog(
     `SELECT 1 FROM logs INDEXED BY idx_logs_process_uuid_threadless_ts WHERE ${where} LIMIT 1`,
   ], 'metadata') ?? await querySqlite(dbPath, [`SELECT 1 FROM logs WHERE ${where} LIMIT 1`], 'metadata');
   return output === null ? null : output === '1';
+}
+
+const RECENT_IDS = 2048;
+const SHARED_MS = 30_000;
+const WAIT_MS = 2_000;
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+
+type Reason = 'cold' | 'replacement' | 'rewind' | 'anchorChanged' | 'newPid' | 'newGeneration'
+  | 'unknownBirth' | 'expandedWindow' | 'unstableRevision' | 'sameWatermark';
+const reasons: Partial<Record<Reason, number>> = {};
+const diagnostics = { scans: 0, recent: 0, sharedHits: 0, waits: 0, deltas: 0,
+  lastMs: 0, maxMs: 0, lastReason: '' };
+
+export function getInProcessTuiDiagnostics() {
+  return { ...diagnostics, reasons: { ...reasons } };
 }
 
 interface Tail { id: number; anchor: string }
@@ -66,7 +84,7 @@ async function readTail(dbPath: string, previous?: Scan): Promise<(Tail & { cont
 export async function findInProcessTuis(
   pids: readonly string[], dbPath: string, starts: ReadonlyMap<string, number>, sinceMs: number
 ): Promise<Set<string> | null> {
-  const before = readSqliteRevision(dbPath);
+  const before = revision(dbPath);
   if (!before) return null;
   const prior = scans.get(dbPath);
   const sameFile = prior?.identity === before.identity ? prior : undefined;
@@ -96,24 +114,31 @@ export async function findInProcessTuis(
     else history.push(pid);
   }
 
-  for (const [group, afterId] of [[history, undefined], [pending, cursor]] as const) {
-    if (!group.length || !tail.id) continue;
-    const cold = afterId === undefined;
-    const processFilter = group.map(pid => `(${logProcessWhere(pid, starts.get(pid))})`).join(' OR ');
-    const oldest = Math.min(...group.map(pid => Math.floor((starts.get(pid) ?? 0) / 1000)));
-    const range = cold
-      ? `ts >= ${Math.max(since, oldest)} AND thread_id IS NOT NULL`
-      : `id > ${afterId} AND (thread_id IS NULL OR ts >= ${since})`;
-    const where = `${range} AND id <= ${tail.id} AND (${processFilter}) AND ${SERVER_EVIDENCE}`;
-    const sql = (index: string) => `SELECT DISTINCT substr(process_uuid, 5, instr(substr(process_uuid, 5), ':') - 1)
-      FROM logs ${index} WHERE ${where}`;
-    let output = await querySqlite(dbPath, [sql(cold ? 'INDEXED BY idx_logs_ts' : 'NOT INDEXED')], 'metadata');
-    if (output === null && cold) output = await querySqlite(dbPath, [sql('')], 'metadata');
-    if (output === null) return null;
-    for (const pid of output.split('\n')) if (group.includes(pid)) confirmed.add(pid);
+  const context = { dbPath, starts, since, tail, revision: before };
+  if (pending.length && cursor !== undefined) {
+    diagnostics.deltas++;
+    const hits = await search(context, pending, 'delta', cursor, tail.id);
+    if (!hits) return null;
+    for (const pid of hits) confirmed.add(pid);
+  }
+  if (history.length && tail.id) {
+    // Look for recent positive evidence by primary key before paying for
+    // the time index. A recent miss is never a complete negative lookup.
+    diagnostics.recent++;
+    const boundary = Math.max(0, tail.id - RECENT_IDS);
+    const recent = await search(context, history, 'recent', boundary, tail.id);
+    if (!recent) return null;
+    for (const pid of recent) confirmed.add(pid);
+    const missing = history.filter(pid => !confirmed.has(pid));
+    if (boundary && missing.length) {
+      const reason = historyReason(context, prior, missing);
+      const older = await searchHistory(context, missing, boundary, reason);
+      if (!older) return null;
+      for (const pid of older) confirmed.add(pid);
+    }
   }
 
-  const after = readSqliteRevision(dbPath);
+  const after = revision(dbPath);
   if (!after || after.identity !== before.identity) return null;
   const processes: Scan['processes'] = new Map();
   for (const pid of pids) {
@@ -131,4 +156,126 @@ export async function findInProcessTuis(
     });
   }
   return confirmed;
+}
+
+function revision(dbPath: string) {
+  const current = readSqliteRevision(dbPath);
+  if (!current) return null;
+  return { identity: current.identity, version: current.walCommit ?? current.version };
+}
+
+interface Lookup {
+  dbPath: string;
+  starts: ReadonlyMap<string, number>;
+  since: number;
+  tail: Tail & { continuous: boolean };
+  revision: { identity: string; version: string | null };
+}
+
+function historyReason(ctx: Lookup, prior: Scan | undefined, missing: string[]): Reason {
+  if (!prior) return 'cold';
+  if (ctx.revision.identity !== prior.identity) return 'replacement';
+  if (ctx.tail.id < prior.id) return 'rewind';
+  if (!ctx.tail.continuous) return 'anchorChanged';
+  if (missing.some(pid => !ctx.starts.has(pid))) return 'unknownBirth';
+  if (missing.some(pid => !prior.processes.has(pid))) return 'newPid';
+  if (missing.some(pid => ctx.starts.get(pid) !== prior.processes.get(pid)?.start)) return 'newGeneration';
+  if (ctx.since < prior.since) return 'expandedWindow';
+  return ctx.revision.version && prior.version ? 'sameWatermark' : 'unstableRevision';
+}
+
+function historySince(ctx: Lookup, pids: string[]): number {
+  const oldest = Math.min(...pids.map(pid => Math.floor((ctx.starts.get(pid) ?? 0) / 1000)));
+  return Math.max(ctx.since, oldest);
+}
+
+async function search(
+  ctx: Lookup, pids: string[], kind: 'recent' | 'history' | 'delta', lower: number, upper: number
+): Promise<string[] | null> {
+  const filter = pids.map(pid => `(${logProcessWhere(pid, ctx.starts.get(pid))})`).join(' OR ');
+  const range = kind === 'delta'
+    ? `(thread_id IS NULL OR ts >= ${ctx.since})`
+    : `thread_id IS NOT NULL AND ts >= ${historySince(ctx, pids)}`;
+  const marker = kind === 'recent' ? '/* processRecent */ ' : '';
+  const sql = (index: string) => `SELECT ${marker}DISTINCT substr(process_uuid, 5, instr(substr(process_uuid, 5), ':') - 1)
+    FROM logs ${index} WHERE id > ${lower} AND id <= ${upper} AND ${range} AND (${filter}) AND ${SERVER_EVIDENCE}`;
+  const cold = kind === 'history';
+  // The historical answer has its own generation-checked snapshot below.
+  let output = await querySqlite(ctx.dbPath, [sql(cold ? 'INDEXED BY idx_logs_ts' : 'NOT INDEXED')], cold ? 'local' : 'metadata');
+  if (output === null && cold) output = await querySqlite(ctx.dbPath, [sql('')]);
+  return output === null ? null : output.split('\n').filter(pid => pids.includes(pid));
+}
+
+// The private snapshot describes only the exact sorted PID/birth set that
+// needed a history lookup. No path, UUID, PID or log text goes to disk.
+interface SharedHistory {
+  since: number;
+  hits: string;
+  checksum: string;
+}
+
+async function searchHistory(ctx: Lookup, pids: string[], boundary: number, reason: Reason): Promise<string[] | null> {
+  const scan = async () => {
+    const started = performance.now();
+    diagnostics.scans++;
+    diagnostics.lastReason = reason;
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+    try { return await search(ctx, pids, 'history', 0, boundary); }
+    finally {
+      diagnostics.lastMs = Math.round(performance.now() - started);
+      diagnostics.maxMs = Math.max(diagnostics.maxMs, diagnostics.lastMs);
+    }
+  };
+  const { identity, version } = ctx.revision;
+  if (!version || pids.some(pid => !Number.isFinite(ctx.starts.get(pid)))) return scan();
+  pids.sort();
+  const since = historySince(ctx, pids);
+  const scope = digest(JSON.stringify([ctx.dbPath, identity, pids.map(pid => [pid, ctx.starts.get(pid)])]));
+  const key = 'process-history-v1-' + scope.slice(0, 20);
+  // Even if a peer's old tail still exists, a later commit may have
+  // rewritten a historical row. Never import negatives from that commit.
+  const checksum = (since: number, hits: string) =>
+    digest(JSON.stringify([scope, version, ctx.tail.id, ctx.tail.anchor, since, hits]));
+  const read = () => {
+    const saved = readSharedSnapshot(key, SHARED_MS, raw => {
+      const row = raw as SharedHistory | null;
+      if (!row || !Number.isSafeInteger(row.since) || row.since > since ||
+        typeof row.hits !== 'string' || row.hits.length !== pids.length || !/^[01]+$/.test(row.hits) ||
+        row.checksum !== checksum(row.since, row.hits)) return null;
+      // A wider negative also covers this window. A positive might be
+      // outside it, so only reuse those with the same effective cutoff.
+      if (row.since < since && row.hits.includes('1')) return null;
+      return row;
+    });
+    if (!saved || revision(ctx.dbPath)?.version !== version) return null;
+    diagnostics.sharedHits++;
+    return pids.filter((_, index) => saved.hits[index] === '1');
+  };
+  const cached = read();
+  if (cached) return cached;
+  const deadline = performance.now() + WAIT_MS;
+  let release = claimSharedRefresh(key);
+  if (release === 'busy') diagnostics.waits++;
+  try {
+    for (let delay = 10; release === 'busy' && performance.now() < deadline; delay = Math.min(delay * 2, 160)) {
+      await pause(delay);
+      if (revision(ctx.dbPath)?.version !== version) return scan();
+      const result = read();
+      if (result) return result;
+      release = claimSharedRefresh(key);
+    }
+    if (release === 'busy') return scan();
+    const ready = read();
+    if (ready) return ready;
+    const hits = await scan();
+    if (hits && revision(ctx.dbPath)?.version === version) {
+      const bits = pids.map(pid => hits.includes(pid) ? '1' : '0').join('');
+      writeSharedSnapshot(key, {
+        since, hits: bits, checksum: checksum(since, bits),
+      } satisfies SharedHistory);
+    }
+    return hits;
+  } finally {
+    if (typeof release === 'function') release();
+  }
 }

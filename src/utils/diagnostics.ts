@@ -54,14 +54,18 @@ export function readPeerSignals(output: string, namespace: string, now: number):
 }
 
 let peers: Peer[] = [];
-export function peerSummary(self?: string, signals = peers, now = Date.now()): PeerSummary | undefined {
-  if (!signals.length) return;
+export function peerAttention(self?: string, signals = peers, now = Date.now()): Map<string, Attention> {
   const kinds = new Map<string, Attention>();
   for (const { id, kind, at } of signals) {
     if (id === self || now < at || now - at >= DIAGNOSTICS_TTL_MS) continue;
     const previous = kinds.get(id);
     if (!previous || kind === 'approvals' || (kind === 'questions' && previous === 'issues')) kinds.set(id, kind);
   }
+  return kinds;
+}
+export function peerSummary(self?: string, signals = peers, now = Date.now()): PeerSummary | undefined {
+  if (!signals.length) return;
+  const kinds = peerAttention(self, signals, now);
   if (!kinds.size) return;
   const summary = { approvals: 0, questions: 0, issues: 0 };
   for (const kind of kinds.values()) summary[kind]++;

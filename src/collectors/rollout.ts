@@ -1572,6 +1572,7 @@ export class RolloutParser {
   private rolloutPath: string | null = null;
   private lastOffset: number = 0;
   private cachedResult: RolloutParseResult | null = null;
+  private backlogSince: number | undefined;
   private runningCalls: Map<string, ToolCall> = new Map();
   private executionState = emptyExecutionState();
   private fileVersion: FileVersion | null = null;
@@ -1801,6 +1802,9 @@ export class RolloutParser {
         this.cachedResult.protocolHealth.malformedLines;
     }
 
+    this.backlogSince = result.pendingBytes
+      ? (this.cachedResult?.pendingBytes && this.backlogSince !== undefined ? this.backlogSince : Date.now())
+      : undefined;
     this.cachedResult = result;
     return result;
   }
@@ -1821,9 +1825,10 @@ export class RolloutParser {
   /**
    * Get the current cached result without re-parsing
    */
-  getDiagnostics(): { path: string | null; offset: number; pendingBytes: number; generation: number } {
-    return {path:this.rolloutPath, offset:this.lastOffset,
-      pendingBytes:this.cachedResult?.pendingBytes ?? 0, generation:this.generation};
+  getDiagnostics() {
+    const pendingBytes = this.cachedResult?.pendingBytes ?? 0;
+    const backlogMs = pendingBytes && this.backlogSince !== undefined ? Math.max(0, Date.now() - this.backlogSince) : 0;
+    return { path: this.rolloutPath, offset: this.lastOffset, pendingBytes, backlogMs, generation: this.generation };
   }
 
   getCached(): RolloutParseResult | null {

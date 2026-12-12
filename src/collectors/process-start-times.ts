@@ -128,13 +128,18 @@ async function collectStarts(key: string, requested: Set<string>): Promise<Map<s
   const missing = new Set<string>();
   for (const pid of requested) {
     const fact = known.get(pid);
+    const birth = table?.births.get(pid);
     if (table && table.checkedAt <= now && now - table.checkedAt <= START_TTL_MS &&
       (!fact || table.checkedAt >= fact[2])) {
-      const birth = table.births.get(pid);
       if (birth !== undefined && isProcessAlive(pid)) {
         starts.set(pid, birth);
         if (!fact || fact[1] !== birth || fact[2] !== table.checkedAt) fromTable.set(pid, birth);
       } else missing.add(pid);
+    } else if (birth !== undefined && pid === String(process.pid)) {
+      // The first HUD advertisement may follow a slow SQLite lookup. Our
+      // own PID cannot be recycled during this local walk's lifetime. Never
+      // renew an expired observation in the shared cache on this path.
+      starts.set(pid, birth);
     } else if (fact && now - fact[2] <= START_TTL_MS && isProcessAlive(pid)) {
       starts.set(pid, fact[1]);
     } else missing.add(pid);
@@ -147,7 +152,7 @@ async function collectStarts(key: string, requested: Set<string>): Promise<Map<s
   const targets = new Set(missing);
   for (const [pid, , checked] of known.values()) {
     if (targets.size >= 128) break;
-    if (now - checked > START_TTL_MS && isProcessAlive(pid)) targets.add(pid);
+    if (!starts.has(pid) && now - checked > START_TTL_MS && isProcessAlive(pid)) targets.add(pid);
   }
   // Identical concurrent probes share a claim. A newly appearing PID changes
   // the set immediately, so it never waits behind an unrelated process walk.

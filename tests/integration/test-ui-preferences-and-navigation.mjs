@@ -55,6 +55,10 @@ esac
  process.env.HUD_TEST_BOUND=Buffer.from(JSON.stringify({namespace:getCodexDataNamespace(),sessionId:null,tmuxSession:'target',freshPrompt:true})).toString('base64');
  assert.equal(await focusSession('target','hud:target'),true,'a confirmed pending row navigates by pane identity');
  assert.equal(await focusSession('target','thread'),false,'the previous session cannot navigate after clear');
+ process.env.HUD_TEST_BOUND=Buffer.from(JSON.stringify({namespace:getCodexDataNamespace(),sessionId:'thread',tmuxSession:'target',codexExited:true})).toString('base64');
+ fs.writeFileSync(log,'');
+ assert.equal(await focusSession('target','thread'),false,'Codex can exit after the row was painted');
+ assert.equal(fs.readFileSync(log,'utf8'),'','never jump into the shell of an exited session');
  process.env.HUD_TEST_BOUND=Buffer.from(JSON.stringify({namespace:getCodexDataNamespace(),sessionId:'replacement',tmuxSession:'target'})).toString('base64');
  assert.equal(await focusSession('target','hud:target'),false,'a pending row expires when its real thread arrives');
 

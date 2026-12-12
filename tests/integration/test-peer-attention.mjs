@@ -39,10 +39,14 @@ try {
   tmux('set-option', '-t', peer, '@codex_hud_bound', encode({ namespace, sessionId: id, tmuxSession: 'review-peer',
     ownerPid: pid, approvalNeeded: true, cwd: path.join(root, 'other'), rolloutPath: file }));
   tmux('set-option', '-t', peer, '@codex_hud_attention', encode({ namespace, id, kind: 'approvals', pid, at: Date.now() }));
+  const history = '12121212-0000-7000-8000-000000000003';
+  fs.writeFileSync(file.replace(id, history), event('session_meta', { id: history, cwd: path.join(root, 'archive'), source: 'cli' }) +
+    event('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Offline history' }] }) +
+    event('event_msg', { type: 'task_complete', turn_id: 'old', error: { message: 'failure' } }));
 
   const main = tmux('new-session', '-d', '-s', 'review-local', '-x', '124', '-y', '28', '-P', '-F', '#{pane_id}', 'exec sleep 90');
   const hud = tmux('split-window', '-v', '-d', '-l', '10', '-t', main, '-P', '-F', '#{pane_id}',
-    'env', 'CODEX_HUD_TMUX_SESSION=review-local', 'CODEX_HUD_HEIGHT_FIT=0', 'CODEX_HUD_CWD=' + root,
+    'env', 'CODEX_HUD_TMUX_SESSION=review-local', 'CODEX_HUD_LABEL=Viewer', 'CODEX_HUD_HEIGHT_FIT=0', 'CODEX_HUD_CWD=' + root,
     process.execPath, path.join(repo, 'dist/index.js'));
   tmux('set-option', '-t', main, '@codex_hud_main_pane', main);
   tmux('set-option', '-t', main, '@codex_hud_pane', hud);
@@ -56,13 +60,42 @@ try {
   assert.equal(diagnostic.build.mtimeMs, fs.statSync(path.join(repo, 'dist/index.js')).mtimeMs);
   const row = capture().split('\n').findIndex(line => line.includes('Other sessions')) + 1;
   tmux('send-keys', '-l', '-t', hud, '\x1b[<0;2;' + row + 'M');
-  await waitFor(() => /Attention/i.test(capture()) && /Approval/i.test(capture()), 'click shows actionable approval');
+  await waitFor(() => /Peer attention 1/.test(capture()) && /Approval/.test(capture()), 'click shows actionable approval');
+  assert.doesNotMatch(capture(), /Offline history/, 'the temporary view matches the online-only summary');
   const saved = () => JSON.parse(Buffer.from(tmux('show-option', '-qv', '-t', hud, '@codex_hud_ui'), 'base64')).preferences;
-  await waitFor(() => saved().filter === 'attention' && saved().mode === 'overview', 'filter saved');
+  assert.equal(saved().mode, 'single', 'the shortcut is not saved as an overview launch');
+  assert.equal(saved().filter, 'all');
   tmux('send-keys', '-t', hud, '0', 'C-t');
-  await waitFor(() => saved().mode === 'single' && saved().filter === 'all', 'returned to single view');
+  await waitFor(() => capture().includes('Viewer') && saved().mode === 'single' && saved().filter === 'all', 'returned to single view');
   tmux('send-keys', '-t', hud, 'f');
-  await waitFor(() => saved().mode === 'overview' && saved().filter === 'attention', 'f also opens attention');
+  await waitFor(() => /Peer attention 1/.test(capture()) && capture().includes('Approval'), 'f opens the same live issue');
+  tmux('send-keys', '-t', hud, 'Escape');
+  await waitFor(() => capture().includes('Viewer'), 'Esc closes the temporary view');
+  tmux('send-keys', '-t', hud, 'C-t', 'f');
+  await waitFor(() => saved().mode === 'overview' && saved().filter === 'attention' &&
+    capture().includes('Offline history') && capture().includes('Approval'), 'ordinary overview f persists and also includes history');
+  tmux('send-keys', '-t', hud, '/', 'offline', 'Enter');
+  const restored = () => capture().includes('/offline') && capture().split('\n').some(row => row.includes('> ') && row.includes('Offline history'));
+  await waitFor(restored, 'regular attention filter and query select a history row');
+  tmux('send-keys', '-t', hud, 'C-t');
+  await waitFor(() => saved().mode === 'single' && capture().includes('Viewer'), 'preserve ordinary overview state while hidden');
+  tmux('send-keys', '-t', hud, 'f');
+  await waitFor(() => capture().includes('Peer attention 1') && !capture().includes('/offline'), 'temporary view has its own query');
+  assert.equal(saved().filter, 'attention');
+  assert.equal(saved().mode, 'single');
+  tmux('send-keys', '-t', hud, '/', 'review-peer', 'Enter');
+  await waitFor(() => capture().includes('/review-peer') && capture().includes('Approval'), 'search within live peers');
+  tmux('send-keys', '-t', hud, 'Escape');
+  await waitFor(() => !capture().includes('/review-peer') && capture().includes('Peer attention'), 'first Esc clears only the peer query');
+  tmux('send-keys', '-t', hud, 'f');
+  await waitFor(() => capture().includes('Viewer'), 'a second f returns to single view');
+  tmux('send-keys', '-t', hud, 'C-t');
+  await waitFor(restored, 'the previous filter, query and selection survived the shortcut');
+  tmux('send-keys', '-t', hud, 'Escape');
+  await waitFor(() => saved().filter === 'attention' && capture().includes('Approval') && capture().includes('Offline history'),
+    'clearing the normal search retains the normal filter');
+  tmux('send-keys', '-t', hud, 'Escape');
+  await waitFor(() => saved().filter === 'all' && saved().mode === 'overview', 'second Esc clears that filter');
   assert.equal(tmux('display-message', '-p', '-t', main, '#{pane_id}'), main);
   console.log('test-peer-attention: PASS');
 } finally {

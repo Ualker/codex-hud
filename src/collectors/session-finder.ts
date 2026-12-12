@@ -11,6 +11,7 @@ import { getCodexDataNamespace, getCodexHome, getSessionsDir } from '../utils/co
 import { getPaneProcessId, readProcessTable } from './process-probes.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
+import { ledgerPredicate, ledgerWindow } from './ledger-tail.js';
 import { findInProcessTuis, hasThreadlessLog, invalidateInProcessTuis } from './in-process-tuis.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { verifyLegacyDaemonLedger } from './legacy-daemon-ledger.js';
@@ -627,10 +628,10 @@ async function refreshDaemonLedger(
   // Advance across unrelated rows too. Otherwise a quiet TUI rereads all
   // traffic from busy neighbours on every poll. Bound the scan to this
   // watermark so writes during the read are picked up next time.
-  const output = await querySqlite(dbPath, ['SELECT COALESCE(MAX(id), 0) FROM logs'], 'metadata');
-  if (output === null || !/^\d+$/.test(output)) return null;
-  const watermark = Number(output);
-  if (!Number.isSafeInteger(watermark)) return null;
+  const window = await ledgerWindow(dbPath, before.version, ledger.lastRowId, daemonPid, scope === 'daemon');
+  if (!window) return null;
+  const { watermark } = window;
+  if (window.skip) ledger.lastRowId = watermark;
   if (watermark < ledger.lastRowId) {
     // A restore or row-id reset can reuse this inode and the same process UUID.
     // Retire its shared evidence before a smaller new watermark can grow past it.
@@ -653,14 +654,7 @@ FROM logs
 WHERE id > ${ledger.lastRowId}
   AND id <= ${watermark}
   AND ts >= ${sinceSeconds}
-  AND (
-    (process_uuid LIKE 'pid:${daemonPid}:%' AND (feedback_log_body LIKE 'app_server.request{%app_server.connection_id=%'
-      OR feedback_log_body LIKE 'composing running thread resume response thread_id=%'))
-    ${scope === 'daemon' ? "OR feedback_log_body LIKE 'connected app-server%'" : ''}
-    ${scope !== 'daemon' ? `OR (process_uuid LIKE 'pid:${daemonPid}:%'
-      AND target IN ('codex_core::session::turn', 'codex_core::session::world_state')
-      AND feedback_log_body LIKE 'session_loop%codex.turn_input%')` : ''}
-  )
+  AND ${ledgerPredicate(daemonPid, scope === 'daemon')}
 ORDER BY id
 LIMIT ${DAEMON_LEDGER_BATCH}
 `.trim();

@@ -92,6 +92,21 @@ try {
   assert.equal((await live.check())?.path, oldPath);
   assert.equal(sqlCount(), idleQueries, 'unchanged deep-idle binding issues no SQLite query');
   assert.equal(getSqliteWorkerResources().active, false, 'a retired worker stays retired');
+  // A different process can be very busy in the same database. We need a
+  // watermark, but not a second query for this connection's request text.
+  log(1, newId, { pid: process.pid + 100000, method: 'thread/resume' });
+  const probes = sqlCount();
+  assert.equal((await live.check())?.path, oldPath);
+  assert.equal(sqlCount() - probes, 1, 'one bounded query for an unrelated append');
+  assert.equal(live.getDiagnostics().daemonLogRowId, sequence, 'publish the newly verified cursor');
+  // An older selection followed by enough noise to fill the shared window
+  // still has to be consumed, not acknowledged via a truncated tail.
+  log(32, newId, { method: 'thread/resume' });
+  executeSql(db, Array.from({ length: 135 }, () =>
+    `INSERT INTO logs VALUES (${++sequence}, 1, 0, 'INFO', 'fixture', 'unrelated', NULL, 'pid:0:noise');`).join('\n'));
+  assert.equal((await live.check())?.sessionId, newId);
+  log(33, oldId, { method: 'thread/resume' });
+  assert.equal((await live.check())?.path, oldPath);
   live.setDeepIdle(false);
   log(41, null, { target: 'codex_app_server::outgoing_message', notification: true });
   log(41, newId);

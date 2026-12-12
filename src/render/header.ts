@@ -22,6 +22,7 @@ import {
   theme,
   icons,
   inlineSeparator,
+  padEnd,
   sanitizeTerminalText,
   truncate,
   truncateAnsi,
@@ -47,7 +48,7 @@ import {
 } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle } from './session-title.js';
-import { renderPeerSummary } from './lines/peer-summary.js';
+import { renderPeerBadge, renderPeerSummary } from './lines/peer-summary.js';
 import { renderHelp } from './help.js';
 import { renderInspection } from './inspection.js';
 import { renderLabelEditor } from './label-editor.js';
@@ -210,10 +211,11 @@ function renderCurrentPlan(data: HudData, width: number): string | null {
   return renderTodosLine(plan, width);
 }
 
-/** Report only a peer row that survived compression, never a trial layout. */
+/** Measure the peer action only once we know which rows survived compression. */
 function finishSingleLayout(
-  rows: string[], data: HudData, width: number, maxLines: number,
-  peers: string | null, measure: RenderOptions['measure']
+  rows: string[], data: HudData, width: number, headingWidth: number, maxLines: number,
+  cells: { peers: string | null; tokenLine: string | null; state: string | null; permissions: string | null },
+  measure: RenderOptions['measure']
 ): string[] {
   // In a two-line pane the header already owns one row. Combine a quota
   // stop with the action the user can take before viewport clipping.
@@ -221,12 +223,59 @@ function finishSingleLayout(
     const quota = renderCompactAlerts({ ...data, turnActivity: undefined, pendingQuestionCount: 0 }, width);
     if (quota) return [rows[0], renderCompactAlerts(data, width) ?? quota];
   }
-  if (measure && peers) {
-    const row = rows.indexOf(peers, 1);
-    if (row >= 0 && row < maxLines) {
+  const { peers, tokenLine, state, permissions } = cells;
+  if (!peers) return rows;
+  const row = rows.indexOf(peers, 1);
+  // The viewport adds a hidden-row count to its last line. A peer row
+  // cropped there would advertise a clickable action without a hit area.
+  if (row >= 0 && row < maxLines && (row < maxLines - 1 || rows.length <= maxLines)) {
+    if (measure) {
       measure.peerSummaryRow = row;
       measure.peerSummaryWidth = visualLength(peers);
     }
+    return rows;
+  }
+  if (row >= 0) rows.splice(row, 1);
+  const badge = renderPeerBadge(data);
+  if (!badge || !Number.isFinite(width)) return rows;
+  const badgeWidth = visualLength(badge);
+  const budget = headingWidth - badgeWidth - 1;
+  if (visualLength(rows[0]) > budget) {
+    // Let static project/model metadata yield before shortening the task.
+    // Keep the permission cells complete, even if the badge has to move.
+    const label = taskTitle(data) || sanitizeTerminalText(data.project.projectName);
+    const labelWidth = budget - (permissions ? visualLength(permissions) + 2 : 0);
+    if (labelWidth >= Math.min(8, visualLength(label))) {
+      rows[0] = [colors.bold(truncate(label, labelWidth)), permissions].filter(Boolean).join('  ');
+    }
+  }
+  const visible = rows.length > maxLines ? maxLines - 1 : rows.length;
+  const columnAt = (index: number) => (index === 0 ? headingWidth : width) - badgeWidth;
+  let slot = rows.findIndex((line, i) => i < visible && visualLength(line) < columnAt(i));
+  // A three-line pane can be completely occupied. Shrink a standalone
+  // gauge or the question suffix before sacrificing an approval or command.
+  const room = width - badgeWidth - 1;
+  if (slot < 0 && room >= 24) {
+    for (let i = 1; i < visible; i++) {
+      let compact: string | null = null;
+      if (rows[i] === tokenLine && data.contextUsage) {
+        compact = renderTokenLine(data, room);
+      } else if (rows[i] === state && data.turnActivity?.phase === 'awaiting-approval') {
+        compact = renderTurnActivityLine(data.turnActivity, room, Date.now(), data.pendingQuestionCount);
+      }
+      if (!compact) continue;
+      rows[i] = compact;
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) return rows;
+  const column = columnAt(slot);
+  rows[slot] = padEnd(rows[slot], column) + badge;
+  if (measure) {
+    measure.peerSummaryRow = slot;
+    measure.peerSummaryColumn = column;
+    measure.peerSummaryWidth = badgeWidth;
   }
   return rows;
 }
@@ -518,8 +567,12 @@ function renderExpandedLayout(
     showBuild: true,
   };
   const complete = assemble(everything);
-  if (measure) measure.wantedRows = complete.length - (toolDetailsNotice ? 1 : 0);
-  const finish = (rows: string[]) => finishSingleLayout(rows, data, width, maxLines, peers, measure);
+  // A transient receipt or peer signal can borrow space without reflowing Codex.
+  if (measure) measure.wantedRows = complete.length - (toolDetailsNotice ? 1 : 0) - (peers ? 1 : 0);
+  const finish = (rows: string[]) => finishSingleLayout(rows, data, width, headingWidth, maxLines, {
+    peers, tokenLine, state: turnLineShown,
+    permissions: rows[0] === row1Plain ? null : canMergeEnv ? envFull : movedAccessBadge,
+  }, measure);
   if (!Number.isFinite(maxLines)) {
     return finish(complete);
   }
@@ -596,18 +649,22 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     rateLimitAlertKind(data.rateLimits, now) === null
       ? renderRateLimitLine(data, width, now, { includeBelowPressure: data.paneFreshSession === true }) : null,
   ];
-  if (!data.paneFreshSession && (hudDetailsExpanded() || (data.contextUsage?.percent ?? 0) >= 70)) {
-    rows.push(renderTokenLine(data, width));
-  }
+  const tokenLine = !data.paneFreshSession && (hudDetailsExpanded() || (data.contextUsage?.percent ?? 0) >= 70)
+    ? renderTokenLine(data, width) : null;
+  rows.push(tokenLine);
   rows.push(renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', data.project.cwd));
   const peers = renderPeerSummary(data, width);
-  if (peers) rows.push(peers);
   const agents = renderAgentLines(data.agentActivity, width);
   const tail = [renderCurrentPlan(data, width), renderBuildNotice(data.hudBuildUpdated, width)];
   if (hudDetailsExpanded()) tail.push(renderSessionDetailLine(data, width), renderNoteLine(data, width));
-  if (measure) measure.wantedRows = rows.filter(Boolean).length + agents.length + tail.filter(Boolean).length;
+  const coreRows = rows.filter(Boolean).length;
+  if (measure) measure.wantedRows = coreRows + agents.length + tail.filter(Boolean).length;
   if (maxLines === 1) return [renderCompactAlerts(data, headingWidth, now) ?? truncateAnsi(identity, headingWidth)];
-  const remaining = Math.max(0, maxLines - rows.filter(Boolean).length);
+  let remaining = Math.max(0, maxLines - coreRows);
+  if (peers && remaining > (agents.length ? 1 : 0)) {
+    rows.push(peers);
+    remaining--;
+  }
   if (agents.length > remaining && remaining > 0) {
     rows.push(...agents.slice(0, remaining - 1),
       colors.dim(`Agents: ${data.agentActivity?.visibleAgentCount ?? agents.length} active · a list`));
@@ -616,12 +673,14 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   }
   rows.push(...tail);
   const visible = rows.filter((row): row is string => Boolean(row)).map(row => truncateAnsi(row, width));
-  return finishSingleLayout(visible, data, width, maxLines, peers, measure);
+  return finishSingleLayout(visible, data, width, headingWidth, maxLines,
+    { peers, tokenLine, state, permissions: environment }, measure);
 }
 
 export function renderHud(data: HudData, options: RenderOptions): string[] {
   if (options.measure) {
     delete options.measure.peerSummaryRow;
+    delete options.measure.peerSummaryColumn;
     delete options.measure.peerSummaryWidth;
   }
   if (process.env.CODEX_HUD_HIDE_TITLES === '1') {

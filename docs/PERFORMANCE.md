@@ -21,7 +21,7 @@
 
 ## 2026-10-15：完整运行时基准
 
-运行 `npm run bench:runtime`；参数示例：`node scripts/benchmark-runtime.mjs --instances 1,5,20 --seconds 12 --history-mib 8`。需要 tmux、Git，以及 Node 内置 SQLite 或 sqlite3 CLI。每组启动真实 HUD 进程、私有 tmux server、临时 Git 仓库和 SQLite 数据库；模拟主进程只运行 `sleep`，不调用 Codex，也不读取用户会话。每份合成 rollout 含约 8 MiB 历史，测量期间每 200 ms 追加一次状态，每组共 59 次。日志模式为 WAL，与本机 Codex 的 logs/state 数据库一致。
+当前命令和参数见[并发与重连](#并发与重连)。本节记录当时的 `npm run bench:runtime`，使用的参数为 `node scripts/benchmark-runtime.mjs --instances 1,5,20 --seconds 12 --history-mib 8`。需要 tmux、Git，以及 Node 内置 SQLite 或 sqlite3 CLI。每组启动真实 HUD 进程、私有 tmux server、临时 Git 仓库和 SQLite 数据库；当时的模拟主进程只运行 `sleep`，不调用 Codex，也不读取用户会话。每份合成 rollout 含约 8 MiB 历史，测量期间每 200 ms 追加一次状态，每组共 59 次。日志模式为 WAL，与本机 Codex 的 logs/state 数据库一致。
 
 本机 macOS arm64、Node v24.21.0；测试套件结束后单独采样，包含冷启动、进程绑定、SQLite、Git、watcher 和 Overview。原始汇总见 [performance-2026-10-15.json](./performance-2026-10-15.json)。
 
@@ -225,3 +225,52 @@ node scripts/benchmark-runtime.mjs --instances 5 --seconds 8 --history-mib 8 --i
 两版均有 5 个 HUD 进入深度空闲，唤醒后线程和日志绑定全部正确，SQL 失败数为零。基准每 50 ms 检查一次画面，1 ms 差异没有比较意义。一次中间构建虽然在最后也回收了全部 Worker，但线程信息与 Worker 同在 30 秒后过期，每个 HUD 到唤醒前共启动了 11 至 15 次 Worker。复查数据库版本和文件位置后，最终构建每个只启动 2 次，含首次启动。
 
 这是同机单轮长测，期间机器还有其他负载。RSS 包含共享页，不能换算为系统实际释放的内存。若其他会话持续更新同一个数据库，HUD 仍会查询，Worker 也可能继续运行。
+
+## 并发与重连
+
+2026-12-13，运行基准升级至 fixture v5。默认仍为 1、5、20 个总览 HUD。下列命令在已安装依赖的 checkout 内运行。
+
+```bash
+npm run bench:runtime -- --instances 7,8 --mode single --concurrent-start --active 1 --background-logs --seconds 8 --idle-seconds 8 --wake-seconds 8
+npm run bench:runtime -- --instances 8 --mode mixed --reconnect --active 1 --background-logs --seconds 8 --idle-seconds 8 --wake-seconds 8
+npm run bench:runtime -- --instances 8 --mode single --concurrent-start --active 1 --background-logs --seconds 8 --idle-seconds 645 --wake-seconds 8
+```
+
+- `--mode single` 用于单会话，`mixed` 把最后一个 HUD 改成总览。`--active 1` 只给第一个任务追加事件，`0` 可测完全静默，默认为 `all`。`--background-logs` 在活跃期和空闲期每秒向同一个日志库写入一条无关记录。
+- `--concurrent-start` 先准备全部会话再同时启动 HUD。`--daemon` 使用共享服务端。`--reconnect` 会替换服务端进程并按逆序分配新连接号，两种服务端模式都会并发启动。
+- 私有 tmux 中的模拟客户和服务端使用真实 Node 进程，只有基准中的 HUD 会在 `ps` 输出中看到模拟身份。使用隔离的 HOME、合成 WAL 数据库和会话文件。启动、重连和唤醒后逐个核验 HUD 进程、TUI 进程、连接、线程和日志路径。全程无需调用 Codex。
+- `runs[].phases` 按启动、活跃、重连、空闲分别计数。`sqlStatements` 与 `sqlFailures` 为原生 SQLite 指标，CLI 回退的调用次数看 `subprocesses.sqlite3`。每 500 ms 采峰值，每 5 秒保留一个历史样本。阶段结束和正常退出才写完整历史。运行失败时保留最近快照和退出信息。
+- `--idle-seconds` 至少 630 秒时会验证所有 HUD 都进入深度空闲。`--wake-seconds` 是唤醒超时上限。观察从追加新回合到全部 HUD 显示自身活动的时间，每 50 ms 检查一次画面。
+
+### 本机短测
+
+macOS arm64、Node v24.21.0。每组仅一个会话活跃，有无关写库，活跃和静默各 8 秒。20 个 HUD 的每份历史为 4 MiB，其余为 8 MiB。同期运行其他测试，时间仅用于验证场景，50 至 52 ms 的差异不足一个采样间隔。
+
+| 场景 | 启动期 ps 调用次数 | 所有 HUD 显示新活动 | 原生 SQL 失败 |
+| --- | ---: | ---: | ---: |
+| 7 个单会话 | 7 | 51 ms | 0 |
+| 8 个单会话 | 8 | 51 ms | 0 |
+| 7 个单会话和 1 个总览，服务端换代 | 9 | 52 ms | 0 |
+| 20 个单会话 | 35 | 50 ms | 0 |
+
+进程识别另用 7 个独立 Node 进程并发读取 12 万行、约 80 MiB 的合成 WAL 数据库。缺少近期证据时，两轮回查的历史 SQL 都从 7 次降至 1 次，耗时中位数分别从 147 降至 104 ms、177 降至 86 ms。近期证据齐全时，历史 SQL 从 7 次降到 0 次，中位数从 174 降至 40 ms。持续写入改变数据库提交时，各进程会重新核验，不能假定总能共享。
+
+### 后台持续写库时的空闲开销
+
+用上面的 8 个单会话命令，把 `--idle-seconds` 改为 `75`。对照为 `def86cf`，两版使用相同的 v5 脚本，各自隔离目录与 tmux。两组都向一个任务追加 39 批活动，共写入 82 条无关记录。空闲阶段只有无关日志在写。以下是同机并发单轮观察，含其他测试负载。
+
+| 8 个 HUD 合计 | 旧版 | 修复版 |
+| --- | ---: | ---: |
+| 启动阶段 ps 调用 | 16 | 8 |
+| 75 秒空闲期原生 SQL 语句 | 408 | 94 |
+| 空闲期 ps 调用 | 27 | 32 |
+| 空闲期 CPU ms | 2956.50 | 2940.93 |
+| 唤醒前 RSS 合计 MiB | 491.70 | 501.58 |
+| 唤醒前活跃 SQLite Worker | 8 | 8 |
+| 所有 HUD 显示新回合 ms | 52 | 53 |
+
+本次空闲 SQL 减少 77%，两组均无原生 SQL 失败。启动期 ps 调用减半，空闲期 ps 次数略增。75 秒未达深度空闲阈值，未观察到 RSS 降低。CPU 和唤醒时间的差异不足以推断稳定收益。
+
+另一次 645 秒空闲长测中，修复版的 8 个 HUD 全部进入深度空闲，期间执行 1,056 条原生 SQL，失败 0 条。唤醒前 RSS 合计 331.58 MiB，8 个 Worker 都仍在运行且各自只启动过一次。追加新回合后 53 ms 内观察到全部 HUD 恢复活动，绑定核验通过。这一轮之后只调整了查询标记的位置、诊断输出和基准统计。macOS 的 RSS 不能代替 Linux 的 PSS。
+
+旧版两次严格校验的长测各有一个进程收到 `SIGBUS`，系统崩溃栈均包含 `walIndexReadHdr`，这两次没有可比的长测数据。独立的跨进程回归验证了读文件头释放 SQLite 锁的问题，具体机制见 [SQLite 文件锁说明](https://www.sqlite.org/howtocorrupt.html)。修复后，其他进程在读取器活跃时请求独占锁会收到 `SQLITE_BUSY`，Worker 退出后可正常获取。运行基准若在活跃或空闲阶段丢失子进程，会立即报告 PID 和退出原因并保留诊断。

@@ -141,7 +141,9 @@ interface OwnerIdentity {
 }
 type DecodedBinding = OpenHudBinding & OwnerIdentity & { namespace?: string };
 
-async function liveOwners(bindings: readonly OwnerIdentity[]): Promise<Set<OwnerIdentity>> {
+async function liveOwners(
+  bindings: readonly OwnerIdentity[], { keepUnverified = false } = {}
+): Promise<Set<OwnerIdentity>> {
   const alive = bindings.filter(binding => binding.ownerPid && isProcessAlive(String(binding.ownerPid)));
   const starts = await getProcessStartTimesMs(alive
     .filter(binding => binding.ownerStartedAt !== undefined && binding.ownerPid !== process.pid)
@@ -152,8 +154,11 @@ async function liveOwners(bindings: readonly OwnerIdentity[]): Promise<Set<Owner
     const selfStart = await getOwnerStart();
     if (selfStart !== undefined) starts.set(String(process.pid), selfStart);
   }
-  return new Set(alive.filter(binding => binding.ownerStartedAt === undefined ||
-    starts.get(String(binding.ownerPid)) === binding.ownerStartedAt));
+  return new Set(alive.filter(binding => {
+    const observed = starts.get(String(binding.ownerPid));
+    return binding.ownerStartedAt === undefined || observed === binding.ownerStartedAt ||
+      (keepUnverified && observed === undefined);
+  }));
 }
 
 /** Also used when activating a cached overview row. */
@@ -183,9 +188,6 @@ export async function publishHudBinding(
     return;
   }
 
-  // Resolve once, including unbind calls, so concurrent calls keep their order.
-  const ownerStartedAt = await getOwnerStart();
-
   const payload: BoundPayload | null = sessionId || freshPrompt
     ? {
         tmuxSession,
@@ -193,7 +195,6 @@ export async function publishHudBinding(
         sessionId,
         ...(previousSessionId ? { previousSessionId } : {}),
         ownerPid: process.pid,
-        ...(ownerStartedAt !== undefined ? { ownerStartedAt } : {}),
         ...(label ? { label } : {}),
         ...(rolloutPath ? { rolloutPath } : {}),
         ...(cwd ? { cwd } : {}),
@@ -203,23 +204,24 @@ export async function publishHudBinding(
         ...(freshPrompt ? { freshPrompt: true } : {}),
       }
     : null;
-  const value = payload
-    ? Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')
-    : '';
-
-  const previous = publishedValues.get(tmuxSession);
-  if (payload) publishedValues.set(tmuxSession, value);
-  else publishedValues.delete(tmuxSession);
+  // Enqueue before awaiting the owner. The startup clear usually finds no
+  // advertisement; the first real publish can reuse the binding's ps walk.
   const next = publishQueue.then(async () => {
-    if (payload) return tmux(['set-option', '-t', tmuxSession, '-q', BOUND_OPTION, value]);
-    let expected = previous;
+    if (payload) {
+      payload.ownerStartedAt = await getOwnerStart();
+      const value = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+      publishedValues.set(tmuxSession, value);
+      return tmux(['set-option', '-t', tmuxSession, '-q', BOUND_OPTION, value]);
+    }
+    let expected = publishedValues.get(tmuxSession);
+    publishedValues.delete(tmuxSession);
     if (!expected) {
       // A killed predecessor cannot run its shutdown handler. A fresh,
       // unbound HUD may remove that advertisement, but never a live owner's.
       expected = (await tmux(['show-option', '-qv', '-t', tmuxSession, BOUND_OPTION]))?.trim();
       if (!expected) return;
       const old = decodeBinding(expected);
-      if (!old?.ownerPid || (await liveOwners([old])).has(old)) return;
+      if (!old?.ownerPid || (await liveOwners([old], { keepUnverified: true })).has(old)) return;
     }
     // A slow shutdown may overlap a new HUD in the same pane. Compare and
     // clear in one tmux command, so the old process cannot erase its successor.

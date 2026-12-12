@@ -44,6 +44,7 @@ CONTROL_ALL_DIRS="0"
 RELOAD_CHECKOUT_MODE="reload"
 RELOAD_DRY_RUN="0"
 RELOAD_OUTDATED="0"
+RELOAD_BUILD_READY="0"
 ATTACH_OWNER="$$-$RANDOM-$RANDOM"
 CLAIMED_SESSION=""
 SESSION_CREATED=false
@@ -500,11 +501,11 @@ Install Node.js 20.19+ from: https://nodejs.org/"
 
 runtime_update_pending() {
     source "$HUD_DIR/scripts/build-lock.sh"
-    ! runtime_dependencies_present "$HUD_DIR" || runtime_needs_build "$HUD_DIR"
+    ! runtime_dependencies_present "$HUD_DIR" || runtime_needs_build "$HUD_DIR" "${1:-}"
 }
 
 build_hud() {
-    if runtime_update_pending; then
+    if runtime_update_pending "${1:-}"; then
         "$HUD_DIR/install.sh" --ensure-runtime
     fi
 }
@@ -1454,8 +1455,6 @@ main() {
     # Check dependencies
     check_dependencies
     
-    # Build HUD if needed
-    build_hud
     # Both panes must resolve relative data roots from the original caller,
     # even when --cd makes the HUD start in another directory.
     local data_var
@@ -1464,6 +1463,7 @@ main() {
             export "$data_var=$PWD/${!data_var}"
         fi
     done
+    build_hud namespace
     resolve_data_namespace || error "Unable to resolve Codex data namespace."
     
     # Get current working directory
@@ -1524,6 +1524,7 @@ Usage: codex-hud [options] [codex options...]
   --layout PRESET      standard or coexist (press c to switch)
   --tmux-style STYLE   default, blue-purple, or blue-purple-light for this session
   --doctor --json      Structured live diagnostics
+  --doctor --watch [SECONDS]  Watch live resource and query changes (Ctrl+C to stop)
   HUD keys: ? help, i diagnostics, a agents, Esc return, j/k/arrows select, Enter open, f filter
 
 This wrapper launches Codex in a tmux session with a real-time status bar
@@ -1668,51 +1669,9 @@ kill_session() {
 # directory it is working in, and whether its HUD pane is still alive. With
 # several sessions open the bare tmux listing differs only by timestamp and
 # pid, which tells the user nothing about what they are looking at.
-# Seconds since a process started, parsed from `ps -o etime=`. That column is
-# locale-independent where `lstart` is not (this machine prints Chinese
-# weekday names), and macOS ps has no `etimes`. Forms: mm:ss, hh:mm:ss,
-# dd-hh:mm:ss.
-elapsed_seconds() {
-    local raw="$1" days=0 h m s
-    [[ -n "$raw" ]] || return 1
-    if [[ "$raw" == *-* ]]; then
-        days="${raw%%-*}"
-        raw="${raw#*-}"
-    fi
-    IFS=: read -r h m s <<< "$raw"
-    if [[ -z "${s:-}" ]]; then
-        s="$m"; m="$h"; h=0
-    fi
-    [[ "$days" =~ ^[0-9]+$ && "$h" =~ ^[0-9]+$ && "$m" =~ ^[0-9]+$ && "$s" =~ ^[0-9]+$ ]] || return 1
-    echo $(( ((10#$days * 24 + 10#$h) * 60 + 10#$m) * 60 + 10#$s ))
-}
-
-file_mtime_epoch() {
-    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
-}
-
-# A pane keeps running whatever build it was spawned with, so after a rebuild
-# the sessions list is where "which HUDs predate dist?" gets answered. Any
-# probe failure stays silent: an unmarked row means "not known stale", never
-# "verified fresh".
-hud_outdated_marker() {
-    local pane_pid="$1" process_table="$2" dist_mtime="$3" now="$4"
-    local process_row hud_pid raw_elapsed elapsed start_epoch
-    [[ "$dist_mtime" =~ ^[0-9]+$ ]] || return 0
-    process_row=$(printf '%s\n' "$process_table" | hud_process_from_table "$pane_pid") || return 0
-    read -r hud_pid raw_elapsed <<< "$process_row"
-    [[ "$hud_pid" =~ ^[0-9]+$ ]] || return 0
-    elapsed=$(elapsed_seconds "$raw_elapsed") || return 0
-    start_epoch=$(( now - elapsed ))
-    # Two seconds of slack: a build and the spawn it precedes can share one.
-    if (( dist_mtime > start_epoch + 2 )); then
-        printf '  HUD: outdated (codex-hud --reload)'
-    fi
-}
-
 list_sessions() {
     local rows panes name main_pane hud_pane attached cwd hud_state pane_pid
-    local process_table dist_mtime now
+    local process_table outdated expected_pid process_row
 
     echo "Active codex-hud sessions:"
     rows=$(tmux list-sessions \
@@ -1723,7 +1682,7 @@ list_sessions() {
         return 0
     fi
 
-    panes=$(tmux list-panes -a -F "#{pane_id}|#{?pane_dead,dead,live}|#{pane_pid}|#{pane_current_path}" 2>/dev/null) || panes=""
+    panes=$(tmux list-panes -a -F '#{pane_id}|#{?pane_dead,dead,live}|#{pane_pid}|#{?#{==:#{pane_id},#{@codex_hud_pane}},#{@codex_hud_diagnostics},}|#{pane_current_path}' 2>/dev/null) || panes=""
     # Recency is informational; automatic attachment selects detached sessions.
     local newest_here created session_id marker stored
     newest_here=$(
@@ -1734,17 +1693,16 @@ list_sessions() {
         done <<< "$rows" | LC_ALL=C sort -t '|' -k1,1n -k2.2,2n -k3,3 | tail -n1 | cut -d'|' -f3
     )
     process_table=$(ps -axww -o pid=,ppid=,etime=,comm=,command= 2>/dev/null) || process_table=""
-    dist_mtime=$(file_mtime_epoch "$HUD_DIR/dist/index.js") || dist_mtime=""
-    now=$(date +%s)
+    outdated=$(node "$SCRIPT_DIR/lib/reload-check.mjs" --list "$HUD_DIR" <<< "$panes") || outdated=""
 
     while IFS='|' read -r name main_pane hud_pane attached created session_id marker stored; do
         [[ -n "$name" ]] || continue
         # The path is the last field and may itself contain the separator, so
-        # take everything after the first three fields rather than field four.
+        # take everything after the four fixed fields.
         cwd="$stored"
         if [[ -z "$cwd" ]]; then
             cwd=$(printf '%s\n' "$panes" | awk -F'|' -v p="$main_pane" \
-                '$1 == p { sub(/^[^|]*\|[^|]*\|[^|]*\|/, ""); print; exit }')
+                '$1 == p { sub(/^[^|]*\|[^|]*\|[^|]*\|[^|]*\|/, ""); print; exit }')
         fi
         if [[ -z "$cwd" ]]; then
             cwd="?"
@@ -1754,8 +1712,15 @@ list_sessions() {
         hud_state=$(printf '%s\n' "$panes" | awk -F'|' -v p="$hud_pane" '$1 == p { print $2; exit }')
         case "$hud_state" in
             live)
-                pane_pid=$(printf '%s\n' "$panes" | awk -F'|' -v p="$hud_pane" '$1 == p { print $3; exit }')
-                hud_state="$(hud_outdated_marker "$pane_pid" "$process_table" "$dist_mtime" "$now")"
+                hud_state=""
+                expected_pid=$(awk -v p="$hud_pane" '$1 == p {print $2; exit}' <<< "$outdated")
+                if [[ -n "$expected_pid" ]]; then
+                    pane_pid=$(awk -F'|' -v p="$hud_pane" '$1 == p { print $3; exit }' <<< "$panes")
+                    process_row=$(hud_process_from_table "$pane_pid" <<< "$process_table") || process_row=""
+                    if [[ "${process_row%% *}" == "$expected_pid" ]]; then
+                        hud_state="  HUD: outdated (codex-hud --reload)"
+                    fi
+                fi
                 ;;
             dead) hud_state="  HUD: dead (codex-hud --reload)" ;;
             *)    hud_state="  HUD: missing" ;;
@@ -1822,7 +1787,12 @@ reload_hud_pane_for_session() {
         warn "Cannot reload HUD in $session_name: saved directory is unavailable: $stored_cwd"
         return 1
     fi
-    if [[ "$RELOAD_DRY_RUN" != 1 ]]; then build_hud || return 1; fi
+    # Check compiler inputs once per batch. Every actual replacement still
+    # verifies its own renderer against the JavaScript currently on disk.
+    if [[ "$RELOAD_DRY_RUN" != 1 && "$RELOAD_BUILD_READY" != 1 ]]; then
+        build_hud || return 1
+        RELOAD_BUILD_READY=1
+    fi
     old_node=$(resolve_hud_node_pid "$session_name" "$hud_pane") || old_node=""
     old_binding=$(tmux show-option -qv -t "$session_name" @codex_hud_bound) || return 1
     if [[ "$mode" == inspect ]]; then
@@ -2085,11 +2055,16 @@ case "${1:-}" in
         exit 0
         ;;
     --self-check|--doctor)
-        if [[ "${2:-}" == --json ]]; then
-            [[ "$#" == 2 ]] || error "Usage: codex-hud --doctor --json"
+        if [[ "${2:-}" == --watch || "${2:-}" == --json ]]; then
+            if [[ "$2" == --json ]]; then
+                [[ "$#" == 2 ]] || error "Usage: codex-hud --doctor --json"
+            elif [[ "$#" != 2 && ( "$#" != 3 || ! "$3" =~ ^[1-9][0-9]{0,3}$ ) ]]; then
+                error "Usage: codex-hud --doctor --watch [SECONDS] (1-9999)"
+            fi
             [[ -f "$HUD_DIR/dist/doctor.js" ]] || error "Build first: npm run build"
-            exec node "$HUD_DIR/dist/doctor.js"
+            exec node "$HUD_DIR/dist/doctor.js" "${@:2}"
         fi
+        [[ "$#" == 1 ]] || error "Usage: codex-hud --doctor [--json | --watch [SECONDS]]"
         source "$SCRIPT_DIR/lib/doctor.sh"
         self_check
         exit 0

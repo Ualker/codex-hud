@@ -25,9 +25,13 @@ git -C "$SEED" init --quiet -b "$TRACKING_BRANCH"
 git -C "$SEED" config user.email codex-hud-transaction-test@example.com
 git -C "$SEED" config user.name 'Codex HUD Transaction Test'
 cp "$ROOT_DIR/install.sh" "$SEED/install.sh"
-mkdir -p "$SEED/scripts"
+mkdir -p "$SEED/scripts" "$SEED/src"
+cp "$ROOT_DIR/tsconfig.json" "$SEED/"
+cp "$ROOT_DIR/scripts/build.mjs" "$ROOT_DIR/scripts/build-identity.mjs" "$ROOT_DIR/scripts/build-identity.d.mts" "$SEED/scripts/"
+printf 'export const version = 1;\n' > "$SEED/src/index.ts"
+: > "$SEED/src/namespace.ts"
 cp "$ROOT_DIR/scripts/shell-rc.sh" "$SEED/scripts/shell-rc.sh"
-cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/runtime-dependencies.mjs" "$SEED/scripts/"
+cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/runtime-dependencies.mjs" "$ROOT_DIR/scripts/sqlite-backend.mjs" "$SEED/scripts/"
 for name in codex-hud codex-hud-install codex-hud-sync codex-hud-upgrade codex-hud-uninstall; do
   printf '#!/usr/bin/env bash\nexit 0\n' > "$SEED/bin/$name"
 done
@@ -38,32 +42,24 @@ printf 'node_modules/\ndist/\n' > "$SEED/.gitignore"
 mkdir -p "$SEED/node_modules"
 printf 'tracked-dependency\n' > "$SEED/node_modules/tracked.txt"
 printf 'base\n' > "$SEED/version.txt"
-git -C "$SEED" add install.sh scripts bin package.json package-lock.json version.txt .gitignore
+git -C "$SEED" add install.sh scripts bin src tsconfig.json package.json package-lock.json version.txt .gitignore
 git -C "$SEED" add -f node_modules/tracked.txt
 git -C "$SEED" commit --quiet -m base
 git -C "$SEED" remote add origin "$REMOTE"
 git -C "$SEED" push --quiet --set-upstream origin "$TRACKING_BRANCH"
 git --git-dir="$REMOTE" symbolic-ref HEAD "refs/heads/$TRACKING_BRANCH"
 
-for case_name in install-fail build-fail tracked-dirty activation-fail recovery-fail success tracked-target untracked-collision; do
+for case_name in install-fail build-fail broken-output tracked-dirty activation-fail recovery-fail success tracked-target untracked-collision; do
   git clone --quiet "$REMOTE" "$TEST_ROOT/$case_name"
 done
 git clone --quiet "$REMOTE" "$PUBLISHER"
 git -C "$PUBLISHER" config user.email codex-hud-transaction-test@example.com
 git -C "$PUBLISHER" config user.name 'Codex HUD Transaction Test'
 printf 'target\n' > "$PUBLISHER/version.txt"
+printf 'export const version = 2;\n' > "$PUBLISHER/src/index.ts"
 git -C "$PUBLISHER" commit --quiet -am target
 git -C "$PUBLISHER" push --quiet origin "$TRACKING_BRANCH"
 TARGET_HEAD="$(git -C "$PUBLISHER" rev-parse HEAD)"
-
-cat > "$FAKE_BIN/node" <<'EOF_NODE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "--version" ]]; then
-  echo v20.11.0
-  exit 0
-fi
-exit 0
-EOF_NODE
 
 cat > "$FAKE_BIN/npm" <<'EOF_NPM'
 #!/usr/bin/env bash
@@ -79,7 +75,17 @@ case "${1:-}" in
       echo 'simulated dependency installation failure' >&2
       exit 41
     fi
-    mkdir -p node_modules
+    # Stub only the compiler and dependency fetch. Exercise the real
+    # manifest, verification, fast-forward and activation across worktrees.
+    mkdir -p node_modules/typescript/bin
+    cat > node_modules/typescript/bin/tsc <<'COMPILER'
+const fs = require('node:fs');
+fs.mkdirSync('dist', { recursive: true });
+for (const name of ['index', 'namespace']) {
+  fs.copyFileSync('src/' + name + '.ts', 'dist/' + name + '.js');
+  console.log('TSFILE: dist/' + name + '.js');
+}
+COMPILER
     git rev-parse HEAD > node_modules/commit
     ;;
   run)
@@ -94,8 +100,10 @@ case "${1:-}" in
     if [[ "${FAKE_NPM_FAIL:-}" == "tracked" ]]; then
       printf 'build-mutated-tracked-file\n' > version.txt
     fi
-    mkdir -p dist
-    touch dist/index.js dist/namespace.js
+    node scripts/build.mjs
+    if [[ "${FAKE_NPM_FAIL:-}" == "broken-output" ]]; then
+      printf 'partial copy\n' >> dist/index.js
+    fi
     git rev-parse HEAD > dist/commit
     ;;
   *)
@@ -114,7 +122,7 @@ fi
 exit 0
 EOF_TMUX
 
-chmod +x "$FAKE_BIN/node" "$FAKE_BIN/npm" "$FAKE_BIN/tmux"
+chmod +x "$FAKE_BIN/npm" "$FAKE_BIN/tmux"
 
 cat > "$FAKE_BIN/mv" <<'EOF_MV'
 #!/usr/bin/env bash
@@ -202,6 +210,8 @@ run_failure_case() {
 
 run_failure_case install-fail install
 run_failure_case build-fail build
+run_failure_case broken-output broken-output
+grep -q 'Staged build verification failed' "$TEST_ROOT/broken-output.log"
 run_failure_case tracked-dirty tracked
 
 # Exercise the real EXIT trap after artifact activation, including a restore
@@ -272,6 +282,16 @@ if [[ "$(cat "$SUCCESS_CHECKOUT/dist/commit")" != "$TARGET_HEAD" ]]; then
   echo 'successful upgrade did not activate the target build' >&2
   exit 1
 fi
+# The checked-out source normally has a newer timestamp than its prebuilt
+# output. Force this ordering even on filesystems with coarse timestamps.
+(
+  cd "$SUCCESS_CHECKOUT"
+  export HOME="$HOME_DIR/success" PATH="$FAKE_BIN:$PATH" NPM_LOG
+  touch -t 203001010000 src/index.ts
+  before="$(wc -l < "$NPM_LOG")"
+  ./install.sh --ensure-runtime
+  [[ "$(wc -l < "$NPM_LOG")" -eq "$before" ]] || { echo 'unexpected rebuild after fast-forward' >&2; exit 1; }
+)
 if [[ "$(cat "$SUCCESS_CHECKOUT/local-note.txt")" != 'keep-untracked' ]]; then
   echo 'successful upgrade changed an unrelated untracked file' >&2
   exit 1
@@ -392,7 +412,7 @@ fi
 
 install_runs="$(grep -c ' ci$' "$NPM_LOG" || true)"
 build_runs="$(grep -c ' run build$' "$NPM_LOG" || true)"
-if [[ "$install_runs" -ne 8 || "$build_runs" -ne 7 ]]; then
+if [[ "$install_runs" -ne 9 || "$build_runs" -ne 8 ]]; then
   echo "unexpected staged npm counts: install=$install_runs build=$build_runs" >&2
   cat "$NPM_LOG" >&2
   exit 1
