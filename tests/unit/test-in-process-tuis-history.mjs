@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readSqliteRevision, releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
@@ -110,6 +111,25 @@ try {
       const before = readSqliteRevision(file);
       const queries = count();
       assert.ok(before.walCommit);
+      // On Linux, opening the shared WAL can change only its inode ctime.
+      // Reproduce the metadata change independently of filesystem precision.
+      const stat = fs.statSync;
+      fs.statSync = (name, ...args) => {
+        const info = stat(name, ...args);
+        if (name === file + '-wal' && typeof info?.ctimeNs === 'bigint') info.ctimeNs += 1n;
+        return info;
+      };
+      syncBuiltinESMExports();
+      try {
+        const changed = readSqliteRevision(file);
+        assert.notEqual(changed.version, before.version);
+        assert.equal(changed.walCommit, before.walCommit, 'WAL ctime alone is not a commit');
+        assert.deepEqual(await lookup(reader), answers[0]);
+        assert.equal(count(), queries, 'metadata alone cannot trigger a history lookup');
+      } finally {
+        fs.statSync = stat;
+        syncBuiltinESMExports();
+      }
       writer.exec('PRAGMA wal_checkpoint(PASSIVE);');
       const checkpoint = readSqliteRevision(file);
       assert.notEqual(checkpoint.version, before.version);
