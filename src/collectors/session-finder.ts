@@ -6,39 +6,30 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { execFile } from 'child_process';
-import { isDeepStrictEqual, promisify } from 'util';
-import { getCodexDataNamespace, getCodexHome, getSessionsDir } from '../utils/codex-path.js';
+import { promisify } from 'util';
+import { getCodexHome, getSessionsDir } from '../utils/codex-path.js';
 import { getPaneProcessId, readProcessTable } from './process-probes.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
-import { ledgerPredicate, ledgerWindow } from './ledger-tail.js';
-import { findInProcessTuis, hasThreadlessLog, invalidateInProcessTuis } from './in-process-tuis.js';
+import { refreshDaemonLedger, shareDaemonLedger, recoverDaemonConnections, type DatabaseLedger } from './database-ledger.js';
+import { findInProcessTuis, findThreadlessLogs, needsInProcessTuiRecheck } from './in-process-tuis.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
-import { verifyLegacyDaemonLedger } from './legacy-daemon-ledger.js';
-import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import {
   extractCodexRuntimeHookState,
   isCodexProcessCommand,
 } from './runtime-hooks.js';
 import { isProcessAlive } from './codex-liveness.js';
 import {
-  DaemonLedger,
   isInteractiveCodexCommand,
   isManagedDaemonCommand,
   mapConnectionsToClients,
-  mapReconnectedClients,
-  pidOfProcessUuid,
-  reviveLedgerSnapshot,
   type DaemonClient,
-  type LedgerRow,
-  type LedgerSnapshot,
 } from './codex-daemon.js';
 import type { SessionInfo } from '../types.js';
-import { normalizePath, parseRolloutFilename, peekRolloutMetadata, peekRolloutCwd, findRolloutsInDays, findMostRecentRollout, findActiveRollouts, findRolloutBySessionId, type SessionFile } from './rollout-discovery.js';
+import { DEFAULT_LOOKBACK_DAYS, normalizePath, parseRolloutFilename, peekRolloutMetadata, peekRolloutCwd, findRolloutsInDays, findMostRecentRollout, findActiveRollouts, findRolloutBySessionId, type SessionFile } from './rollout-discovery.js';
 export { peekRolloutMetadata, findMostRecentRollout, findActiveRollouts, findRolloutBySessionId, type SessionFile } from './rollout-discovery.js';
-import { getStateDatabaseCandidates } from './state-databases.js';
+import { databaseCandidates } from './state-databases.js';
 
-const DEFAULT_LOOKBACK_DAYS = 30;
 const TARGET_START_TOLERANCE_MS = 10 * 60 * 1000;
 const PANE_SNAPSHOT_STALE_TOLERANCE_MS = 30 * 1000;
 
@@ -345,28 +336,6 @@ function escapeSqlString(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function getLogDatabaseCandidates(): string[] {
-  const codexHome = getCodexHome();
-  let entries: string[];
-
-  try {
-    entries = fs.readdirSync(codexHome);
-  } catch {
-    return [];
-  }
-
-  const databases: { file: string; modified: number }[] = [];
-  for (const entry of entries) {
-    if (!/^logs(?:_\d+)?\.sqlite$/.test(entry)) continue;
-    const file = path.join(codexHome, entry);
-    try {
-      const stat = fs.statSync(file);
-      if (stat.isFile()) databases.push({ file, modified: stat.mtimeMs });
-    } catch { /* A schema may be retired during discovery. */ }
-  }
-  return databases.sort((left, right) => right.modified - left.modified).map(db => db.file);
-}
-
 interface ProcessTreeSnapshot {
   processIds: string[];
   commands: string[];
@@ -472,314 +441,6 @@ async function getProcessTreeSnapshot(
   };
 }
 
-// Rows per ledger query and queries per refresh: the first refresh of a
-// long-lived daemon catches up in bounded steps, later ones read only new rows.
-const DAEMON_LEDGER_BATCH = 2000;
-const DAEMON_LEDGER_MAX_BATCHES = 20;
-class DatabaseLedger extends DaemonLedger {
-  /** A complete, successful scan through the watermark of this exact revision. */
-  revision: string | null = null;
-  sharedReadAt = Number.NEGATIVE_INFINITY;
-  sharedWriteAt = Number.NEGATIVE_INFINITY;
-  readonly sharedName: string;
-  readonly databaseSharedName: string;
-  readonly realPath: string;
-  predecessor?: LedgerSnapshot;
-
-  constructor(
-    daemonPid: string,
-    readonly dbPath: string,
-    readonly dbIdentity: string,
-    readonly scope: string,
-    readonly ownerStartedAt?: number
-  ) {
-    super(daemonPid);
-    this.realPath = fs.realpathSync(dbPath);
-    this.sharedName = `${scope}-ledger-${getCodexDataNamespace()}`;
-    this.databaseSharedName = `${this.sharedName}-${path.basename(dbPath)}`;
-  }
-}
-const daemonLedgers = new Map<string, DatabaseLedger>();
-
-// Codex keeps the newest 1000 thread-less rows per process and 1000 rows per
-// thread, so a HUD started (or reloaded) late reads a pruned history: old
-// connections seem to begin hours after their TUI, and the resume row of a
-// long session is gone — the pane stayed unbound, or took the thread its
-// connection had left. HUDs of one Codex home therefore pass their ledgers
-// on through a state file: each folds it in once it knows its daemon's
-// process, and writes the union back at most every LEDGER_SHARE_INTERVAL_MS.
-const LEDGER_SHARE_INTERVAL_MS = 30_000;
-const LEDGER_SHARE_MAX_AGE_MS = DEFAULT_LOOKBACK_DAYS * THREAD_CANDIDATE_WINDOW_MS;
-interface SharedDaemonLedger {
-  dbPath: string;
-  dbIdentity: string;
-  ledger: LedgerSnapshot;
-  /** Kept across the first write by a reconnected sibling. */
-  predecessor?: LedgerSnapshot;
-}
-
-async function mergeSharedDaemonLedger(
-  ledger: DatabaseLedger, watermark: number, nowMs: number, clients?: readonly DaemonClient[]
-): Promise<void> {
-  if (!ledger.processUuid || nowMs - ledger.sharedReadAt < LEDGER_SHARE_INTERVAL_MS) {
-    return;
-  }
-  ledger.sharedReadAt = nowMs;
-  try {
-    // The namespace file also carries pre-upgrade evidence. A separate file
-    // lets concurrent live schema versions retain their pruned connections.
-    for (const name of [ledger.sharedName, ledger.databaseSharedName]) {
-      const shared = readSharedSnapshot(
-        name,
-        LEDGER_SHARE_MAX_AGE_MS,
-        (raw) => {
-          const value = (raw ?? {}) as Partial<SharedDaemonLedger>;
-          if (value.dbPath !== ledger.dbPath) return null;
-          const legacy = !Object.hasOwn(value, 'dbIdentity');
-          if (!legacy && value.dbIdentity !== ledger.dbIdentity) return null;
-          const snapshot = reviveLedgerSnapshot(value.ledger);
-          if (!snapshot || snapshot.lastRowId > watermark) return null;
-          const current = snapshot.processUuid === ledger.processUuid;
-          const prior = current ? reviveLedgerSnapshot(value.predecessor) : snapshot;
-          if (!legacy && ledger.scope === 'daemon' && prior && prior.processUuid !== ledger.processUuid &&
-            prior.lastRowId <= watermark && ledger.ownerStartedAt !== undefined && prior.connections.length &&
-            prior.connections.every(([, c]) => c.lastMs < ledger.ownerStartedAt!) &&
-            prior.lastRowId >= (ledger.predecessor?.lastRowId ?? 0)) ledger.predecessor = prior;
-          return current ? { snapshot, legacy } : null;
-        },
-        nowMs
-      );
-      if (!shared) continue;
-      // An in-process TUI requires a single connection even when a second
-      // one has lost every request row used to check the old snapshot.
-      if (shared.legacy && ledger.scope !== 'daemon' &&
-        shared.snapshot.connections.filter(([, c]) => c.client === 'codex-tui').length !== 1) continue;
-      const facts = shared.legacy ? await verifyLegacyDaemonLedger(ledger.dbPath, shared.snapshot,
-        ledger.scope === 'daemon' ? clients : [], ledger.connectedAtMs) : shared.snapshot;
-      if (!facts || (shared.legacy && readSqliteRevision(ledger.dbPath)?.identity !== ledger.dbIdentity)) continue;
-      const before = ledger.snapshot();
-      ledger.merge(facts);
-      if (!isDeepStrictEqual(before, ledger.snapshot())) ledger.revision = null;
-    }
-  } catch {
-    // Sharing is an aid; binding must never depend on it.
-  }
-}
-
-function shareDaemonLedger(
-  ledger: DatabaseLedger,
-  nowMs: number,
-  retainedConnections: ReadonlySet<number>
-): void {
-  if (!ledger.processUuid || nowMs - ledger.sharedWriteAt < LEDGER_SHARE_INTERVAL_MS) {
-    return;
-  }
-  ledger.sharedWriteAt = nowMs;
-  try {
-    ledger.prune(nowMs, retainedConnections);
-    const snapshot = ledger.snapshot();
-    if (snapshot) {
-      const name = getLogDatabaseCandidates().length > 1 ? ledger.databaseSharedName : ledger.sharedName;
-      writeSharedSnapshot(name,
-        { dbPath: ledger.dbPath, dbIdentity: ledger.dbIdentity, ledger: snapshot,
-          ...(ledger.predecessor ? { predecessor: ledger.predecessor } : {}) } satisfies SharedDaemonLedger, nowMs);
-    }
-  } catch {
-    // Sharing is an aid; binding must never depend on it.
-  }
-}
-
-/**
- * Bring the connection ledger of a managed daemon up to date (see
- * codex-daemon.ts). Only rows after the last one seen are read. Returns null
- * when no logs database is readable.
- */
-async function refreshDaemonLedger(
-  dbPath: string,
-  daemonPid: string,
-  sinceMs: number,
-  nowMs: number,
-  scope: string,
-  previous?: DatabaseLedger,
-  clients?: readonly DaemonClient[],
-  ownerStartedAt?: number
-): Promise<DatabaseLedger | null> {
-  const before = readSqliteRevision(dbPath);
-  if (!before || !/^\d+$/.test(daemonPid)) {
-    return null;
-  }
-
-  const key = `${dbPath}\n${daemonPid}\n${scope}`;
-  ownerStartedAt ??= previous?.scope === scope && previous.daemonPid === daemonPid ? previous.ownerStartedAt : undefined;
-  const pinned = previous?.dbPath === dbPath && previous.scope === scope && previous.daemonPid === daemonPid
-    ? previous : undefined;
-  let ledger = daemonLedgers.get(key) ?? pinned;
-  if (!ledger || ledger.dbIdentity !== before.identity || ledger.ownerStartedAt !== ownerStartedAt) {
-    daemonLedgers.delete(key);
-    ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);
-  }
-  if (before.version !== null && before.version === ledger.revision) {
-    await mergeSharedDaemonLedger(ledger, ledger.lastRowId, nowMs, clients);
-    return ledger;
-  }
-  ledger.revision = null;
-
-  const sinceSeconds = Math.max(0, Math.floor(sinceMs / 1000));
-  // Advance across unrelated rows too. Otherwise a quiet TUI rereads all
-  // traffic from busy neighbours on every poll. Bound the scan to this
-  // watermark so writes during the read are picked up next time.
-  const window = await ledgerWindow(dbPath, before.version, ledger.lastRowId, daemonPid, scope === 'daemon');
-  if (!window) return null;
-  const { watermark } = window;
-  if (window.skip) ledger.lastRowId = watermark;
-  if (watermark < ledger.lastRowId) {
-    // A restore or row-id reset can reuse this inode and the same process UUID.
-    // Retire its shared evidence before a smaller new watermark can grow past it.
-    for (const name of [ledger.sharedName, ledger.databaseSharedName]) {
-      const sharedPath = readSharedSnapshot(name, LEDGER_SHARE_MAX_AGE_MS,
-        raw => (raw as Partial<SharedDaemonLedger> | null)?.dbPath ?? null, nowMs);
-      if (sharedPath === dbPath) writeSharedSnapshot(name, null, nowMs);
-    }
-    invalidateInProcessTuis(dbPath);
-    daemonLedgers.delete(key);
-    ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);
-  }
-  for (let batch = 0; batch < DAEMON_LEDGER_MAX_BATCHES && ledger.lastRowId < watermark; batch++) {
-    // Newlines and the column separator are flattened so each row stays one
-    // line; the span header sits at the start of the body.
-    const sql = `
-SELECT id, ts, ts_nanos, COALESCE(thread_id, ''), COALESCE(process_uuid, ''), COALESCE(target, ''),
-  substr(replace(replace(replace(COALESCE(feedback_log_body, ''), char(10), ' '), char(13), ' '), char(31), ' '), 1, 1500)
-FROM logs
-WHERE id > ${ledger.lastRowId}
-  AND id <= ${watermark}
-  AND ts >= ${sinceSeconds}
-  AND ${ledgerPredicate(daemonPid, scope === 'daemon')}
-ORDER BY id
-LIMIT ${DAEMON_LEDGER_BATCH}
-`.trim();
-    const output = await querySqlite(dbPath, [sql]);
-    if (output === null) {
-      return null;
-    }
-
-    const rows: LedgerRow[] = [];
-    for (const line of output.split('\n')) {
-      if (!line) {
-        continue;
-      }
-      const [idRaw, tsRaw, nanosRaw, threadId = '', processUuid = '', target = '', body = ''] = line.split('\x1f');
-      const id = Number(idRaw);
-      const ts = Number(tsRaw);
-      const nanos = Number(nanosRaw);
-      if (!Number.isFinite(id) || !Number.isFinite(ts)) {
-        continue;
-      }
-      rows.push({
-        id,
-        tsMs: ts * 1000 + (Number.isFinite(nanos) ? nanos / 1_000_000 : 0),
-        threadId,
-        processUuid,
-        target,
-        body,
-      });
-    }
-    ledger.ingest(rows);
-    if (rows.length < DAEMON_LEDGER_BATCH) {
-      ledger.lastRowId = Math.max(ledger.lastRowId, watermark);
-      break;
-    }
-  }
-  // Recover shared identity before pairing; prune only after identifying
-  // the connections of surviving clients, including long-idle ones.
-  const after = readSqliteRevision(dbPath);
-  if (!after || after.identity !== before.identity) return null;
-  // A machine-wide process table can contain many daemons belonging to
-  // other accounts. Only a proven daemon or an unfinished scan uses a slot.
-  if (!daemonLedgers.has(key) && (ledger.processUuid || ledger.lastRowId < watermark)) {
-    if (daemonLedgers.size >= 4) daemonLedgers.delete(daemonLedgers.keys().next().value!);
-    daemonLedgers.set(key, ledger);
-  }
-  if (ledger.lastRowId === watermark && after.version === before.version) ledger.revision = after.version;
-  await mergeSharedDaemonLedger(ledger, watermark, nowMs, clients);
-  return ledger;
-}
-
-const reconnectCache = new WeakMap<DatabaseLedger, { key: string; atMs: number; pairs: Map<string, number> }>();
-
-async function recoverDaemonConnections(
-  daemonPid: string,
-  daemonStartedAtMs: number,
-  clients: DaemonClient[],
-  ledger: DatabaseLedger,
-  now: number
-): Promise<Map<string, number>> {
-  const dbPath = ledger.dbPath;
-  const oldClients = clients.filter(c => c.startMs < daemonStartedAtMs - 2000);
-  if (oldClients.length === 0) return new Map();
-  const key = `${ledger.processUuid}\n${ledger.predecessor?.lastRowId ?? ''}\n${oldClients.map(c => `${c.pid}:${c.startMs}`).join(',')}`;
-  const cached = reconnectCache.get(ledger);
-  if (cached?.key === key && now - cached.atMs < 60_000) return cached.pairs;
-  const since = Math.floor(Math.min(daemonStartedAtMs,
-    ...oldClients.map(c => c.startMs - 2_000)) / 1000);
-  // Cold reloads can recover after the old daemon disappeared. Bound both
-  // the time range and rows; truncated evidence must never produce a guess.
-  const limit = 10_000;
-  const output = await querySqlite(dbPath, [`SELECT id, ts, ts_nanos, COALESCE(thread_id, ''),
-    COALESCE(process_uuid, ''), COALESCE(target, ''),
-    substr(replace(replace(replace(COALESCE(feedback_log_body, ''), char(10), ' '), char(13), ' '), char(31), ' '), 1, 1500)
-    FROM logs WHERE ts >= ${since} AND ts <= ${Math.ceil(daemonStartedAtMs / 1000)}
-      AND process_uuid NOT LIKE 'pid:${daemonPid}:%'
-      AND (feedback_log_body LIKE 'app_server.request{%app_server.connection_id=%' OR feedback_log_body LIKE 'connected app-server%'
-        OR feedback_log_body LIKE 'composing running thread resume response thread_id=%'
-        OR (thread_id IS NOT NULL AND target IN ('codex_tui::app::recap', 'codex_tui::app::history_pagination')))
-    ORDER BY id LIMIT ${limit + 1}`]);
-  const rows: LedgerRow[] = [];
-  for (const line of output?.split('\n') ?? []) {
-    if (!line) continue;
-    const [id, ts, nanos, threadId, processUuid, target, body] = line.split('\x1f');
-    rows.push({ id: Number(id), tsMs: Number(ts) * 1000 + Number(nanos) / 1_000_000,
-      threadId, processUuid, body, target });
-  }
-  const previous = new Map<string, DaemonLedger>();
-  const transcripts = new Map<string, Set<string>>();
-  const starts = new Map(oldClients.map(client => [client.pid, client.startMs]));
-  if (output !== null && rows.length <= limit) {
-    const saved = ledger.predecessor;
-    if (saved) {
-      const book = new DaemonLedger(pidOfProcessUuid(saved.processUuid)!);
-      book.processUuid = saved.processUuid;
-      book.merge(saved);
-      previous.set(saved.processUuid, book);
-    }
-    for (const row of rows) {
-      const pid = pidOfProcessUuid(row.processUuid);
-      if (pid && (row.body.startsWith('app_server.request{') || row.body.startsWith('composing running thread resume response thread_id='))) {
-        if (!previous.has(row.processUuid)) previous.set(row.processUuid, new DaemonLedger(pid));
-      }
-      const started = pid && starts.get(pid);
-      if (pid && started && row.threadId && row.tsMs >= started && row.tsMs < daemonStartedAtMs) {
-        const tokens = row.body.split(/\s+/);
-        if ((row.target === 'codex_tui::app::recap' && row.body.startsWith('failed to generate thread recap ')) ||
-          (row.target === 'codex_tui::app::history_pagination' &&
-            row.body.startsWith('loading older transcript history page ') && tokens.includes('overlay=false'))) {
-          if (tokens.includes(`thread_id=${row.threadId}`)) {
-            const ids = transcripts.get(pid) ?? new Set<string>();
-            ids.add(row.threadId);
-            transcripts.set(pid, ids);
-          }
-        }
-      }
-    }
-    for (const [uuid, book] of previous) {
-      book.ingest(rows.filter(row => row.processUuid === uuid || row.body.startsWith('connected app-server')));
-    }
-  }
-  const pairs = mapReconnectedClients(clients, ledger.connections, [...previous.values()], daemonStartedAtMs, transcripts);
-  reconnectCache.set(ledger, { key, atMs: now, pairs });
-  return pairs;
-}
-
 function extractLogField(body: string, field: string): string | undefined {
   const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const match = body.match(new RegExp(`(?:^|[\\s{])${escaped}=([^\\s}]+)`));
@@ -808,7 +469,7 @@ SELECT
   ), '') AS body
 `.trim();
 
-  const candidates = getLogDatabaseCandidates();
+  const candidates = databaseCandidates('logs');
   const databases = knownLogDatabase ? [knownLogDatabase, ...candidates.filter(file => file !== knownLogDatabase)] : candidates;
   for (const dbPath of databases) {
     const output = await querySqlite(dbPath, [sql]);
@@ -1155,6 +816,7 @@ export class SessionFinder {
   private deepIdle = false;
   private daemonLink: DaemonLink | null = null;
   private otherLogsRevision: string | null = null;
+  private observedLogs: string[] = [];
   private freshSessionKey: string | null = null;
   private previousSessionId: string | undefined;
 
@@ -1228,7 +890,9 @@ export class SessionFinder {
     const current = this.currentSession;
     const mainPaneId = process.env.CODEX_HUD_MAIN_PANE;
     const paneChanged = this.observePane(mainPaneId ?? null);
-    if (paneChanged) force = true;
+    // An append can accompany a historical correction. The periodic proof
+    // must still run after writes stop, including in deep idle.
+    if (paneChanged || needsInProcessTuiRecheck(this.observedLogs, now)) force = true;
     let currentExists = !paneChanged && !!current && (fs.existsSync(current.path) || isLogBackedSession(current));
 
     if (current && currentExists) {
@@ -1390,6 +1054,14 @@ export class SessionFinder {
    * clamps an already-stretched interval back so recovery is prompt.
    */
   setDeepIdle(deepIdle: boolean): void {
+    // An established, repeatedly verified connection has already reached
+    // the normal cap. Avoid a second ramp through 18s, 27s and 40.5s that
+    // wakes an otherwise sleeping SQLite worker. Lifecycle polls, explicit
+    // checks and changes of ownership still bypass this interval.
+    if (deepIdle && !this.deepIdle && this.daemonLink && this.currentSession &&
+        this.fullResolveIntervalMs >= FULL_RESOLVE_INTERVAL_MAX_MS) {
+      this.fullResolveIntervalMs = FULL_RESOLVE_INTERVAL_DEEP_IDLE_MAX_MS;
+    }
     this.deepIdle = deepIdle;
     this.fullResolveIntervalMaxMs = deepIdle
       ? FULL_RESOLVE_INTERVAL_DEEP_IDLE_MAX_MS
@@ -1403,11 +1075,11 @@ export class SessionFinder {
     // Even with silent logs, a resumed thread can move in the state database
     // and the pane can acquire a different process. Keep checking both on
     // the full-resolve clock, without starting SQLite just to reread them.
-    if (!this.stateRevision || this.stateRevision !== databaseRevisions(getStateDatabaseCandidates())) {
+    if (!this.stateRevision || this.stateRevision !== databaseRevisions(databaseCandidates('state'))) {
       this.threadFactsCache.clear();
       return false;
     }
-    const others = getLogDatabaseCandidates().filter(file => file !== link.ledger.dbPath).sort();
+    const others = databaseCandidates('logs').filter(file => file !== link.ledger.dbPath).sort();
     if (this.otherLogsRevision === null || this.otherLogsRevision !== databaseRevisions(others)) return false;
     const panePid = await this.getPanePid(this.currentPaneId!);
     const tree = panePid ? await this.getProcessTree(panePid, now) : null;
@@ -1496,6 +1168,7 @@ export class SessionFinder {
     this.runtimeHookOverrides = [];
     this.runtimeHooksEnabled = null;
     this.daemonLink = null;
+    this.observedLogs = [];
     this.freshSessionKey = null;
     this.previousSessionId = undefined;
     return paneChanged;
@@ -1611,6 +1284,7 @@ export class SessionFinder {
     mainPaneId: string,
     now: number
   ): Promise<PaneThreadBinding> {
+    this.observedLogs = [];
     const panePid = await this.getPanePid(mainPaneId);
     if (!panePid) {
       this.runtimeHookOverrides = [];
@@ -1618,7 +1292,7 @@ export class SessionFinder {
       return { threadId: null, keepCurrent: this.boundViaProcess };
     }
 
-    const databases = getLogDatabaseCandidates();
+    const databases = databaseCandidates('logs');
     // A live launcher can still be starting its native TUI or daemon. Until
     // the connection is proved, refresh the tree on each full resolve: the
     // daemon can write a sibling's shell snapshot under this launcher pane.
@@ -1639,6 +1313,7 @@ export class SessionFinder {
     // modification order cannot establish which database owns this connection.
     const tui = processTree && [...processTree.processIds].reverse().find(pid => processTree.tuiPids.includes(pid));
     if (processTree && tui) {
+      this.observedLogs = databases;
       const connection = await this.resolvePaneConnection(processTree, tui, databases, now);
       if (connection) return connection;
     }
@@ -1724,9 +1399,9 @@ export class SessionFinder {
       if (!tree.daemonPids.length && !inProcess.has(tui)) {
         // The connect line can land after ps, before the next app-server
         // probe. A snapshot is already unsafe, even without a visible daemon.
-        const connected = await hasThreadlessLog(file, tui, starts.get(tui), 'connect');
+        const connected = await findThreadlessLogs(file, [tui], starts, 'connect');
         if (connected === null) unavailable = true;
-        else if (connected) unpaired = true;
+        else if (connected.has(tui)) unpaired = true;
         continue;
       }
       const result = inProcess.has(tui)
@@ -1742,7 +1417,8 @@ export class SessionFinder {
       else if (result) {
         matches.push(result);
         if (previous && file === known && result.tree === previous.tree && result.ledger === previous.ledger &&
-          this.otherLogsRevision !== null && this.otherLogsRevision === otherRevision(file)) break;
+          this.otherLogsRevision !== null && this.otherLogsRevision === otherRevision(file) &&
+          !needsInProcessTuiRecheck(paths)) break;
       }
     }
     // A copied database can contain the same PID, process UUID and connection
@@ -1951,7 +1627,7 @@ export class SessionFinder {
         // A periodic lookup of an unchanged row would recreate the worker
         // every cycle, even before the ten-minute deep-idle threshold.
         if (cached.stateVersion && cached.rolloutPath && fs.existsSync(cached.rolloutPath)) {
-          if (version === undefined) version = databaseRevisions(getStateDatabaseCandidates());
+          if (version === undefined) version = databaseRevisions(databaseCandidates('state'));
           if (version === cached.stateVersion) continue;
         }
         needsFetch.push(candidate.threadId);
@@ -1959,7 +1635,7 @@ export class SessionFinder {
     }
 
     if (needsFetch.length > 0) {
-      const stateDbs = getStateDatabaseCandidates();
+      const stateDbs = databaseCandidates('state');
       const revision = databaseRevisions(stateDbs);
       const fetched = await queryThreadFactsFromState(needsFetch, stateDbs);
       this.stateRevision = fetched !== null && revision && revision === databaseRevisions(stateDbs) ? revision : null;

@@ -64,9 +64,10 @@ function overviewHeading(
   }
   const first = sessions[0];
   const room = width - visualLength(heading) - 3;
-  const project = compact && sessions.length > 1 && room >= 4 && first.cwd && first.projectName &&
-    sessions.every(row => row.cwd === first.cwd) && sessions.some(row => row.title || row.label)
-    ? truncate(sanitizeTerminalText(first.projectName), Math.min(18, room)) : '';
+  const project = sessions.length > 1 && room >= 4 && first.cwd && first.projectName &&
+    sessions.every(row => row.cwd === first.cwd && row.projectName === first.projectName) &&
+    sessions.some(row => row.title || row.label)
+    ? truncate(sanitizeTerminalText(first.projectName), Math.min(compact ? 18 : 24, room)) : '';
   if (project) heading = project + ' · ' + heading;
   const append = (text: string) => {
     if (visualLength(heading + ' · ' + text) <= width) heading += ' · ' + text;
@@ -307,7 +308,7 @@ export function renderOverviewLayout(
     if (!count || session.freshPrompt) return phase;
     return phase + theme.warning(compactColumns ? ` Q${count}` : ` · ${count} to answer`);
   });
-  const phaseColumnWidth = Math.max(
+  let phaseColumnWidth = Math.max(
     ...phaseLabels.map((label) => visualLength(label))
   );
 
@@ -324,7 +325,7 @@ export function renderOverviewLayout(
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
   const ageDisplays = visible.map((session) =>
     colors.dim(
-      session.lastActivityAt ? `${formatAge(session.lastActivityAt)} ago` : '--'
+      session.lastActivityAt ? `${formatAge(session.lastActivityAt).padStart(3)} ago` : '--'
     )
   );
   const ageColumnWidth = Math.max(
@@ -379,6 +380,18 @@ export function renderOverviewLayout(
   const growAddress = Math.max(0, Math.min(spare, addressWidth - addressBudget));
   addressBudget += growAddress;
   spare -= growAddress;
+  // Reserve room for 9/10/100% and Thinking/Responding without ever taking
+  // the distinguishing end of an address or the task name to pad a number.
+  const hasContext = visible.some(row => row.contextUsage && !row.freshPrompt && !row.unavailable);
+  if (hasContext) {
+    const ctxPadding = Math.max(0, Math.min(spare, (compactColumns ? 4 : 9) - ctxColumnWidth));
+    ctxColumnWidth += ctxPadding;
+    spare -= ctxPadding;
+    ctxDisplays = ctxDisplays.map(text => ' '.repeat(ctxColumnWidth - visualLength(text)) + text);
+  }
+  const phasePadding = Math.max(0, Math.min(spare, 'Interrupted'.length - phaseColumnWidth));
+  phaseColumnWidth += phasePadding;
+  spare -= phasePadding;
   if (models.size > 1 && spare >= separatorWidth + modelColumnWidth) {
     showModel = true;
     spare -= separatorWidth + modelColumnWidth;
@@ -386,8 +399,7 @@ export function renderOverviewLayout(
   const showAge = visible.some(session => session.lastActivityAt) && spare >= separatorWidth + ageColumnWidth;
   if (showAge) spare -= separatorWidth + ageColumnWidth;
   const barWidth = layout.barWidth ?? 12;
-  if (barWidth > 0 && spare >= barWidth + 1 &&
-      visible.some(row => row.contextUsage && !row.freshPrompt && !row.unavailable)) {
+  if (barWidth > 0 && spare >= barWidth + 1 && hasContext) {
     ctxDisplays = visible.map((session, index) => {
       const bar = session.contextUsage && !session.freshPrompt && !session.unavailable
         ? remainingBar(session.contextUsage.percent, barWidth) : ' '.repeat(barWidth);

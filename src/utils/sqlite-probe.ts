@@ -26,6 +26,15 @@ export function statementKind(sql: string): string {
 const slowQueries: Record<string, number> = {};
 const diagnostics = { statements: 0, failures: 0, overBudget: 0, maxMs: 0, lastErrorCode: '' };
 
+export function sqliteErrorCode(error: unknown): string {
+  const failure = error as { code?: unknown; errcode?: unknown; killed?: boolean } | null;
+  if (failure?.killed) return 'ETIMEDOUT';
+  if (typeof failure?.code === 'number' && Number.isSafeInteger(failure.code)) return 'EXIT_' + failure.code;
+  const code = typeof failure?.code === 'string' && /^[A-Z_0-9]{1,64}$/.test(failure.code)
+    ? failure.code : 'UNKNOWN';
+  return typeof failure?.errcode === 'number' && Number.isSafeInteger(failure.errcode) ? code + ':' + failure.errcode : code;
+}
+
 /** Measure native synchronous work; log plans only for slow, read-only statements. */
 export function runSqliteStatement(db: Database, sql: string, now: () => number = performance.now.bind(performance)): Record<string, unknown>[] {
   const started = now();
@@ -36,11 +45,7 @@ export function runSqliteStatement(db: Database, sql: string, now: () => number 
     return result;
   } catch (error) {
     diagnostics.failures++;
-    const failure = error as { code?: unknown; errcode?: unknown } | null;
-    const code = typeof failure?.code === 'string' && /^[A-Z_0-9]{1,64}$/.test(failure.code)
-      ? failure.code : 'UNKNOWN';
-    diagnostics.lastErrorCode = typeof failure?.errcode === 'number'
-      ? `${code}:${failure.errcode}` : code;
+    diagnostics.lastErrorCode = sqliteErrorCode(error);
     throw error;
   } finally {
     const ms = Math.max(0, now() - started);
@@ -69,7 +74,50 @@ export function runSqliteStatement(db: Database, sql: string, now: () => number 
   }
 }
 
-export function getSqliteDiagnostics() { return { ...diagnostics, slowQueries: { ...slowQueries } }; }
+export function statementStats() { return { ...diagnostics, slowQueries: { ...slowQueries } }; }
+type StatementStats = ReturnType<typeof statementStats>;
+
+const byStage = { open: 0, init: 0, statement: 0, cli: 0, timeout: 0, worker: 0 };
+type Failure = { stage: keyof typeof byStage; code: string };
+const access = { attempts: 0, failures: 0, cacheHits: 0, coalesced: 0 };
+let lastFailure: (Failure & { at: number }) | undefined;
+let lastRecoveryAt: number | undefined;
+// Success in state.sqlite must not hide an outage in logs.sqlite. File
+// names stay process-local and the map only retains unresolved failures.
+const unresolved = new Map<string, number>();
+
+export function recordSqliteReuse(kind: 'cacheHits' | 'coalesced'): void {
+  access[kind]++;
+}
+
+/** Count each backend request once, including failures before prepare().
+ * A failed statement already appears in the worker's statement delta. */
+export function recordSqliteAccess(file: string, failure?: Failure, native?: StatementStats): void {
+  access.attempts++;
+  if (failure) {
+    access.failures++;
+    byStage[failure.stage]++;
+    lastFailure = { ...failure, at: Date.now() };
+    if (!unresolved.has(file) && unresolved.size >= 8) unresolved.delete(unresolved.keys().next().value!);
+    unresolved.set(file, (unresolved.get(file) ?? 0) + 1);
+  } else {
+    // A worker that exited with no queued request has no database owner.
+    // Its replacement's first successful query confirms recovery.
+    const workerRecovered = unresolved.delete('');
+    if (unresolved.delete(file) || workerRecovered) lastRecoveryAt = Date.now();
+  }
+  if (native || failure) mergeSqliteDiagnostics({
+    statements: 0, overBudget: 0, maxMs: 0, slowQueries: {}, ...native,
+    failures: failure ? 1 : 0, lastErrorCode: failure?.code ?? '',
+  });
+}
+
+export function getSqliteDiagnostics() {
+  return { ...statementStats(), access: {
+    ...access, byStage: { ...byStage }, consecutiveFailures: Math.max(0, ...unresolved.values()),
+    lastFailure, lastRecoveryAt,
+  } };
+}
 
 // Keep only nonempty seconds. Worker counters reset on retirement, so
 // account for deltas in the renderer, which survives worker replacement.
@@ -96,7 +144,7 @@ export function recentSqliteActivity() {
 }
 
 /** Aggregate worker deltas without losing doctor/runtime metrics on the main thread. */
-export function mergeSqliteDiagnostics(delta: ReturnType<typeof getSqliteDiagnostics>): void {
+export function mergeSqliteDiagnostics(delta: StatementStats): void {
   const now = Math.floor(performance.now() / 1000);
   if (recent.at(-1)?.at !== now) {
     trim(now);

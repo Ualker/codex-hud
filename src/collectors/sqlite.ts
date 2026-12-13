@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mergeSqliteDiagnostics, SQLITE_BUSY_TIMEOUT_MS, statementKind } from '../utils/sqlite-probe.js';
+import { recordSqliteAccess, recordSqliteReuse, sqliteErrorCode, SQLITE_BUSY_TIMEOUT_MS, statementKind } from '../utils/sqlite-probe.js';
 import { startProbe } from '../utils/probe-latency.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { logHudError } from '../utils/hud-log.js';
@@ -12,8 +12,11 @@ const exec = promisify(execFile);
 const TIMEOUT_MS = 8000;
 const CACHE_MS = 750;
 const WORKER_IDLE_MS = 30_000;
+// Quiet panes still check their own connection every two seconds. Once
+// they mostly reuse a sibling's checks, release the worker between walks.
+const QUIET_WORKER_MS = 8_000;
 interface Reply { value: string | null; supported: boolean }
-interface Pending { resolve: (reply: Reply) => void; timer: NodeJS.Timeout }
+interface Pending { file: string; resolve: (reply: Reply) => void; timer: NodeJS.Timeout }
 let worker: Worker | undefined;
 // POSIX close() drops locks on the same inode held by any thread in
 // this process. Keep header probes open while SQLite may own a WAL map.
@@ -25,16 +28,26 @@ let nativeSupported = Number(process.versions.node.split('.')[0]) >= 22;
 let sequence = 0;
 let deepIdle = false;
 let workerStarts = 0;
+let retirements = 0;
+let lastRetiredQuery = -Infinity;
+let frequentReads = false;
+let lastRead = -Infinity;
 let lastQueryAt: number | undefined;
 let lastQueryKind: string | undefined;
+
+export function isSqliteSleeping(): boolean {
+  return deepIdle && nativeSupported && !worker && retirements > 0;
+}
 
 /** A busy neighbour can keep our log checks active even when our own pane
  * has been quiet for hours. Limit private page caches without delaying checks. */
 export function setSqliteDeepIdle(idle: boolean): void {
   if (idle === deepIdle) return;
   deepIdle = idle;
+  frequentReads = false;
   if (idle) for (const cache of caches.values()) cache.entries.clear();
   worker?.postMessage({ type: 'idle', idle });
+  if (worker && !pending.size) scheduleIdleRelease();
 }
 const pending = new Map<number, Pending>();
 
@@ -54,6 +67,8 @@ let idleRetirement: Promise<unknown> | undefined;
 export async function releaseIdleSqliteWorker(): Promise<void> {
   if (!worker || pending.size > 0) return;
   const idleWorker = worker;
+  retirements++;
+  lastRetiredQuery = lastRead;
   worker = undefined;
   workerResources = undefined;
   clearTimeout(idleTimer);
@@ -65,14 +80,16 @@ export async function releaseIdleSqliteWorker(): Promise<void> {
 
 function scheduleIdleRelease(): void {
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => { void releaseIdleSqliteWorker(); }, WORKER_IDLE_MS);
+  const ttl = deepIdle && !frequentReads ? QUIET_WORKER_MS : WORKER_IDLE_MS;
+  const remaining = Math.max(0, ttl - (performance.now() - lastRead));
+  idleTimer = setTimeout(() => { void releaseIdleSqliteWorker(); }, remaining);
   idleTimer.unref();
 }
 
 /** Optional resource sampling for diagnostics/benchmarks, never query work. */
 export function getSqliteWorkerResources(refresh: boolean = false) {
   if (refresh && worker) worker.postMessage({ type: 'resources' });
-  return { active: Boolean(worker), pending: pending.size, starts: workerStarts,
+  return { active: Boolean(worker), pending: pending.size, starts: workerStarts, retirements,
     reason: !nativeSupported ? 'cli' : pending.size ? 'query' : worker ? 'idle-timeout'
       : retiringWorker || idleRetirement ? 'stopping' : 'stopped',
     lastQueryAt, lastQueryKind,
@@ -80,8 +97,12 @@ export function getSqliteWorkerResources(refresh: boolean = false) {
     ...(worker ? workerResources : {}) };
 }
 
-function releaseWorker(failedWorker: Worker): void {
+function failWorker(failedWorker: Worker, stage: 'worker' | 'timeout', code: string): void {
   if (worker !== failedWorker) return;
+  // One incident can cancel a queue and then emit both error and exit.
+  // Retire ownership before resolving waiters so it is counted only once.
+  recordSqliteAccess(pending.values().next().value?.file ?? '', { stage, code });
+  logHudError('sqlite-worker', `${stage} ${code}, cancelling ${pending.size} queued reads`);
   worker = undefined;
   workerResources = undefined;
   retiringWorker = failedWorker;
@@ -102,6 +123,9 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
   // accumulate replacement workers behind a stuck read-only statement.
   if (retiringWorker) return Promise.resolve({ value: null, supported: true });
   if (!worker) {
+    // If a shorter idle lease cost us a restart, stay warm for the
+    // ordinary interval. A regular 10s probe must not churn workers.
+    frequentReads = performance.now() - lastRetiredQuery < WORKER_IDLE_MS;
     // Do not inherit runtime instrumentation/preloads: they belong to the HUD
     // main thread and may otherwise overwrite its diagnostic snapshot.
     const created = new Worker(new URL('./sqlite-worker.js', import.meta.url), { execArgv: [], stdout: true, stderr: true });
@@ -119,21 +143,22 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
       if (!request || worker !== created) return;
       pending.delete(message.id);
       clearTimeout(request.timer);
-      mergeSqliteDiagnostics(message.diagnostics);
+      if (message.supported) recordSqliteAccess(request.file, message.failure, message.diagnostics);
       request.resolve(message);
       if (pending.size === 0) {
+        lastRead = performance.now();
         created.unref();
         if (message.supported) scheduleIdleRelease();
         else void releaseIdleSqliteWorker();
       }
     });
-    created.on('error', error => { logHudError('sqlite-worker', error); releaseWorker(created); });
-    created.once('exit', () => {
+    created.on('error', error => failWorker(created, 'worker', sqliteErrorCode(error)));
+    created.once('exit', code => {
       // terminate() is asynchronous. Only the exit event proves that the
       // thread can no longer be inside SQLite, including timeout recovery.
       if (headerFiles === files) headerFiles = undefined;
       for (const fd of files.values()) fs.closeSync(fd);
-      releaseWorker(created);
+      failWorker(created, 'worker', 'EXIT_' + code);
     });
   }
   const active = worker;
@@ -141,13 +166,13 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
   return new Promise(resolve => {
     const id = ++sequence;
     const timer = setTimeout(() => {
-      logHudError('sqlite-worker', `Read-only query exceeded ${TIMEOUT_MS}ms; restarting worker`);
-      releaseWorker(active);
+      failWorker(active, 'timeout', 'ETIMEDOUT');
     }, TIMEOUT_MS);
-    pending.set(id, { resolve, timer });
+    pending.set(id, { file, resolve, timer });
     lastQueryAt = Date.now();
     lastQueryKind = statementKind(statements.at(-1) ?? '');
-    active.postMessage({ id, file, statements });
+    try { active.postMessage({ id, file, statements }); }
+    catch (error) { failWorker(active, 'worker', sqliteErrorCode(error)); }
   });
 }
 
@@ -267,7 +292,12 @@ function trimCache(cache: QueryCache, now: number): void {
 
 async function execute(file: string, statements: string[]): Promise<string | null> {
   if (nativeSupported) {
-    const reply = await queryWorker(file, statements);
+    let reply: Reply;
+    try { reply = await queryWorker(file, statements); }
+    catch (error) {
+      recordSqliteAccess(file, { stage: 'worker', code: sqliteErrorCode(error) });
+      return null;
+    }
     nativeSupported = reply.supported;
     if (nativeSupported) return reply.value;
   }
@@ -275,8 +305,12 @@ async function execute(file: string, statements: string[]): Promise<string | nul
     const result = await exec('sqlite3', ['-readonly', '-cmd', `.timeout ${SQLITE_BUSY_TIMEOUT_MS}`, '-separator', '\x1f', file, statements.join(';\n') + ';'], {
       encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024,
     });
+    recordSqliteAccess(file);
     return result.stdout.trimEnd();
-  } catch { return null; }
+  } catch (error) {
+    recordSqliteAccess(file, { stage: 'cli', code: sqliteErrorCode(error) });
+    return null;
+  }
 }
 
 /** Results stay in memory unless the caller guarantees metadata-only columns.
@@ -296,9 +330,15 @@ export async function querySqlite(file: string, statements: string[], scope: Que
       if (now - cache.readAt >= 100) readShared(cache, now);
       cached = cache.entries.get(key);
     }
-    if (cached && now - cached.at <= CACHE_MS && cached.at <= now) return cached.value;
+    if (cached && now - cached.at <= CACHE_MS && cached.at <= now) {
+      recordSqliteReuse('cacheHits');
+      return cached.value;
+    }
     const active = cache.pending.get(key);
-    if (active) return await active;
+    if (active) {
+      recordSqliteReuse('coalesced');
+      return await active;
+    }
     const request = execute(file, statements).then(value => {
       // Never cache failures, large ledger answers or reads spanning a write.
       if (value !== null && value.length < 32_000 && readSqliteRevision(file)?.version === version) {

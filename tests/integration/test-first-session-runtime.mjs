@@ -29,7 +29,9 @@ try {
   watcher = createSessionWatcher();
   const seen = []; watcher.onChange(file => { seen.push(file); }); watcher.start();
   const session = 'codex-hud-first-use';
-  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', session, '-x', '120', '-y', '30', 'exec sleep 120']);
+  // Exercise the real liveness and strict checks with a harmless local TUI.
+  fs.writeFileSync(path.join(root, 'codex'), '#!/usr/bin/env node\nsetTimeout(() => {}, 120000);\n', { mode: 0o755 });
+  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', session, '-x', '120', '-y', '30', '-c', root, process.execPath, 'codex']);
   const { server, pane: main } = readTmuxPaneIdentity(tmux, session);
   const mainPid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
   const command = `cd ${quote(root)} && exec env CODEX_HUD_CWD=${quote(root)} CODEX_HUD_MAIN_PANE=${quote(main)} CODEX_HUD_TMUX_SESSION=${session} CODEX_HUD_HEIGHT_FIT=0 CODEX_HUD_LOG_FILE=${quote(path.join(root, 'hud.log'))} bash ${quote(path.join(process.cwd(), 'bin/codex-hud-renderer'))}`;
@@ -81,6 +83,10 @@ try {
   assert.notEqual(refreshed.pid, current.pid);
   assert.equal(refreshed.binding.sessionId, id);
   assert.equal(snapshot('bound').ownerPid, refreshed.pid);
+  const report = JSON.parse(execFileSync(path.join(process.cwd(), 'bin/codex-hud'), ['--doctor', '--strict', '--json'],
+    { env: { ...env, PATH: root + path.delimiter + env.PATH }, timeout: 15000, encoding: 'utf8' }));
+  assert.equal(report.strict.ok, true, JSON.stringify(report.strict));
+  assert.equal(report.strict.checked, 1);
   assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), mainPid);
   assert.doesNotMatch(fs.existsSync(path.join(root, 'hud.log')) ? fs.readFileSync(path.join(root, 'hud.log'), 'utf8') : '', /sessions directory not found/);
   console.log('test-first-session-runtime: PASS (missing root, watcher, real binding, main pane preserved)');

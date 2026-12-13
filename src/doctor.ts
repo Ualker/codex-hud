@@ -6,10 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readPss, RuntimeWatch } from './utils/runtime-samples.js';
 import { getCodexDataNamespace, getCodexHome, getSessionsDir } from './utils/codex-path.js';
-import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './utils/diagnostics.js';
 import { buildState, formatRuntime, summarizeRuntime } from './utils/runtime-summary.js';
 import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
+import { checkDeployment, decodeOption, type Registration } from './utils/strict-doctor.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors: string[] = [];
@@ -48,7 +48,7 @@ async function printPathChecks(): Promise<void> {
   process.exitCode = errors.length;
 }
 
-async function printJsonReport(): Promise<void> {
+async function printReport(strict: boolean, json: boolean): Promise<void> {
   const namespace = getCodexDataNamespace();
   let sqlite: { backend: string; message?: string };
   try {
@@ -58,7 +58,7 @@ async function printJsonReport(): Promise<void> {
     sqlite = { backend: 'unavailable', message: 'Install sqlite3 CLI or use Node.js 22.13+ with node:sqlite enabled.' };
     errors.push(`sqlite: ${sqlite.message}`);
   }
-  const live = await inspectRuntime(namespace);
+  const live = await inspectRuntime(namespace, strict);
   if (live.error) errors.push(live.error);
   const report = { schemaVersion: 1, generatedAt: new Date().toISOString(), node: process.version, namespace,
     sqlite,
@@ -68,33 +68,61 @@ async function printJsonReport(): Promise<void> {
     codexHome, sessionsDir,
     notifyConfigured: Boolean(process.env.CODEX_HUD_NOTIFY_CMD),
     panes: live.panes, summary: live.summary, errors };
-  process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+  if (!strict) {
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    return;
+  }
+  const result = await checkDeployment(root, namespace, report.hud.buildPending, live.sessions, live.panes, errors);
+  process.exitCode = result.ok ? 0 : 1;
+  if (json) {
+    process.stdout.write(JSON.stringify({ ...report, strict: result }, null, 2) + '\n');
+    return;
+  }
+  console.log(`Strict deployment check ${result.ok ? 'passed' : 'failed'} · ${result.checked} HUDs checked`);
+  for (const issue of result.issues) {
+    const target = [issue.tmuxSession, issue.pane].filter(Boolean).join(' ');
+    console.log(`  [${issue.code}] ${target ? target + ' · ' : ''}${issue.message}`);
+  }
 }
 
-async function inspectRuntime(namespace: string) {
+async function inspectRuntime(namespace: string, strict = false) {
   const mtime = attempt(() => fs.statSync(path.join(root, 'dist/index.js')).mtimeMs);
   const buildId = currentBuildId(root);
   const panes = [];
+  const sessions = new Map<string, Registration>();
   let errorMessage: string | undefined;
+  let source = 'diagnostics';
   try {
+    // Loading the renderer's diagnostics can itself fail after a partial
+    // install. Keep the deployment report usable in that case.
+    const { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } = await import('./utils/diagnostics.js');
+    source = 'tmux';
     const noStart = await exec('tmux', ['-N', '-V'], { timeout: 3000 }).then(() => ['-N'], () => []);
+    // Request ownership and binding from the same server snapshot as the
+    // diagnostic. Keep these extra fields out of the public pane payload.
+    const prefix = strict ? '#{session_id}\t#{@codex_hud_root}\t#{@codex_hud_namespace}\t#{@codex_hud_main_pane}\t#{@codex_hud_bound}\t' : '';
     const format = `#{session_name} #{pane_id} #{pane_dead} #{@codex_hud_pane} #{pane_pid} #{${DIAGNOSTICS_OPTION}}`;
-    const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F', format], {
-      timeout: 3000, maxBuffer: 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
+    const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F', prefix + format], {
+      timeout: 3000, maxBuffer: (strict ? 10 : 1) * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
     });
-    for (const line of stdout.split('\n')) {
+    for (const row of stdout.split('\n')) {
+      if (!row) continue;
+      const fields = strict ? row.split('\t') : [];
+      const line = strict ? fields.pop()! : row;
       // tmux 3.8 clears pane_pid on exit. Keep dead panes visible even
       // when no diagnostic snapshot was published before the failure.
-      const match = /^(.+) (%\d+) ([01]) (%\d+) (\d*)(?: (\S+))? *$/.exec(line);
-      if (!match || match[2] !== match[4])
-        continue;
-      let runtime: Record<string, unknown> | null = null;
-      try {
-        const value = JSON.parse(Buffer.from(match[6] ?? '', 'base64').toString('utf8'));
-        if (value && typeof value === 'object')
-          runtime = value;
+      const match = /^(.+) (%\d+) ([01]) (\S*) (\d*)(?: (\S+))? *$/.exec(line);
+      if (strict && (!match || fields.length !== 5)) throw new Error('Incomplete tmux pane inventory.');
+      if (!match || (!strict && match[2] !== match[4])) continue;
+      const runtime = decodeOption(match[6] ?? '');
+      if (strict) {
+        const [id, checkout, marker, main, bound] = fields;
+        const session = sessions.get(id) ?? { session: match[1], checkout, namespace: marker, hud: match[4],
+          main, bound, runtime, panes: new Map() };
+        session.panes.set(match[2], { pid: Number(match[5]), dead: match[3] === '1' });
+        sessions.set(id, session);
       }
-      catch { /* Older HUD. */ }
+      if (match[2] !== match[4]) continue;
       if (runtime?.namespace && runtime.namespace !== namespace) continue;
       const scopeVerified = runtime?.namespace === namespace;
       let alive = false;
@@ -124,9 +152,9 @@ async function inspectRuntime(namespace: string) {
   catch (error) {
     const { stderr } = error as { stderr?: string };
     const noServer = /(?:no server running|(?:error connecting to|connect failed).*\((?:No such file or directory|Connection refused)\))/.test(stderr ?? '');
-    if (!noServer) errorMessage = `tmux: ${error instanceof Error ? error.message : String(error)}`;
+    if (!noServer) errorMessage = `${source}: ${error instanceof Error ? error.message : String(error)}`;
   }
-  return { mtime, buildId, panes, summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
+  return { mtime, buildId, panes, sessions: [...sessions.values()], summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
 }
 
 async function watchRuntime(seconds: number) {
@@ -141,17 +169,16 @@ async function watchRuntime(seconds: number) {
       process.exitCode = 1;
       return;
     }
-    const delta = watch.update(live.panes);
+    const delta = watch.describe(live.panes);
     const summary = live.summary;
     const lines = [new Date().toISOString(), `${summary.fresh}/${summary.total} fresh`,
-      `${summary.bound} bound`, `${summary.deepIdle} idle`, `${summary.sqliteWorkers} workers`,
+      `${summary.bound} bound`, `${summary.deepIdle} idle`,
       `${summary.pendingBytes} B backlog`];
+    if (summary.workerSamples) lines.push(`workers ${summary.sqliteWorkers}`);
     if (summary.memorySamples) lines.push(`RSS ${(summary.rssBytes / 1048576).toFixed(1)} MiB`);
     if (summary.pssSamples) lines.push(`PSS ${(summary.pssBytes / 1048576).toFixed(1)} MiB (${summary.pssSamples})`);
-    if (delta.pairs) {
-      lines.push(`Δ ${delta.pairs} HUDs · ${delta.statements} native SQL, ${delta.slow} slow, ${delta.failures} failed`);
-      if (delta.cpuPairs) lines.push(`${delta.cpuMs.toFixed(1)} ms CPU (${delta.cpuPairs})`);
-    } else lines.push(first ? 'baseline' : 'no comparable new samples');
+    if (delta.length) lines.push(...delta);
+    else lines.push(first ? 'baseline' : 'no comparable new samples');
     console.log(lines.join(' · '));
     first = false;
     const remaining = until - performance.now();
@@ -164,4 +191,4 @@ async function watchRuntime(seconds: number) {
 // self-check also conveys failed path checks through its process status.
 if (process.argv[2] === '--text-paths') await printPathChecks();
 else if (process.argv[2] === '--watch') await watchRuntime(Number(process.argv[3] ?? Infinity));
-else await printJsonReport();
+else await printReport(process.argv.includes('--strict'), process.argv.includes('--json'));

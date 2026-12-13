@@ -1,5 +1,5 @@
 import * as fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -13,34 +13,65 @@ const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 8000;
 const START_TTL_MS = 750;
 const PARTICIPANT_TTL_MS = 60_000;
+const GATHER_MS = 12;
 
-type StartFact = [pid: string, startedAt: number, checkedAt: number, requestedAt: number];
+interface Participant {
+  pid: string;
+  birth?: number;
+  checked: number;
+  requested: number;
+  probe?: string;
+  claimedAt?: number;
+}
 
-function reviveStarts(raw: unknown): StartFact[] | null {
+function reviveStarts(raw: unknown): Participant[] | null {
   return Array.isArray(raw) && raw.length <= 512 && raw.every(row =>
-    Array.isArray(row) && row.length === 4 && typeof row[0] === 'string' && /^\d+$/.test(row[0]) &&
-    row.slice(1).every(Number.isFinite)) ? raw : null;
+    row && typeof row.pid === 'string' && /^\d+$/.test(row.pid) &&
+    Number.isFinite(row.checked) && Number.isFinite(row.requested) &&
+    (row.birth === undefined || Number.isFinite(row.birth)) &&
+    (row.probe === undefined || (typeof row.probe === 'string' && Number.isFinite(row.claimedAt)))) ? raw : null;
 }
 
-/** Older entries are only hints about which live PIDs to re-sample together.
- * A cached birth is usable for at most 750 ms from its original observation. */
-function recentParticipants(key: string, now: number): Map<string, StartFact> {
+// Old rows only suggest which live PIDs to include in the next ps call.
+// Their birth times are valid for 750 ms, regardless of later writes.
+function recentParticipants(key: string, now: number): Map<string, Participant> {
   const rows = readSharedSnapshot(key, PARTICIPANT_TTL_MS, reviveStarts, now) ?? [];
-  return new Map(rows.filter(([, , checked, requested]) =>
-    checked <= now && requested <= now && now - requested <= PARTICIPANT_TTL_MS).map(row => [row[0], row]));
+  const known = new Map<string, Participant>();
+  for (const row of rows) {
+    if (row.checked > now || row.requested > now || now - row.requested > PARTICIPANT_TTL_MS) continue;
+    if (row.claimedAt !== undefined && (row.claimedAt > now || now - row.claimedAt >= PROBE_TIMEOUT_MS)) {
+      delete row.probe;
+      delete row.claimedAt;
+    }
+    known.set(row.pid, row);
+  }
+  return known;
 }
 
-function publish(key: string, births: Map<string, number>, requested: Set<string>, checked: number): void {
-  if (!births.size) return;
-  const merged = recentParticipants(key, Date.now());
-  for (const [pid, started] of births) {
-    const previous = merged.get(pid);
-    if (previous && previous[2] > checked) continue;
-    const requestedAt = requested.has(pid) ? checked : previous?.[3];
-    if (requestedAt !== undefined) merged.set(pid, [pid, started, checked, requestedAt]);
+// Serialize only the synchronous read/modify/write, never the slow ps call.
+// A crashed or unwritable claim must not hold up discovery of a new process.
+async function updateParticipants(
+  key: string, edit: (rows: Map<string, Participant>, now: number) => boolean
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 24; attempt++) {
+    const release = claimSharedRefresh(key);
+    if (typeof release === 'function') {
+      try {
+        const now = Date.now();
+        const rows = recentParticipants(key, now);
+        if (edit(rows, now)) {
+          writeSharedSnapshot(key, [...rows.values()].sort((a, b) => a.requested - b.requested).slice(-512));
+        }
+        return true;
+      } finally {
+        release();
+      }
+    }
+    // The previous holder can unlink between the failed exclusive create
+    // and the stat. In that race the helper returns undefined, not 'busy'.
+    await pause(1);
   }
-  const rows = [...merged.values()].sort((a, b) => a[3] - b[3]).slice(-512);
-  writeSharedSnapshot(key, rows);
+  return false;
 }
 
 /** Boot time from /proc/stat (Linux); null elsewhere. */
@@ -82,108 +113,133 @@ export async function getProcessStartTimesMs(pids: readonly string[]): Promise<M
     return starts;
   }
 
-  const batch = await queueStartProbe(`process-starts-${getCodexDataNamespace()}`, valid);
-  for (const pid of valid) {
-    const birth = batch.get(pid);
-    if (birth !== undefined) starts.set(pid, birth);
-  }
-  return starts;
-}
-
-interface Batch {
-  requested: Set<string>;
-  running: boolean;
-  result: Promise<Map<string, number>>;
-}
-const batches = new Map<string, Batch>();
-
-// Requests arriving on the same tick can have different PID lists. Later
-// callers asking for a subset also share the outstanding subprocess.
-function queueStartProbe(key: string, pids: string[]): Promise<Map<string, number>> {
-  const current = batches.get(key);
-  if (current) {
-    if (!current.running) for (const pid of pids) current.requested.add(pid);
-    if (pids.every(pid => current.requested.has(pid))) return current.result;
-  }
-  const batch: Batch = {
-    requested: new Set(pids),
-    running: false,
-    result: Promise.resolve().then(() => {
-      batch.running = true;
-      return collectStarts(key, batch.requested);
-    }).finally(() => {
-      if (batches.get(key) === batch) batches.delete(key);
-    }),
-  };
-  batches.set(key, batch);
-  return batch.result;
-}
-
-async function collectStarts(key: string, requested: Set<string>): Promise<Map<string, number>> {
+  // Share individual PID observations, not the completion of a whole
+  // request. A caller needing only one PID can finish independently.
+  const key = `process-starts-${getCodexDataNamespace()}`;
+  await Promise.resolve(); // let a same-turn process-table walk start first
   const table = await processTableStarts();
   const now = Date.now();
   const known = recentParticipants(key, now);
-  const starts = new Map<string, number>();
-  const fromTable = new Map<string, number>();
   const missing = new Set<string>();
-  for (const pid of requested) {
+  const fromTable = new Map<string, number>();
+  const freshTable = table && table.checkedAt <= now && now - table.checkedAt <= START_TTL_MS ? table : undefined;
+  // A slow walk can finish after a newer, targeted lookup has started.
+  const newerThanWalk = (row?: Participant) =>
+    freshTable && row && Math.max(row.checked, row.claimedAt ?? 0) > freshTable.startedAt;
+  for (const pid of valid) {
     const fact = known.get(pid);
     const birth = table?.births.get(pid);
-    if (table && table.checkedAt <= now && now - table.checkedAt <= START_TTL_MS &&
-      (!fact || table.checkedAt >= fact[2])) {
+    if (freshTable && !newerThanWalk(fact)) {
       if (birth !== undefined && isProcessAlive(pid)) {
         starts.set(pid, birth);
-        if (!fact || fact[1] !== birth || fact[2] !== table.checkedAt) fromTable.set(pid, birth);
+        if (!fact || fact.birth !== birth || fact.checked !== freshTable.checkedAt) fromTable.set(pid, birth);
       } else missing.add(pid);
     } else if (birth !== undefined && pid === String(process.pid)) {
-      // The first HUD advertisement may follow a slow SQLite lookup. Our
-      // own PID cannot be recycled during this local walk's lifetime. Never
+      // Our own PID cannot be recycled while this HUD is running. Do not
       // renew an expired observation in the shared cache on this path.
       starts.set(pid, birth);
-    } else if (fact && now - fact[2] <= START_TTL_MS && isProcessAlive(pid)) {
-      starts.set(pid, fact[1]);
+    } else if (fact?.birth !== undefined && now - fact.checked <= START_TTL_MS && isProcessAlive(pid)) {
+      starts.set(pid, fact.birth);
     } else missing.add(pid);
   }
-  if (table) publish(key, fromTable, requested, table.checkedAt);
-  if (!missing.size) return starts;
-
-  // Include recently requested peers whose facts have also expired. Do not
-  // renew a still-valid fact merely because another PID was requested.
-  const targets = new Set(missing);
-  for (const [pid, , checked] of known.values()) {
-    if (targets.size >= 128) break;
-    if (!starts.has(pid) && now - checked > START_TTL_MS && isProcessAlive(pid)) targets.add(pid);
-  }
-  // Identical concurrent probes share a claim. A newly appearing PID changes
-  // the set immediately, so it never waits behind an unrelated process walk.
-  const digest = createHash('sha256').update([...targets].sort().join(',')).digest('hex').slice(0, 16);
-  const claim = `${key}-${digest}`;
-  const deadline = performance.now() + PROBE_TIMEOUT_MS;
-  let release = claimSharedRefresh(claim);
-  try {
-    // On a busy Mac a single ps can take several seconds. Spawning one
-    // fallback per waiter while it is still running only compounds the load.
-    for (let delay = 10; release === 'busy'; delay = Math.min(delay * 2, 250)) {
-      await pause(delay);
-      release = claimSharedRefresh(claim);
-      const at = Date.now();
-      const latest = recentParticipants(key, at);
-      for (const pid of missing) {
-        const fact = latest.get(pid);
-        if (fact && fact[2] >= now && at - fact[2] <= START_TTL_MS && isProcessAlive(pid)) {
-          starts.set(pid, fact[1]);
-          missing.delete(pid);
-        }
+  if (table && fromTable.size) {
+    await updateParticipants(key, rows => {
+      for (const [pid, birth] of fromTable) {
+        if (newerThanWalk(rows.get(pid))) continue;
+        rows.set(pid, { pid, birth, checked: table.checkedAt, requested: table.checkedAt });
       }
-      if (!missing.size || performance.now() >= deadline) return starts;
+      return true;
+    });
+  }
+  if (missing.size) await refreshStarts(key, missing, starts, freshTable?.startedAt);
+  return starts;
+}
+
+async function refreshStarts(
+  key: string, missing: Set<string>, starts: Map<string, number>, tableAt?: number
+): Promise<void> {
+  const deadline = performance.now() + PROBE_TIMEOUT_MS;
+  const probe = randomUUID();
+  let registered = false;
+  function unclaimed(rows: Map<string, Participant>, now: number): Set<string> {
+    const targets = new Set<string>();
+    for (const pid of missing) {
+      const row = rows.get(pid);
+      if (row?.birth !== undefined && (tableAt === undefined || row.checked > tableAt) &&
+        now - row.checked <= START_TTL_MS && isProcessAlive(pid)) {
+        starts.set(pid, row.birth);
+        missing.delete(pid);
+      } else if (!row?.probe) targets.add(pid);
     }
-    const timeout = Math.max(1, Math.floor(deadline - performance.now()));
-    const births = await probeStarts(targets, timeout);
-    publish(key, births, requested, Date.now());
-    for (const [pid, birth] of births) starts.set(pid, birth);
-    return starts;
-  } finally {
-    if (typeof release === 'function') release();
+    return targets;
+  }
+  for (let delay = GATHER_MS; missing.size && performance.now() < deadline; delay = Math.min(delay * 2, 80)) {
+    if (delay > GATHER_MS) {
+      // Waiting readers need only a read-only snapshot, even when seven
+      // HUDs wake together. Do not contend for a lock just to poll.
+      const at = Date.now();
+      if (!unclaimed(recentParticipants(key, at), at).size) {
+        if (missing.size) await pause(delay);
+        continue;
+      }
+    }
+    let targets = new Set<string>();
+    const shared = await updateParticipants(key, (rows, now) => {
+      // A peer may have published just before we acquired the claim.
+      targets = unclaimed(rows, now);
+      if (!targets.size) return false;
+
+      // Allow a short window for readers with different, overlapping cold
+      // sets (one daemon, many TUIs) to register before launching one ps.
+      if (!registered && [...targets].some(pid => rows.get(pid)?.birth === undefined)) {
+        registered = true;
+        for (const pid of targets) rows.set(pid, { pid, checked: 0, requested: now });
+        targets.clear();
+        return true;
+      }
+      for (const row of rows.values()) {
+        if (targets.size >= 128) break;
+        if (!row.probe && !starts.has(row.pid) &&
+          (row.birth === undefined || now - row.checked > START_TTL_MS) && isProcessAlive(row.pid)) targets.add(row.pid);
+      }
+      for (const pid of targets) {
+        const requested = missing.has(pid) ? now : rows.get(pid)!.requested;
+        rows.set(pid, { pid, checked: 0, requested, probe, claimedAt: now });
+      }
+      return true;
+    });
+    if (!shared) {
+      const at = Date.now();
+      targets = unclaimed(recentParticipants(key, at), at);
+    }
+    if (!targets.size) {
+      if (missing.size) await pause(delay);
+      continue;
+    }
+
+    // A new PID gets its own probe without waiting on unrelated owners.
+    const births = await probeStarts(targets, Math.max(1, Math.floor(deadline - performance.now())));
+    const checked = Date.now();
+    if (shared) await updateParticipants(key, (rows, now) => {
+      for (const pid of targets) {
+        const row = rows.get(pid);
+        if (row?.probe !== probe) {
+          // A new full table can supersede this slow lookup.
+          if (row?.birth !== undefined && now - row.checked <= START_TTL_MS && isProcessAlive(pid)) {
+            births.set(pid, row.birth);
+          } else if (row) births.delete(pid);
+          continue;
+        }
+        const birth = births.get(pid);
+        if (birth === undefined) rows.delete(pid);
+        else rows.set(pid, { pid, birth, checked, requested: row.requested });
+      }
+      return true;
+    });
+    for (const pid of targets) {
+      const birth = births.get(pid);
+      if (missing.delete(pid) && birth !== undefined) starts.set(pid, birth);
+    }
   }
 }
 

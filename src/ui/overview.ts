@@ -1,5 +1,5 @@
 import type { ContextUsage, OverviewFilter, SessionOverview, SessionOverviewItem, TurnActivity } from '../types.js';
-import { compareOverviewSessions } from '../collectors/overview-order.js';
+import { compareOverviewSessions, phaseRank } from '../collectors/overview-order.js';
 import { filteredSessions, isLiveOverviewTarget, moveSelection, needsAttention, nextAttention,
   receiptsOption, selectedSession, writeUiState, type UiPreferences } from './state.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
@@ -38,6 +38,7 @@ export class OverviewView {
   search = '';
   editor?: LineEditor;
   private rows: SessionOverviewItem[] = [];
+  private order?: { scope: string; anchor?: string; localAt?: number };
   private observed?: SessionOverview;
   private observedSelf?: string;
   private viewer?: string;
@@ -53,6 +54,7 @@ export class OverviewView {
   /** The shortcut keeps the ordinary cursor and search in memory and
    * leaves the saved overview filter untouched. */
   openPeers(signals: Iterable<string>): void {
+    this.order = undefined;
     this.peers = { selectedId: this.selectedId, search: this.search, signals: new Set(signals) };
     this.clearSearch();
   }
@@ -70,6 +72,7 @@ export class OverviewView {
     this.namespace = getCodexDataNamespace();
     this.history.restore(receipts, this.namespace);
     this.observed = undefined;
+    this.order = undefined;
   }
 
   private save(): void {
@@ -89,8 +92,43 @@ export class OverviewView {
     this.observedSelf = self;
   }
 
+  /** Keep the cursor in its previous slot when only recency or context
+   * changes the ordering. Use the new rows throughout, including for Enter.
+   * A higher priority, another project or a pin still takes precedence. */
+  private keepCursor(previous: SessionOverviewItem[], cursor: string | undefined, self: string | undefined,
+    group: UiPreferences['group'], filter: OverviewFilter): string | undefined {
+    const before = filteredSessions(previous, filter, this.query, this.selectedId);
+    const old = selectedSession(before, cursor, self);
+    if (!old) return;
+    const after = filteredSessions(this.rows, filter, this.query, this.selectedId);
+    const start = after.findIndex(row => row.id === old.id);
+    const task = after[start];
+    if (!task || task.tmuxSession !== old.tmuxSession) return;
+    const goal = Math.min(before.indexOf(old), after.length - 1);
+    const step = Math.sign(goal - start);
+    let to = start;
+    while (to !== goal) {
+      const row = after[to + step];
+      if (Boolean(row.pinned) !== Boolean(task.pinned) || phaseRank(row) !== phaseRank(task) ||
+          this.peers?.signals.has(row.id) !== this.peers?.signals.has(task.id) ||
+          (group === 'project' && (row.projectName !== task.projectName || row.cwd !== task.cwd))) break;
+      to += step;
+    }
+    if (to === start) return;
+    const slot = this.rows.indexOf(after[to]);
+    this.rows = this.rows.slice();
+    this.rows.splice(this.rows.indexOf(task), 1);
+    this.rows.splice(slot, 0, task);
+    return task.id;
+  }
+
   snapshot(snapshot: SessionOverview, pinned: string[], self?: string, local?: LocalActivity,
-    group: UiPreferences['group'] = 'status'): SessionOverview {
+    group: UiPreferences['group'] = 'status', filter: OverviewFilter = 'all'): SessionOverview {
+    const previous = this.rows;
+    const localAt = local?.lastActivityAt.getTime();
+    // Repainting after j/k must preserve the order the user just navigated.
+    // Only a new observation should anchor a different task.
+    const sameData = snapshot === this.observed && localAt === this.order?.localAt;
     this.observe(snapshot, self);
     const rows = withLocalActivity(snapshot.sessions, self, local);
     if (!pinned.length && !this.history.unread.size && group === 'status') {
@@ -117,6 +155,11 @@ export class OverviewView {
       // Keep the advertised tasks first, but never synthesize stale rows.
       if (signals.size) this.rows.sort((a, b) => Number(signals.has(b.id)) - Number(signals.has(a.id)));
     }
+    const scope = JSON.stringify([this.namespace, self, this.peersOnly, group, filter, this.query, pinned]);
+    const cursor = sameData ? this.order?.anchor ?? this.selectedId : this.selectedId;
+    const anchor = !this.editor && this.order?.scope === scope && previous !== this.rows
+      ? this.keepCursor(previous, cursor, self, group, filter) : undefined;
+    this.order = this.editor ? undefined : { scope, anchor, localAt };
     return this.rows === snapshot.sessions ? snapshot : { ...snapshot, sessions: this.rows };
   }
 

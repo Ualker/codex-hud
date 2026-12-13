@@ -2,7 +2,7 @@
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { parentPort } from 'node:worker_threads';
-import { getSqliteDiagnostics, runSqliteStatement, SQLITE_BUSY_TIMEOUT_MS } from '../utils/sqlite-probe.js';
+import { statementStats, runSqliteStatement, sqliteErrorCode, SQLITE_BUSY_TIMEOUT_MS } from '../utils/sqlite-probe.js';
 
 interface Database {
   exec(sql: string): void;
@@ -26,25 +26,23 @@ function databaseIdentity(file: string): string {
   }).join('|');
 }
 
-const handles = new Map<string, { db: Database; identity: string }>();
+const handles = new Map<string, { db: Database; identity: string; initialized: boolean }>();
 let deepIdle = false;
 const IDLE_CACHE_KIB = 256;
 function close(file: string): void {
   try { handles.get(file)?.db.close(); } catch { /* Broken handle. */ }
   handles.delete(file);
 }
-function database(file: string): Database {
+function database(file: string) {
   const identity = databaseIdentity(file);
   const cached = handles.get(file);
-  if (cached && cached.identity === identity) return cached.db;
+  if (cached && cached.identity === identity) return cached;
   close(file);
   if (handles.size >= 4) close(handles.keys().next().value!);
   const db = new sqlite!.DatabaseSync(file, { readOnly: true });
-  db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
-  // Negative cache_size is a per-connection KiB target, never a schema change.
-  if (deepIdle) db.exec(`PRAGMA cache_size = -${IDLE_CACHE_KIB}`);
-  handles.set(file, { db, identity });
-  return db;
+  const handle = { db, identity, initialized: false };
+  handles.set(file, handle); // close(file) also owns failed initialization.
+  return handle;
 }
 
 parentPort!.on('message', (message: { type?: string; idle?: boolean; id: number; file: string; statements: string[] }) => {
@@ -68,11 +66,22 @@ parentPort!.on('message', (message: { type?: string; idle?: boolean; id: number;
     return;
   }
   const { id, file, statements } = message;
-  const before = getSqliteDiagnostics();
+  const before = statementStats();
   let value: string | null = null;
+  let stage = 'open';
+  let failure;
   try {
     if (sqlite) {
-      const db = database(file);
+      const handle = database(file);
+      const { db } = handle;
+      if (!handle.initialized) {
+        stage = 'init';
+        db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+        // A negative cache_size is a per-connection KiB target.
+        if (deepIdle) db.exec(`PRAGMA cache_size = -${IDLE_CACHE_KIB}`);
+        handle.initialized = true;
+      }
+      stage = 'statement';
       const lines: string[] = [];
       for (const sql of statements) {
         for (const row of runSqliteStatement(db, sql)) {
@@ -81,9 +90,12 @@ parentPort!.on('message', (message: { type?: string; idle?: boolean; id: number;
       }
       value = lines.join('\n');
     }
-  } catch { close(file); }
-  const after = getSqliteDiagnostics();
-  parentPort!.postMessage({ id, value, supported: sqlite !== null, diagnostics: {
+  } catch (error) {
+    failure = { stage, code: sqliteErrorCode(error) };
+    close(file);
+  }
+  const after = statementStats();
+  parentPort!.postMessage({ id, value, failure, supported: sqlite !== null, diagnostics: {
     ...after,
     slowQueries: Object.fromEntries(Object.entries(after.slowQueries)
       .map(([key, count]) => [key, count - (before.slowQueries[key] ?? 0)])),

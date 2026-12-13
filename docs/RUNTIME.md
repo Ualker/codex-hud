@@ -2,7 +2,7 @@
 
 Source boundaries: `rollout-discovery.ts` handles canonical files and metadata; `session-finder.ts` resolves pane/process ownership. SQLite only supplies discovery/binding evidence; quota and rendered activity still come from JSONL. Directory-scoped wrapper operations share `session_matches_current_directory`.
 
-JSONL revision checks read a bounded header and the previous append boundary, including same-inode growing rewrites and same-size rewrites with unchanged timestamps. Unchanged files read at most 1 KiB of guard bytes; append checks read at most 1.5 KiB. Consumed token/quota numbers must be finite and non-negative; malformed records preserve the last valid state and are counted. SQLite workers retire after 30 seconds without queries and restart on demand. No pending query is retired.
+JSONL revision checks read a bounded header and the previous append boundary, including same-inode growing rewrites and same-size rewrites with unchanged timestamps. Unchanged files read at most 1 KiB of guard bytes; append checks read at most 1.5 KiB. Consumed token/quota numbers must be finite and non-negative; malformed records preserve the last valid state and are counted.
 
 ## English
 
@@ -18,7 +18,13 @@ The first completed binding check publishes diagnostics promptly, followed by th
 
 In JSON, `hud.buildPending` reports whether the source needs a build. `hud.buildId` identifies the installed code, even while source edits are pending. The `summary` aggregates fresh snapshots. Each pane has a `buildStatus`. Runtime fields include `binding.lastChange` (time and evidence source), `cadence.idleReason`, `resources` (RSS, SQLite worker and subscription counts), `probes.psTable`, `probes.psStart` and native `sqlite.slowQueries` categories. `probes.ps` already includes both ps subtypes. The first snapshot and attention changes publish outside the periodic interval.
 
-`--doctor --watch [SECONDS]` prints a baseline and then updates about every ten seconds. Only fresh, newer snapshots from the same process and pane contribute deltas. A restart starts a new comparison. Use `--doctor --json` for `resources.cpu` (up to five minutes, percent of one core), `resources.recentSqlite` (last 60 seconds), `resources.sqliteWorker` (last query and state), `rollout.backlogMs` and per-pane `pssBytes` where readable on Linux. PSS is collected on demand. Native SQL counters exclude the CLI fallback.
+`--doctor --strict [--json]` verifies the current checkout and Codex data scope on the current tmux server, across project directories. It checks installed dependencies, the build, required executables and SQLite backend, registered main and HUD panes, live renderer ownership, fresh diagnostics, published binding and exclusive process or connection identities. The Codex check looks for a usable executable on PATH and makes no authenticated call. A ready prompt is allowed, as are independent clients on the same thread. A missing process table, an unverified renderer, two consecutive unresolved reads of the same database, no matching HUD or another failed check returns 1. The JSON result adds `strict.ok`, `strict.checked`, `strict.processScan` and `strict.issues` with machine-readable codes. The ordinary `panes` and `summary` retain their original scope. Plain `--doctor --json` returns 0 when a report is produced.
+
+`--doctor --watch [SECONDS]` starts with a baseline and compares newer fresh samples with the same pane, PID and renderer start time about every ten seconds. Missing or reset counters do not create work. Check `summary.busiest` for the largest measured CPU share, `processHistory` for scans, reasons, rechecks and pruning recovery, `ledgerTail` for shared log-tail work and `sqliteWorker` for worker starts and retirements. A mixed fleet can have fewer measurements than panes. See `samples` and `distribution.count` for coverage. `resources.cpu` covers up to five minutes as a percentage of one core. Linux PSS is read on demand when available.
+
+`probes.*.distribution` reports p50 and p95 upper bounds from fixed latency buckets. A null bound means over 8,000 ms. `rolloutPaint` measures a change notification for the bound rollout through parsing changed data and the next render call. This excludes time before notification and terminal display latency. Several changes can share one frame.
+
+`sqlite.statements` counts native SQL statements. `sqlite.access` separates backend requests, cache hits, coalesced reads and failure stages (`open`, `init`, `statement`, `cli`, `timeout`, `worker`). One incident that cancels several queued reads counts once. `sqlite.failures` covers those same incidents, including CLI failures. `resources.recentSqlite` covers 60 seconds. `lastFailure` records a stage, safe code and time. A successful read of the affected database clears its streak and sets `lastRecoveryAt`. The renderer publishes no database filename or SQL in these fields.
 
 Single view reads a short `@codex_hud_attention` signal on the same tmux call that publishes diagnostics. Signals require a matching pane and live owner, namespace and age under 30 seconds. A thread counts once, excluding the current one. No peer logs are opened by this check. The overview saves up to 128 hashed thread/turn receipts for seven days in `@codex_hud_read` on its own tmux session. Startup reads preferences and receipts together in one tmux call. Each is decoded separately so a corrupt value cannot reset the other. Search text stays local to the renderer.
 
@@ -28,7 +34,9 @@ A TUI's in-process evidence is scoped to its PID and birth time when available. 
 
 When connection ownership is uncertain, the single-session info panel (`i`) and `runtime.binding.waitingReason` explain why binding is pending. Simultaneous binding and liveness probes share one pane PID lookup and one process table request. The table is discarded after the request. Background polling starts with a per-process offset under 250 ms. Initial collection, file events and keys remain immediate.
 
-On macOS the process table also supplies birth times. Compatible lookups share a batch. Only requested PIDs and timestamps enter shared state. Birth evidence expires after 750 ms. Up to 512 recent participants from the last minute help form batches but expired evidence cannot certify ownership. Linux uses `/proc`. A cold lookup checks the latest 2,048 log IDs first. Only unresolved TUIs need the historical query covering up to 24 hours. Readers with matching database commits, process generations and compatible time windows can reuse that result for up to 30 seconds. The next pass reuses an unchanged database version or checks only new IDs after validating the earlier tail. A replaced database, cursor rewind, unreliable version or new process requires fresh evidence. This assumes Codex appends by ID and prunes older rows.
+On macOS, concurrent requests share process birth times per PID. A 12 ms collection window lets overlapping cold requests share one `ps` call. A new PID can be probed while an unrelated lookup is running. Up to 512 participants remain eligible for batching for one minute. Birth evidence for other processes expires after 750 ms. Only PIDs, timing and coordination data are shared. Linux uses `/proc`.
+
+For in-process server detection, up to 64 indexed threadless checks share one query. For the remaining PIDs, start with the latest 2,048 IDs, then search up to 24 hours of history. HUDs with matching commits, process generations and compatible time windows can share historical results for up to 30 seconds. On append, recheck the first row and up to five points near the previous tail. If pruning removed the tip, replay from the newest matching point only when at least two points survive and one is within 2,048 IDs of the old tip. Rewind, changed anchors or insufficient evidence require a fresh lookup. A historical rewrite outside the samples can temporarily escape detection when committed with an append. The first incremental miss starts a 60-second deadline. The next poll after that deadline rechecks the negative even if further writes have stopped.
 
 A warm binding can use an index of the last 64 log IDs. For up to three seconds, HUDs in the same namespace can share the watermark and matching numeric process IDs for the exact database version. A matching request, daemon connection, cursor gap or unreliable index falls back to the normal log reader. No log bodies are shared. A passive checkpoint or a change only to WAL inode status time (ctime) on Linux preserves the process history result. The WAL headers still identify new commits, including updates to existing IDs.
 
@@ -37,6 +45,8 @@ On Unix, closing a second descriptor for an SQLite file can release another thre
 The state index keeps at most four snapshots of up to 256 rows each, keyed by database and result limit. A later cutoff can filter an unchanged snapshot in memory. A wider time window, a new database or a WAL commit requires a fresh read. The process fallback reuses a single thread candidate only while its database version, PID list and time window still match. Each pane trims old thread metadata to 128 entries, preserving its current binding and candidates. After 30 seconds, confirmed metadata can be reused if the sole state database has the same revision and its rollout still exists. This check also applies before deep idle.
 
 After 30 seconds outside overview, discard overview parsers and keep compact verified rows. Deep idle drops local query results and releases native SQLite handles. If another session keeps the database busy, new idle handles use a 256 KiB page-cache target each. Waking restores normal defaults. These settings apply only to HUD read-only connections.
+
+The normal worker timeout is 30 seconds after the last completed read. In deep idle a quiet worker can retire after 8 seconds. An early restart restores the normal timeout to avoid cycling. Pending queries always finish before idle retirement. For a proven, stable connection in deep idle, full rediscovery can back off directly to 60 seconds. The two-second connection checks, explicit refreshes and file events remain active.
 
 Codex 0.164.0 `additional_tools` records are recognized as tool definitions. They do not trigger compatibility warnings or count as tool executions; other unknown record types still produce diagnostics.
 
@@ -90,7 +100,13 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 `hud.buildPending` 表示源码是否待构建，`hud.buildId` 标识磁盘上现有的运行代码。`summary` 只汇总有效期内且归属可信的诊断，`buildStatus` 标识各 pane 的构建状态。运行时新增 `binding.lastChange`（时间与绑定依据）、`cadence.idleReason`、`resources`（RSS、SQLite Worker、订阅目标数量）、`probes.psTable`、`probes.psStart` 和原生 `sqlite.slowQueries` 分类计数。`probes.ps` 已包含两类子计数，不应重复相加。首次检查和待处理状态改变时会提前发布。
 
-`--doctor --watch [秒数]` 先显示基线，之后约每 10 秒更新。增量只比较同一 pane、同一进程的新鲜样本，进程更换后重新建立基线。`--doctor --json` 中的 `resources.cpu` 按单核百分比统计最近至多 5 分钟的 CPU 用量，`resources.recentSqlite` 按最近 60 秒统计原生 SQL，不含 CLI 回退查询。`resources.sqliteWorker` 给出最近查询与当前状态，`rollout.backlogMs` 为观察到的持续积压时间。Linux 权限允许时，诊断按需读取每个 pane 的 `pssBytes`。
+`--doctor --strict [--json]` 遍历当前 tmux 服务器上属于本安装目录和 Codex 数据范围的所有项目。验收项包括依赖、构建、可执行文件、SQLite 后端、主窗格与 HUD 窗格、渲染进程归属、诊断时效、绑定公告及进程和连接的唯一性。Codex 只检查 PATH 中的可执行文件，不发起带身份的请求。等待首条消息的就绪会话、各自独立连接同一线程的客户端都可以通过。无法读取进程表、无法核验渲染器、同一数据库连续两次访问失败且尚未恢复、没有匹配的 HUD 或其他检查失败时返回 1。JSON 新增 `strict.ok`、`strict.checked`、`strict.processScan` 和带错误码的 `strict.issues`。`panes`、`summary` 保持普通报告的统计范围。普通 `--doctor --json` 成功输出报告时仍返回 0。
+
+`--doctor --watch [秒数]` 先显示基线，之后约每 10 秒比较同一窗格、同一 PID、同一渲染器启动时间的新鲜样本。乱序样本和计数回退不会产生虚增。`summary.busiest` 标出 CPU 占用最高的窗格。`processHistory` 区分历史扫描、原因、到期复查和日志裁剪恢复，`ledgerTail` 统计尾部索引与共享命中，`sqliteWorker` 统计启动和回收。混合版本下可从 `samples` 和 `distribution.count` 确认采样覆盖量。`resources.cpu` 为最近至多 5 分钟占用的单核百分比，Linux 权限允许时按需读取 PSS。
+
+`probes.*.distribution` 按固定区间统计 p50、p95 耗时上界。上界为 `null` 表示超过 8,000 毫秒。`rolloutPaint` 从收到当前会话文件的变更通知算起，包含解析出新内容到下一次渲染调用结束的时间。通知前的等待、终端实际显示的耗时均不计入，多次变更可以合并到一帧。
+
+`sqlite.statements` 统计原生语句。`sqlite.access` 区分后端访问、缓存命中、并发请求合并以及 `open`、`init`、`statement`、`cli`、`timeout`、`worker` 各阶段故障。一次故障导致多个排队请求取消时只计一次。`sqlite.failures` 统计同一批故障，包含 CLI 回退失败。`resources.recentSqlite` 统计近 60 秒。`lastFailure` 只记录阶段、脱敏错误码和时间，相关数据库恢复读取后清除对应的连续失败次数并更新 `lastRecoveryAt`。这些字段不包含数据库路径或 SQL。
 
 单会话复用发布诊断的 tmux 调用读取 `@codex_hud_attention`。只有 pane、存活进程和数据范围匹配，且年龄不到 30 秒的信号会进入汇总。排除自身，同一线程只计一次。这项检查不读取其他会话日志。总览在当前 tmux 会话的 `@codex_hud_read` 中最多保留 128 份会话和回合摘要、读状态与时间，7 天有效。启动时一次读取偏好与回执，分别解码，单项损坏不影响另一项。搜索词仅留在进程内。
 
@@ -100,7 +116,9 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 连接归属尚未确认时，在单会话按 `i` 或查看 `runtime.binding.waitingReason` 可了解原因。会话绑定和存活检查同时发起时，共用一次 pane PID 查询和一次进程表扫描，扫描结束即释放完整进程表。不同 HUD 的后台轮询起点错开不到 250 毫秒，首次采集、文件事件和按键立即处理。
 
-macOS 读取进程表时一并提取启动时间，合并同批次的查询。共享状态只存请求过的 PID 与时间，启动时间证据 750 毫秒过期。最近一分钟内最多 512 个参与进程用于组织复查批次，过期证据不参与归属判断。Linux 继续使用 `/proc`。首次查找进程内服务端证据时先检查最近 2,048 个日志 ID，只为缺少证据的进程回溯最多 24 小时。数据库提交与进程代次一致且时间范围相容时，历史结果最多复用 30 秒。若未找到，数据库版本不变时复用结果，追加时核对上一条尾记录后只查新增 ID。数据库替换、游标回退、版本不可靠或进程换代时重新核验。此优化依赖 Codex 按 ID 追加和淘汰旧日志的行为。
+macOS 按 PID 共享进程启动时间。冷查询预留 12 毫秒，把包含相同 PID 的多个请求合并为一次 `ps`。新 PID 无需等待无关的慢查询。最近一分钟最多保留 512 个参与者供组批，其他进程的启动时间证据在 750 毫秒后过期。共享文件只保存 PID、时间和协调信息。Linux 使用 `/proc`。
+
+识别进程内服务端时，每批最多合并 64 个 PID 的无线程日志索引查询。其余 PID 先查最近 2,048 个 ID，再回溯最多 24 小时。数据库提交、进程代次一致且时间范围相容时，最多共享 30 秒的历史结果。追加时同时核对首行和旧尾部附近最多 5 个点。若末行已被裁剪，至少要有两个旧点仍然一致，且最近的点距原末行不超过 2,048 个 ID，才能从该点补读。游标回退、采样点改写或证据不足时重新查找。若同一次提交还改写了未采样的历史行，首次增量查询仍可能漏判。首次增量未命中后满 60 秒，下一次轮询会完整复查。持续追加或停止写入都不会推迟这个期限。
 
 已有绑定先检查最后 64 个日志 ID。同一数据范围的 HUD 在数据库版本完全一致时，可共享最多 3 秒的水位和匹配的数字 PID，不共享日志正文。涉及当前进程、daemon 连接、游标超出覆盖范围或索引不可靠时，仍走常规读取。被动 checkpoint 或 Linux 上仅 WAL 文件状态时间（ctime）变化时，进程历史查找仍可复用上一次结果。同一日志 ID 的更新会改变 WAL 提交记录，仍会触发复查。
 
@@ -109,6 +127,8 @@ Unix 上关闭同一文件的另一个描述符，可能释放进程内其他线
 状态索引按数据库和查询条数分开缓存，最多保留 4 份快照，每份最多 256 行。版本未变且查询时间范围缩小时，直接过滤已有结果。扩大时间范围、替换数据库或提交 WAL 后重新查询。按进程查找的备用路径只复用单库中的唯一候选，并核对数据库版本、PID 列表和时间范围。每个窗格的线程信息超过 128 条时优先清理旧记录，保留当前绑定和候选。已确认的线程信息在 30 秒后会复查，若只有一份状态数据库、版本未变且对应日志仍存在，就可以复用。进入深度空闲前也适用。
 
 退出总览 30 秒后释放总览专用解析器，保留已核验的精简行。进入深度空闲时清理本地查询缓存并释放 SQLite 连接。若其他会话持续写入，空闲时重新打开的各连接以 256 KiB 为页缓存目标，唤醒后恢复默认值。仅影响 HUD 的只读连接。
+
+原生 Worker 通常在最后一次查询完成 30 秒后回收。进入深度空闲后，安静的 Worker 可在 8 秒后退出。若短时间内重启，就恢复 30 秒等待，避免频繁启停。空闲回收不会打断待处理查询。已稳定核验的连接在深度空闲时可直接将完整重查间隔延长到 60 秒。每 2 秒的连接检查、显式刷新和文件事件仍会执行。
 
 Codex 0.164.0 的 `additional_tools` 记录已按工具定义识别，不触发兼容警告，也不计为工具执行；其他未知记录类型仍保留诊断提示。
 
@@ -143,7 +163,7 @@ daemon 绑定会保留仍存活 TUI 的已确认连接，即使数小时没有�
 
 SQLite 查询默认只在进程内缓存，仅明确标记为元数据的结果可以写入共享文件，文件指纹只存摘要。写快照时，每个进程每十五分钟最多检查 64 份可丢弃的临时缓存，仅移除当前用户拥有且超过一天的普通文件。符号链接、连接账本、通知记录和趋势历史均不参与清理。显示文本在截断前遮盖 Cookie 和 Authorization 等常见敏感头，提示词和标签仍应避免包含秘密。
 
-JSONL 版本检查会读取有界文件头与上次追加边界，覆盖同一 inode 上变长的重写，以及容器内时间戳完全不变的等长改写。未变化文件的校验读取最多 1 KiB，追加时最多 1.5 KiB。实际消费的 token／额度数值必须有限且非负；坏记录计入诊断并保留上一次有效状态。SQLite Worker 连续 30 秒没有查询时退出，下次查询按需恢复；有未完成查询时不会回收。
+JSONL 版本检查会读取有界文件头与上次追加边界，覆盖同一 inode 上变长的重写，以及容器内时间戳完全不变的等长改写。未变化文件的校验读取最多 1 KiB，追加时最多 1.5 KiB。实际消费的 token／额度数值必须有限且非负；坏记录计入诊断并保留上一次有效状态。
 
 完整详情里的 `Skills enabled: 已启用/已发现` 是文件与已检查配置的清单，**不是本轮已加载数**。包括项目各级与用户 `~/.agents/skills`、管理目录 `/etc/codex/skills`、旧 `.codex/skills` 和显式系统/管理目录；按真实 `SKILL.md` 路径去重，遵循 `CODEX_HOME/config.toml` 的 `[[skills.config]] enabled=false`。HUD 不模拟 Codex 的项目信任和完整 profile 合并；实际运行时加载数未知。
 

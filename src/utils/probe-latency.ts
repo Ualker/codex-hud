@@ -10,7 +10,8 @@
  */
 
 export type ProbeName = 'tmux' | 'ps' | 'git' | 'sqlite';
-type DiagnosticProbeName = ProbeName | 'psTable' | 'psStart';
+export const DIAGNOSTIC_PROBES = ['ps', 'psTable', 'psStart', 'tmux', 'git', 'sqlite', 'rolloutPaint'] as const;
+type DiagnosticProbeName = (typeof DIAGNOSTIC_PROBES)[number];
 
 export interface SlowProbe {
   name: ProbeName;
@@ -31,15 +32,30 @@ interface ProbeTotals {
   totalMs: number;
   maxMs: number;
   lastMs: number;
+  bucketsV1: number[];
 }
+
+// Additive across HUDs and over time. The last cell is overflow. Changing
+// these inclusive upper bounds requires a new key so mixed builds cannot
+// silently combine different ranges.
+export const PROBE_BOUNDS_MS = [1, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 8000] as const;
 
 const latest = new Map<ProbeName, Sample>();
 const totals = new Map<DiagnosticProbeName, ProbeTotals>();
 
 function recordDuration(name: DiagnosticProbeName, ms: number): void {
-  const previous = totals.get(name);
-  totals.set(name, { count: (previous?.count ?? 0) + 1, totalMs: (previous?.totalMs ?? 0) + ms,
-    maxMs: Math.max(previous?.maxMs ?? 0, ms), lastMs: ms });
+  let total = totals.get(name);
+  if (!total) {
+    total = { count: 0, totalMs: 0, maxMs: 0, lastMs: 0, bucketsV1: Array(PROBE_BOUNDS_MS.length + 1).fill(0) };
+    totals.set(name, total);
+  }
+  total.count++;
+  total.totalMs += ms;
+  total.maxMs = Math.max(total.maxMs, ms);
+  total.lastMs = ms;
+  let bucket = 0;
+  while (bucket < PROBE_BOUNDS_MS.length && ms > PROBE_BOUNDS_MS[bucket]) bucket++;
+  total.bucketsV1[bucket]++;
 }
 
 /**
@@ -59,10 +75,12 @@ export function startProbe(
     done = true;
     const finishedAt = now();
     const ms = Math.max(0, finishedAt - startedAt);
+    recordDuration(name, ms);
+    // Watcher-to-paint measures an end-to-end path, not a slow subprocess.
+    if (name === 'rolloutPaint') return;
     const group = name === 'psTable' || name === 'psStart' ? 'ps' : name;
     latest.set(group, { ms, atMs: finishedAt });
-    recordDuration(group, ms);
-    if (group !== name) recordDuration(name, ms);
+    if (group !== name) recordDuration(group, ms);
   };
 }
 
@@ -88,5 +106,5 @@ export function resetProbeLatency(): void {
 }
 
 export function getProbeDiagnostics(): Partial<Record<DiagnosticProbeName, ProbeTotals>> {
-  return Object.fromEntries([...totals].map(([name, sample]) => [name, { ...sample }]));
+  return Object.fromEntries([...totals].map(([name, sample]) => [name, { ...sample, bucketsV1: [...sample.bucketsV1] }]));
 }
