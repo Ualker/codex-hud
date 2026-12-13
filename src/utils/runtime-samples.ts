@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { measured, probeP95, summarizeActivity, type BusyPane } from './runtime-summary.js';
 
 const samples: { at: number; ms: number }[] = [];
 
@@ -35,15 +36,10 @@ interface WatchPane {
 interface WatchSample {
   pid: number;
   at: number;
-  started: unknown;
-  sql: number;
-  slow: number;
-  failures: number;
+  started: number;
+  runtime: Record<string, unknown>;
+  sql?: { statements: number; overBudget: number; failures: number };
   cpuMs?: number;
-}
-
-function counter(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
 /** Differences are meaningful only within one renderer lifetime. Keep
@@ -51,34 +47,80 @@ function counter(value: unknown): value is number {
 export class RuntimeWatch {
   private previous = new Map<string, WatchSample>();
 
+  describe(panes: WatchPane[]): string[] {
+    const change = this.update(panes);
+    const { pairs, sqlPairs, busiest, sqliteAccess, sqliteWorker, processHistory, ledgerTail } = change;
+    const parts: string[] = [];
+    if (sqlPairs) parts.push(`${change.statements} native SQL, ${change.slow} slow, ${change.failures} failed` +
+      (sqlPairs < pairs ? ` (${sqlPairs}/${pairs} sampled)` : ''));
+    if (change.cpuPairs) parts.push(`${change.cpuMs.toFixed(1)} ms CPU (${change.cpuPairs})` +
+      (busiest ? `, busiest ${busiest.pane} ${busiest.percentOfCore}%` : ''));
+    if (sqliteWorker?.starts || sqliteWorker?.retirements) parts.push(`workers ${sqliteWorker.starts} started` +
+      (sqliteWorker.retirementSamples ? `, ${sqliteWorker.retirements} retired` : ''));
+    if (sqliteAccess?.failures) {
+      for (const [stage, n] of Object.entries(sqliteAccess.byStage).slice(0, 6)) parts.push(`${stage} ${n}`);
+    }
+    if (processHistory?.scans || processHistory?.sharedHits || processHistory?.pruneRecoveries) {
+      const reasons = Object.entries(processHistory.reasons).slice(0, 4).map(([key, n]) => `${key} ${n}`);
+      parts.push(`history scans ${processHistory.scans}, shared ${processHistory.sharedHits}` +
+        (processHistory.pruneRecoveries ? `, prune recoveries ${processHistory.pruneRecoveries}` : '') +
+        (reasons.length ? ` (${reasons.join(', ')})` : ''));
+    }
+    if (ledgerTail?.scans || ledgerTail?.sharedHits) parts.push(`ledger scans ${ledgerTail.scans}, shared ${ledgerTail.sharedHits}`);
+    // One interval bottleneck is enough on a single watch line.
+    const slowest = Object.entries(change.probes).sort(([, a], [, b]) => b.totalMs / b.count - a.totalMs / a.count)[0];
+    if (slowest) {
+      const [name, p] = slowest;
+      parts.push(`${name} ${p.count}x ${Math.round(p.totalMs / p.count)}ms mean` +
+        (p.distribution ? ` ${probeP95(p)}` : ''));
+    }
+    return parts.length ? [`Δ ${pairs} HUD${pairs === 1 ? '' : 's'}`, ...parts] : [];
+  }
+
   update(panes: WatchPane[]) {
     const current = new Map<string, WatchSample>();
-    let pairs = 0, statements = 0, failures = 0, slow = 0, cpuMs = 0, cpuPairs = 0;
+    const rows = [];
+    let sqlPairs = 0, statements = 0, failures = 0, slow = 0, cpuMs = 0, cpuPairs = 0;
+    let busiest: BusyPane | undefined;
     for (const { pane, diagnosticsFresh, runtime } of panes) {
       if (!diagnosticsFresh || !runtime) continue;
       const { pid, updatedAt, startedAt } = runtime;
-      const sqlite = runtime.sqlite as Partial<{
-        statements: number; overBudget: number; failures: number;
-      }> | undefined;
       const at = typeof updatedAt === 'string' ? Date.parse(updatedAt) : NaN;
-      if (!counter(pid) || !counter(at) || !counter(sqlite?.statements) ||
-        !counter(sqlite.overBudget) || !counter(sqlite.failures)) continue;
+      const started = typeof startedAt === 'string' ? Date.parse(startedAt) : startedAt;
+      if (!measured(pid) || !Number.isSafeInteger(pid) || !pid || !measured(started) || !measured(at) || started > at) continue;
+      const sqlite = runtime.sqlite as WatchSample['sql'];
+      const sql = measured(sqlite?.statements) && measured(sqlite.overBudget) && measured(sqlite.failures) ? sqlite : undefined;
       const cpu = (runtime.resources as { cpu?: { totalMs?: number } } | undefined)?.cpu?.totalMs;
-      current.set(pane, { pid, at, started: startedAt, sql: sqlite.statements,
-        failures: sqlite.failures, slow: sqlite.overBudget, cpuMs: cpu });
       const old = this.previous.get(pane);
-      if (!old || old.pid !== pid || old.started !== startedAt || at <= old.at ||
-        sqlite.statements < old.sql || sqlite.failures < old.failures || sqlite.overBudget < old.slow) continue;
-      pairs++;
-      statements += sqlite.statements - old.sql;
-      failures += sqlite.failures - old.failures;
-      slow += sqlite.overBudget - old.slow;
-      if (counter(cpu) && counter(old.cpuMs) && cpu >= old.cpuMs) {
-        cpuMs += cpu - old.cpuMs;
+      if (old && old.pid === pid && old.started === started && at <= old.at) {
+        // A replayed publication must not roll the baseline backwards.
+        current.set(pane, old);
+        continue;
+      }
+      current.set(pane, { pid, at, started, runtime, sql, cpuMs: cpu });
+      if (!old || old.pid !== pid || old.started !== started) continue;
+      if (measured(cpu) && measured(old.cpuMs) && cpu < old.cpuMs) continue;
+      if (sql && old.sql) {
+        if (sql.statements < old.sql.statements || sql.failures < old.sql.failures || sql.overBudget < old.sql.overBudget) continue;
+        sqlPairs++;
+        statements += sql.statements - old.sql.statements;
+        failures += sql.failures - old.sql.failures;
+        slow += sql.overBudget - old.sql.overBudget;
+      }
+      rows.push({ runtime, previous: old.runtime });
+      if (measured(cpu) && measured(old.cpuMs)) {
+        const diff = cpu - old.cpuMs;
+        const windowMs = at - old.at;
+        const percentOfCore = Number((diff * 100 / windowMs).toFixed(2));
+        if (/^%\d+$/.test(pane) && percentOfCore > (busiest?.percentOfCore ?? 0)) {
+          busiest = { pane, percentOfCore, windowMs };
+        }
+        cpuMs += diff;
         cpuPairs++;
       }
     }
     this.previous = current;
-    return { pairs, statements, failures, slow, cpuPairs, cpuMs };
+    return { pairs: rows.length, sqlPairs, statements, failures, slow, cpuPairs, cpuMs,
+      ...summarizeActivity(rows), ...(busiest && { busiest }) };
   }
 }

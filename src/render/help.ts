@@ -1,59 +1,63 @@
 import type { HudData } from '../types.js';
-import { sanitizeTerminalText, theme, truncateAnsi } from './colors.js';
+import { colors, padEnd, sanitizeTerminalText, visualLength } from './colors.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { toolDetailsMode } from './lines/activity-line.js';
-import { renderPagedRows } from './viewport.js';
+import { renderPagedRows, wrapOverlayText } from './viewport.js';
 
-/** Short entries and pages keep every command discoverable in a narrow pane. */
-export function renderHelp(data: HudData, width: number, maxLines = 5): string[] {
-  const toggle = sanitizeTerminalText(process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T');
-  const details = hudDetailsExpanded() ? 'full' : 'compact';
-  if (width >= 90 && maxLines >= 7) {
-    return [
-      theme.info('HUD help · ? close · Esc: close, clear search or filter, return to Codex'),
-      `${toggle}: switch view · t: tool text (${toolDetailsMode()}) · d: history/info (${details})`,
-      'Overview: j/k, arrows, click or wheel select · Enter: open live HUD · [me] current',
-      data.overviewPeersOnly ? 'f: return to single view · n/N: next/previous issue' :
-        'f: other live issues in single view, all issues in overview · n/N: next/previous issue',
-      '1 running · 2 waiting · 3 completed · 4 live · 5 active · u unread · m toggle read · 0 all',
-      '/ search · p pin (*) · + unread · g project/status · i inspect · a agents · c layout',
-      'r: rename this HUD · Enter save · Esc cancel · Ctrl+U clear',
-    ].map(row => truncateAnsi(row, width));
+type KeyGroup = [string, string, string, string];
+
+function keyText(text: string): string {
+  return text.replace(/(^| · )([^ :]+(?=:)|[0-5gmu/](?= ))/g, (_, prefix, key) => prefix + colors.bold(key));
+}
+
+/** Keep related keys together on wide screens. Drop headings before splitting commands. */
+function helpRows(groups: KeyGroup[], width: number): string[] {
+  const sizes = groups[0].map((_, index) => Math.max(...groups.map(group => visualLength(group[index]))));
+  const columns = sizes.slice(1);
+  const needed = columns.reduce((total, size) => total + size, 0);
+  if (width >= needed + 4) {
+    const labels = width >= needed + sizes[0] + 6;
+    const gap = Math.min(4, Math.floor((width - needed - (labels ? sizes[0] : 0)) / (labels ? 3 : 2)));
+    return groups.map(([label, ...keys]) => {
+      const row = keys.map((key, i) => i === keys.length - 1 ? keyText(key) : padEnd(keyText(key), columns[i]));
+      if (labels) row.unshift(colors.dim(padEnd(label, sizes[0])));
+      return row.join(' '.repeat(gap));
+    });
   }
-  const entries = [
-    `${toggle}: switch view`,
-    `View: ${data.displayMode ?? 'single'}`,
-    `t: tool text (${toolDetailsMode()})`,
-    `d: history/info (${details})`,
-    `c: layout (${data.layoutPreset ?? 'standard'})`,
-    'j/k, arrows, click or wheel select',
-    '[me]: current session',
-    'i: target / diagnostics',
-    'a: active agents in single view',
-    'Enter: open live HUD · i: inspect log',
-    data.overviewPeersOnly ? 'f: return to single view' :
-      data.displayMode === 'overview' ? 'f: all issues / show all' : 'f: issues in live peers',
-    'n/N: next/previous issue',
-    'u unread · m toggle read',
-    '1 running · 2 waiting · 3 completed · 0 all',
-    '4 live · 5 active · g project / status',
-    '/ search · Enter apply · Esc clear',
-    'p pin (*) · + unread',
-    'Esc: close / clear / return',
-    'r: rename this HUD',
-    'Enter: save · Ctrl+U: clear label',
-    'Choices saved for this HUD',
-  ].flatMap(entry => {
-    // Wrap commands rather than truncating away required control arguments.
+
+  const entries = groups.flatMap(([, ...keys]) => keys);
+  // A 60-column pane still has two usable columns if combined shortcuts
+  // can separate at the dot. Never split a key from its action to do so.
+  const cellWidth = Math.floor((width - 2) / 2);
+  const pairs = entries.flatMap(entry => visualLength(entry) > cellWidth ? entry.split(' · ') : [entry]);
+  if (pairs.every(entry => visualLength(entry) <= cellWidth)) {
     const rows: string[] = [];
-    let row = '';
-    for (const word of entry.split(' ')) {
-      const next = row ? `${row} ${word}` : word;
-      if (next.length > width && row) { rows.push(row); row = word; }
-      else row = next;
+    for (let i = 0; i < pairs.length; i += 2) {
+      const left = keyText(pairs[i]);
+      rows.push(pairs[i + 1] ? padEnd(left, cellWidth + 2) + keyText(pairs[i + 1]) : left);
     }
-    if (row) rows.push(row);
     return rows;
+  }
+  return entries.flatMap(entry => visualLength(entry) <= width ? [entry]
+    : entry.split(' · ').flatMap(part => wrapOverlayText(part, width))).map(keyText);
+}
+
+export function renderHelp(data: HudData, width: number, maxLines = 5): string[] {
+  const toggle = sanitizeTerminalText(process.env.CODEX_HUD_TOGGLE_KEY ?? '') || 'Ctrl+T';
+  const details = hudDetailsExpanded() ? 'full' : 'compact';
+  const overview = data.displayMode === 'overview';
+  const issues = data.overviewPeersOnly ? 'f: return to single view'
+    : overview ? 'f: all issues / show all' : 'f: issues in live peers';
+  const jump = 'n/N: next/previous issue';
+  const hud: KeyGroup = ['HUD', `${toggle}: switch view`, overview ? jump : issues, 'i: inspect · a: agents (single)'];
+  const display: KeyGroup = ['Display', `t: tool text (${toolDetailsMode()})`, `d: history/info (${details})`,
+    `c: layout (${data.layoutPreset ?? 'standard'})`];
+  const browse: KeyGroup = ['Overview', 'j/k: select · / search', 'Enter: open live HUD', overview ? issues : jump];
+  const sessions: KeyGroup = ['Sessions', 'Arrows, click or wheel', 'p: pin (*) · [me] current', 'u unread (+) · m toggle read'];
+  const filters: KeyGroup = ['Filters', '1 running · 2 waiting', '3 completed · 4 live · 5 active', '0 all · g project/status'];
+  const edit: KeyGroup = ['Edit', 'r: rename this HUD', 'Enter: save/apply · Ctrl+U: clear', 'Esc: close, cancel or back'];
+  const groups = overview ? [browse, sessions, filters, hud, display, edit] : [hud, display, browse, sessions, filters, edit];
+  return renderPagedRows('HUD help', '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
+    inlineNavigation: true, context: data.overviewPeersOnly ? 'Live peers' : overview ? 'Overview' : 'Single view',
   });
-  return renderPagedRows('HUD help', '?', entries, data.helpPage ?? 0, width, maxLines);
 }

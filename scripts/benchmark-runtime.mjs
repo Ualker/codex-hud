@@ -14,6 +14,10 @@ const option = (key, fallback) => args.includes(key) ? args[args.indexOf(key) + 
 const instances = option('--instances', '1,5,20').split(',').map(Number);
 const seconds = Number(option('--seconds', '12'));
 const historyMiB = Number(option('--history-mib', '8'));
+const historyRows = Number(option('--history-rows', '0'));
+if (!Number.isSafeInteger(historyRows) || historyRows < 0 || historyRows > 500_000) {
+  throw new Error('history-rows: 0..500000');
+}
 const idleSeconds = Number(option('--idle-seconds', '0'));
 const wakeSeconds = Number(option('--wake-seconds', '0'));
 const mode = option('--mode', 'overview');
@@ -79,6 +83,9 @@ function phaseSummary(current, previous = []) {
   const names = field => [...new Set(current.flatMap(item => Object.keys(item[field])))];
   const durationMs = delta(item => item.elapsedMs) / current.length;
   const cpuMs = delta(item => item.cpuMs);
+  const workerSamples = current.flatMap((item, i) => item.samples.filter(sample =>
+    sample.elapsedMs > Math.max(previous[i]?.elapsedMs ?? 0, item.elapsedMs - 60_000)));
+  const counters = (field, keys) => Object.fromEntries(keys.map(key => [key, delta(item => item[field][key] ?? 0)]));
   return {
     durationMs: Number(durationMs.toFixed(1)), cpuMs,
     cpuPercentPerHud: Number((100 * cpuMs / (durationMs * current.length)).toFixed(3)),
@@ -86,6 +93,15 @@ function phaseSummary(current, previous = []) {
     stdoutWrites: delta(item => item.stdoutWrites),
     sqlStatements: delta(item => item.sqlite.statements),
     sqlFailures: delta(item => item.sqlite.failures),
+    sqlAccess: delta(item => item.sqlite.access.attempts),
+    processHistory: counters('processHistory', ['scans', 'deltas', 'sharedHits', 'pruneRecoveries', 'rechecks']),
+    ledgerTail: counters('ledgerTail', ['scans', 'sharedHits', 'skipped']),
+    sqliteWorker: {
+      ...counters('sqliteWorker', ['starts', 'retirements']),
+      activeEnd: current.filter(item => item.sqliteWorker.active).length,
+      lastMinuteSamples: workerSamples.length,
+      lastMinuteActive: workerSamples.filter(sample => sample.sqliteWorker.active).length,
+    },
     subprocesses: Object.fromEntries(names('subprocesses').map(name => [name, delta(item => item.subprocesses[name] ?? 0)])),
     probes: Object.fromEntries(names('probes').map(name => [name, {
       count: delta(item => item.probes[name]?.count ?? 0), totalMs: delta(item => item.probes[name]?.totalMs ?? 0),
@@ -148,7 +164,7 @@ const encode = (type, payload) => JSON.stringify({ timestamp: new Date().toISOSt
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(CODEX_|CMUX_|TMUX|NODE_OPTIONS|NODE_COMPILE_CACHE)/.test(key)));
 const report = { fixtureVersion: 5, node: process.version, platform: `${process.platform}/${process.arch}`, seconds, idleSeconds, wakeSeconds,
-  mode, active, concurrentStart, backgroundLogs, daemon, reconnect, historyMiB, journalMode: 'wal',
+  mode, active, concurrentStart, backgroundLogs, daemon, reconnect, historyMiB, historyRows, journalMode: 'wal',
   note: 'RSS is summed per process and includes shared pages. CPU excludes subprocesses. Phase durations are per-HUD means. Totals include startup and shutdown. The timed workload starts after every HUD binds.', runs: [] };
 let succeeded = false;
 try {
@@ -211,6 +227,14 @@ try {
         // window. Only fixture setup is staggered. All HUDs can start together.
         if (daemon && lastConnect) await delay(Math.max(0, lastConnect + 1100 - Date.now()));
         lastConnect = Date.now();
+        // Rollout size alone never exercises the historical logs query. Keep
+        // these unrelated rows inside the first client's lifetime.
+        if (i === 0 && historyRows) {
+          sql('logs_1.sqlite', `WITH RECURSIVE seq(n) AS (
+            SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ${historyRows}
+          ) INSERT INTO logs(ts,ts_nanos,thread_id,process_uuid,target,feedback_log_body)
+          SELECT ${Math.floor(lastConnect / 1000)}, n, 'other', 'fixture', 'unrelated', printf('%0500d', n) FROM seq;`);
+        }
         sql('logs_1.sqlite', connectionRows({ id, mainPid, ownerPid, connection }, lastConnect));
         const expected = { source: daemon ? 'daemon-connection' : 'in-process-connection',
           daemonProcessUuid: `pid:${ownerPid}:fixture`, daemonConnectionId: connection, tuiPid: Number(mainPid) };

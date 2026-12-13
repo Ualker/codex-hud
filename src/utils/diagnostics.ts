@@ -10,11 +10,11 @@ const ATTENTION_OPTION = '@codex_hud_attention';
 const PERIOD_MS = 10_000;
 type Attention = keyof PeerSummary;
 type DiagnosticData = {
+  startedAt: Date;
   binding: { lastCheckAt: number | null; sessionId: string | null; lastChange?: { at: Date; reason: string } };
   namespace: string;
   attention?: Attention;
-  resources: () => object;
-  [key: string]: unknown;
+  sample: () => object;
 };
 
 export function attentionFor(data: HudData): Attention | undefined {
@@ -92,9 +92,10 @@ export function publishDiagnostics(
   if (!firstCheck && single === previousSingle && signal === previousSignal &&
       now >= lastWrite && now - lastWrite < PERIOD_MS) return;
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64');
+  const { sample, ...status } = data;
   const payload = encode({
     schemaVersion: 1, pid: process.pid, parentPid: process.ppid,
-    node: process.version, updatedAt: new Date(now), ...data, resources: data.resources(),
+    node: process.version, updatedAt: new Date(now), ...status, ...sample(),
   });
   const args = ['set-option', '-q', '-t', session, DIAGNOSTICS_OPTION, payload];
   if (signal || previousSignal || !lastWrite) {

@@ -88,6 +88,7 @@ codex
 | `codex-hud-sync` | 現在のチェックアウトを再ビルドしエイリアスを更新 |
 | `codex-hud-upgrade` | 現在の追跡ブランチを隔離ビルドし、成功後に fast-forward してエイリアスを更新 |
 | `codex-hud-uninstall` | エイリアスを削除し HUD セッションを停止 |
+| `codex-hud --doctor --strict [--json]` | 現在の tmux サーバー、インストール先、Codex データ範囲を検証。異常がある場合や対象の HUD がない場合は終了コード 1 |
 
 ## HUD に何が表示される？
 

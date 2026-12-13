@@ -15,40 +15,53 @@ function logProcessWhere(pid: string, startedAt: number | undefined): string {
     (startedAt === undefined ? '' : ` AND ts >= ${Math.floor(startedAt / 1000)}`);
 }
 
-export async function hasThreadlessLog(
-  dbPath: string, pid: string, startedAt: number | undefined, kind: 'server' | 'connect'
-): Promise<boolean | null> {
+export async function findThreadlessLogs(
+  dbPath: string, pids: readonly string[], starts: ReadonlyMap<string, number>, kind: 'server' | 'connect'
+): Promise<Set<string> | null> {
   const evidence = kind === 'server' ? SERVER_EVIDENCE : "feedback_log_body LIKE 'connected app-server%'";
-  const where = `${logProcessWhere(pid, startedAt)} AND thread_id IS NULL AND ${evidence}`;
-  // Otherwise SQLite walks idx_logs_thread_id over every thread-less row
-  // (7-20ms on Train2); the partial per-process index takes 0.04-2ms.
-  const output = await querySqlite(dbPath, [
-    `SELECT 1 FROM logs INDEXED BY idx_logs_process_uuid_threadless_ts WHERE ${where} LIMIT 1`,
-  ], 'metadata') ?? await querySqlite(dbPath, [`SELECT 1 FROM logs WHERE ${where} LIMIT 1`], 'metadata');
-  return output === null ? null : output === '1';
+  const hits = new Set<string>();
+  // Keep the partial-index seek and early exit for each process, with a
+  // single worker round trip per batch. Bound CLI argv and UNION size too.
+  for (let i = 0; i < pids.length; i += 64) {
+    const batch = pids.slice(i, i + 64);
+    const sql = (index: string) => batch.map(pid => {
+      const where = logProcessWhere(pid, starts.get(pid));
+      return `SELECT '${pid}' WHERE EXISTS (SELECT 1 FROM logs ${index} WHERE ${where} AND thread_id IS NULL AND ${evidence})`;
+    }).join(' UNION ALL ');
+    const output = await querySqlite(dbPath, [sql('INDEXED BY idx_logs_process_uuid_threadless_ts')], 'metadata')
+      ?? await querySqlite(dbPath, [sql('')], 'metadata');
+    if (output === null) return null;
+    if (output) for (const pid of output.split('\n')) hits.add(pid);
+  }
+  return hits;
 }
 
 const RECENT_IDS = 2048;
+const SAMPLE_OFFSETS = [0, 16, 256, RECENT_IDS, 16_384];
+const RECHECK_MS = 60_000;
 const SHARED_MS = 30_000;
 const WAIT_MS = 2_000;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
-type Reason = 'cold' | 'replacement' | 'rewind' | 'anchorChanged' | 'newPid' | 'newGeneration'
+type Interruption = 'rewind' | 'anchorChanged' | 'anchorMissing';
+type Reason = Interruption | 'cold' | 'replacement' | 'negativeRecheck' | 'newPid' | 'newGeneration'
   | 'unknownBirth' | 'expandedWindow' | 'unstableRevision' | 'sameWatermark';
 const reasons: Partial<Record<Reason, number>> = {};
 const diagnostics = { scans: 0, recent: 0, sharedHits: 0, waits: 0, deltas: 0,
+  pruneRecoveries: 0, anchorMissing: 0, anchorChanged: 0, rewind: 0, rechecks: 0,
   lastMs: 0, maxMs: 0, lastReason: '' };
 
 export function getInProcessTuiDiagnostics() {
   return { ...diagnostics, reasons: { ...reasons } };
 }
 
-interface Tail { id: number; anchor: string }
+interface Tail { id: number; anchors: Map<number, string> }
+interface TailCheck extends Tail { interruption?: Interruption; resumeFrom?: number }
 interface Scan extends Tail {
   identity: string;
   version: string | null;
   since: number;
-  processes: Map<string, { start: number | undefined; inProcess: boolean }>;
+  processes: Map<string, { start: number | undefined; inProcess: boolean; uncheckedSince?: number }>;
 }
 
 const scans = new Map<string, Scan>();
@@ -57,29 +70,74 @@ export function invalidateInProcessTuis(dbPath: string): void {
   scans.delete(dbPath);
 }
 
-// Check the old tail and the current maximum in one SQLite snapshot. A
-// restore can reuse both the inode and row numbers. Neither probe needs log
-// text, and the process UUID stays in memory.
-async function readTail(dbPath: string, previous?: Scan): Promise<(Tail & { continuous: boolean }) | null> {
+function overdue(since: number | undefined, now: number): boolean {
+  return since !== undefined && (now < since || now - since >= RECHECK_MS);
+}
+
+/** Include overdue negative evidence in the caller's normal poll, even in deep idle. */
+export function needsInProcessTuiRecheck(dbPaths: readonly string[], now = Date.now()): boolean {
+  for (const path of dbPaths) {
+    const scan = scans.get(path);
+    if (!scan) continue;
+    for (const { uncheckedSince } of scan.processes.values()) {
+      if (overdue(uncheckedSince, now)) return true;
+    }
+  }
+  return false;
+}
+
+// One snapshot and a bounded number of primary-key seeks, even when the
+// retained log is sparse. Read the previous points as well as the new ones.
+const tip = '(SELECT MAX(id) FROM logs)';
+const sample = ['(SELECT MIN(id) FROM logs)', ...SAMPLE_OFFSETS.map(offset =>
+  offset ? `(SELECT MAX(id) FROM logs WHERE id <= ${tip} - ${offset})` : tip)];
+
+async function readTail(dbPath: string, previous?: Scan): Promise<TailCheck | null> {
+  const ids = [...sample, ...(previous?.anchors.keys() ?? [])].join(',');
   const output = await querySqlite(dbPath, [
-    `SELECT id, ts, ts_nanos, hex(process_uuid) FROM logs
-     WHERE id IN (${previous?.id ?? 0}, (SELECT MAX(id) FROM logs)) ORDER BY id`,
+    `SELECT id, ts, ts_nanos, hex(process_uuid), hex(thread_id), thread_id IS NULL
+     FROM logs WHERE id IN (${ids}) ORDER BY id DESC`,
   ]);
   if (output === null) return null;
-  if (output === '') return { id: 0, anchor: '', continuous: previous?.id === 0 };
-  const rows = output.split('\n');
-  const anchor = rows.at(-1)!;
-  const id = Number(anchor.split('\x1f')[0]);
-  if (!Number.isSafeInteger(id) || id < 0) return null;
-  const continuous = !!previous && (previous.id === 0 || rows.includes(previous.anchor));
-  return { id, anchor, continuous };
+  const rows = new Map<number, string>();
+  for (const row of output ? output.split('\n') : []) {
+    const id = Number(row.split('\x1f', 1)[0]);
+    if (!Number.isSafeInteger(id) || id < 0) return null;
+    rows.set(id, row);
+  }
+  const keys = [...rows.keys()];
+  const id = keys[0] ?? 0;
+  const anchors = new Map<number, string>();
+  // Keep only the current points. Old survivors must not accumulate.
+  const current = SAMPLE_OFFSETS.map(offset => keys.find(key => key <= id - offset));
+  for (const key of [...current, keys.at(-1)]) {
+    if (key !== undefined) anchors.set(key, rows.get(key)!);
+  }
+  const tail = { id, anchors };
+  if (!previous?.id) return tail;
+  if (id < previous.id) return { ...tail, interruption: 'rewind' };
+  const survivors: number[] = [];
+  for (const [key, row] of previous.anchors) {
+    if (!rows.has(key)) continue;
+    if (rows.get(key) !== row) return { ...tail, interruption: 'anchorChanged' };
+    survivors.push(key);
+  }
+  if (rows.has(previous.id)) return tail;
+  // A pruned tip alone does not prove a reset. Require two consistent
+  // points and replay the gap from a nearby survivor, never from a guess.
+  const newest = Math.max(...survivors);
+  if (survivors.length < 2 || newest < previous.id - RECENT_IDS) {
+    return { ...tail, interruption: 'anchorMissing' };
+  }
+  return { ...tail, resumeFrom: newest };
 }
 
 /**
  * Threadless rows have a process index. Threaded rows only have a time
  * index, so searching for absent evidence used to reread a whole day per
- * resolve. Codex appends by id and prunes older rows: after a successful
- * search, only new rows of either kind can change a negative result.
+ * resolve. Check new rows and sampled old IDs immediately. An UPDATE
+ * bundled with an INSERT can affect any other ID, so a negative based on
+ * deltas must also be rechecked, even if the database then stays quiet.
  */
 export async function findInProcessTuis(
   pids: readonly string[], dbPath: string, starts: ReadonlyMap<string, number>, sinceMs: number
@@ -89,35 +147,51 @@ export async function findInProcessTuis(
   const prior = scans.get(dbPath);
   const sameFile = prior?.identity === before.identity ? prior : undefined;
   const unchanged = sameFile && before.version !== null && sameFile.version === before.version;
-  const tail = unchanged ? { ...sameFile, continuous: true } : await readTail(dbPath, sameFile);
+  const tail: TailCheck | null = unchanged ? sameFile : await readTail(dbPath, sameFile);
   if (!tail) return null;
+  if (tail.interruption) diagnostics[tail.interruption]++;
+  if (tail.resumeFrom !== undefined) diagnostics.pruneRecoveries++;
 
   const since = Math.floor(sinceMs / 1000);
-  const previous = tail.continuous ? sameFile : undefined;
+  const previous = tail.interruption ? undefined : sameFile;
   // With a new revision but no new id, an in-place update may have
   // supplied the missing evidence. A clock rollback can widen the window.
   const covered = previous && since >= previous.since;
-  const cursor = covered && before.version !== null && tail.id > previous.id ? previous.id : undefined;
+  const cursor = covered && before.version !== null && tail.id > previous.id
+    ? tail.resumeFrom ?? previous.id : undefined;
   const confirmed = new Set<string>();
-  const pending: string[] = [], history: string[] = [];
+  const pending: string[] = [], unresolved: string[] = [];
+  const now = Date.now();
+  const unchecked = new Map<string, number>();
+  let recheck = false;
   for (const pid of pids) {
     const known = previous?.processes.get(pid);
     if (known && starts.get(pid) === known.start) {
       // A live process keeps its mode even after its evidence is pruned.
       if (known.inProcess) { confirmed.add(pid); continue; }
-      if (unchanged && covered) continue;
-      if (cursor !== undefined) { pending.push(pid); continue; }
+      if (covered && (unchanged || cursor !== undefined)) {
+        const firstDelta = known.uncheckedSince ?? (unchanged ? undefined : now);
+        if (firstDelta === undefined) continue;
+        if (!overdue(firstDelta, now)) {
+          unchecked.set(pid, firstDelta);
+          if (!unchanged) pending.push(pid);
+          continue;
+        }
+        recheck = true;
+      }
     }
-    const found = await hasThreadlessLog(dbPath, pid, starts.get(pid), 'server');
-    if (found === null) return null;
-    if (found) confirmed.add(pid);
-    else history.push(pid);
+    unresolved.push(pid);
   }
 
-  const context = { dbPath, starts, since, tail, revision: before };
+  const threadless = await findThreadlessLogs(dbPath, unresolved, starts, 'server');
+  if (!threadless) return null;
+  for (const pid of threadless) confirmed.add(pid);
+  const history = unresolved.filter(pid => !threadless.has(pid));
+  if (recheck) diagnostics.rechecks++;
+  const context = { dbPath, starts, since, tail, revision: before, recheck };
   if (pending.length && cursor !== undefined) {
     diagnostics.deltas++;
-    const hits = await search(context, pending, 'delta', cursor, tail.id);
+    const hits = await search(context, pending, 'delta', cursor, tail.id, previous?.anchors);
     if (!hits) return null;
     for (const pid of hits) confirmed.add(pid);
   }
@@ -140,19 +214,24 @@ export async function findInProcessTuis(
 
   const after = revision(dbPath);
   if (!after || after.identity !== before.identity) return null;
+  const version = before.version === after.version ? after.version : null;
   const processes: Scan['processes'] = new Map();
   for (const pid of pids) {
     const start = starts.get(pid);
     const inProcess = confirmed.has(pid);
     // Without an OS birth, a miss covers every incarnation of the PID in
     // this window. A hit cannot prove the identity of a future process.
-    if (start !== undefined || !inProcess) processes.set(pid, { start, inProcess });
+    if (start !== undefined || !inProcess) {
+      // A write racing a full scan may have changed a row already read.
+      const unverified = unchecked.get(pid) ?? (version === null ? now : undefined);
+      processes.set(pid, { start, inProcess, uncheckedSince: inProcess ? undefined : unverified });
+    }
   }
   if (scans.get(dbPath) === prior) {
     if (!prior && scans.size >= 4) scans.delete(scans.keys().next().value!);
     scans.set(dbPath, {
-      identity: before.identity, version: before.version === after.version ? after.version : null,
-      id: tail.id, anchor: tail.anchor, since, processes,
+      identity: before.identity, version,
+      id: tail.id, anchors: tail.anchors, since, processes,
     });
   }
   return confirmed;
@@ -168,15 +247,16 @@ interface Lookup {
   dbPath: string;
   starts: ReadonlyMap<string, number>;
   since: number;
-  tail: Tail & { continuous: boolean };
+  tail: TailCheck;
   revision: { identity: string; version: string | null };
+  recheck: boolean;
 }
 
 function historyReason(ctx: Lookup, prior: Scan | undefined, missing: string[]): Reason {
   if (!prior) return 'cold';
   if (ctx.revision.identity !== prior.identity) return 'replacement';
-  if (ctx.tail.id < prior.id) return 'rewind';
-  if (!ctx.tail.continuous) return 'anchorChanged';
+  if (ctx.tail.interruption) return ctx.tail.interruption;
+  if (ctx.recheck) return 'negativeRecheck';
   if (missing.some(pid => !ctx.starts.has(pid))) return 'unknownBirth';
   if (missing.some(pid => !prior.processes.has(pid))) return 'newPid';
   if (missing.some(pid => ctx.starts.get(pid) !== prior.processes.get(pid)?.start)) return 'newGeneration';
@@ -190,15 +270,18 @@ function historySince(ctx: Lookup, pids: string[]): number {
 }
 
 async function search(
-  ctx: Lookup, pids: string[], kind: 'recent' | 'history' | 'delta', lower: number, upper: number
+  ctx: Lookup, pids: string[], kind: 'recent' | 'history' | 'delta', lower: number, upper: number,
+  oldPoints?: ReadonlyMap<number, string>
 ): Promise<string[] | null> {
   const filter = pids.map(pid => `(${logProcessWhere(pid, ctx.starts.get(pid))})`).join(' OR ');
   const range = kind === 'delta'
     ? `(thread_id IS NULL OR ts >= ${ctx.since})`
     : `thread_id IS NOT NULL AND ts >= ${historySince(ctx, pids)}`;
   const marker = kind === 'recent' ? '/* processRecent */ ' : '';
+  const points = oldPoints ? [...oldPoints.keys()].filter(id => id <= lower) : [];
+  const ids = `(id > ${lower} AND id <= ${upper})` + (points.length ? ` OR id IN (${points.join(',')})` : '');
   const sql = (index: string) => `SELECT ${marker}DISTINCT substr(process_uuid, 5, instr(substr(process_uuid, 5), ':') - 1)
-    FROM logs ${index} WHERE id > ${lower} AND id <= ${upper} AND ${range} AND (${filter}) AND ${SERVER_EVIDENCE}`;
+    FROM logs ${index} WHERE (${ids}) AND ${range} AND (${filter}) AND ${SERVER_EVIDENCE}`;
   const cold = kind === 'history';
   // The historical answer has its own generation-checked snapshot below.
   let output = await querySqlite(ctx.dbPath, [sql(cold ? 'INDEXED BY idx_logs_ts' : 'NOT INDEXED')], cold ? 'local' : 'metadata');
@@ -235,7 +318,7 @@ async function searchHistory(ctx: Lookup, pids: string[], boundary: number, reas
   // Even if a peer's old tail still exists, a later commit may have
   // rewritten a historical row. Never import negatives from that commit.
   const checksum = (since: number, hits: string) =>
-    digest(JSON.stringify([scope, version, ctx.tail.id, ctx.tail.anchor, since, hits]));
+    digest(JSON.stringify([scope, version, ctx.tail.id, [...ctx.tail.anchors.values()], since, hits]));
   const read = () => {
     const saved = readSharedSnapshot(key, SHARED_MS, raw => {
       const row = raw as SharedHistory | null;

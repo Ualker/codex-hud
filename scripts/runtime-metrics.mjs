@@ -47,6 +47,8 @@ syncBuiltinESMExports();
 // The collector captures promisify(execFile) at module load. Install the
 // counter first so CLI fallback queries also appear in subprocess totals.
 const sqliteRuntime = await import('../dist/collectors/sqlite.js');
+const { getInProcessTuiDiagnostics } = await import('../dist/collectors/in-process-tuis.js');
+const { getLedgerTailDiagnostics } = await import('../dist/collectors/ledger-tail.js');
 const write = process.stdout.write;
 process.stdout.write = function(...args) { stdoutWrites++; return write.apply(this, args); };
 function flush(checkpoint = false) {
@@ -78,6 +80,7 @@ function flush(checkpoint = false) {
     sqliteWorker, samples: checkpoint ? samples : samples.slice(-1),
     eventLoopP95Ms: eventLoop.percentile(95) / 1e6, eventLoopMaxMs: eventLoop.max / 1e6,
     stdoutWrites, fileDescriptors, subprocesses, probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(),
+    processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
   };
   const file = process.env.HUD_BENCH_METRICS;
   fs.writeFileSync(file + '.tmp', JSON.stringify(metrics));

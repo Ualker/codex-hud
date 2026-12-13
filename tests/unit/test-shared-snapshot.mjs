@@ -31,6 +31,8 @@ try {
     return file;
   };
   const expired = Array.from({ length: 70 }, (_, i) => stale(`shared-sqlite-${i.toString(16).padStart(20, '0')}.json`));
+  expired.push(stale('shared-process-starts-1234567890abcdef.json.collecting'));
+  expired.push(stale('shared-process-starts-1234567890abcdef-fedcba0987654321.json.collecting'));
   for (const type of ['ledger-tail', 'process-history']) {
     for (const suffix of ['', '.collecting']) expired.push(stale(`shared-${type}-v1-12345678901234567890.json${suffix}`));
   }

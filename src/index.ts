@@ -47,7 +47,7 @@ import { withDetectorPhases } from './utils/detector-phases.js';
 import { createParseQueue } from './utils/parse-queue.js';
 import { AsyncSnapshotCache } from './utils/async-snapshot-cache.js';
 import { HeightFitPolicy } from './utils/height-fit.js';
-import { slowProbes, getProbeDiagnostics } from './utils/probe-latency.js';
+import { slowProbes, startProbe, getProbeDiagnostics } from './utils/probe-latency.js';
 import { getSqliteWorkerResources, setSqliteDeepIdle } from './collectors/sqlite.js';
 import { getSqliteDiagnostics, recentSqliteActivity } from './utils/sqlite-probe.js';
 import { sampleCpu } from './utils/runtime-samples.js';
@@ -157,17 +157,10 @@ const HUD_SESSION_START = (() => {
 // Track if we're running
 let isRunning = true;
 let isShuttingDown = false;
-let gitRefreshTimer: NodeJS.Timeout | null = null;
-let projectRefreshTimer: NodeJS.Timeout | null = null;
-let accountLimitsRefreshTimer: NodeJS.Timeout | null = null;
+let collectorTimer: NodeJS.Timeout | undefined;
 let lastOverviewRefreshMs = 0;
 let overviewHiddenAt = 0;
 let overviewWakeTimer: NodeJS.Timeout | null = null;
-let overviewRefreshTimer: NodeJS.Timeout | null = null;
-let agentRefreshTimer: NodeJS.Timeout | null = null;
-let rolloutFallbackTimer: NodeJS.Timeout | null = null;
-let approvalRefreshTimer: NodeJS.Timeout | null = null;
-
 // Display mode (single vs overview)
 let displayMode: HudDisplayMode =
   process.env.CODEX_HUD_MODE === 'overview' ? 'overview' : 'single';
@@ -300,11 +293,13 @@ const freshPromptDetector = new FreshPromptDetector({
 const notifier = new HudNotifier();
 
 let bindingGeneration = 0;
+let finishRolloutPaint: (() => void) | undefined;
 let lastBindingChange: { at: Date; reason: string } | undefined;
 let notificationBaselineReady = false;
 const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
   if (isShuttingDown) return;
   bindingGeneration++;
+  finishRolloutPaint = undefined;
   notificationBaselineReady = false;
   const rolloutSession = session && fs.existsSync(session.path) ? session : null;
   const freshSession = sessionFinder.isAwaitingSessionId();
@@ -629,7 +624,7 @@ function noteToolCompletions(): void {
  * at once: the state used to sit in the cache until the next render tick,
  * which is up to three seconds in deep idle.
  */
-async function refreshRolloutOnly(): Promise<boolean> {
+async function refreshRolloutOnly(watcherSample?: () => void): Promise<boolean> {
   const generation = bindingGeneration;
   const session = sessionFinder.getCurrentSession();
   if (!session || !fs.existsSync(session.path)) {
@@ -652,6 +647,9 @@ async function refreshRolloutOnly(): Promise<boolean> {
     return false;
   }
   if (rolloutParser.getCached() !== before) {
+    // Several file events can yield one frame. Measure from the first
+    // event that actually advanced the bound parser, never from a poll.
+    finishRolloutPaint ??= watcherSample;
     noteToolCompletions();
     requestRender();
   }
@@ -661,8 +659,8 @@ async function refreshRolloutOnly(): Promise<boolean> {
 /**
  * Parse watcher-driven rollout and agent updates outside the render clock.
  */
-async function refreshRolloutAndAgents(): Promise<void> {
-  if (await refreshRolloutOnly()) {
+async function refreshRolloutAndAgents(watcherSample?: () => void): Promise<void> {
+  if (await refreshRolloutOnly(watcherSample)) {
     await refreshAgents();
     requestRender();
   }
@@ -795,7 +793,7 @@ function collectData(): HudData {
         session && rolloutData?.session?.id === session.sessionId && rolloutData.lastEventTime &&
         turnActivity && !rolloutData.hasMore && !rolloutData.pendingBytes && !freshPromptDetector.isPaneOnFreshSession()
           ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime }
-          : undefined, uiPreferences.group),
+          : undefined, uiPreferences.group, currentFilter()),
       // Lets the overview mark the row this HUD is bound to.
       overviewSelfSessionId: currentOverviewRowId(),
       // The overview states the account quota, which belongs to every row at
@@ -989,9 +987,27 @@ function observeNotifications(data: HudData): void {
   );
 }
 
-/**
- * Main render loop
- */
+/** Snapshot only on publication. Most render ticks need no diagnostic
+ * allocations, probe histograms or worker resource requests. */
+function sampleRuntime(data: HudData, plan: CadencePlan) {
+  return {
+    build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
+    probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
+    processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
+    rollout: rolloutParser.getDiagnostics(), cliVersion: data.session?.cliVersion,
+    collectors: data.collectorHealth, protocol: data.protocolHealth,
+    quota: { source: data.rateLimitsSource, observedAt: data.rateLimitsObservedAt },
+    cadence: plan, preferences: uiPreferences, mainPane: process.env.CODEX_HUD_MAIN_PANE,
+    resources: {
+      rssBytes: process.memoryUsage.rss(),
+      cpu: sampleCpu(), recentSqlite: recentSqliteActivity(),
+      sqliteWorker: getSqliteWorkerResources(true),
+      subscriptions: hudFileWatcher.getDiagnostics(),
+    },
+  };
+}
+
+/** Main render loop. */
 async function mainLoop(): Promise<void> {
   if (!isRunning) {
     return;
@@ -1009,19 +1025,7 @@ async function mainLoop(): Promise<void> {
       namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START, binding: { ...binding, lastChange: lastBindingChange },
       attention: binding.sessionId && !binding.error && !sessionFinder.isAwaitingSessionId() &&
         !freshPromptDetector.isPaneOnFreshSession() ? attentionFor(data) : undefined,
-      build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
-      probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
-      processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
-      rollout: rolloutParser.getDiagnostics(), cliVersion: data.session?.cliVersion,
-      collectors: data.collectorHealth, protocol: data.protocolHealth,
-      quota: { source: data.rateLimitsSource, observedAt: data.rateLimitsObservedAt },
-      cadence: plan, preferences: uiPreferences, mainPane: process.env.CODEX_HUD_MAIN_PANE,
-      resources: () => ({
-        rssBytes: process.memoryUsage.rss(),
-        cpu: sampleCpu(), recentSqlite: recentSqliteActivity(),
-        sqliteWorker: getSqliteWorkerResources(true),
-        subscriptions: hudFileWatcher.getDiagnostics(),
-      }),
+      sample: () => sampleRuntime(data, plan),
     }, displayMode === 'single', requestRender);
     sessionFinder.setDeepIdle(plan.deepIdle);
     scheduleMainLoop(plan.renderMs);
@@ -1053,28 +1057,8 @@ async function shutdown(): Promise<void> {
     clearTimeout(mainLoopTimer);
     mainLoopTimer = null;
   }
-  if (gitRefreshTimer) {
-    clearInterval(gitRefreshTimer);
-  }
-  if (projectRefreshTimer) {
-    clearInterval(projectRefreshTimer);
-  }
-  if (accountLimitsRefreshTimer) {
-    clearInterval(accountLimitsRefreshTimer);
-  }
+  if (collectorTimer) clearInterval(collectorTimer);
   if (overviewWakeTimer) clearTimeout(overviewWakeTimer);
-  if (overviewRefreshTimer) {
-    clearInterval(overviewRefreshTimer);
-  }
-  if (agentRefreshTimer) {
-    clearInterval(agentRefreshTimer);
-  }
-  if (rolloutFallbackTimer) {
-    clearInterval(rolloutFallbackTimer);
-  }
-  if (approvalRefreshTimer) {
-    clearInterval(approvalRefreshTimer);
-  }
   sessionFinder.stop();
   await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush()]);
   await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
@@ -1103,81 +1087,50 @@ async function refreshSlowProject(force: boolean = false): Promise<void> {
   }
 }
 
-function startCollectorTimers(): void {
-  // The 1s ticks below are schedulers, not workers: each one asks the
-  // cadence policy how long ago its collector may have run and skips the
-  // tick when the planned interval has not elapsed. This lets deep idle
-  // stretch spawn-heavy probes without re-arming timers.
-  let lastGitRefreshMs = 0;
-  let lastAgentsRefreshMs = 0;
-  let lastRolloutSweepMs = 0;
-  let lastAccountLimitsRefreshMs = Date.now();
+function startCollectorTimer(): void {
+  let lastGit = 0;
+  let lastAgents = 0;
+  let lastSweep = 0;
+  let lastQuota = Date.now();
+  let lastProject = lastQuota;
 
-  gitRefreshTimer = setInterval(() => {
+  // One policy evaluation per tick, even for a busy overview. Collectors
+  // remain independent so a slow subprocess never blocks another refresh.
+  collectorTimer = setInterval(() => {
     const now = Date.now();
-    if (now - lastGitRefreshMs < computeCadence(now).gitMs) {
-      return;
+    const plan = computeCadence(now);
+    const due = (last: number, interval: number) => now < last || now - last >= interval;
+
+    if (due(lastGit, plan.gitMs)) {
+      lastGit = now;
+      void gitCache.refresh().catch(() => { /* Health retains the last good snapshot. */ });
     }
-    lastGitRefreshMs = now;
-    void gitCache.refresh().catch(() => {
-      // Cache health is rendered from the retained last-good snapshot.
-    });
-  }, 1000);
-  projectRefreshTimer = setInterval(() => {
-    void refreshSlowProject();
-    const now = Date.now();
-    if (now - lastBuildCheckMs >= BUILD_CHECK_INTERVAL_MS) {
+    if (due(lastProject, 5000)) {
+      lastProject = now;
+      void refreshSlowProject();
+    }
+    if (due(lastBuildCheckMs, BUILD_CHECK_INTERVAL_MS)) {
       lastBuildCheckMs = now;
       checkBuildFreshness();
     }
-  }, 5000);
-  accountLimitsRefreshTimer = setInterval(() => {
-    const now = Date.now();
-    const interval = computeCadence(now).deepIdle
-      ? ACCOUNT_LIMITS_DEEP_IDLE_INTERVAL_MS
-      : ACCOUNT_LIMITS_INTERVAL_MS;
-    if (now - lastAccountLimitsRefreshMs < interval) {
-      return;
+    if (due(lastQuota, plan.deepIdle ? ACCOUNT_LIMITS_DEEP_IDLE_INTERVAL_MS : ACCOUNT_LIMITS_INTERVAL_MS)) {
+      lastQuota = now;
+      void accountQuota.refresh().catch(() => { /* Fall back to the bound session's snapshot. */ });
     }
-    lastAccountLimitsRefreshMs = now;
-    void accountQuota.refresh().catch(() => {
-      // Falls back to the bound session's own snapshot.
-    });
-  }, 5000);
-  overviewRefreshTimer = setInterval(() => {
-    if (displayMode !== 'overview') {
-      return;
+    if (displayMode === 'overview' && due(lastOverviewRefreshMs, plan.overviewMs)) {
+      lastOverviewRefreshMs = now;
+      // A second success-based TTL can reject this tick and double the interval.
+      void overviewCache.refresh(true).then(requestRender).catch(() => { /* Keep the previous overview. */ });
     }
-    const now = Date.now();
-    if (now - lastOverviewRefreshMs < computeCadence(now).overviewMs) {
-      return;
+    if (due(lastAgents, plan.agentsMs)) {
+      lastAgents = now;
+      void refreshAgents();
     }
-    lastOverviewRefreshMs = now;
-    // The cadence already throttles this timer. A second success-based TTL
-    // can reject the next tick by a few milliseconds and double the interval.
-    void overviewCache.refresh(true).then(requestRender).catch(() => {
-      // Keep the previous overview snapshot.
-    });
-  }, 1000);
-  agentRefreshTimer = setInterval(() => {
-    const now = Date.now();
-    if (now - lastAgentsRefreshMs < computeCadence(now).agentsMs) {
-      return;
+    if (due(lastSweep, plan.rolloutFallbackMs)) {
+      lastSweep = now;
+      // Recover from watcher events lost to moves or network mounts.
+      void refreshRolloutOnly();
     }
-    lastAgentsRefreshMs = now;
-    void refreshAgents();
-  }, 1000);
-  // Watcher events can be lost (editor moves, network mounts, chokidar
-  // hiccups); a slow stat-based sweep keeps the rollout data from freezing.
-  rolloutFallbackTimer = setInterval(() => {
-    const now = Date.now();
-    if (now - lastRolloutSweepMs < computeCadence(now).rolloutFallbackMs) {
-      return;
-    }
-    lastRolloutSweepMs = now;
-    void refreshRolloutOnly();
-  }, 1000);
-  approvalRefreshTimer = setInterval(() => {
     void refreshPaneDetectors();
   }, 1000);
 }
@@ -1194,6 +1147,8 @@ function paintFrame(): HudData {
   renderTimer = undefined;
   const data = collectData();
   const { wantedRows, height } = renderToStdout(data);
+  finishRolloutPaint?.();
+  finishRolloutPaint = undefined;
   if (!data.helpVisible && !data.inspectionVisible && data.agentPage === undefined && data.labelDraft === undefined) {
     fitPaneHeight(wantedRows, height, data);
   }
@@ -1497,6 +1452,7 @@ async function main(): Promise<void> {
     overviewCollector.noteRolloutChanged(rolloutPath);
     const generation = bindingGeneration;
     const currentPath = sessionFinder.getCurrentSession()?.path;
+    const watcherSample = rolloutPath === currentPath && event === 'change' ? startProbe('rolloutPaint') : undefined;
     const trackedAgent = agentActivityCollector.noteRolloutChanged(rolloutPath, event === 'add');
     const candidate = !trackedAgent && rolloutPath !== currentPath && await isRootRolloutForCwd(rolloutPath,HUD_CWD_REAL);
     if (candidate) sessionFinder.setDeepIdle(false);
@@ -1511,7 +1467,7 @@ async function main(): Promise<void> {
       trackedAgent;
     if (relevant || candidate || displayMode === 'overview') noteWakeSignal();
     if (relevant) {
-      await refreshRolloutAndAgents();
+      await refreshRolloutAndAgents(watcherSample);
       void refreshPaneDetectors();
     }
     if (displayMode === 'overview') {
@@ -1547,7 +1503,7 @@ async function main(): Promise<void> {
   // frame, initial collection, input and file events do not wait for it.
   const offsetMs = (process.pid * 37) % 250;
   setTimeout(() => {
-    if (isRunning) startCollectorTimers();
+    if (isRunning) startCollectorTimer();
   }, offsetMs).unref();
 
   // The first tick paints synchronously, before any collector result is awaited.

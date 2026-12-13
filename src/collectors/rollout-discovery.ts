@@ -6,7 +6,7 @@ import { fileWasReplaced, sameFileVersion, readFileVersion, type FileVersion } f
 import { MAX_JSONL_RECORD_BYTES, JsonlReadError } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
 import type { SessionInfo } from '../types.js';
-const DEFAULT_LOOKBACK_DAYS = 30;
+export const DEFAULT_LOOKBACK_DAYS = 30;
 
 export interface SessionFile {
   path: string;

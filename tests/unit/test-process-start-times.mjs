@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-process-starts-'));
 const originalEnv = { ...process.env }, originalNow = Date.now;
 const bin = path.join(root, 'bin'); fs.mkdirSync(bin);
@@ -10,13 +11,23 @@ const timestamp = path.join(root, 'timestamp');
 fs.writeFileSync(timestamp, 'Mon Jan 1 00:00:00 2024');
 fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh
 printf x >> "$HUD_TEST_PS_COUNT"
+observed=$(cat "$HUD_TEST_PS_TIME")
+pause_if_held() {
+  gate="$HUD_TEST_PS_COUNT.$1"
+  test -f "$gate" || return 0
+  : > "$gate.seen"
+  while test -f "$gate"; do sleep 0.02; done
+}
 if [ "$1" = -axww ]; then
-  printf '%s %s %s codex --config hooks.example=PRIVATE_ARGUMENT\\n' "$HUD_TEST_PS_PID" "$HUD_TEST_PS_PARENT" "$(cat "$HUD_TEST_PS_TIME")"
-  printf '%s 1 %s shell\\n' "$HUD_TEST_PS_PARENT" "$(cat "$HUD_TEST_PS_TIME")"
+  if [ -n "$HUD_TEST_UTF8_PID" ]; then exec /bin/ps -ww -p "$HUD_TEST_UTF8_PID" -o "$3"; fi
+  pause_if_held table
+  printf '%s %s %s codex --config hooks.example=PRIVATE_ARGUMENT\\n' "$HUD_TEST_PS_PID" "$HUD_TEST_PS_PARENT" "$observed"
+  printf '%s 1 %s shell\\n' "$HUD_TEST_PS_PARENT" "$observed"
   exit 0
 fi
+pause_if_held start
 IFS=,
-for pid in $4; do printf '%s %s\\n' "$pid" "$(cat "$HUD_TEST_PS_TIME")"; done
+for pid in $4; do printf '%s %s\\n' "$pid" "$observed"; done
 `, { mode: 0o755 });
 Object.assign(process.env, { HOME: root, CODEX_HOME: root, XDG_STATE_HOME: path.join(root, 'state'), PATH: `${bin}:${process.env.PATH}`, HUD_TEST_PS_COUNT: count, HUD_TEST_PS_TIME: timestamp });
 try {
@@ -71,6 +82,64 @@ try {
       assert.equal((await getProcessStartTimesMs([other])).get(other), Date.parse('Fri Jan 5 00:00:00 2024'),
         'the exemption does not extend the TTL for another live PID');
       assert.equal(fs.readFileSync(count, 'utf8'), calls + 'xxx');
+      async function duringProbe(kind, slow, followUp) {
+        now += 751;
+        const gate = count + '.' + kind;
+        fs.writeFileSync(gate, '');
+        const pending = slow();
+        let timer;
+        try {
+          for (let i = 0; i < 200 && !fs.existsSync(gate + '.seen'); i++) await wait(10);
+          assert.ok(fs.existsSync(gate + '.seen'));
+          await Promise.race([followUp(), new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('a new request waited for an earlier ' + kind)), 3000);
+          })]);
+        } finally {
+          clearTimeout(timer);
+          fs.unlinkSync(gate);
+        }
+        return pending;
+      }
+      await duringProbe('table', readProcessTable, async () => {
+        now += 10;
+        fs.writeFileSync(timestamp, 'Sat Jan 6 00:00:00 2024');
+        assert.equal((await getProcessStartTimesMs([other])).get(other), Date.parse('Sat Jan 6 00:00:00 2024'));
+      });
+      assert.equal((await getProcessStartTimesMs([other])).get(other), Date.parse('Sat Jan 6 00:00:00 2024'),
+        'the older process table cannot replace an observation made after the walk began');
+      let mixed;
+      const slow = await duringProbe('start', () => getProcessStartTimesMs([other]), async () => {
+        mixed = getProcessStartTimesMs([other, pid]);
+        assert.ok((await getProcessStartTimesMs([pid])).has(pid), 'same-tick subsets finish independently');
+        fs.writeFileSync(timestamp, 'Sun Jan 7 00:00:00 2024');
+        await readProcessTable();
+        assert.equal((await getProcessStartTimesMs([other])).get(other), Date.parse('Sun Jan 7 00:00:00 2024'));
+      });
+      assert.equal(slow.get(other), Date.parse('Sun Jan 7 00:00:00 2024'),
+        'an older delayed psStart cannot roll back a newly observed generation');
+      assert.equal((await mixed).get(other), slow.get(other));
+      now += 751;
+      const { claimSharedRefresh, writeSharedSnapshot } = await import('../../dist/utils/shared-snapshot.js');
+      const { getCodexDataNamespace } = await import('../../dist/utils/codex-path.js');
+      const key = 'process-starts-' + getCodexDataNamespace();
+      const release = claimSharedRefresh(key);
+      assert.equal(typeof release, 'function');
+      const previous = fs.readFileSync(count, 'utf8');
+      const pending = getProcessStartTimesMs([other]);
+      await new Promise(resolve => setImmediate(resolve));
+      const birth = Date.parse('Mon Jan 8 00:00:00 2024');
+      writeSharedSnapshot(key, [{ pid: other, birth, checked: now - 25, requested: now - 25 }]);
+      release();
+      assert.equal((await pending).get(other), birth);
+      assert.equal(fs.readFileSync(count, 'utf8'), previous, 'use a fresh observation published while acquiring the lock');
+      // Exercise BSD ps itself, restricted to this test's PID. It must
+      // preserve checkout names while keeping lstart in English.
+      const title = process.title;
+      try {
+        process.title = '模拟目录/节点';
+        Object.assign(process.env, { HUD_TEST_UTF8_PID: pid, LC_ALL: 'zh_CN.UTF-8' });
+        assert.deepEqual((await readProcessTable()).trim().split(/\s+/), [pid, other, '模拟目录/节点']);
+      } finally { process.title = title; }
       const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
       const dir = path.dirname(resolveHudStateFile('probe'));
       for (const name of fs.readdirSync(dir)) {

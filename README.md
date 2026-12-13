@@ -47,6 +47,7 @@ After the first install, these are available in your shell:
 | `codex-hud-upgrade` | Build the current tracking-branch update in isolation, then fast-forward and refresh aliases |
 | `codex-hud-uninstall` | Remove this checkout’s aliases, restore the shell’s original aliases and close its HUD panes |
 | `codex-hud --doctor` | Check dependencies, build output and aliases. Use `--json` for per-pane details |
+| `codex-hud --doctor --strict [--json]` | Verify the current deployment on this tmux server. Exit 1 on failure or if no matching HUD is running |
 | `codex-hud --doctor --watch [SECONDS]` | Show resources and query deltas about every ten seconds. Omit the duration to watch until `Ctrl+C` |
 | `codex-hud --kill` | Kill the current tmux session, or the unique session in this directory when outside tmux (`--all`: every session here) |
 | `codex-hud --reload` | Rebuild when needed, then restart the current/unique HUD pane; `--target NAME` or `--target %ID` selects explicitly |
@@ -70,8 +71,8 @@ HUD keys work while the HUD pane has focus. `Prefix+H` still switches views from
 
 | Key | Action |
 | --- | --- |
-| `?` | Open/close help; use `j/k` to page on narrow panes |
-| `i` | Open/close target and diagnostic details; `j/k` or wheel changes pages |
+| `?` | Show the shortcuts for the current view first. Use `j/k` to page and `Esc` to close |
+| `i` | Inspect the target and any action needed. Use `j/k` or the wheel to see full paths and collector details |
 | `r` | Rename this HUD; `Enter` saves, `Esc` cancels, `Ctrl+U` clears |
 | `a` | Open the active agents in the current single-session view. Page with `j/k`, arrow keys or the wheel |
 | `Esc` | Dismiss one layer at a time, from editing or a panel through search, peer list and filters, then return to Codex |
@@ -93,6 +94,8 @@ A `+` marks a peer turn that finished while this HUD was tracking it. Click the 
 
 In single view, click `[f] Other sessions` or its compact form `[f] 3` to open the temporary peer list. The count covers distinct other threads with recent live signals on this tmux server and data scope. The list prioritizes those that still need attention and includes newly discovered live issues. Press `f` or `Esc` to return to single view. Your regular overview keeps its filter, search and selection. The reminder can yield space to the current task. The `f` shortcut remains available.
 
+Within a group and priority level, the selected task keeps its place when other tasks update. A new approval, a pin or a change of filter can move it. If a selected target disappears, select another row before pressing `Enter`.
+
 Successful turns with a known duration and no pending question or error can show `✓ Completed in … · Idle` for eight seconds. With enough room the tool line reserves space for timers and counts to limit movement.
 
 View, detail level, tool detail, layout, label, filter, grouping and the latest 32 pins are saved per tmux session and survive reloads. Changed explicit environment settings override saved defaults. A short label replaces the long prompt title in both views:
@@ -101,6 +104,7 @@ View, detail level, tool detail, layout, label, filter, grouping and the latest 
 codex-hud --label "HUD review" --layout coexist --tmux-style blue-purple
 codex-hud --label "HUD review" --reload --target SESSION_NAME
 codex-hud --doctor --json
+codex-hud --doctor --strict --json
 codex-hud --doctor --watch 60
 npm run bench
 ```
@@ -113,7 +117,11 @@ Compact permissions use short cells such as `Approval: ask · [workspace-write]`
 
 HUD options precede Codex arguments or control commands. `--layout standard` retains the regular layout. `coexist` prioritizes work, agents and warnings alongside Codex's native footer; calm context metrics move to full details, while context pressure stays visible. Static full-access badges use the information accent, distinct from yellow action warnings. Use `--tmux-style blue-purple` on a dark terminal or `--tmux-style blue-purple-light` on a light terminal. Each coordinates the HUD and tmux accents and preserves yellow warnings and red errors. `--tmux-style default` restores the default accents and clears those local tmux overrides. `CODEX_HUD_THEME=blue-purple` sets HUD accents independently and takes precedence over the tmux style. The session style survives reload from a shell without the style variable. Environment equivalents are `CODEX_HUD_LABEL`, `CODEX_HUD_LAYOUT`, and `CODEX_HUD_TMUX_STYLE`.
 
-Protocol warnings are grouped by type in compact detail; `d` exposes the type names and unreadable-record count. Full details also identify the quota source and observation age. `--doctor --json` includes live binding evidence, CLI/Node versions, parser offsets/backlog, collector health and preferences. Doctor also checks explicit `CODEX_HOME` and `CODEX_SESSIONS_PATH` with no tmux server running. Text mode returns a failure status for errors. JSON mode returns 0 after producing a report, with faults listed in its `errors` array. Runtime snapshots refresh roughly every ten seconds and on attention changes. `--doctor` summarizes fresh panes, bindings, builds, deep idle, RSS, parser backlog, probe latencies and native SQLite counters. RSS includes shared pages. Linux also reports PSS where available. Diagnostics include lifetime totals, the last 60 seconds of slow queries by category, the oldest backlog and CPU use over up to five minutes. `--watch` compares successive fresh samples from the same renderer.
+Protocol warnings are grouped by type in compact detail; `d` exposes the type names and unreadable-record count. Full details also identify the quota source and observation age. `--doctor --json` includes live binding evidence, CLI/Node versions, parser offsets/backlog, collector health and preferences. Doctor also checks explicit `CODEX_HOME` and `CODEX_SESSIONS_PATH` with no tmux server running.
+
+`--doctor` reports environment errors with a nonzero exit status. Plain `--doctor --json` returns 0 when it produces a report and lists faults in `errors`. For a post-reload check use `--doctor --strict --json`. Read `strict.checked` and `strict.issues` for this checkout and Codex data scope. A ready prompt is valid. Missing panes, stale diagnostics, conflicting process owners, an outdated build or repeated unresolved SQLite failures fail the check.
+
+Fresh snapshots normally arrive every ten seconds and sooner when attention changes. The summary includes the busiest pane by CPU use, RSS, backlog, probe latency ranges, history scans, cache hits, SQLite failure stages and worker starts and retirements. Linux can also report PSS. `--watch` compares newer samples of the same pane and renderer process. See [runtime diagnostics](./docs/RUNTIME.md) for measurement windows and mixed-version reports.
 
 Quota discovery includes recently active indexed rollouts and live bindings, even when their creation directory is old. When the session identifies a quota pool (`limit_id`), it reads the latest matching usage across sessions. The shared cache and forecast baseline are separate per pool. HUDs share a completed empty quota scan for up to one minute. Failed reads can be retried immediately. A new forecast needs two observations of the same window. Quota notifications are shared across HUD processes for the same data scope, quota window and notification command; windowless limits use a daily scope. The first observation still seeds silently. A delivery failure is logged and does not automatically repeat the same claimed window.
 

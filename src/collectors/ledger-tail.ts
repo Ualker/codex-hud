@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { querySqlite, readSqliteRevision } from './sqlite.js';
+import { isSqliteSleeping, querySqlite, readSqliteRevision } from './sqlite.js';
 
 // The same predicates drive the bounded index and the full ledger read.
 // A false negative here would hide /new or /resume until the next restart.
@@ -62,12 +62,21 @@ async function readTail(file: string, version: string): Promise<Tail | null> {
   });
   let found = shared();
   if (found) { counts.sharedHits++; return found; }
+  // Prefer a sibling with a warm connection when the previous shared index
+  // just expired. Still require the exact commit and use the ordinary query
+  // if it changed or nobody published. Stay within the same 80ms wait.
+  const yieldToPeer = isSqliteSleeping();
+  if (yieldToPeer) {
+    await delay(48);
+    found = shared();
+    if (found) { counts.sharedHits++; return found; }
+  }
   const release = claimSharedRefresh(key);
   try {
     if (release === 'busy') {
       // Only wait briefly for a sibling opening its worker. A broken claim
       // must not stall an interactive switch.
-      for (const ms of [8, 24, 48]) {
+      for (const ms of yieldToPeer ? [8, 24] : [8, 24, 48]) {
         await delay(ms);
         found = shared();
         if (found) { counts.sharedHits++; return found; }

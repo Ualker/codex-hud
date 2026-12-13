@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
 import { getCodexHome } from '../utils/codex-path.js';
 
-export function getStateDatabaseCandidates(): string[] {
+export function databaseCandidates(kind: 'logs' | 'state'): string[] {
   const codexHome = getCodexHome();
   let entries: string[];
 
@@ -13,23 +13,16 @@ export function getStateDatabaseCandidates(): string[] {
     return [];
   }
 
-  return entries
-    .filter((entry) => /^state(?:_\d+)?\.sqlite$/.test(entry))
-    .map((entry) => path.join(codexHome, entry))
-    .filter((entryPath) => {
-      try {
-        return fs.statSync(entryPath).isFile();
-      } catch {
-        return false;
-      }
-    })
-    .sort((left, right) => {
-      try {
-        return fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs;
-      } catch {
-        return right.localeCompare(left);
-      }
-    });
+  const databases: { file: string; modified: number }[] = [];
+  for (const entry of entries) {
+    if (/^(logs|state)(?:_\d+)?\.sqlite$/.exec(entry)?.[1] !== kind) continue;
+    const file = path.join(codexHome, entry);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile()) databases.push({ file, modified: stat.mtimeMs });
+    } catch { /* A schema may be retired during discovery. */ }
+  }
+  return databases.sort((left, right) => right.modified - left.modified).map(db => db.file);
 }
 
 type IndexedRow = { updated: number; path: string };
@@ -78,7 +71,7 @@ export async function recentIndexedRolloutPaths(sinceMs: number, limit?: number)
   const paths = new Set<string>();
   const cutoff = Math.floor(sinceMs / 1000);
   let available = false;
-  for (const db of getStateDatabaseCandidates().slice(0, 2)) {
+  for (const db of databaseCandidates('state').slice(0, 2)) {
     const rows = await indexedRows(db, cutoff, limit);
     if (!rows) continue;
     available = true;

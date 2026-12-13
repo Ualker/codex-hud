@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { SessionFinder } from '../../dist/collectors/session-finder.js';
+import { getInProcessTuiDiagnostics, needsInProcessTuiRecheck } from '../../dist/collectors/in-process-tuis.js';
 import { getSqliteWorkerResources, releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
@@ -306,6 +307,28 @@ try {
     assert.equal((await owner.check())?.sessionId, oldId);
     assert.equal(sqlCount(), multiQueries, 'unchanged alternative schemas cause no deep-idle SQLite queries');
     assert.equal(getSqliteWorkerResources().active, false);
+
+    // A second live client has no server evidence. After an unrelated
+    // append, its negative must be rechecked even if the active database
+    // then goes quiet and the ordinary full resolve is still backed off.
+    const tree = await owner.getProcessTree();
+    tree.tuiPids.push(String(process.pid));
+    tree.daemonPids.push(String(process.ppid));
+    assert.equal((await owner.check(true))?.sessionId, oldId);
+    executeSql(active, "INSERT INTO logs VALUES (2, 1, 0, 'INFO', 'other', 'noise', NULL, 'pid:0:other');");
+    assert.equal((await owner.check(true))?.sessionId, oldId);
+    const actualNow = Date.now;
+    const due = actualNow() + 60_001;
+    const canonical = fs.realpathSync(active);
+    assert.equal(needsInProcessTuiRecheck([canonical], due), true);
+    const prior = getInProcessTuiDiagnostics().rechecks;
+    try {
+      Date.now = () => due;
+      owner.lastFullResolveAt = due;
+      assert.equal((await owner.check())?.sessionId, oldId);
+      assert.ok(getInProcessTuiDiagnostics().rechecks > prior);
+      assert.equal(needsInProcessTuiRecheck([canonical], due), false);
+    } finally { Date.now = actualNow; }
   } finally {
     writer.stdin.end();
     await exited;

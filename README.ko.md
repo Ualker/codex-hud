@@ -88,6 +88,7 @@ codex
 | `codex-hud-sync` | 현재 체크아웃을 다시 빌드하고 별칭 갱신 |
 | `codex-hud-upgrade` | 현재 추적 브랜치를 격리 빌드한 뒤 성공하면 fast-forward하고 별칭 갱신 |
 | `codex-hud-uninstall` | 별칭을 제거하고 HUD 세션 중지 |
+| `codex-hud --doctor --strict [--json]` | 현재 tmux 서버, 설치 경로 및 Codex 데이터 범위의 HUD를 검사합니다. 문제가 있거나 검사할 HUD가 없으면 종료 코드 1을 반환합니다 |
 
 ## HUD에 무엇이 표시되나요?
 

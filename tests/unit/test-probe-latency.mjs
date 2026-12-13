@@ -60,14 +60,32 @@ resetProbeLatency();
   start();
   start();
   assert.deepEqual(getProbeDiagnostics(), {
-    psTable: { count: 1, totalMs: 100, maxMs: 100, lastMs: 100 },
-    psStart: { count: 1, totalMs: 2400, maxMs: 2400, lastMs: 2400 },
-    ps: { count: 2, totalMs: 2500, maxMs: 2400, lastMs: 2400 },
+    psTable: { count: 1, totalMs: 100, maxMs: 100, lastMs: 100, bucketsV1: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0] },
+    psStart: { count: 1, totalMs: 2400, maxMs: 2400, lastMs: 2400, bucketsV1: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0] },
+    ps: { count: 2, totalMs: 2500, maxMs: 2400, lastMs: 2400, bucketsV1: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0] },
   });
   assert.deepEqual(slowProbes(clock), [{ name: 'ps', ms: 2400 }], 'show one user-facing name for both ps probes');
+  const snapshot = getProbeDiagnostics();
+  for (let i = 0; i < 1000; i++) {
+    const finish = startProbe('psStart', now);
+    clock += 8001;
+    finish();
+  }
+  assert.equal(snapshot.ps.bucketsV1.at(-1), 0, 'published counters do not change after another probe');
+  assert.equal(getProbeDiagnostics().ps.bucketsV1.length, 13);
+  assert.equal(getProbeDiagnostics().ps.bucketsV1.at(-1), 1000);
 }
 
 // ---- the note row names the slowest probe --------------------------------------
+{
+  resetProbeLatency();
+  const paint = startProbe('rolloutPaint', now);
+  clock += 8200;
+  paint();
+  assert.equal(getProbeDiagnostics().rolloutPaint.maxMs, 8200);
+  assert.deepEqual(slowProbes(clock), [], 'rollout latency is only a doctor measurement');
+}
+
 {
   const base = { config: {}, git: { isGitRepo: false }, project: { cwd: '/x', projectName: 'x' } };
   assert.equal(renderNoteLine(base, 100), null, 'nothing to note, no row');

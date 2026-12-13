@@ -6,6 +6,8 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
 const { backend } = JSON.parse(execFileSync(process.execPath, ['scripts/sqlite-backend.mjs', '--json'], { cwd: root }));
 function verifySql(phase) {
   assert.ok(phase.probes.sqlite.count > 0);
+  assert.ok(phase.sqlAccess > 0);
+  assert.equal(phase.sqlFailures, 0);
   if (backend === 'cli') {
     assert.equal(phase.sqlStatements, 0, 'the native statement counter excludes CLI calls');
     assert.ok(phase.subprocesses.sqlite3 > 0, 'CLI fallback must execute real queries');
@@ -35,14 +37,19 @@ assert.equal(quiet.report.concurrentStart, true);
 assert.equal(quiet.run.overviewInstances, 0);
 assert.equal(quiet.run.appendBatches, 0);
 assert.equal(quiet.run.metrics[0].bindingSource, 'in-process-connection');
+assert.equal(quiet.run.phases.startup.sqliteWorker.activeEnd, backend === 'cli' ? 0 : 1);
 
 const { report, run } = benchmark('--instances', '2', '--mode', 'mixed', '--active', '1',
-  '--reconnect', '--idle-seconds', '1', '--wake-seconds', '6');
+  '--reconnect', '--idle-seconds', '1', '--wake-seconds', '6', '--history-rows', '4096');
+assert.equal(report.historyRows, 4096);
 assert.equal(report.daemon, true);
 assert.equal(report.concurrentStart, true);
 assert.equal(run.overviewInstances, 1);
 assert.equal(run.activeInstances, 1);
 assert.ok(run.appendBatches > 0);
+assert.ok(run.phases.active.sqliteWorker.lastMinuteSamples > 0);
+assert.ok(run.phases.active.probes.rolloutPaint.count > 0);
+assert.ok(run.phases.startup.processHistory.scans > 0);
 assert.deepEqual(run.metrics.map(item => [item.view, item.active]), [['single', true], ['overview', false]]);
 assert.ok(run.metrics.every(item => item.bindingSource === 'daemon-connection'));
 assert.ok(run.phases.reconnect.durationMs > 0);

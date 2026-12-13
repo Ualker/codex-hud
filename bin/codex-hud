@@ -1483,6 +1483,7 @@ Usage: codex-hud [options] [codex options...]
   --layout PRESET      standard or coexist (press c to switch)
   --tmux-style STYLE   default, blue-purple, or blue-purple-light for this session
   --doctor --json      Structured live diagnostics
+  --doctor --strict [--json]  Verify this deployment and its active HUDs, exit 1 on failure
   --doctor --watch [SECONDS]  Watch live resource and query changes (Ctrl+C to stop)
   HUD keys: ? help, i diagnostics, a agents, Esc return, j/k/arrows select, Enter open, f filter
 
@@ -2014,6 +2015,24 @@ case "${1:-}" in
         exit 0
         ;;
     --self-check|--doctor)
+        if [[ "${2:-}" == --strict || ( "${2:-}" == --json && "${3:-}" == --strict ) ]]; then
+            [[ "$#" == 2 || ( "$#" == 3 && ( "$2" == --json || "$3" == --json ) ) ]] ||
+                error "Usage: codex-hud --doctor --strict [--json]"
+            # A pre-upgrade doctor silently ignores unknown Node arguments.
+            # Never let such a build certify a deployment.
+            if node_version_supported && [[ -f "$HUD_DIR/dist/doctor.js" && -f "$HUD_DIR/dist/utils/strict-doctor.js" ]] &&
+                grep -Fq 'strict-doctor.js' "$HUD_DIR/dist/doctor.js"; then
+                if [[ "$#" == 2 ]]; then exec node "$HUD_DIR/dist/doctor.js" --strict; fi
+                status=0
+                report=$(node "$HUD_DIR/dist/doctor.js" --strict --json) || status=$?
+                if [[ -n "$report" ]]; then printf '%s\n' "$report"; exit "$status"; fi
+            fi
+            if [[ "$#" == 3 ]]; then
+                printf '%s\n' '{"schemaVersion":1,"strict":{"ok":false,"checked":0,"processScan":false,"issues":[{"code":"doctor-unavailable","message":"Check Node.js 20.19+ and run npm run build."}]}}'
+                exit 1
+            fi
+            error "Strict diagnostics unavailable. Check Node.js 20.19+ and run npm run build."
+        fi
         if [[ "${2:-}" == --watch || "${2:-}" == --json ]]; then
             if [[ "$2" == --json ]]; then
                 [[ "$#" == 2 ]] || error "Usage: codex-hud --doctor --json"
@@ -2023,7 +2042,7 @@ case "${1:-}" in
             [[ -f "$HUD_DIR/dist/doctor.js" ]] || error "Build first: npm run build"
             exec node "$HUD_DIR/dist/doctor.js" "${@:2}"
         fi
-        [[ "$#" == 1 ]] || error "Usage: codex-hud --doctor [--json | --watch [SECONDS]]"
+        [[ "$#" == 1 ]] || error "Usage: codex-hud --doctor [--strict [--json] | --json | --watch [SECONDS]]"
         source "$SCRIPT_DIR/lib/doctor.sh"
         self_check
         exit 0

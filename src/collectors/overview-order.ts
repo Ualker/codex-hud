@@ -8,7 +8,7 @@
 
 import type { SessionOverviewItem } from '../types.js';
 
-function phaseRank(session: SessionOverviewItem): number {
+export function phaseRank(session: SessionOverviewItem): number {
   if (session.turnActivity?.phase === 'awaiting-approval') return -2;
   if (!session.freshPrompt && (session.pendingQuestionCount ?? 0) > 0) return -1;
   switch (session.turnActivity?.phase) {
