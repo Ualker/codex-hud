@@ -18,6 +18,7 @@ Object.assign(process.env, {
   TERM: 'xterm-256color', SHELL: '/bin/sh', LC_ALL: 'C', LANG: 'C', CODEX_HUD_BIND_TOGGLE: '0',
   CODEX_HUD_HEIGHT_AUTO: '0', CODEX_HUD_HEIGHT: '5',
   TERMINALS_FILE: path.join(root, 'terminals.json'), FOCUS_LOG: path.join(root, 'focus.log'),
+  CMUX_ENV_LOG: path.join(root, 'cmux-env.log'),
 });
 const env = { ...process.env };
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -26,6 +27,7 @@ for (const [name, script] of Object.entries({
   node: 'if [ "$1" = ' + quote(path.join(repo, 'dist/index.js')) + ' ]; then exec sleep 120; fi\nexec ' + quote(process.execPath) + ' "$@"',
   cmux: `case "$1" in
     rpc) if [ -n "$HUD_TEST_RPC_OPTION" ]; then tmux set-option -t "$HUD_TEST_TARGET" "$HUD_TEST_RPC_OPTION" "$HUD_TEST_RPC_VALUE"; fi
+      printf '%s|%s|%s\\n' "$CMUX_SOCKET_PATH" "$CMUX_SOCKET_CAPABILITY" "$CMUX_SOCKET_PASSWORD" > "$CMUX_ENV_LOG"
       cat "$TERMINALS_FILE";;
     focus-panel) echo "$*" >> "$FOCUS_LOG";;
     *) exit 1;; esac`,
@@ -90,15 +92,42 @@ try {
   }
   bind();
   Object.assign(process.env, { CODEX_HUD_TMUX_SESSION: source, TMUX_PANE: sourceHud, CMUX_SURFACE_ID: 'source-surface' });
-  await reattach(target, { CMUX_SURFACE_ID: 'new-surface', CMUX_WORKSPACE_ID: 'new-workspace', ATTACH_TEST: 'preserved' });
-  assert.equal(format(main, '#{CMUX_SURFACE_ID}|#{ATTACH_TEST}'), 'new-surface|preserved', 'raw tmux attach refreshes the tab and keeps user environment settings');
+  await reattach(target, {
+    CMUX_SURFACE_ID: 'new-surface',
+    CMUX_WORKSPACE_ID: 'new-workspace',
+    CMUX_SOCKET_PATH: '/tmp/live-cmux.sock',
+    CMUX_SOCKET_CAPABILITY: 'live-cap-token',
+    CMUX_SOCKET_PASSWORD: 'live-pass-token',
+    ATTACH_TEST: 'preserved',
+  });
+  assert.equal(
+    format(main, '#{CMUX_SURFACE_ID}|#{ATTACH_TEST}|#{CMUX_SOCKET_PATH}|#{CMUX_SOCKET_CAPABILITY}|#{CMUX_SOCKET_PASSWORD}'),
+    'new-surface|preserved|/tmp/live-cmux.sock|live-cap-token|live-pass-token',
+    'raw tmux attach refreshes tab identity + cmux socket credentials and keeps user environment settings'
+  );
   const terminal = { tty: tty(target), surface_id: 'new-surface', workspace_id: 'new-workspace', runtime_surface_ready: true };
   assert.notEqual(terminal.tty, tty(source));
   const clients = () => tmux('list-clients', '-F', '#{client_tty}|#{session_name}').split('\n').sort();
   const originalClients = clients();
   tmux('select-pane', '-t', hud);
   terminals([terminal]);
+  // Even when HUD process.env holds no socket credentials and CMUX_BUNDLED_CLI_PATH
+  // points at a failing bypass, focusSession must use PATH cmux with live tmux session credentials.
+  const brokenBundled = path.join(bin, 'broken-bundled-cmux');
+  fs.writeFileSync(brokenBundled, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  process.env.CMUX_BUNDLED_CLI_PATH = brokenBundled;
+  delete process.env.CMUX_SOCKET_PATH;
+  delete process.env.CMUX_SOCKET_CAPABILITY;
+  delete process.env.CMUX_SOCKET_PASSWORD;
   assert.equal(await focusSession(target, 'target-thread'), true, 'Enter reaches the reattached tab in the C locale');
+  assert.equal(
+    fs.readFileSync(env.CMUX_ENV_LOG, 'utf8').trim(),
+    '/tmp/live-cmux.sock|live-cap-token|live-pass-token',
+    'focusCmuxTerminal dynamically injects live tmux socket credentials without mutating process.env'
+  );
+  assert.equal(process.env.CMUX_SOCKET_CAPABILITY, undefined);
+  assert.equal(process.env.CMUX_SOCKET_PASSWORD, undefined);
+  delete process.env.CMUX_BUNDLED_CLI_PATH;
   const action = 'focus-panel --panel new-surface --workspace new-workspace\n';
   assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
   assert.deepEqual(clients(), originalClients);

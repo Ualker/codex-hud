@@ -232,8 +232,8 @@ SESSION_NAME="${SESSION_PREFIX}-$(date +%Y%m%d%H%M%S)-$$"
 prepare_cmux_codex_hook_router() {
     [[ -n "${CMUX_SURFACE_ID:-}" && "${CMUX_CODEX_HOOKS_DISABLED:-}" != "1" ]] || return 0
 
-    local hook_router="${CMUX_CODEX_HOOK_ROUTER:-${HOME:-/Users/admin}/.cmux/hooks/cmux-live-tmux-context.sh}"
-    [[ -x "$hook_router" && "$hook_router" != "$SCRIPT_DIR/codex-hud" ]] || return 0
+    local hook_router="${CMUX_CODEX_HOOK_ROUTER:-}"
+    [[ -n "$hook_router" && -x "$hook_router" && "$hook_router" != "$SCRIPT_DIR/codex-hud" ]] || return 0
 
     # Make every cmux wrapper invocation pass through the user-owned inject
     # guard, even when the launching shell still carries the app-bundled CLI.
@@ -254,53 +254,55 @@ prepare_cmux_codex_hook_router() {
 }
 
 resolve_codex_cli() {
-    prepare_cmux_codex_hook_router
-    local cmux_shim="${CMUX_CODEX_WRAPPER_SHIM:-}"
-    if [[ -n "$cmux_shim" ]]; then
-        if [[ -x "$cmux_shim" && "$cmux_shim" != "$SCRIPT_DIR/codex-hud" ]]; then
-            CODEX_CLI_PATH="$cmux_shim"
-            return 0
-        fi
-
-        # cmux stores per-surface shims under the macOS temporary directory.
-        # A long-lived terminal can retain that path after the file is cleaned,
-        # so recover through the stable wrapper instead of silently losing all
-        # lifecycle hooks by launching the raw Codex binary.
-        local cmux_wrapper=""
-        local cmux_candidate=""
-        local cmux_wrapper_cli="${CMUX_LIVE_TMUX_CONTEXT_REAL_CLI:-${CMUX_BUNDLED_CLI_PATH:-}}"
-        if [[ -n "$cmux_wrapper_cli" ]]; then
-            cmux_candidate="$(dirname "$cmux_wrapper_cli")/cmux-codex-wrapper"
-            if [[ -x "$cmux_candidate" ]]; then
-                cmux_wrapper="$cmux_candidate"
+    if [[ "${CMUX_CODEX_HOOKS_DISABLED:-}" != "1" ]]; then
+        prepare_cmux_codex_hook_router
+        local cmux_shim="${CMUX_CODEX_WRAPPER_SHIM:-}"
+        if [[ -n "$cmux_shim" ]]; then
+            if [[ -x "$cmux_shim" && "$cmux_shim" != "$SCRIPT_DIR/codex-hud" ]]; then
+                CODEX_CLI_PATH="$cmux_shim"
+                return 0
             fi
-        fi
 
-        if [[ -z "$cmux_wrapper" ]]; then
-            cmux_candidate="/Applications/cmux.app/Contents/Resources/bin/cmux-codex-wrapper"
-            if [[ -x "$cmux_candidate" ]]; then
-                cmux_wrapper="$cmux_candidate"
-            fi
-        fi
-
-        if [[ -z "$cmux_wrapper" ]]; then
-            local cmux_cli
-            cmux_cli=$(command -v cmux 2>/dev/null || true)
-            if [[ -n "$cmux_cli" ]]; then
-                cmux_candidate="$(dirname "$cmux_cli")/cmux-codex-wrapper"
+            # cmux stores per-surface shims under the macOS temporary directory.
+            # A long-lived terminal can retain that path after the file is cleaned,
+            # so recover through the stable wrapper instead of silently losing all
+            # lifecycle hooks by launching the raw Codex binary.
+            local cmux_wrapper=""
+            local cmux_candidate=""
+            local cmux_wrapper_cli="${CMUX_LIVE_TMUX_CONTEXT_REAL_CLI:-${CMUX_BUNDLED_CLI_PATH:-}}"
+            if [[ -n "$cmux_wrapper_cli" ]]; then
+                cmux_candidate="$(dirname "$cmux_wrapper_cli")/cmux-codex-wrapper"
                 if [[ -x "$cmux_candidate" ]]; then
                     cmux_wrapper="$cmux_candidate"
                 fi
             fi
-        fi
 
-        if [[ -n "$cmux_wrapper" ]]; then
-            warn "cmux Codex shim is unavailable at $cmux_shim; using stable wrapper: $cmux_wrapper"
-            CODEX_CLI_PATH="$cmux_wrapper"
-            return 0
-        fi
+            if [[ -z "$cmux_wrapper" ]]; then
+                cmux_candidate="/Applications/cmux.app/Contents/Resources/bin/cmux-codex-wrapper"
+                if [[ -x "$cmux_candidate" ]]; then
+                    cmux_wrapper="$cmux_candidate"
+                fi
+            fi
 
-        warn "cmux Codex shim is unavailable at $cmux_shim and no stable cmux-codex-wrapper was found; starting Codex without cmux lifecycle hooks"
+            if [[ -z "$cmux_wrapper" ]]; then
+                local cmux_cli
+                cmux_cli=$(command -v cmux 2>/dev/null || true)
+                if [[ -n "$cmux_cli" ]]; then
+                    cmux_candidate="$(dirname "$cmux_cli")/cmux-codex-wrapper"
+                    if [[ -x "$cmux_candidate" ]]; then
+                        cmux_wrapper="$cmux_candidate"
+                    fi
+                fi
+            fi
+
+            if [[ -n "$cmux_wrapper" ]]; then
+                warn "cmux Codex shim is unavailable at $cmux_shim; using stable wrapper: $cmux_wrapper"
+                CODEX_CLI_PATH="$cmux_wrapper"
+                return 0
+            fi
+
+            warn "cmux Codex shim is unavailable at $cmux_shim and no stable cmux-codex-wrapper was found; starting Codex without cmux lifecycle hooks"
+        fi
     fi
 
     local path
@@ -318,11 +320,45 @@ Install Codex CLI from: https://github.com/openai/codex"
 
 cmux_session_variable() {
     case "$1" in
-        CMUX_CODEX_PID|CMUX_CODEX_HOOK_CMUX_BIN|CMUX_AGENT_LAUNCH_*) return 1 ;;
+        CMUX_CODEX_PID|CMUX_CODEX_HOOK_CMUX_BIN|CMUX_AGENT_LAUNCH_*|\
+        CMUX_SESSION_OUTER_ZSH|CMUX_SESSION_PLAN|\
+        CMUX_SOCKET_CAPABILITY|CMUX_SOCKET_PASSWORD) return 1 ;;
         *) return 0 ;;
     esac
 }
 
+cmux_preserve_global_variable() {
+    case "$1" in
+        CMUX_*_HOOKS_DISABLED|CMUX_CLAUDE_INTEGRATION_DISABLED|\
+        CMUX_SOCKET_CAPABILITY|CMUX_SOCKET_PASSWORD) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+tmux_config_quote() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//\$/\\\$}"
+    if [[ "$value" == \~* ]]; then
+        value="\\$value"
+    fi
+    printf '"%s"' "$value"
+}
+
+# Deliver socket credentials via tmux stdin (source-file -) so secrets never
+# appear in process argv (`ps`).
+apply_cmux_secret_environment_to_session() {
+    local name config=""
+    for name in CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
+        if [[ -n "${!name:-}" ]]; then
+            config+="set-environment -t $(tmux_config_quote "=$SESSION_NAME") ${name} $(tmux_config_quote "${!name}")"$'\n'
+        fi
+    done
+    if [[ -n "$config" ]]; then
+        printf '%s' "$config" | tmux source-file -
+    fi
+}
 # Get zsh rc file location (respects ZDOTDIR when set)
 get_zsh_rc_file() {
     if [[ -n "${ZDOTDIR:-}" ]]; then
@@ -676,7 +712,7 @@ configure_session_attachments() {
     current=$(tmux show-options -Aqv -t "$session" update-environment) || return 1
     current=${current//$'\n'/ }
     updated="$current"
-    for name in CMUX_WORKSPACE_ID CMUX_SURFACE_ID; do
+    for name in CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_SOCKET_PATH CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
         case " $updated " in
             *" $name "*) ;;
             *) updated="${updated:+$updated }$name" ;;
@@ -702,9 +738,15 @@ attach_claimed_session() {
     configure_session_attachments "$SESSION_NAME" || return 1
     # tmux stops this command queue if attach fails. Only a new session
     # supplies the respawn command, after layout setup has succeeded.
-    tmux attach-session -t "$SESSION_NAME" "$@" \; \
-        if-shell -F -t "${CLAIMED_SESSION}:" "#{==:#{@codex_hud_attach_owner},$ATTACH_OWNER}" \
-        "set-option -qu -t '$CLAIMED_SESSION:' @codex_hud_attach_owner"
+    if [[ -n "${TMUX:-}" && "${CODEX_HUD_ALLOW_NESTED_TMUX:-0}" == "1" ]]; then
+        env -u TMUX tmux attach-session -t "$SESSION_NAME" "$@" \; \
+            if-shell -F -t "${CLAIMED_SESSION}:" "#{==:#{@codex_hud_attach_owner},$ATTACH_OWNER}" \
+            "set-option -qu -t '$CLAIMED_SESSION:' @codex_hud_attach_owner"
+    else
+        tmux attach-session -t "$SESSION_NAME" "$@" \; \
+            if-shell -F -t "${CLAIMED_SESSION}:" "#{==:#{@codex_hud_attach_owner},$ATTACH_OWNER}" \
+            "set-option -qu -t '$CLAIMED_SESSION:' @codex_hud_attach_owner"
+    fi
 }
 
 # Control commands must never infer a target from recency. An explicit pane
@@ -1119,7 +1161,7 @@ build_hud_pane_command() {
     local use_polling
     use_polling=$(parse_boolean_setting "CHOKIDAR_USEPOLLING" "${CHOKIDAR_USEPOLLING:-}" "1") || return 1
     local env_parts=""
-    local env_unsets=""
+    local env_unsets=" -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN"
     local var value session_value
     for var in "${HUD_PASSTHROUGH_ENV_VARS[@]}"; do
         value="${!var:-}"
@@ -1214,8 +1256,12 @@ create_session() {
     tmux set-option -q -t "$SESSION_NAME" @codex_hud_namespace "$DATA_NAMESPACE"
     local data_var
     # A server first launched inside cmux may still carry that surface's
-    # identity globally. Mask it here before launching either process.
+    # identity globally. Mask stale identity vars without erasing global hook
+    # opt-outs or cmux socket credentials inherited from an isolated pane.
     while IFS= read -r data_var; do
+        if cmux_preserve_global_variable "$data_var"; then
+            continue
+        fi
         if [[ -z "${!data_var+x}" ]] || ! cmux_session_variable "$data_var"; then
             tmux set-environment -r -t "$SESSION_NAME" "$data_var"
         else
@@ -1224,6 +1270,7 @@ create_session() {
             tmux set-environment -t "$SESSION_NAME" "$data_var" "${!data_var}"
         fi
     done < <(tmux show-environment -g | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p')
+    apply_cmux_secret_environment_to_session
     for data_var in "${CODEX_DATA_ENV_VARS[@]}"; do
         if [[ -z "${!data_var:-}" ]]; then
             # -r marks the variable removed for child processes. -u would
@@ -1326,8 +1373,12 @@ create_session() {
     
     # Codex probes its terminal at startup. Launch it only on successful
     # attachment and return to the user's shell even after a non-zero exit.
+    # Strip raw cmux socket credentials and bootstrap variables from both
+    # Codex and the resumed interactive shell; tmux session env retains them
+    # for on-demand cmux CLI routing.
+    local isolated_env_unsets="-u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN"
     attach_claimed_session \; respawn-pane -k -t "$main_pane_id" bash -c \
-        "cd ${cwd_escaped} && $codex_cmd || :; exec $resume_shell_escaped"
+        "cd ${cwd_escaped} && env ${isolated_env_unsets} $codex_cmd || :; exec env ${isolated_env_unsets} $resume_shell_escaped"
 }
 
 # Codex subcommands that do not open an interactive session.
@@ -1391,24 +1442,35 @@ has_passthrough_command() {
 main() {
     local codex_args=("$@")
 
-    # Already inside a codex-hud tmux session (e.g. `codex resume ...` typed in
-    # the codex pane after exit, with the shell alias active): run the real
-    # codex CLI in place instead of nesting another tmux session. The existing
-    # HUD pane rebinds to the resumed/new session automatically.
+    # A non-interactive Codex subcommand belongs to the CLI, not to a HUD:
+    # hosting it in a tmux pane detaches its output from the caller's stdout.
+    if has_passthrough_command "${codex_args[@]}"; then
+        resolve_codex_cli
+        if [[ -n "${TMUX:-}" ]]; then
+            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+                "$CODEX_CLI_PATH" "${codex_args[@]}"
+        fi
+        exec "$CODEX_CLI_PATH" "${codex_args[@]}"
+    fi
+
+    # Already inside a tmux session: inside codex-hud-* (e.g. `codex resume`
+    # typed in the main pane after exit) rebind silently in place; inside any
+    # other tmux session avoid creating a broken nested tmux attach and fall
+    # back to running Codex in place with a clear stderr notice unless opted in.
     if [[ -n "${TMUX:-}" ]]; then
         local current_tmux_session
         current_tmux_session=$(tmux display-message -p '#{session_name}' 2>/dev/null || true)
         if [[ "$current_tmux_session" == codex-hud-* ]]; then
             resolve_codex_cli
-            exec "$CODEX_CLI_PATH" "${codex_args[@]}"
+            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+                "$CODEX_CLI_PATH" "${codex_args[@]}"
         fi
-    fi
-
-    # A non-interactive Codex subcommand belongs to the CLI, not to a HUD:
-    # hosting it in a tmux pane detaches its output from the caller's stdout.
-    if has_passthrough_command "${codex_args[@]}"; then
-        resolve_codex_cli
-        exec "$CODEX_CLI_PATH" "${codex_args[@]}"
+        if [[ "${CODEX_HUD_ALLOW_NESTED_TMUX:-0}" != "1" ]]; then
+            warn "Already inside tmux session${current_tmux_session:+ '$current_tmux_session'}; running Codex in place without HUD (set CODEX_HUD_ALLOW_NESTED_TMUX=1 or unset TMUX to override)."
+            resolve_codex_cli
+            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+                "$CODEX_CLI_PATH" "${codex_args[@]}"
+        fi
     fi
 
     # Check dependencies

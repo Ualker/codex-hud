@@ -17,14 +17,17 @@ process.once('exit', stopNotifications);
 export function runShellCommand(command: string, payload: string, timeoutMs = NOTIFY_TIMEOUT_MS): Promise<void> {
   return new Promise((resolve, reject) => {
     const processGroup = process.platform !== 'win32';
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      CODEX_HUD_EVENT: JSON.parse(payload).event,
+      CODEX_HUD_EVENT_JSON: payload,
+    };
+    delete childEnv.CMUX_SOCKET_CAPABILITY;
+    delete childEnv.CMUX_SOCKET_PASSWORD;
     const child = spawn('/bin/sh', ['-c', command], {
       detached: processGroup,
       stdio: ['pipe', 'ignore', 'pipe'],
-      env: {
-        ...process.env,
-        CODEX_HUD_EVENT: JSON.parse(payload).event,
-        CODEX_HUD_EVENT_JSON: payload,
-      },
+      env: childEnv,
     });
     let stderr = Buffer.alloc(0);
     let timedOut = false;

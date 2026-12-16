@@ -97,6 +97,30 @@ esac
  assert.ok(fs.readFileSync(log, 'utf8').includes('--workspace ' + movedWorkspace + ' --window ' + windowId),
    'a moved tab uses its current workspace and window');
 
+ // Verify CMUX_BUNDLED_CLI_PATH alone does NOT bypass PATH cmux (e.g. ~/.local/bin/cmux router),
+ // and verify ps eww CMUX_SURFACE_ID fallback when surface.tty drifts.
+ delete process.env.CMUX_LIVE_TMUX_CONTEXT_REAL_CLI;
+ fs.renameSync(nativeCli, path.join(dir, 'cmux'));
+ const brokenBundled = path.join(dir, 'broken-bundled-cmux');
+ fs.writeFileSync(brokenBundled, '#!/bin/sh\nexit 1\n', {mode: 0o755});
+ process.env.CMUX_BUNDLED_CLI_PATH = brokenBundled;
+ fs.writeFileSync(path.join(dir, 'ps'), `#!/bin/sh
+if [ "$1" = "eww" ] && [ "$2" = "-p" ] && [ "$3" = "123" ]; then
+  printf '%s\\n' "$HUD_TEST_PS_EWW"
+  exit 0
+fi
+exit 1
+`, {mode: 0o755});
+ process.env.HUD_TEST_PS_EWW = 'tmux attach CMUX_SURFACE_ID=' + surface + ' FOO=bar';
+ process.env.HUD_TEST_TERMINALS = JSON.stringify({
+   terminals: [{...terminal, tty: 'ttys999', workspace_id: movedWorkspace, window_id: windowId}]
+ });
+ fs.writeFileSync(log, '');
+ assert.equal(await focusSession('target', 'replacement'), true, 'drifted surface.tty recovers via ps eww CMUX_SURFACE_ID');
+ assert.ok(fs.readFileSync(log, 'utf8').includes('--panel ' + surface + ' --workspace ' + movedWorkspace + ' --window ' + windowId));
+ delete process.env.CMUX_BUNDLED_CLI_PATH;
+ delete process.env.HUD_TEST_PS_EWW;
+
  async function refused(message) {
    fs.writeFileSync(log, '');
    assert.equal(await focusSession('target', 'replacement'), false, message);

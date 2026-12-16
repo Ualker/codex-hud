@@ -38,6 +38,10 @@ export type HudNotifyEvent =
 export interface NotifyContext {
   sessionId?: string;
   turnId?: string;
+  /** Turn start timestamp (ms), used to distinguish turns when turnId is absent. */
+  turnStartedAtMs?: number;
+  /** Turn completion timestamp (ms), used to distinguish turns when turnId is absent. */
+  turnCompletedAtMs?: number;
   approvalId?: string;
   /** Account/data scope and quota window, independent of the active turn. */
   quotaScope?: string;
@@ -102,7 +106,15 @@ export function rateLimitNotificationScope(account: string, limits?: RateLimitSn
 
 function eventScope(event: HudNotifyEvent, context: NotifyContext): string {
   if (event === 'limit-reached') return context.quotaScope ?? 'account';
-  return JSON.stringify([context.sessionId, context.turnId,
+  let turnToken: string | undefined = context.turnId;
+  if (turnToken === undefined && event === 'turn-completed') {
+    if (context.turnCompletedAtMs !== undefined || context.turnStartedAtMs !== undefined) {
+      turnToken = JSON.stringify([context.turnStartedAtMs, context.turnCompletedAtMs]);
+    } else if (context.lastTurnDurationMs !== undefined && Number.isFinite(context.lastTurnDurationMs)) {
+      turnToken = `dur:${Math.round(context.lastTurnDurationMs)}`;
+    }
+  }
+  return JSON.stringify([context.sessionId, turnToken,
     event === 'approval-needed' ? context.approvalId : undefined]);
 }
 
@@ -118,6 +130,7 @@ export class HudNotifier {
     'turn-failed': false,
   };
   private lastScopes: Partial<Record<HudNotifyEvent, string>> = {};
+  private lastFiredScopes: Partial<Record<HudNotifyEvent, string>> = {};
   private lastFiredMs: Partial<Record<HudNotifyEvent, number>> = {};
 
   constructor(options?: {
@@ -135,6 +148,7 @@ export class HudNotifier {
   reset(): void {
     this.seeded = false;
     this.lastFiredMs = {};
+    this.lastFiredScopes = {};
     this.lastScopes = {};
     this.lastState = {
       'approval-needed': false,
@@ -163,16 +177,17 @@ export class HudNotifier {
       for (const event of EVENT_NAMES) {
         const scope = eventScope(event, context);
         const scopeChanged = scope !== this.lastScopes[event];
-        if (scopeChanged) delete this.lastFiredMs[event];
         this.lastScopes[event] = scope;
         if (!this.command || !wasSeeded) continue;
         if (!states[event] || (previous[event] && !scopeChanged)) {
           continue;
         }
         const firedAt = this.lastFiredMs[event];
-        if (firedAt !== undefined && nowMs - firedAt < REFIRE_COOLDOWN_MS) {
+        const sameFiredScope = scope === this.lastFiredScopes[event];
+        if (sameFiredScope && firedAt !== undefined && nowMs - firedAt < REFIRE_COOLDOWN_MS) {
           continue;
         }
+        this.lastFiredScopes[event] = scope;
         this.lastFiredMs[event] = nowMs;
         if (event === 'limit-reached' && context.quotaScope &&
           !claimQuotaNotification(scope, this.command, nowMs)) continue;

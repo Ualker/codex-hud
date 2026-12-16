@@ -28,5 +28,29 @@ try {
   assert.notEqual(rateLimitNotificationScope('account-a', undefined, 0), rateLimitNotificationScope('account-a', undefined, 86400000), 'windowless claims expire by day');
   const dated = { primary: { resets_at: 100000 } };
   assert.equal(rateLimitNotificationScope('account-a', dated, 0), rateLimitNotificationScope('account-a', dated, 86400000), 'known windows retain their scope across days');
+
+  // Verify stale quota-notify-*.json files older than 7 days are pruned while
+  // recent files and unrelated state files are preserved.
+  const stateDir = process.platform === 'darwin'
+    ? path.join(root, 'Library', 'Application Support', 'codex-hud')
+    : path.join(root, 'state', 'codex-hud');
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const staleByAt = path.join(stateDir, 'quota-notify-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json');
+  const staleByMtime = path.join(stateDir, 'quota-notify-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json');
+  const freshFile = path.join(stateDir, 'quota-notify-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.json');
+  const unrelatedFile = path.join(stateDir, 'other-state.json');
+  const eightDaysAgoMs = Date.now() - 8 * 24 * 60 * 60_000;
+  const eightDaysAgoSec = eightDaysAgoMs / 1000;
+  fs.writeFileSync(staleByAt, JSON.stringify({ at: eightDaysAgoMs }), { mode: 0o600 });
+  fs.writeFileSync(staleByMtime, '{}', { mode: 0o600 });
+  fs.utimesSync(staleByMtime, eightDaysAgoSec, eightDaysAgoSec);
+  fs.writeFileSync(freshFile, JSON.stringify({ at: Date.now() }), { mode: 0o600 });
+  fs.writeFileSync(unrelatedFile, JSON.stringify({ keep: true }), { mode: 0o600 });
+  assert.equal(await run('account-prune/window-1'), 'sent');
+  assert.equal(fs.existsSync(staleByAt), false, 'stale quota-notify file (by at timestamp) is pruned');
+  assert.equal(fs.existsSync(staleByMtime), false, 'stale quota-notify file (by mtime) is pruned');
+  assert.equal(fs.existsSync(freshFile), true, 'fresh quota-notify file is retained');
+  assert.equal(fs.existsSync(unrelatedFile), true, 'unrelated state files are never pruned');
+
   console.log('test-quota-notify-multiprocess: PASS');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

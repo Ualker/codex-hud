@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { promisify } from 'node:util';
 import type { SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
 import { sessionTitle } from '../utils/privacy.js';
@@ -175,28 +177,170 @@ interface CmuxTerminal {
   runtime_surface_ready: boolean;
 }
 
+const CMUX_SOCKET_KEYS = ['CMUX_SOCKET_PATH', 'CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PASSWORD'] as const;
+type CmuxSocketKey = typeof CMUX_SOCKET_KEYS[number];
+
+async function readTmuxSocketEnv(args: string[]): Promise<Partial<Record<CmuxSocketKey, string>>> {
+  try {
+    const { stdout } = await exec('tmux', ['-u', 'show-environment', ...args], { timeout: 1500 });
+    const vars: Partial<Record<CmuxSocketKey, string>> = {};
+    for (const line of stdout.split('\n')) {
+      const idx = line.indexOf('=');
+      if (idx <= 0) continue;
+      const key = line.slice(0, idx) as CmuxSocketKey;
+      if ((CMUX_SOCKET_KEYS as readonly string[]).includes(key)) {
+        const value = line.slice(idx + 1);
+        if (value) vars[key] = value;
+      }
+    }
+    return vars;
+  } catch {
+    return {};
+  }
+}
+
+function hasSocketCredential(vars: Partial<Record<CmuxSocketKey, string>>): boolean {
+  return Boolean(vars.CMUX_SOCKET_CAPABILITY || vars.CMUX_SOCKET_PASSWORD);
+}
+
+/**
+ * Read live cmux socket credentials dynamically from tmux session/global env
+ * (falling back to process.env) for a single cmux invocation, without keeping
+ * credentials in the long-lived HUD process env.
+ */
+async function resolveCmuxExecEnv(targetPane: string): Promise<NodeJS.ProcessEnv> {
+  const sourceTarget = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
+  const distinctSource = sourceTarget && sourceTarget !== targetPane ? sourceTarget : undefined;
+  const [sourceVars, targetVars, globalVars] = await Promise.all([
+    distinctSource ? readTmuxSocketEnv(['-t', distinctSource]) : Promise.resolve({} as Partial<Record<CmuxSocketKey, string>>),
+    readTmuxSocketEnv(['-t', targetPane]),
+    readTmuxSocketEnv(['-g']),
+  ]);
+  const procVars: Partial<Record<CmuxSocketKey, string>> = {};
+  for (const key of CMUX_SOCKET_KEYS) {
+    if (process.env[key]) procVars[key] = process.env[key];
+  }
+
+  const scopes: Array<{ vars: Partial<Record<CmuxSocketKey, string>>; pane?: string }> = [];
+  if (distinctSource) scopes.push({ vars: sourceVars, pane: /^%\d+$/.test(distinctSource) ? distinctSource : undefined });
+  scopes.push({ vars: targetVars, pane: /^%\d+$/.test(targetPane) ? targetPane : undefined });
+  scopes.push({ vars: globalVars });
+  scopes.push({ vars: procVars });
+
+  const resolved: Partial<Record<CmuxSocketKey, string>> = {};
+  let credPane: string | undefined;
+  const completeScope = scopes.find(scope => Boolean(scope.vars.CMUX_SOCKET_PATH) && hasSocketCredential(scope.vars));
+  if (completeScope) {
+    Object.assign(resolved, completeScope.vars);
+    credPane = completeScope.pane;
+  } else {
+    for (const key of CMUX_SOCKET_KEYS) {
+      for (const scope of scopes) {
+        if (scope.vars[key]) {
+          resolved[key] = scope.vars[key];
+          if (!credPane && (key === 'CMUX_SOCKET_CAPABILITY' || key === 'CMUX_SOCKET_PASSWORD') && scope.pane) {
+            credPane = scope.pane;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of CMUX_SOCKET_KEYS) {
+    if (resolved[key]) childEnv[key] = resolved[key];
+    else delete childEnv[key];
+  }
+  if (credPane) {
+    childEnv.TMUX_PANE = credPane;
+  } else {
+    // Credentials came from tmux global env or process.env rather than a
+    // session env; avoid letting cmux_live_router.sh wipe them against an
+    // unrelated pane's empty session env.
+    delete childEnv.TMUX;
+    delete childEnv.TMUX_PANE;
+  }
+  return childEnv;
+}
+
+async function execCmux(args: string[], env: NodeJS.ProcessEnv, maxBuffer?: number) {
+  const explicit = process.env.CMUX_LIVE_TMUX_CONTEXT_REAL_CLI;
+  const candidates = explicit ? [explicit] : ['cmux', path.join(os.homedir(), '.local', 'bin', 'cmux')];
+  if (!explicit && process.env.CMUX_BUNDLED_CLI_PATH) {
+    candidates.push(process.env.CMUX_BUNDLED_CLI_PATH);
+  }
+  let lastError: unknown;
+  for (const bin of candidates) {
+    try {
+      return await exec(bin, args, { timeout: 2000, env, ...(maxBuffer ? { maxBuffer } : {}) });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        lastError = error;
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
+/** Fallback when surface.tty drifted: read immutable CMUX_SURFACE_ID from the outer tmux client process env. */
+async function readClientSurfaceId(pid: string): Promise<string | undefined> {
+  if (!/^\d+$/.test(pid)) return undefined;
+  try {
+    const { stdout } = await exec('ps', ['eww', '-p', pid, '-o', 'command='], { timeout: 1500, maxBuffer: 1024 * 1024 });
+    let panelId: string | undefined;
+    for (const token of stdout.split(/\s+/)) {
+      if (token.startsWith('CMUX_SURFACE_ID=')) {
+        const value = token.slice('CMUX_SURFACE_ID='.length);
+        if (value) return value;
+      } else if (!panelId && token.startsWith('CMUX_PANEL_ID=')) {
+        const value = token.slice('CMUX_PANEL_ID='.length);
+        if (value) panelId = value;
+      }
+    }
+    return panelId;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A tmux client belongs to the outer terminal's TTY, not the HUD pane's PTY. */
 async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promise<boolean>): Promise<boolean> {
   const clientArgs = ['-u', 'list-clients', '-t', pane, '-F', '#{client_pid}\t#{client_tty}\t#{CMUX_SURFACE_ID}'];
   const client = await exec('tmux', clientArgs, { timeout: 1500 });
   const clients = client.stdout.trimEnd().split('\n');
   const [pid, tty, surface] = clients[0].split('\t');
-  if (clients.length !== 1 || !pid || !tty?.startsWith('/dev/') || !surface) return false;
+  if (clients.length !== 1 || !pid || !tty?.startsWith('/dev/')) return false;
 
-  const cmux = process.env.CMUX_LIVE_TMUX_CONTEXT_REAL_CLI || process.env.CMUX_BUNDLED_CLI_PATH || 'cmux';
-  const result = await exec(cmux, ['rpc', 'debug.terminals', '{}'], { timeout: 2000, maxBuffer: 4 * 1024 * 1024 });
+  const cmuxEnv = await resolveCmuxExecEnv(pane);
+  const result = await execCmux(['rpc', 'debug.terminals', '{}'], cmuxEnv, 4 * 1024 * 1024);
   const { terminals }: { terminals: CmuxTerminal[] } = JSON.parse(result.stdout);
   // Moving a tab to another workspace preserves its surface ID and client TTY.
-  const matches = terminals.filter(terminal => terminal.runtime_surface_ready === true && terminal.tty === tty.slice('/dev/'.length));
-  if (matches.length !== 1) return false;
-  const target = matches[0];
-  if (target.surface_id !== surface || !target.workspace_id) return false;
+  const ttyName = tty.slice('/dev/'.length);
+  const ttyMatches = terminals.filter(terminal => terminal.runtime_surface_ready === true && terminal.tty === ttyName);
+  let target: CmuxTerminal | undefined;
+  if (ttyMatches.length === 1) {
+    if (surface && ttyMatches[0].surface_id === surface) {
+      target = ttyMatches[0];
+    }
+  } else if (ttyMatches.length === 0) {
+    const clientSurface = await readClientSurfaceId(pid);
+    if (clientSurface) {
+      const surfaceMatches = terminals.filter(
+        terminal => terminal.runtime_surface_ready === true && terminal.surface_id === clientSurface
+      );
+      if (surfaceMatches.length === 1) target = surfaceMatches[0];
+    }
+  }
+  if (!target || !target.workspace_id) return false;
   // The RPC may overlap a detach, TTY reuse, /resume or a HUD restart.
   const [latestClient, sameBinding] = await Promise.all([exec('tmux', clientArgs, { timeout: 1500 }), bindingStillCurrent()]);
   if (latestClient.stdout !== client.stdout || !sameBinding) return false;
   const args = ['focus-panel', '--panel', target.surface_id, '--workspace', target.workspace_id];
   if (target.window_id) args.push('--window', target.window_id);
-  await exec(cmux, args, { timeout: 2000 });
+  await execCmux(args, cmuxEnv);
   return true;
 }
 

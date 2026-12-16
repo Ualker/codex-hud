@@ -9,6 +9,24 @@ const payload = JSON.stringify({ event: 'turn-failed' });
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 try {
   await runShellCommand('cat >/dev/null', payload);
+  // Notification commands must never inherit raw cmux socket credentials.
+  const secretCheck = path.join(root, 'secret-check.txt');
+  const prevCap = process.env.CMUX_SOCKET_CAPABILITY;
+  const prevPass = process.env.CMUX_SOCKET_PASSWORD;
+  process.env.CMUX_SOCKET_CAPABILITY = 'secret-cap-must-not-leak';
+  process.env.CMUX_SOCKET_PASSWORD = 'secret-pass-must-not-leak';
+  try {
+    await runShellCommand(
+      `printf 'cap=%s|pass=%s' "\${CMUX_SOCKET_CAPABILITY:-}" "\${CMUX_SOCKET_PASSWORD:-}" > ${quote(secretCheck)}`,
+      payload
+    );
+  } finally {
+    if (prevCap === undefined) delete process.env.CMUX_SOCKET_CAPABILITY;
+    else process.env.CMUX_SOCKET_CAPABILITY = prevCap;
+    if (prevPass === undefined) delete process.env.CMUX_SOCKET_PASSWORD;
+    else process.env.CMUX_SOCKET_PASSWORD = prevPass;
+  }
+  assert.equal(fs.readFileSync(secretCheck, 'utf8'), 'cap=|pass=', 'notifier child env strips cmux socket secrets');
   await assert.rejects(runShellCommand('printf "SYNTHETIC_NOTIFY_ERROR token=secret-value" >&2; exit 23', payload), error => {
     assert.match(error.message, /code 23.*SYNTHETIC_NOTIFY_ERROR/);
     assert.doesNotMatch(error.message, /secret-value/);
