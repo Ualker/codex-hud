@@ -68,7 +68,8 @@ chmod +x \
   "$FAKE_BIN_DIR/npm" \
   "$FAKE_BIN_DIR/tput"
 
-# Keep the fixture independent from any real cmux session running the tests.
+# Keep the fixture independent from any real cmux/tmux session running the tests.
+unset TMUX TMUX_PANE
 while IFS= read -r name; do
   unset "$name"
 done < <(env | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort -u)
@@ -89,6 +90,9 @@ export CMUX_WORKSPACE_ID="workspace-current"
 export CMUX_SURFACE_ID="surface-current"
 export CMUX_SOCKET_PATH="$TEST_TMP_DIR/cmux.sock"
 export CMUX_SOCKET_CAPABILITY="capability-current"
+export CMUX_SOCKET_PASSWORD="password-current"
+export CMUX_SESSION_OUTER_ZSH="/bin/zsh"
+export CMUX_SESSION_PLAN="plan-current"
 export CMUX_CODEX_WRAPPER_SHIM="$FAKE_BIN_DIR/cmux-codex-shim"
 export CMUX_CODEX_PID="stale-codex-pid"
 export CMUX_CODEX_HOOK_CMUX_BIN="/tmp/stale-cmux"
@@ -99,12 +103,12 @@ export CMUX_CODEX_HOOK_ROUTER="$TEST_TMP_DIR/missing-live-router"
 
 new_session_line=$(grep '^new-session ' "$TMUX_LOG_FILE")
 launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE")
+split_line=$(grep '^split-window ' "$TMUX_LOG_FILE")
 
 for expected in \
   "CMUX_WORKSPACE_ID=workspace-current" \
   "CMUX_SURFACE_ID=surface-current" \
   "CMUX_SOCKET_PATH=$TEST_TMP_DIR/cmux.sock" \
-  "CMUX_SOCKET_CAPABILITY=capability-current" \
   "CMUX_CODEX_WRAPPER_SHIM=$FAKE_BIN_DIR/cmux-codex-shim"; do
   if [[ "$new_session_line" != *"-e $expected"* ]]; then
     echo "expected new tmux session to include: $expected" >&2
@@ -113,9 +117,44 @@ for expected in \
   fi
 done
 
-for excluded in CMUX_CODEX_PID CMUX_CODEX_HOOK_CMUX_BIN CMUX_AGENT_LAUNCH_KIND; do
+for excluded in \
+  CMUX_CODEX_PID \
+  CMUX_CODEX_HOOK_CMUX_BIN \
+  CMUX_AGENT_LAUNCH_KIND \
+  CMUX_SESSION_OUTER_ZSH \
+  CMUX_SESSION_PLAN \
+  CMUX_SOCKET_CAPABILITY \
+  CMUX_SOCKET_PASSWORD; do
   if [[ "$new_session_line" == *"$excluded="* ]]; then
-    echo "expected new tmux session to exclude transient variable: $excluded" >&2
+    echo "expected new tmux session argv to exclude variable: $excluded" >&2
+    cat "$TMUX_LOG_FILE" >&2
+    exit 1
+  fi
+done
+
+if ! grep -Fq 'source-file -' "$TMUX_LOG_FILE" || \
+   ! grep -Fq 'source-file-stdin: set-environment -t ' "$TMUX_LOG_FILE" || \
+   ! grep -Fq 'CMUX_SOCKET_CAPABILITY "capability-current"' "$TMUX_LOG_FILE" || \
+   ! grep -Fq 'CMUX_SOCKET_PASSWORD "password-current"' "$TMUX_LOG_FILE"; then
+  echo "expected socket credentials to be delivered via tmux source-file - stdin" >&2
+  cat "$TMUX_LOG_FILE" >&2
+  exit 1
+fi
+
+if grep '^source-file-stdin:' "$TMUX_LOG_FILE" | grep -Eq 'CMUX_SESSION_(OUTER_ZSH|PLAN)'; then
+  echo "expected CMUX_SESSION_* bootstrap vars never to enter tmux session env" >&2
+  cat "$TMUX_LOG_FILE" >&2
+  exit 1
+fi
+
+for unset_var in CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN; do
+  if [[ "$launch_line" != *"-u $unset_var"* ]]; then
+    echo "expected Codex launch command to unset $unset_var" >&2
+    cat "$TMUX_LOG_FILE" >&2
+    exit 1
+  fi
+  if [[ "$split_line" != *"-u $unset_var"* ]]; then
+    echo "expected HUD pane command to unset $unset_var" >&2
     cat "$TMUX_LOG_FILE" >&2
     exit 1
   fi
@@ -133,8 +172,8 @@ if [[ "$launch_line" != *"$FAKE_BIN_DIR/cmux-codex-shim"* ]]; then
   exit 1
 fi
 
-if [[ "$launch_line" == *"capability-current"* ]]; then
-  echo "expected socket capability to stay out of the pane command" >&2
+if [[ "$launch_line" == *"capability-current"* || "$launch_line" == *"password-current"* ]]; then
+  echo "expected socket credentials to stay out of the pane command" >&2
   cat "$TMUX_LOG_FILE" >&2
   exit 1
 fi
@@ -158,7 +197,6 @@ for expected in \
   "CMUX_WORKSPACE_ID workspace-current" \
   "CMUX_SURFACE_ID surface-current" \
   "CMUX_SOCKET_PATH $TEST_TMP_DIR/cmux.sock" \
-  "CMUX_SOCKET_CAPABILITY capability-current" \
   "CMUX_CODEX_WRAPPER_SHIM $FAKE_BIN_DIR/cmux-codex-shim"; do
   if ! grep -Fq "set-environment -t " "$TMUX_LOG_FILE" || \
      ! grep -Fq "$expected" "$TMUX_LOG_FILE"; then
@@ -168,13 +206,28 @@ for expected in \
   fi
 done
 
-for excluded in CMUX_CODEX_PID CMUX_CODEX_HOOK_CMUX_BIN CMUX_AGENT_LAUNCH_KIND; do
-  if grep -Fq "set-environment -t " "$TMUX_LOG_FILE" && grep -Fq "$excluded" "$TMUX_LOG_FILE"; then
-    echo "expected legacy tmux fallback to exclude transient variable: $excluded" >&2
+for excluded in \
+  CMUX_CODEX_PID \
+  CMUX_CODEX_HOOK_CMUX_BIN \
+  CMUX_AGENT_LAUNCH_KIND \
+  CMUX_SESSION_OUTER_ZSH \
+  CMUX_SESSION_PLAN \
+  CMUX_SOCKET_CAPABILITY \
+  CMUX_SOCKET_PASSWORD; do
+  if grep '^set-environment -t ' "$TMUX_LOG_FILE" | grep -Fq "$excluded"; then
+    echo "expected legacy tmux set-environment argv to exclude variable: $excluded" >&2
     cat "$TMUX_LOG_FILE" >&2
     exit 1
   fi
 done
+
+if ! grep -Fq 'source-file-stdin: set-environment -t ' "$TMUX_LOG_FILE" || \
+   ! grep -Fq 'CMUX_SOCKET_CAPABILITY "capability-current"' "$TMUX_LOG_FILE" || \
+   ! grep -Fq 'CMUX_SOCKET_PASSWORD "password-current"' "$TMUX_LOG_FILE"; then
+  echo "expected legacy tmux fallback to deliver secrets via source-file - stdin" >&2
+  cat "$TMUX_LOG_FILE" >&2
+  exit 1
+fi
 
 set_env_line_number=$(grep -n '^set-environment ' "$TMUX_LOG_FILE" | tail -n1 | cut -d: -f1)
 respawn_line_number=$(grep -n '^respawn-pane -k -t %1$' "$TMUX_LOG_FILE" | cut -d: -f1)
@@ -262,5 +315,86 @@ if ! grep -Fq \
   cat "$TEST_TMP_DIR/wrapper-stale-shim.log" >&2
   exit 1
 fi
+
+# When CMUX_CODEX_HOOKS_DISABLED=1, resolve_codex_cli must skip both
+# CMUX_CODEX_WRAPPER_SHIM and cmux-codex-wrapper and launch the raw codex CLI.
+: > "$TMUX_LOG_FILE"
+export CMUX_CODEX_HOOKS_DISABLED="1"
+export CMUX_CODEX_WRAPPER_SHIM="$FAKE_BIN_DIR/cmux-codex-shim"
+"$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_TMP_DIR/wrapper-hooks-disabled.log" 2>&1
+launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE")
+if [[ "$launch_line" != *"$FAKE_BIN_DIR/codex"* || \
+      "$launch_line" == *"cmux-codex-shim"* || \
+      "$launch_line" == *"cmux-codex-wrapper"* ]]; then
+  echo "expected CMUX_CODEX_HOOKS_DISABLED=1 to bypass cmux Codex shims/wrappers" >&2
+  cat "$TMUX_LOG_FILE" >&2
+  exit 1
+fi
+unset CMUX_CODEX_HOOKS_DISABLED
+
+# Inside a non-codex-hud tmux session, fall back to running Codex in place with
+# a stderr notice instead of failing on a nested tmux attach-session.
+: > "$TMUX_LOG_FILE"
+cat > "$FAKE_BIN_DIR/codex" <<'FAKE'
+#!/usr/bin/env bash
+printf 'INPLACE_CODEX args=[%s] cap=[%s] pass=[%s]\n' "$*" "${CMUX_SOCKET_CAPABILITY:-}" "${CMUX_SOCKET_PASSWORD:-}"
+exit 0
+FAKE
+chmod +x "$FAKE_BIN_DIR/codex"
+nested_out="$TEST_TMP_DIR/nested.out"
+nested_err="$TEST_TMP_DIR/nested.err"
+CMUX_CODEX_HOOKS_DISABLED=1 TMUX="/tmp/fake-tmux,123,0" TMUX_SESSION_NAME="dev-main" \
+  "$ROOT_DIR/bin/codex-hud" "hello prompt" >"$nested_out" 2>"$nested_err"
+if ! grep -Fq "INPLACE_CODEX args=[hello prompt] cap=[] pass=[]" "$nested_out"; then
+  echo "expected nested non-codex-hud tmux to run Codex in place without socket credentials" >&2
+  cat "$nested_out" >&2
+  cat "$nested_err" >&2
+  exit 1
+fi
+if ! grep -Fq "Already inside tmux session 'dev-main'; running Codex in place without HUD" "$nested_err"; then
+  echo "expected clear stderr notice when falling back inside non-codex-hud tmux session" >&2
+  cat "$nested_err" >&2
+  exit 1
+fi
+if grep -Eq '^(new-session|attach-session) ' "$TMUX_LOG_FILE"; then
+  echo "expected nested non-codex-hud tmux fallback not to create or attach a tmux session" >&2
+  cat "$TMUX_LOG_FILE" >&2
+  exit 1
+fi
+
+# Non-interactive passthrough commands inside a non-codex-hud tmux session must
+# stay clean on stderr (no HUD fallback warning).
+: > "$TMUX_LOG_FILE"
+CMUX_CODEX_HOOKS_DISABLED=1 TMUX="/tmp/fake-tmux,123,0" TMUX_SESSION_NAME="dev-main" \
+  "$ROOT_DIR/bin/codex-hud" --version >"$nested_out" 2>"$nested_err"
+if [[ -s "$nested_err" ]]; then
+  echo "expected passthrough command inside tmux not to emit nested-tmux warning" >&2
+  cat "$nested_err" >&2
+  exit 1
+fi
+
+# Verify global env masking (-r) never erases CMUX_*_HOOKS_DISABLED,
+# CMUX_CLAUDE_INTEGRATION_DISABLED, or CMUX_SOCKET_CAPABILITY/PASSWORD when
+# unset in the caller, while still masking stale surface identity and
+# CMUX_SESSION_* bootstrap vars.
+: > "$TMUX_LOG_FILE"
+env -u TMUX -u CMUX_SURFACE_ID -u CMUX_WORKSPACE_ID -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD \
+  -u CMUX_CODEX_HOOKS_DISABLED -u CMUX_CLAUDE_INTEGRATION_DISABLED -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+  TMUX_GLOBAL_ENV=$'CMUX_SURFACE_ID=stale-sf\nCMUX_SESSION_OUTER_ZSH=/bin/zsh\nCMUX_CODEX_HOOKS_DISABLED=1\nCMUX_CLAUDE_HOOKS_DISABLED=1\nCMUX_CLAUDE_INTEGRATION_DISABLED=1\nCMUX_SOCKET_CAPABILITY=global-cap\nCMUX_SOCKET_PASSWORD=global-pass' \
+  "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_TMP_DIR/wrapper-global-mask.log" 2>&1
+for must_mask in CMUX_SURFACE_ID CMUX_SESSION_OUTER_ZSH; do
+  if ! grep -Eq "^set-environment -r -t [^ ]+ ${must_mask}$" "$TMUX_LOG_FILE"; then
+    echo "expected stale global variable to be masked with -r: $must_mask" >&2
+    cat "$TMUX_LOG_FILE" >&2
+    exit 1
+  fi
+done
+for must_preserve in CMUX_CODEX_HOOKS_DISABLED CMUX_CLAUDE_HOOKS_DISABLED CMUX_CLAUDE_INTEGRATION_DISABLED CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
+  if grep -Eq "^set-environment -r -t [^ ]+ ${must_preserve}$" "$TMUX_LOG_FILE"; then
+    echo "expected global variable NOT to be erased with -r: $must_preserve" >&2
+    cat "$TMUX_LOG_FILE" >&2
+    exit 1
+  fi
+done
 
 echo "test-wrapper-cmux-context: PASS"

@@ -199,6 +199,46 @@ function recorder() {
 }
 
 {
+  // Two distinct >=3m turns without turnId within the 5-minute cooldown must
+  // NOT collapse to the same scope; a flap on the SAME turn within cooldown
+  // stays absorbed.
+  const { calls, run } = recorder();
+  const notifier = new HudNotifier({ command: 'notify', runCommand: run });
+  notifier.observe(quiet, context, now);
+  const turn1 = {
+    ...context,
+    lastTurnDurationMs: 190_000,
+    turnStartedAtMs: now - 190_000,
+    turnCompletedAtMs: now + 1000,
+  };
+  assert.deepEqual(
+    notifier.observe({ ...quiet, 'turn-completed': true }, turn1, now + 1000),
+    ['turn-completed']
+  );
+  // Flap on the same turn (no new timestamps) within cooldown must stay absorbed.
+  notifier.observe(quiet, { ...context, turnStartedAtMs: turn1.turnStartedAtMs }, now + 10_000);
+  assert.deepEqual(
+    notifier.observe({ ...quiet, 'turn-completed': true }, turn1, now + 15_000),
+    [],
+    'a flap of the same turn within cooldown is absorbed'
+  );
+  // Second distinct >=3m turn finishes 3m30s later (inside the 5m cooldown window).
+  const turn2Start = now + 20_000;
+  const turn2End = turn2Start + 190_000;
+  notifier.observe(quiet, { ...context, turnStartedAtMs: turn2Start }, turn2Start);
+  assert.deepEqual(
+    notifier.observe(
+      { ...quiet, 'turn-completed': true },
+      { ...context, lastTurnDurationMs: 190_000, turnStartedAtMs: turn2Start, turnCompletedAtMs: turn2End },
+      turn2End
+    ),
+    ['turn-completed'],
+    'second distinct >=3m turn without turnId within 5 minutes still fires'
+  );
+  assert.equal(calls.length, 2);
+}
+
+{
   // A failing command is logged, never thrown into the render loop.
   const notifier = new HudNotifier({
     command: 'notify',

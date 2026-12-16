@@ -977,6 +977,11 @@ function observeNotifications(data: HudData): void {
     {
       sessionId: sessionFinder.getCurrentSession()?.sessionId,
       turnId: data.turnActivity?.turnId,
+      turnStartedAtMs: data.turnActivity?.turnStartedAtMs,
+      turnCompletedAtMs:
+        data.turnActivity?.phase === 'idle'
+          ? data.turnActivity.since.getTime()
+          : undefined,
       approvalId: approvalDetector.getApprovalId(),
       quotaScope: rateLimitNotificationScope(CODEX_DATA_NAMESPACE, data.rateLimits, data.rateLimitsObservedAt?.getTime()),
       tmuxSession: HUD_TMUX_SESSION,
