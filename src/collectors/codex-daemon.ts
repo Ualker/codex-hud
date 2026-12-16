@@ -76,8 +76,10 @@ export interface DaemonConnection {
   initial?: ThreadEvent;
   /** Process generation paired with this connection; null means contradictory owners. */
   owner?: DaemonClient | null;
-  /** Thread-bearing requests, oldest first. */
+  /** User selections, oldest first. */
   events: ThreadEvent[];
+  /** Positive evidence for excluding older cached requests that lost their ID. */
+  temporaryThreadIds?: string[];
 }
 
 export interface DaemonClient {
@@ -139,7 +141,7 @@ export function pidOfProcessUuid(processUuid: string): string | null {
 
 export function parseConnectionSpan(
   body: string
-): { connectionId: number; method: string | null; client: string | null } | null {
+): { connectionId: number; method: string | null; client: string | null; requestId?: string } | null {
   const span = /^app_server\.request\{([^}]*)\}/.exec(body);
   if (!span) {
     return null;
@@ -151,11 +153,40 @@ export function parseConnectionSpan(
   }
   const method = /rpc\.method="([^"]+)"/.exec(fields);
   const client = /app_server\.client_name="([^"]*)"/.exec(fields);
+  // Codex 0.178 logs string IDs without quotes. Read only the outer span,
+  // never a nested span or message text that mentions another request.
+  const request = /(?:^|\s)rpc\.request_id=(?:"([^"\s]{1,128})"|([\w-]{1,128}))(?=\s|$)/.exec(fields);
   return {
     connectionId: Number(id[1]),
     method: method ? method[1] : null,
     client: client ? client[1] : null,
+    ...(request ? { requestId: request[1] ?? request[2] } : {}),
   };
+}
+
+type Selections = Pick<DaemonConnection, 'events' | 'initial' | 'temporaryThreadIds'>;
+
+// A temporary structured request uses the foreground connection, including
+// its thread/started notification. Keep the connection timing but never use
+// it to select a thread. Reconcile both sides before compaction: an old HUD
+// may have saved the helper without its request ID, and the real startup may
+// now exist only in that same snapshot.
+function mergeSelections(connection: DaemonConnection, incoming: Selections): void {
+  const temporary = new Set(connection.temporaryThreadIds);
+  for (const id of incoming.temporaryThreadIds ?? []) temporary.add(id);
+  const isTemporary = (event: ThreadEvent) => event.requestId?.startsWith('temporary-structured-');
+  for (const event of [...incoming.events, incoming.initial]) {
+    if (event?.threadId && isTemporary(event)) temporary.add(event.threadId);
+  }
+  const selectable = (event: ThreadEvent) =>
+    !isTemporary(event) && !(event.threadId && temporary.has(event.threadId));
+  const first = (history: Selections) => history.initial && selectable(history.initial)
+    ? history.initial : history.events.find(selectable);
+  const initial = firstSelection(first(connection), first(incoming));
+  if (initial) connection.initial = initial;
+  else delete connection.initial;
+  if (temporary.size) connection.temporaryThreadIds = [...temporary];
+  connection.events = compactEvents([...connection.events, ...incoming.events].filter(selectable));
 }
 
 /**
@@ -215,7 +246,7 @@ export function reviveLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
   const connections: Array<[number, DaemonConnection]> = [];
   for (const entry of value.connections as unknown[]) {
     const [id, item] = Array.isArray(entry) ? entry : [];
-    const { firstMs, lastMs, client, events, initial, owner } = (item ?? {}) as Record<string, unknown>;
+    const { firstMs, lastMs, client, events, initial, owner, temporaryThreadIds } = (item ?? {}) as Record<string, unknown>;
     if (
       !Number.isInteger(id) ||
       !isFiniteNumber(firstMs) ||
@@ -239,9 +270,12 @@ export function reviveLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
     if (owner !== undefined && owner !== null && (!knownOwner || typeof knownOwner.pid !== 'string' ||
       !/^\d+$/.test(knownOwner.pid) || !isFiniteNumber(knownOwner.startMs))) return null;
     if (initial !== undefined && (!valid(initial) || initial.atMs < firstMs || initial.atMs > lastMs)) return null;
-    connections.push([id as number, { firstMs, lastMs, client, events: compactEvents(events.filter(valid)),
-      ...(initial !== undefined ? { initial: initial as ThreadEvent } : {}),
-      ...(owner !== undefined ? { owner: knownOwner as DaemonClient | null } : {}) }]);
+    const connection: DaemonConnection = { firstMs, lastMs, client, events: [],
+      ...(owner !== undefined ? { owner: knownOwner as DaemonClient | null } : {}) };
+    mergeSelections(connection, { events: events.filter(valid), initial: initial as ThreadEvent | undefined,
+      temporaryThreadIds: Array.isArray(temporaryThreadIds)
+        ? temporaryThreadIds.filter(id => typeof id === 'string' && id !== '') : undefined });
+    connections.push([id as number, connection]);
   }
   const connectedAtMs = (value.connectedAtMs as unknown[]).filter(
     (entry): entry is [string, number] =>
@@ -328,17 +362,14 @@ export class DaemonLedger {
       if (span.client) {
         connection.client = span.client;
       }
-      const fields = /^app_server\.request\{([^}]*)\}/.exec(row.body)?.[1];
-      const request = fields && /\brpc\.request_id=(?:"([^"\s]{1,128})"|(\d+))(?=\s|$)/.exec(fields);
-      const requestId = request ? request[1] ?? request[2] : undefined;
+      const { requestId } = span;
       const freshStart = !row.threadId && requestId && span.method === 'thread/start' &&
         span.client === 'codex-tui' && row.target === 'codex_app_server::outgoing_message' &&
         /: app-server event: thread\/started(?:\s|$)/.test(row.body);
       if ((row.threadId || freshStart) && span.method && THREAD_METHODS.has(span.method)) {
         const event = { atMs: row.tsMs, method: span.method, threadId: row.threadId || null,
           ...(requestId ? { requestId } : {}) };
-        connection.initial = firstSelection(connection.initial, event);
-        connection.events = compactEvents([...connection.events, event]);
+        mergeSelections(connection, { events: [event] });
       }
     }
   }
@@ -376,15 +407,16 @@ export class DaemonLedger {
     for (const [id, theirs] of snapshot.connections) {
       const mine = this.connections.get(id);
       const owner = mergeOwner(mine?.owner, theirs.owner);
-      const initial = firstSelection(mine?.initial ?? mine?.events[0], theirs.initial ?? theirs.events[0]);
-      this.connections.set(id, {
+      const connection: DaemonConnection = {
+        ...mine,
         firstMs: Math.min(mine?.firstMs ?? theirs.firstMs, theirs.firstMs),
         lastMs: Math.max(mine?.lastMs ?? theirs.lastMs, theirs.lastMs),
         client: mine?.client ?? theirs.client,
-        events: compactEvents([...(mine?.events ?? []), ...theirs.events]),
-        ...(initial ? { initial } : {}),
+        events: mine?.events ?? [],
         ...(owner !== undefined ? { owner } : {}),
-      });
+      };
+      mergeSelections(connection, theirs);
+      this.connections.set(id, connection);
     }
     for (const [pid, atMs] of snapshot.connectedAtMs) {
       this.connectedAtMs.set(pid, Math.max(this.connectedAtMs.get(pid) ?? atMs, atMs));
