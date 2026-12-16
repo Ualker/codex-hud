@@ -750,6 +750,12 @@ interface DaemonLink {
   sinceMs: number;
 }
 
+// In-process TUIs can also surface a helper through process history, turn
+// recovery or a shell snapshot after the main request span has rotated out.
+function isTemporaryThread(link: DaemonLink | null, threadId: string): boolean {
+  return link?.ledger.connections.get(link.connectionId)?.temporaryThreadIds?.includes(threadId) ?? false;
+}
+
 interface DatabaseOwner { daemonPid: string; dbPath: string; dbIdentity: string | undefined }
 
 async function processHoldsDatabase({ daemonPid, dbPath, dbIdentity }: DatabaseOwner): Promise<boolean | null> {
@@ -940,6 +946,11 @@ export class SessionFinder {
         this.threadFactsCache.clear();
         currentExists = false;
         force = true;
+      } else if (current && isTemporaryThread(link, current.sessionId)) {
+        // A late request or peer snapshot can disprove a tentative binding.
+        // Re-resolve now, even if no replacement thread is known yet.
+        currentExists = false;
+        force = true;
       } else if (ledger && !force) {
         if (this.deepIdle && this.stateRevision !== null && current && currentExists && !isLogBackedSession(current) &&
           link.ownershipRevision !== null && link.ownershipRevision === ledger.revision) {
@@ -1012,7 +1023,7 @@ export class SessionFinder {
     }
 
     const threadId = this.resolveSnapshotThread(mainPaneId);
-    if (!threadId) {
+    if (!threadId || isTemporaryThread(this.daemonLink, threadId)) {
       this.currentThreadId = null;
       return this.applyResolveBackoff(
         // A cwd/timestamp match is not ownership evidence for a known pane.
@@ -1353,7 +1364,9 @@ export class SessionFinder {
       return { threadId: null, keepCurrent: this.boundViaProcess };
     }
 
-    const annotated = await this.annotateCandidates(candidates);
+    const annotated = await this.annotateCandidates(
+      candidates.filter(row => !isTemporaryThread(this.daemonLink, row.threadId))
+    );
     const chosen = this.chooseThread(annotated);
     return { threadId: chosen, keepCurrent: this.boundViaProcess };
   }
@@ -1553,7 +1566,8 @@ export class SessionFinder {
     // so delayed old-turn output cannot undo /clear.
     if (ledger.scope !== 'daemon') {
       const selectedAt = selection?.atMs ?? 0;
-      const turns = turnsAtRead.filter(([, at]) => at > selectedAt).sort((a, b) => b[1] - a[1]);
+      const turns = turnsAtRead.filter(([id, at]) => at > selectedAt && !isTemporaryThread(link, id))
+        .sort((a, b) => b[1] - a[1]);
       for (const [threadId, at] of turns) {
         const [candidate] = await this.annotateCandidates([{ threadId, lastTs: at }]);
         if (candidate.isSubagent || candidate.rank < THREAD_RANK_ROLLOUT) continue;
@@ -1571,6 +1585,7 @@ export class SessionFinder {
     }
     // Rows of a long-idle connection may have rotated out of the logs.
     let threadId = selection?.threadId ?? (events.length === 0 ? link.threadId : null);
+    if (threadId && isTemporaryThread(link, threadId)) threadId = null;
     // A long turn can prune its thread/start while the initial resume of an
     // older thread survives in that thread's own log bucket. On installations
     // with native writer locks, an unloaded root cannot still own this pane.

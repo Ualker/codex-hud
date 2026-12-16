@@ -78,6 +78,15 @@ function finder(Finder = SessionFinder, pid = process.pid) {
 }
 try {
   const oldPath = rollout(oldId);
+  const temporary = '01a10000-0000-7000-8000-000000000005';
+  const helperOnlyPid = process.ppid;
+  const tentative = finder(SessionFinder, helperOnlyPid);
+  log(1, temporary, { pid: helperOnlyPid, method: 'turn/start' });
+  assert.equal((await tentative.check(true))?.sessionId, temporary, 'the first row carries no helper evidence');
+  log('temporary-structured-work', temporary, { pid: helperOnlyPid });
+  assert.equal(await tentative.check(), null, 'late proof must revoke a tentative binding with no alternative');
+  assert.equal(await finder(SessionFinder, helperOnlyPid).check(true), null,
+    'when only a helper survives, process history must not bind it as a new session');
   log(26, oldId);
   const live = finder();
   assert.equal((await live.check(true))?.path, oldPath);
@@ -124,6 +133,15 @@ try {
   await live.check(true);
   assert.equal(changes.length, stableChanges);
   const success = { notification: true, target: 'codex_app_server::outgoing_message' };
+  log('temporary-structured-work', null, success);
+  assert.equal((await live.check())?.sessionId, newId, 'a temporary thread/started cannot clear the main prompt');
+  log('temporary-structured-work', temporary);
+  log('"temporary-structured-turn-work"', temporary, { method: 'turn/start' });
+  assert.equal((await live.check())?.sessionId, newId, 'the real empty prompt survives temporary work');
+  assert.equal(changes.length, stableChanges, 'no transient rebinding or parser reset');
+  rollout(temporary);
+  turnOutput(temporary, Date.now() + sequence);
+  assert.equal((await live.check())?.sessionId, newId, 'turn recovery also excludes known helper IDs');
   log(42, null); // request begun is not a successful creation
   log(42, null, { notification: true }); // same words in an unrelated log target
   log(42, null, { ...success, method: 'thread/read' });
@@ -142,6 +160,10 @@ try {
   assert.equal(live.isAwaitingSessionId(), true);
   assert.equal(live.getPreviousSessionId(), newId);
   const pendingChanges = changes.length;
+  log('"temporary-structured-pending"', null, success);
+  log('temporary-structured-pending', temporary);
+  assert.equal(await live.check(), null, 'a helper cannot resolve a pending /clear');
+  assert.equal(changes.length, pendingChanges);
   log(41, newId); // late snapshot from before clear
   await live.check();
   assert.equal(changes.length, pendingChanges, 'old events cannot undo or repeat a clear');

@@ -74,11 +74,13 @@ assert.deepEqual(parseConnectionSpan(THREAD_START_BODY), {
   connectionId: 2,
   method: 'thread/start',
   client: 'codex-tui',
+  requestId: '25',
 });
 assert.deepEqual(parseConnectionSpan(span('account/rateLimits/read', 8)), {
   connectionId: 8,
   method: 'account/rateLimits/read',
   client: 'codex-tui',
+  requestId: '7',
 });
 for (const body of [
   '',
@@ -91,6 +93,49 @@ for (const body of [
 }
 
 // ---------------------------------------------------------------- ledger
+
+{
+  // Codex 0.178 runs a temporary structured request on the foreground TUI's
+  // connection. Both the request ID and the thread ID can arrive unquoted.
+  const row = (id, method, request, threadId) => ({ id, tsMs: id * 1000, threadId,
+    processUuid: 'pid:42:one', body: span(method, 7, 'codex-tui', request) });
+  const root = row(1, 'thread/start', 'startup-thread-start-original', 'root');
+  const helper = row(2, 'thread/start', 'temporary-structured-16467069-21df-4b82-9528-0dc22f343c59', 'helper');
+  const turn = row(3, 'turn/start', '"temporary-structured-turn-another"', 'helper');
+  const ledger = new DaemonLedger('42');
+  const threads = book => connectionThreads(book.connections.get(7));
+  ledger.ingest([root, helper]);
+  assert.deepEqual(threads(ledger), { current: 'root', before: [] },
+    'an unquoted temporary request must leave the main thread selected');
+  ledger.ingest([turn, row(4, 'turn/start', 2, 'helper')]);
+  assert.deepEqual(threads(ledger), { current: 'root', before: [] }, 'later helper work is still private');
+  assert.equal(ledger.lastRowId, 4);
+  assert.equal(ledger.connections.get(7).lastMs, 4000, 'the connection is still active');
+
+  // The old parser discarded bare IDs. Only the temporary row is still in
+  // SQLite, while the real startup survives solely in the shared snapshot.
+  const stale = { processUuid: root.processUuid, lastRowId: 2, connectedAtMs: [],
+    connections: [[7, { firstMs: 1000, lastMs: 2000, client: 'codex-tui',
+      events: [root, helper].map(r => ({ atMs: r.tsMs, method: 'thread/start', threadId: r.threadId })) }]] };
+  const cold = new DaemonLedger('42');
+  cold.ingest([helper]);
+  assert.equal(cold.connections.get(7).initial, undefined, 'a helper cannot anchor a reconnect');
+  cold.merge(reviveLedgerSnapshot(stale));
+  assert.deepEqual(threads(cold), { current: 'root', before: [] }, 'old cached helper cannot reappear on reload');
+  assert.equal(cold.connections.get(7).initial.threadId, 'root');
+  const peer = new DaemonLedger('42');
+  peer.processUuid = root.processUuid;
+  peer.merge(reviveLedgerSnapshot(stale));
+  peer.merge(reviveLedgerSnapshot(JSON.parse(JSON.stringify(cold.snapshot()))));
+  assert.deepEqual(threads(peer), threads(cold), 'a clean snapshot also corrects an older peer after log rotation');
+  peer.ingest([row(5, 'thread/start', 3, 'new'), { ...root, id: 6, tsMs: 6000 }]);
+  assert.equal(threads(peer).current, 'new', 'a late bare startup request cannot reverse /new');
+  peer.ingest([{ ...row(7, 'thread/resume', 4, 'root'), body:
+    span('thread/resume', 7, 'codex-tui', 4) + ' rpc.request_id=temporary-structured-mention' }]);
+  assert.equal(threads(peer).current, 'root', 'marker text outside the request span cannot hide a real /resume');
+  peer.ingest([{ ...row(8, 'thread/start', 1, 'helper'), processUuid: 'pid:42:next' }]);
+  assert.equal(threads(peer).current, 'helper', 'a new process generation has its own evidence');
+}
 
 {
   const ledger = new DaemonLedger('42');
