@@ -39,6 +39,17 @@ try {
   tmux(['-f', '/dev/null', 'new-session', '-d', '-s', session, 'exec sleep 60']);
   const pane = tmux(['display-message', '-p', '-t', session, '#{pane_id}']);
   tmux(['set-option', '-t', session, '@codex_hud_pane', pane]);
+  const save = new URL('../../dist/ui/state.js', import.meta.url).href;
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    const { savePreferences } = await import(${JSON.stringify(save)});
+    const { publishHudBinding } = await import(${JSON.stringify(moduleUrl)});
+    await assert.rejects(savePreferences('codex-hud-owner', { label: 'should not be saved' }));
+    assert.equal(await publishHudBinding('codex-hud-owner', 'incorrect', '/missing'), false);
+  `], { env, timeout: 10000 });
+  for (const option of ['@codex_hud_ui', '@codex_hud_bound']) {
+    assert.equal(tmux(['show-option', '-qv', '-t', session, option]), '', 'a vanished session cannot write to its name sibling');
+  }
   const bindings = () => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
     const { listOpenHudBindings } = await import(${JSON.stringify(moduleUrl)});
     console.log(JSON.stringify(await listOpenHudBindings()));

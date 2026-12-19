@@ -1,20 +1,34 @@
 # The single-key form of list-keys can be empty even for a bound key
 # (tmux 3.7c). Installation and removal must agree on the complete command.
-HUD_TOGGLE_COMMAND="tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
+# A pane ID survives respawn. Compare its own live supervisor PID and session
+# inside tmux before sending input. Double hashes defer expansion to the target.
+HUD_TOGGLE_COMMAND="test -z '#{@codex_hud_pane}' || tmux if-shell -F -t '#{@codex_hud_pane}' '##{&&:##{==:##{pane_pid},##{@codex_hud_supervisor}},##{==:##{session_id},#{session_id}}}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
+LEGACY_TOGGLE_COMMAND="tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
 hud_toggle_binding() {
     local rows row
     local prefix='^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+H[[:space:]]+(.+)$'
     rows=$(tmux list-keys -T prefix 2>/dev/null) || return 1
     while IFS= read -r row; do
         [[ "$row" =~ $prefix ]] || continue
-        if [[ -z "${BASH_REMATCH[1]}" && "${BASH_REMATCH[2]}" == "run-shell \"$HUD_TOGGLE_COMMAND\"" ]]; then
+        if [[ -n "${BASH_REMATCH[1]}" ]]; then
+            echo user
+        elif [[ "${BASH_REMATCH[2]}" == "run-shell \"$HUD_TOGGLE_COMMAND\"" ]]; then
             echo hud
+        elif [[ "${BASH_REMATCH[2]}" == "run-shell \"$LEGACY_TOGGLE_COMMAND\"" ]]; then
+            echo legacy
         else
             echo user
         fi
         return
     done <<< "$rows"
     echo free
+}
+
+# Only migrate our exact older command. A user may have removed or replaced
+# the binding while this HUD was running.
+upgrade_toggle_binding() {
+    [[ "$(hud_toggle_binding)" == legacy ]] || return 0
+    tmux bind-key -T prefix H run-shell "$HUD_TOGGLE_COMMAND"
 }
 
 # Decode one path emitted by Bash printf %q, never evaluate a pane command.
@@ -33,10 +47,8 @@ hud_command_path() {
     printf '%s\n' "$entry"
 }
 
-# Recover the entrypoint from the wrapper's final "bash <renderer>" or the
-# older "node <index>" command. Decode tmux's display quoting first.
-hud_checkout_from_command() {
-    local command="$1" word entry suffix
+hud_command_text() {
+    local command="$1"
     # tmux prints the argv prefix separately from the quoted command.
     if [[ "$command" == 'bash -c "cd '* ]]; then
         command="${command#bash -c }"
@@ -47,13 +59,37 @@ hud_checkout_from_command() {
         command="${command//\\\$/\$}"
         command="${command//\\\"/\"}"
     fi
+    printf '%s\n' "$command"
+}
+
+# Bash %q embeds escaped spaces and ANSI-C quoted strings in a single
+# argument. Neither can introduce a new env assignment. Never evaluate the
+# pane command or print the extracted fields in a diagnostic.
+hud_command_fields() {
+    local command
+    command=$(hud_command_text "$1") || return 1
+    LC_ALL=C sed -E "s/\\\\.|[$]'([^'\\\\]|\\\\.)*'/_/g" <<< "$command"
+}
+
+hud_command_privacy() {
+    local fields
+    fields=$(hud_command_fields "$1") || return 1
+    if [[ "$fields" == *" CODEX_HUD_HIDE_TITLES=1 "* ]]; then echo 1; else echo 0; fi
+}
+
+# Recover the entrypoint from the wrapper's final "bash <renderer>" or the
+# older "node <index>" command.
+hud_checkout_from_command() {
+    local command word entry suffix fields
+    command=$(hud_command_text "$1") || return 1
     case "$command" in
         'cd '*' && exec env '*CODEX_HUD_MAIN_PANE=*|'bash '*|'node '*|'exec bash '*|'exec node '*) ;;
         *) return 1 ;;
     esac
     if [[ "$#" -gt 2 ]]; then
-        [[ "$command" == *" CODEX_HUD_MAIN_PANE=$2 "* || "$command" == *" CODEX_HUD_MAIN_PANE='$2' "* ]] || return 1
-        [[ "$command" == *" CODEX_HUD_TMUX_SESSION=$3 "* || "$command" == *" CODEX_HUD_TMUX_SESSION='$3' "* ]] || return 1
+        fields=$(hud_command_fields "$command") || return 1
+        [[ "$fields" == *" CODEX_HUD_MAIN_PANE=$2 "* || "$fields" == *" CODEX_HUD_MAIN_PANE='$2' "* ]] || return 1
+        [[ "$fields" == *" CODEX_HUD_TMUX_SESSION=$3 "* || "$fields" == *" CODEX_HUD_TMUX_SESSION='$3' "* ]] || return 1
         # Replaying the original argv runs its leading cd before the renderer
         # can switch to the saved worktree. Never kill a HUD that cannot start.
         if [[ "$4" == 1 ]]; then

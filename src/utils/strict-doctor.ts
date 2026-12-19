@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { processTableStarts, readProcessTable } from '../collectors/process-probes.js';
+import { pidOfProcessUuid, processTableStarts, readProcStartTimes, readProcessTable } from '../collectors/process-probes.js';
 import { recentDiagnostic } from './diagnostics-contract.js';
 
 const exec = promisify(execFile);
@@ -111,8 +111,12 @@ function checkBinding(
   } else if (!recentDiagnostic(binding.lastCheckAt)) {
     // A renderer may keep publishing while a binding probe is stuck.
     issue('binding-stale', 'No recent session lookup has completed.');
+  } else if (binding.sessionId && !binding.error && (binding.waitingReason || binding.reliability === 'pending')) {
+    issue('binding-pending', 'The last known thread is still being verified.');
   }
-  const ready = binding.awaitingSessionId === true || binding.source === 'session-ready' || bound?.freshPrompt === true;
+  // A previously published prompt cannot disprove a new ownership failure.
+  const ready = !binding.waitingReason &&
+    (binding.awaitingSessionId === true || binding.source === 'session-ready');
   const thread = typeof binding.sessionId === 'string' && binding.sessionId.trim();
   if (!thread && !(binding.sessionId === null && ready)) issue('unbound', 'No verified thread or ready prompt.');
   if (!bound || bound.ownerPid !== runtime.pid || bound.tmuxSession !== session.session ||
@@ -148,6 +152,15 @@ function checkBinding(
   }
   if (binding.daemonProcessUuid && binding.daemonConnectionId != null) {
     identities.push('connection/' + binding.daemonProcessUuid + '/' + binding.daemonConnectionId);
+    const daemon = pidOfProcessUuid(binding.daemonProcessUuid);
+    if (!daemon || (inventory.parents.size && !inventory.parents.has(Number(daemon)))) {
+      issue('daemon-unverified', 'Unable to confirm the reported Codex server process.');
+    } else {
+      const birth = inventory.starts?.get(daemon);
+      if (birth !== undefined && typeof binding.daemonStartedAt === 'number' && binding.daemonStartedAt !== birth) {
+        issue('daemon-generation', 'The registered Codex server PID has been reused.');
+      }
+    }
   }
   return identities;
 }
@@ -166,7 +179,16 @@ export async function checkDeployment(
   }
 
   const table = sessions.length ? await readProcessTable() : null;
-  const inventory = { ...rendererInventory(table ?? '', sessions), starts: (await processTableStarts())?.births };
+  const pids = new Set<string>();
+  for (const { runtime } of sessions) {
+    const binding = object(runtime?.binding);
+    const daemon = pidOfProcessUuid(binding.daemonProcessUuid);
+    if (daemon) pids.add(daemon);
+    if (typeof binding.tuiPid === 'number') pids.add(String(binding.tuiPid));
+    if (typeof runtime?.pid === 'number') pids.add(String(runtime.pid));
+  }
+  const starts = (await processTableStarts())?.births ?? readProcStartTimes(pids) ?? undefined;
+  const inventory = { ...rendererInventory(table ?? '', sessions), starts };
   const processScan = inventory.parents.size > 0;
   const liveBySession = new Map(observations.map(item => [item.tmuxSession, item]));
   let checked = 0;

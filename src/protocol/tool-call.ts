@@ -673,15 +673,22 @@ function parseScriptEnvelope(text: string): {
 
 export function parseToolCompletion(
   toolName: string,
-  output: ResponseItemPayload['output']
+  output: ResponseItemPayload['output'],
+  status?: string
 ): ToolCompletion {
-  let failed =
-    output !== null &&
-    typeof output === 'object' &&
-    !Array.isArray(output) &&
-    output.success === false;
+  let failed = status === 'failed' || status === 'error' || status === 'cancelled' ||
+    (isRecord(output) && output.success === false);
   let result: ToolResult | undefined;
   const outputTexts = extractToolOutputTexts(output);
+  if (toolName === 'update_plan') {
+    // Direct calls can serialize the receipt as JSON. Never inspect script
+    // stdout for a failure: only the outer response can confirm the request.
+    const text = outputTexts.length === 1 ? outputTexts[0].trim() : undefined;
+    const receipt = text?.startsWith('{') ? parseJsonValue(text) : output;
+    failed ||= output == null || text === '' || (Array.isArray(output) && !outputTexts.length) ||
+      (isRecord(receipt) && (receipt.success === false || receipt.error != null)) ||
+      Boolean(text && /^(?:error\b|failed\b|plan update failed\b)/i.test(text));
+  }
 
   for (const text of outputTexts) {
     const processResult = parseProcessEnvelope(text);

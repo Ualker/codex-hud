@@ -53,7 +53,7 @@ export class LineEditor {
     this.append(sanitizeTerminalText(text, true));
   }
 
-  input(chunk: string): 'save' | 'cancel' | 'shutdown' | undefined {
+  input(chunk: string): 'save' | 'cancel' | 'shutdown' | 'switch' | undefined {
     let input = this.pending + chunk;
     this.pending = '';
     while (input) {
@@ -66,6 +66,7 @@ export class LineEditor {
       const character = String.fromCodePoint(input.codePointAt(0)!);
       input = input.slice(character.length);
       if (character === '\x03') return 'shutdown';
+      if (character === '\x14') return 'switch';
       if (character === '\x1b') return 'cancel';
       if (character === '\r' || character === '\n') return 'save';
       if (character === '\x15') this.value = '';

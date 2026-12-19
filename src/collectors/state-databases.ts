@@ -25,11 +25,32 @@ export function databaseCandidates(kind: 'logs' | 'state'): string[] {
   return databases.sort((left, right) => right.modified - left.modified).map(db => db.file);
 }
 
+// The index and pane lookup share a single probe per committed revision.
+// A missing optional column or spawn table is not a database access error.
+const schemas = new Map<string, { version: string; columns: ReadonlySet<string> }>();
+export async function stateColumns(
+  db: string, version = readSqliteRevision(db)?.version
+): Promise<ReadonlySet<string> | null> {
+  const known = schemas.get(db);
+  if (version && known?.version === version) return known.columns;
+  const schema = await querySqlite(db, [
+    "SELECT 'thread.' || name FROM pragma_table_info('threads') " +
+    "UNION ALL SELECT 'edge.' || name FROM pragma_table_info('thread_spawn_edges')",
+  ], 'metadata');
+  if (schema === null) return null;
+  const columns = new Set(schema.split('\n'));
+  if (version && readSqliteRevision(db)?.version === version) {
+    if (!known && schemas.size >= 4) schemas.delete(schemas.keys().next().value!);
+    schemas.set(db, { version, columns });
+  }
+  return columns;
+}
+
 type IndexedRow = { updated: number; path: string };
 interface IndexSnapshot {
   version: string;
   cutoff: number;
-  // Null denotes a verified schema without updated_at, not a failed query.
+  // Null denotes a verified schema without a rollout index, not a failed query.
   rows: IndexedRow[] | null;
 }
 
@@ -44,12 +65,13 @@ async function indexedRows(db: string, cutoff: number, limit?: number): Promise<
   const previous = snapshots.get(key);
   if (version && previous?.version === version && cutoff >= previous.cutoff) return previous.rows;
 
-  const schema = await querySqlite(db, ['PRAGMA table_info(threads)'], 'metadata');
-  if (schema === null) return null;
+  const columns = await stateColumns(db, version);
+  if (!columns) return null;
   let rows: IndexedRow[] | null = null;
-  if (schema.split('\n').some(row => row.split('\x1f')[1] === 'updated_at')) {
+  if (columns.has('thread.updated_at') && columns.has('thread.rollout_path')) {
+    const active = columns.has('thread.archived') ? ' AND archived = 0' : '';
     const result = await querySqlite(db, [
-      `SELECT updated_at, rollout_path FROM threads WHERE updated_at >= ${cutoff} AND archived = 0 ORDER BY updated_at DESC${limit ? ` LIMIT ${Math.trunc(limit)}` : ''}`,
+      `SELECT updated_at, rollout_path FROM threads WHERE updated_at >= ${cutoff}${active} ORDER BY updated_at DESC${limit ? ` LIMIT ${Math.trunc(limit)}` : ''}`,
     ], 'metadata');
     if (result === null) return null;
     rows = [];

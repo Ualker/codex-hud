@@ -1,6 +1,7 @@
 import { runtimePermissions } from '../utils/runtime-permissions.js';
 import { renderOverviewLayout } from './overview.js';
-import { hasQuotaStop, renderCompactAlerts, renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
+import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
+import { renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
 /**
  * Header line renderer
  * 
@@ -31,6 +32,7 @@ import {
   renderIdentityLine,
   renderProjectLine,
   renderEnvironmentLine,
+  renderEnvironmentRows,
   renderUsageLine,
   renderTokenLine,
   renderSessionDetailLine,
@@ -43,7 +45,6 @@ import {
   renderNoteLine,
   renderAgentSummaryLine,
   renderBindingHintLine,
-  renderToolDetailsNotice,
 } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle, fitSessionTitle } from './session-title.js';
@@ -182,6 +183,7 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
 
   const identity = parts[0] ?? '';
   const availableForProject = Math.max(0, width - visualLength(identity) - visualLength(separator));
+  if (availableForProject < 2) return [identity];
   const project = renderProjectLine(data, { includeFileStats: false, maxWidth: availableForProject });
   return [truncateAnsi(identity + separator + project, width)];
 }
@@ -199,11 +201,22 @@ function taskTitle(data: HudData): string {
   return compactSessionTitle(data.sessionLabel || data.session?.title, data.session?.cwd ?? data.project.cwd);
 }
 
+/** Keep an exact sandbox name ahead of static project metadata. Never
+ * abbreviate a permission value just to fit it into the heading. */
+function permissionBadge(sandbox: string | undefined, width: number): string | null {
+  if (sandbox === 'danger-full-access') return theme.info('[FULL ACCESS]');
+  if (sandbox === undefined) return colors.dim('[ACCESS ?]');
+  const badge = `[${sanitizeTerminalText(sandbox)}]`;
+  return visualLength(badge) <= width ? theme.info(badge) : null;
+}
+
 function renderCurrentPlan(data: HudData, width: number): string | null {
   const plan = data.planProgress;
   if (!plan) return null;
   const complete = plan.totalSteps > 0 && plan.completedSteps === plan.totalSteps;
-  if (complete && data.turnActivity?.phase === 'idle' && !hudDetailsExpanded()) return null;
+  const started = data.turnActivity?.turnStartedAtMs;
+  const earlierTurn = started !== undefined && plan.lastUpdate?.getTime() < started;
+  if (complete && (data.turnActivity?.phase === 'idle' || earlierTurn) && !hudDetailsExpanded()) return null;
   return renderTodosLine(plan, width);
 }
 
@@ -213,6 +226,7 @@ function finishSingleLayout(
   cells: {
     peers: string | null; tokenLine: string | null; state: string | null;
     permissions: string | null; urgentQuota: string | null;
+    tools: HudData['toolActivity']; toolsLine: string | null;
   },
   measure: RenderOptions['measure']
 ): string[] {
@@ -220,12 +234,23 @@ function finishSingleLayout(
   // stop with the action the user can take before viewport clipping.
   const { peers, tokenLine, state, permissions, urgentQuota } = cells;
   if (urgentQuota && maxLines === 2) return [rows[0], renderCompactAlerts(data, width) ?? urgentQuota];
-  if (urgentQuota && rows.length > maxLines && rows[maxLines - 1] === urgentQuota) {
-    // Protect each depleted window, including a secondary one that would
-    // otherwise be clipped by the viewport's final hidden-row indicator.
+  if (rows.length > maxLines) {
+    // Reflow the actual last row with the space the viewport will leave.
+    // Cropping the right edge can erase an exit code or pending questions.
     const room = hiddenRowContentWidth(rows.length - maxLines, width);
-    if (visualLength(urgentQuota) > room) {
-      rows[maxLines - 1] = renderCompactAlerts({ rateLimits: data.rateLimits }, room) ?? urgentQuota;
+    const last = rows[maxLines - 1];
+    if (room > 0 && last && visualLength(last) > room) {
+      if (last === urgentQuota) {
+        rows[maxLines - 1] = renderCompactAlerts({ rateLimits: data.rateLimits }, room) ?? last;
+      } else if (last === state && data.turnActivity && !data.paneFreshSession) {
+        rows[maxLines - 1] = renderTurnActivityLine(data.turnActivity, room, Date.now(),
+          data.pendingQuestionCount, cells.tools?.turn, data.agentActivity?.visibleAgentCount) ?? last;
+      } else if (last === cells.toolsLine) {
+        rows[maxLines - 1] = renderToolsLine(cells.tools, room, Date.now(), data.partialHistory,
+          data.turnActivity?.phase === 'awaiting-approval', data.session?.cwd ?? data.project.cwd) ?? last;
+      } else if (last === tokenLine) {
+        rows[maxLines - 1] = renderTokenLine(data, room) ?? last;
+      }
     }
   }
   if (!peers) return rows;
@@ -248,9 +273,16 @@ function finishSingleLayout(
     // Let static project/model metadata yield before shortening the task.
     // Keep the permission cells complete, even if the badge has to move.
     const label = taskTitle(data) || sanitizeTerminalText(data.project.projectName);
-    const labelWidth = budget - (permissions ? visualLength(permissions) + 2 : 0);
-    if (labelWidth >= Math.min(8, visualLength(label))) {
-      rows[0] = [colors.bold(fitSessionTitle(label, labelWidth)), permissions].filter(Boolean).join('  ');
+    const labelSize = visualLength(label);
+    // A short approval cell can preserve a complete task beside a peer
+    // action. Never trade away a full-access or unknown-access warning.
+    const sandbox = runtimePermissions(data).sandboxMode;
+    const shorter = permissions && sandbox && sandbox !== 'danger-full-access' && budget > labelSize
+      ? renderEnvironmentLine(data, budget - labelSize - 2, { compact: true }) : null;
+    const permission = shorter ?? permissions;
+    const labelWidth = budget - (permission ? visualLength(permission) + 2 : 0);
+    if (labelWidth >= Math.min(8, labelSize)) {
+      rows[0] = [colors.bold(fitSessionTitle(label, labelWidth)), permission].filter(Boolean).join('  ');
     }
   }
   const visible = rows.length > maxLines ? maxLines - 1 : rows.length;
@@ -358,8 +390,8 @@ function renderExpandedLayout(
   // medium widths and more of the distinguishing title on large terminals.
   const sandbox = runtimePermissions(data).sandboxMode;
   const fullAccess = sandbox === 'danger-full-access';
-  const badge = fullAccess ? theme.info('[FULL ACCESS]') : sandbox === undefined ? colors.dim('[ACCESS ?]') : null;
-  const envFull = renderEnvironmentLine(data, Infinity, { compact: !fullDetails });
+  const badge = permissionBadge(sandbox, headingWidth - Math.min(8, visualLength(task)) - visualLength(separator));
+  const envFull = renderEnvironmentLine(data, Infinity, { compact: true });
   const row1Plain = buildRow1(null);
   const minTitle = Math.min(visualLength(task || data.project.projectName), wide ? 36 : narrow ? 16 : 24);
   const minIdentity = minTitle + (narrow ? 0 : 2 + visualLength(identityLine));
@@ -368,9 +400,9 @@ function renderExpandedLayout(
   const canMergeEnv = Boolean(envFull && headingBudget + visualLength(separator) + visualLength(envFull) <= headingWidth);
   const inlinePermissions = canMergeEnv ? envFull : badge;
   const compactHeading = inlinePermissions ? buildRow1(inlinePermissions) : row1Plain;
-  const badgeInHeading = !fullDetails && fullAccess;
-  const envLine = !fullDetails && canMergeEnv ? null :
-    renderEnvironmentLine(data, width, { compact: !fullDetails, badgeInHeading });
+  const badgeInHeading = !fullDetails && badge !== null;
+  const envLines = !fullDetails && canMergeEnv ? [] :
+    renderEnvironmentRows(data, width, { compact: !fullDetails, badgeInHeading });
   const peers = renderPeerSummary(data, width);
 
   // Collector/protocol warnings outrank ordinary usage details.
@@ -458,7 +490,8 @@ function renderExpandedLayout(
   const urgentTurn = Boolean(turnLineShown &&
     ((data.pendingQuestionCount ?? 0) > 0 || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(data.turnActivity?.phase ?? '')) &&
     !paneFreshLine);
-  const combinedWork = wide && !fullDetails && !urgentTurn && data.turnActivity?.phase === 'running-tool'
+  const combine = wide || (!narrow && maxLines <= 4);
+  const combinedWork = combine && !fullDetails && !urgentTurn && data.turnActivity?.phase === 'running-tool'
     ? renderTurnWithTool(turnLine, visibleTools, width, nowMs, data.session?.cwd ?? data.project.cwd) : null;
   const toolsLine = combinedWork ?? renderToolsLine(
     visibleTools, width, nowMs, data.partialHistory,
@@ -473,9 +506,6 @@ function renderExpandedLayout(
   // Nothing bound yet: say so instead of rendering three rows and letting the
   // blank remainder read as a broken HUD.
   const bindingHintLine = renderBindingHintLine(data, width);
-  // Receipt for the `t` hotkey; it stands in for the tool row that the `off`
-  // mode removes, which is the case with no other on-screen evidence.
-  const toolDetailsNotice = toolsLine ? null : renderToolDetailsNotice(width);
 
   /**
    * The rows the budget can hand out, each independent of the others. The
@@ -498,9 +528,9 @@ function renderExpandedLayout(
     showBuild: boolean;
   }
 
-  const assemble = (variant: LayoutVariant): string[] => {
+  const assemble = (variant: LayoutVariant, environmentRows = 1): string[] => {
     const lines: string[] = [];
-    const envOnRow = Boolean(envLine) && variant.envRow;
+    const envOnRow = envLines.length > 0 && variant.envRow;
     lines.push(envOnRow && !badgeInHeading ? row1Plain : compactHeading);
     // A request for human action gets a reserved row before diagnostics and
     // capacity. This remains visible even if the minimum frame overflows.
@@ -512,7 +542,7 @@ function renderExpandedLayout(
     }
     const capacity = variant.showCalmQuota ? calmUsage : usage;
     // Keep the action before its capacity unless pressure would be clipped.
-    const capacityFirst = capacityPressure && (narrow || lines.length + capacity.length >= maxLines);
+    const capacityFirst = capacityPressure && ((narrow && maxLines <= 3) || lines.length + capacity.length >= maxLines);
     if (capacityFirst) lines.push(...capacity);
 
     // `turnActivity.since` is the phase start, not the current tool's start,
@@ -544,10 +574,8 @@ function renderExpandedLayout(
     }
     if (!hasRunningTool && !showFailure && toolsLine) {
       lines.push(toolsLine);
-    } else if (toolDetailsNotice) {
-      lines.push(toolDetailsNotice);
     }
-    if (envOnRow && envLine) lines.push(envLine);
+    if (envOnRow) lines.push(...envLines.slice(0, environmentRows));
     if (buildLine && variant.showBuild) lines.push(buildLine);
     // Static identity (Dir/Session/CLI) never changes mid-session; keep it
     // last so small panes hide it before live plan/tool state.
@@ -571,11 +599,11 @@ function renderExpandedLayout(
     showNote: true,
     showBuild: true,
   };
-  const complete = assemble(everything);
-  // A transient receipt or peer signal can borrow space without reflowing Codex.
-  if (measure) measure.wantedRows = complete.length - (toolDetailsNotice ? 1 : 0) - (peers ? 1 : 0);
+  const complete = assemble(everything, envLines.length);
+  // Peer reminders borrow a row without resizing Codex.
+  if (measure) measure.wantedRows = complete.length - (peers ? 1 : 0);
   const finish = (rows: string[]) => finishSingleLayout(rows, data, width, headingWidth, maxLines, {
-    peers, tokenLine, state: turnLineShown, urgentQuota,
+    peers, tokenLine, state: turnLineShown, urgentQuota, tools: visibleTools, toolsLine,
     permissions: rows[0] === row1Plain ? null : inlinePermissions,
   }, measure);
   if (!Number.isFinite(maxLines)) {
@@ -618,28 +646,26 @@ function renderExpandedLayout(
       rendered = lines;
     }
   }
+  if (variant.envRow && envLines.length > 1 && rendered.length < maxLines) {
+    rendered = assemble(variant, 1 + maxLines - rendered.length);
+  }
   return finish(rendered);
 }
 
-/**
- * Render the full HUD output (all lines)
- */
 /** A companion to Codex's native status line: activity first, calm capacity in details. */
 function renderCoexistLayout(data: HudData, width: number, maxLines: number, reservedRow1Width: number, measure?: RenderOptions['measure']): string[] {
   const title = taskTitle(data) || sanitizeTerminalText(data.project.projectName);
   const headingWidth = headingContentWidth(width, reservedRow1Width);
-  let label = colors.bold(fitSessionTitle(title, Math.max(1, Math.min(headingWidth, Math.floor(width * .5)))));
-  let environment = renderEnvironmentLine(data, Math.max(0, headingWidth - visualLength(label) - 2), { compact: true });
-  if (!environment) {
-    const sandbox = runtimePermissions(data).sandboxMode;
-    const badge = sandbox === 'danger-full-access' ? '[FULL ACCESS]' : sandbox === undefined ? '[ACCESS ?]' : null;
-    if (badge && headingWidth >= badge.length) {
-      environment = theme.info(badge);
-      const available = headingWidth - badge.length - 2;
-      label = available > 0 ? colors.bold(fitSessionTitle(title, available)) : '';
-    }
-  }
-  const identity = [label, environment].filter(Boolean).join('  ');
+  const fullDetails = hudDetailsExpanded();
+  const labelBudget = Math.min(visualLength(title), Math.floor(width * .5));
+  const badge = permissionBadge(runtimePermissions(data).sandboxMode, headingWidth - Math.min(8, labelBudget) - 2);
+  const compact = renderEnvironmentLine(data, Infinity, { compact: true });
+  let environment = compact && visualLength(compact) + 2 + labelBudget <= headingWidth ? compact : badge;
+  const heading = (): string => {
+    const available = headingWidth - (environment ? visualLength(environment) + 2 : 0);
+    const label = available > 0 ? colors.bold(fitSessionTitle(title, available)) : '';
+    return [label, environment].filter(Boolean).join('  ');
+  };
   const phase = data.turnActivity?.phase;
   const now = Date.now();
   const liveTools = visibleToolActivity(data, now);
@@ -652,24 +678,26 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   const tools = renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', data.project.cwd);
   const showFailure = phase === 'failed' && liveTools?.turn?.lastFailure;
   const rows = [
-    identity, state,
+    heading(), state,
     urgentQuota,
     showFailure ? tools : null,
     renderHealthLine(data, width),
     !urgentQuota
       ? renderRateLimitLine(data, width, now, { includeBelowPressure: data.paneFreshSession === true }) : null,
   ];
-  const tokenLine = !data.paneFreshSession && (hudDetailsExpanded() || (data.contextUsage?.percent ?? 0) >= 70)
+  const tokenLine = !data.paneFreshSession && (fullDetails || (data.contextUsage?.percent ?? 0) >= 70)
     ? renderTokenLine(data, width) : null;
   rows.push(tokenLine);
   if (!showFailure) rows.push(tools);
   const peers = renderPeerSummary(data, width);
   const agents = renderAgentLines(data.agentActivity, width);
   const tail = [renderCurrentPlan(data, width), renderBuildNotice(data.hudBuildUpdated, width)];
-  if (hudDetailsExpanded()) tail.push(renderSessionDetailLine(data, width), renderNoteLine(data, width));
+  let envLines = fullDetails ? renderEnvironmentRows(data, width) : [];
+  const details = fullDetails ? [renderSessionDetailLine(data, width), renderNoteLine(data, width)]
+    .filter((line): line is string => Boolean(line)) : [];
   const coreRows = rows.filter(Boolean).length;
-  if (measure) measure.wantedRows = coreRows + agents.length + tail.filter(Boolean).length;
-  if (maxLines === 1) return [renderCompactAlerts(data, headingWidth, now) ?? truncateAnsi(identity, headingWidth)];
+  if (measure) measure.wantedRows = coreRows + agents.length + tail.filter(Boolean).length + envLines.length + details.length;
+  if (maxLines === 1) return [renderCompactAlerts(data, headingWidth, now) ?? truncateAnsi(heading(), headingWidth)];
   let remaining = Math.max(0, maxLines - coreRows);
   if (peers && remaining > (agents.length ? 1 : 0)) {
     rows.push(peers);
@@ -683,8 +711,22 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   }
   rows.push(...tail);
   const visible = rows.filter((row): row is string => Boolean(row)).map(row => truncateAnsi(row, width));
+  // Static details may use spare rows. Keep the access badge in the
+  // heading until the complete permission inventory fits below it.
+  const space = maxLines - visible.length;
+  if (fullDetails && space > 0) {
+    if (envLines.length && envLines.length <= space) {
+      environment = null;
+    } else if (badge) {
+      environment = badge;
+      envLines = renderEnvironmentRows(data, width, { badgeInHeading: true });
+    }
+    visible[0] = heading();
+    visible.push(...[...envLines, ...details].slice(0, space));
+  }
   return finishSingleLayout(visible, data, width, headingWidth, maxLines,
-    { peers, tokenLine, state, permissions: environment, urgentQuota }, measure);
+    { peers, tokenLine, state, permissions: environment,
+      urgentQuota, tools: liveTools, toolsLine: tools }, measure);
 }
 
 export function renderHud(data: HudData, options: RenderOptions): string[] {
@@ -718,8 +760,7 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
   const pageWidth = height === 1 ? headingWidth : width;
   let rows: string[];
   if (data.labelDraft !== undefined) {
-    rows = renderLabelEditor(data.labelDraft, width);
-    if (height === 1) rows = [rows[1]];
+    rows = renderLabelEditor(data.labelDraft, width, height);
   } else if (data.helpVisible) {
     rows = renderHelp(data, pageWidth, options.maxLines);
   } else if (data.inspectionVisible) {

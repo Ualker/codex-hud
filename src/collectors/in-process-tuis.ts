@@ -59,6 +59,7 @@ interface Tail { id: number; anchors: Map<number, string> }
 interface TailCheck extends Tail { interruption?: Interruption; resumeFrom?: number }
 export interface LogHistory {
   generation: number;
+  watermark: number;
   fingerprints: Record<string, string>;
 }
 interface Scan extends Tail {
@@ -246,6 +247,7 @@ export async function findInProcessTuis(
     const restored = tail.interruption === 'anchorChanged' || tail.interruption === 'rewind';
     const history = unchanged ? sameFile.history : {
       generation: restored ? ++nextGeneration : sameFile?.history.generation ?? 0,
+      watermark: tail.id,
       fingerprints: Object.fromEntries([...tail.anchors].map(([id, row]) => [id, digest(row)])),
     };
     scans.set(dbPath, {

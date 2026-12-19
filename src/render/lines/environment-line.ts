@@ -11,7 +11,6 @@ import {
   colors,
   inlineSeparator,
   sanitizeTerminalText,
-  truncateAnsi,
   visualLength,
 } from '../colors.js';
 import {
@@ -20,17 +19,46 @@ import {
   getMcpServerCount,
 } from '../../collectors/codex-config.js';
 
-/**
- * Render the environment line
- * Format: 2 configs | 3 extensions | N skills | M hooks | Approval: policy | Fast: on
- */
-export function renderEnvironmentLine(
-  data: HudData,
-  width: number = Number.POSITIVE_INFINITY,
-  options: { compact?: boolean; badgeInHeading?: boolean } = {}
-): string | null {
-  const details: string[] = [];
+interface EnvironmentOptions {
+  compact?: boolean;
+  badgeInHeading?: boolean;
+}
 
+/** Pack complete cells in priority order so wrapped details never start
+ * with half a permission value. The heading uses just the first row. */
+export function renderEnvironmentLine(
+  data: HudData, width = Infinity, options: EnvironmentOptions = {}
+): string | null {
+  return packEnvironmentRows(environmentCells(data, options), width)[0] ?? null;
+}
+
+export function renderEnvironmentRows(
+  data: HudData, width: number, options: EnvironmentOptions = {}
+): string[] {
+  // In the details panel an overlong policy name must not hide later
+  // inventory rows. Use the short permission labels only if needed.
+  return packEnvironmentRows(environmentCells(data, options, width), width);
+}
+
+function packEnvironmentRows(cells: string[], width: number): string[] {
+  const separator = inlineSeparator();
+  const rows: string[] = [];
+  let line = '';
+  for (const part of cells) {
+    if (visualLength(part) > width) break;
+    const candidate = line ? line + separator + part : part;
+    if (visualLength(candidate) <= width) {
+      line = candidate;
+    } else {
+      rows.push(line);
+      line = part;
+    }
+  }
+  if (line) rows.push(line);
+  return rows;
+}
+
+function environmentCells(data: HudData, options: EnvironmentOptions, width = Infinity): string[] {
   // Only rollout state or explicit launch flags establish effective permissions.
   // A complete argv with no overrides says nothing about project trust,
   // profiles, managed defaults or system config. Global config is inventory.
@@ -47,10 +75,11 @@ export function renderEnvironmentLine(
   // visible.
   const approvalUncertain =
     approvalPolicy === undefined || (approvalPolicy === 'never' && sandbox === undefined);
+  const shortApproval = options.compact || width < 'Approval: ask for approval'.length;
   const approvalDisplay = approvalUncertain
     ? '?'
-    : options.compact && approvalPolicy === 'on-request' ? 'ask'
-    : options.compact && approvalPolicy === 'on-failure' ? 'on failure'
+    : shortApproval && (approvalPolicy === 'on-request' || approvalPolicy === 'untrusted') ? 'ask'
+    : shortApproval && approvalPolicy === 'on-failure' ? 'on failure'
     : getApprovalPolicyDisplay({}, {
         approvalPolicy,
         sandboxMode: sandbox,
@@ -60,8 +89,8 @@ export function renderEnvironmentLine(
       ? colors.dim('Approval: ') + theme.value(approvalDisplay)
       : null;
 
-  const sandboxPart = !fullAccess
-    ? options.compact && sandbox !== undefined
+  const sandboxPart = !fullAccess && !options.badgeInHeading
+    ? sandbox !== undefined && (options.compact || visualLength('Sandbox: ' + sandbox) > width)
       ? theme.info(`[${sanitizeTerminalText(sandbox)}]`)
       : colors.dim('Sandbox: ') +
       (sandbox === undefined
@@ -87,16 +116,20 @@ export function renderEnvironmentLine(
       ? null
       : theme.value(fastDisplay);
 
+  const details = [badgePart, approvalPart, sandboxPart, fastPart]
+    .filter((part): part is string => Boolean(part));
+  if (options.compact) return details;
+
   const mcpCount =
     data.project.mcpCount || getMcpServerCount(data.config);
   if (mcpCount > 0) {
     details.push(
-      colors.dim(options.compact ? 'MCP: ' : 'MCP configured: ') + theme.value(`${mcpCount}`)
+      colors.dim('MCP configured: ') + theme.value(`${mcpCount}`)
     );
   }
   if (data.project.skillsCount > 0 || (data.project.installedSkillsCount ?? 0) > 0) {
     details.push(
-      colors.dim(options.compact ? 'Skills: ' : 'Skills enabled: ') +
+      colors.dim('Skills enabled: ') +
         theme.value(data.project.installedSkillsCount === undefined ? `${data.project.skillsCount}` : `${data.project.skillsCount}/${data.project.installedSkillsCount}`)
     );
   }
@@ -114,7 +147,7 @@ export function renderEnvironmentLine(
       colors.dim('Hooks: ') + theme.value(`${data.project.hooksCount}`)
     );
   }
-  if (!options.compact && data.project.agentsMdCount > 0) {
+  if (data.project.agentsMdCount > 0) {
     details.push(
       colors.dim('AGENTS.md: ') +
         theme.success(`${data.project.agentsMdCount}`)
@@ -124,7 +157,7 @@ export function renderEnvironmentLine(
   const configSources =
     (data.project.globalConfigActive ? 1 : 0) +
     data.project.configsCount;
-  if (!options.compact && configSources > 0) {
+  if (configSources > 0) {
     const sourceLabel = [
       data.project.globalConfigActive ? 'global' : '',
       data.project.configsCount > 0
@@ -133,54 +166,11 @@ export function renderEnvironmentLine(
     ].filter(Boolean).join('+');
     details.push(colors.dim(`Config: ${sourceLabel}`));
   }
-  if (!options.compact && data.project.rulesCount > 0) {
+  if (data.project.rulesCount > 0) {
     details.push(
       colors.dim('Rules: ') + theme.info(`${data.project.rulesCount}`)
     );
   }
 
-  const separator = inlineSeparator();
-  const fits = (parts: string[]): boolean =>
-    !Number.isFinite(width) || visualLength(parts.join(separator)) <= width;
-
-  // One priority order, most to least worth the space, and the row is the
-  // longest prefix of it that fits.
-  //
-  // The critical cells were once exempt from the width check and hard
-  // truncated instead, so a 40-column pane spent a whole row on
-  // "Approval: ask for approval | Sandbox: w…" — a half-spelled security
-  // state, which is worse than a shorter true one. Shedding whole cells fixed
-  // that, but as two separate ladders — critical tiers, then a greedy pack of
-  // the details — the set of visible cells was not monotone in width: at 56
-  // columns the row carried MCP and Hooks, at 64 Hooks vanished in favour of
-  // the longer skills cell, and at 76 it came back; widening from 52 to 53
-  // brought "Fast: off" back and pushed the MCP count out. Dragging the pane
-  // wider is not supposed to remove information. A single prefix also keeps
-  // the order honest: a shorter low-priority cell can no longer take the slot
-  // of one that outranks it just by being shorter.
-  const ordered = [
-    badgePart,
-    approvalPart,
-    sandboxPart,
-    fastPart,
-    // Installed inventory is stable metadata. Keep it in full details, while
-    // the everyday view states only the effective permissions and Fast mode.
-    ...(options.compact ? [] : details),
-  ].filter((part): part is string => Boolean(part));
-
-  const selected: string[] = [];
-  for (const part of ordered) {
-    const candidate = [...selected, part];
-    if (!fits(candidate)) {
-      break;
-    }
-    selected.push(part);
-  }
-  // Not even the shortest true statement fits: give the row back so the layout
-  // can spend it on something that does.
-  if (selected.length === 0) {
-    return null;
-  }
-
-  return truncateAnsi(selected.join(separator), width);
+  return details;
 }

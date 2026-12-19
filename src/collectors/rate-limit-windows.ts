@@ -9,7 +9,7 @@
  * resume, and the number the Codex TUI kept showing as "try again at 9:18 PM".
  *
  * Windows are fixed blocks (see quota-trend): a null slot does not mean the
- * block ended, so each slot keeps its last dated reading until that reading's
+ * block ended, so each duration keeps its last dated reading until its
  * own reset passes. The result is marked so the quota row can still tell the
  * exhaustion apart from an ordinary reading of the same windows.
  */
@@ -45,6 +45,53 @@ function isLiveDatedWindow(
   );
 }
 
+/**
+ * Whether a snapshot is in an alert state: the account hit a limit, or the
+ * degenerate post-exhaustion shape (no windows at all, a zeroed credit pool).
+ * One predicate shared by the quota row and the notify hook, so "what counts
+ * as hitting the wall" cannot drift between the pane and the notification.
+ * Window alerts expire at reset. Account spending controls have no such reset.
+ */
+export function rateLimitAlertKind(
+  limits: RateLimitSnapshot | undefined,
+  nowMs: number
+): 'reached' | 'credits-exhausted' | null {
+  if (!limits) {
+    return null;
+  }
+  if (limits.spend_control_reached) return 'reached';
+  const knownWindows = [limits.primary, limits.secondary].filter(
+    (window): window is RateLimitWindow => Boolean(window)
+  );
+  const datedWindows = knownWindows.filter(
+    (window) =>
+      window.resets_at !== undefined && Number.isFinite(window.resets_at)
+  );
+  if (
+    datedWindows.length > 0 &&
+    datedWindows.every((window) => isExpiredWindow(window, nowMs))
+  ) {
+    return null;
+  }
+  const spent = alertWindow(limits);
+  if (spent && isExpiredWindow(spent, nowMs)) return null;
+  if (limits.rate_limit_reached_type) {
+    return 'reached';
+  }
+  const live = liveWindows(limits, nowMs);
+  const credits = limits.credits;
+  // Windows retained across a windowless snapshot keep the reset time on the
+  // row; the exhaustion they were retained through is still the alert.
+  if (
+    (live.length === 0 || limits.windowsRetained === true) &&
+    credits?.has_credits === false &&
+    credits.unlimited !== true
+  ) {
+    return 'credits-exhausted';
+  }
+  return null;
+}
+
 /** Whether a snapshot states any window level of its own. */
 function statesRateLimitWindow(snapshot: RateLimitSnapshot): boolean {
   return (
@@ -62,13 +109,20 @@ export function windowObservedAtMs(
   return Number.isFinite(ms) ? ms : undefined;
 }
 
+export function isExpiredWindow(window: RateLimitWindow, nowMs: number): boolean {
+  return window.resets_at != null && Number.isFinite(window.resets_at) && window.resets_at * 1000 <= nowMs;
+}
+
+export function liveWindows(limits: RateLimitSnapshot | null | undefined, nowMs: number): RateLimitWindow[] {
+  return [limits?.primary, limits?.secondary].filter((w): w is RateLimitWindow =>
+    w?.used_percent != null && !isExpiredWindow(w, nowMs));
+}
+
 export function latestWindowObservedAt(
-  limits: RateLimitSnapshot | null | undefined, observedAt: Date | null | undefined
+  limits: RateLimitSnapshot | null | undefined, observedAt: Date | null | undefined,
+  nowMs: number = observedAt?.getTime() ?? Date.now()
 ): Date | undefined {
-  const latest = Math.max(
-    windowObservedAtMs(limits?.primary, observedAt) ?? -Infinity,
-    windowObservedAtMs(limits?.secondary, observedAt) ?? -Infinity
-  );
+  const latest = Math.max(...liveWindows(limits, nowMs).map(w => windowObservedAtMs(w, observedAt) ?? -Infinity));
   return Number.isFinite(latest) ? new Date(latest) : undefined;
 }
 
@@ -96,32 +150,44 @@ export function retainRateLimitWindows(
   previousObservedAtMs?: number
 ): RateLimitSnapshot {
   if (!previous || differentQuotaPools(previous, incoming)) return incoming;
-  const slot = (key: 'primary' | 'secondary') => {
-    const current = incoming[key];
+  // Slots are presentation order. Weekly used to occupy primary on its own
+  // and can move to secondary when a five-hour reading arrives.
+  const slots = ['primary', 'secondary'] as const;
+  const result = { ...incoming };
+  const priorAlert = previous.rate_limit_reached_type && alertWindow(previous);
+  let changed = false;
+  for (const key of slots) {
     const prior = previous[key];
-    if (current?.used_percent != null && current.windowObservedAtMs == null) return current;
-    if (prior?.used_percent == null || !isLiveDatedWindow(prior, nowMs)) return current;
+    if (prior?.used_percent == null || !isLiveDatedWindow(prior, nowMs)) continue;
+    const matching = slots.find(k => {
+      const w = result[k];
+      if (w?.used_percent == null) return false;
+      if (w.window_minutes != null && prior.window_minutes != null) return w.window_minutes === prior.window_minutes;
+      return w.resets_at === prior.resets_at || k === key;
+    });
+    const target = matching ?? (result[key]?.used_percent == null ? key :
+      slots.find(k => result[k]?.used_percent == null));
+    if (!target) continue;
+    const current = result[target];
     const priorMs = windowObservedAtMs(prior, previousObservedAtMs);
-    if (current?.windowObservedAtMs != null && (priorMs == null || priorMs <= current.windowObservedAtMs)) {
-      return current;
+    if (matching && current) {
+      // A fresh reading, including a new reset for this duration, wins.
+      // A window borrowed from another file may predate our local sample.
+      const currentMs = windowObservedAtMs(current, nowMs);
+      if (priorMs == null || currentMs == null || priorMs <= currentMs) continue;
     }
-    // The weekly window moved from primary to secondary in Codex 0.150.
-    const other = incoming[key === 'primary' ? 'secondary' : 'primary'];
-    if (other?.used_percent != null && prior.window_minutes != null && other.window_minutes === prior.window_minutes) {
-      return current;
+    result[target] = priorMs == null || prior.windowObservedAtMs === priorMs
+      ? prior : { ...prior, windowObservedAtMs: priorMs };
+    if (prior === priorAlert && !incoming.rate_limit_reached_type && !incoming.spend_control_reached) {
+      const type = previous.rate_limit_reached_type;
+      result.rate_limit_reached_type = type === 'primary' || type === 'secondary' ? target : type;
     }
-    return priorMs == null || prior.windowObservedAtMs === priorMs ? prior : { ...prior, windowObservedAtMs: priorMs };
-  };
-  const primary = slot('primary');
-  const secondary = slot('secondary');
-  if (primary === incoming.primary && secondary === incoming.secondary) return incoming;
-  return {
-    ...incoming,
-    limit_id: hasRateLimitSignal(incoming)
-      ? incoming.limit_id ?? previous.limit_id
-      : previous.limit_id ?? incoming.limit_id,
-    primary,
-    secondary,
-    ...(!statesRateLimitWindow(incoming) && { windowsRetained: true }),
-  };
+    changed = true;
+  }
+  if (!changed) return incoming;
+  result.limit_id = hasRateLimitSignal(incoming)
+    ? incoming.limit_id ?? previous.limit_id
+    : previous.limit_id ?? incoming.limit_id;
+  if (!statesRateLimitWindow(incoming)) result.windowsRetained = true;
+  return result;
 }

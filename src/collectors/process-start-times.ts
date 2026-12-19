@@ -1,4 +1,3 @@
-import * as fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -7,7 +6,7 @@ import { startProbe } from '../utils/probe-latency.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { isProcessAlive } from './codex-liveness.js';
-import { processTableStarts } from './process-probes.js';
+import { processTableStarts, readProcStartTimes } from './process-probes.js';
 
 const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 8000;
@@ -74,17 +73,6 @@ async function updateParticipants(
   return false;
 }
 
-/** Boot time from /proc/stat (Linux); null elsewhere. */
-function readBootTimeSeconds(): number | null {
-  if (process.platform === 'darwin') return null;
-  try {
-    const match = /^btime\s+(\d+)$/m.exec(fs.readFileSync('/proc/stat', 'utf8'));
-    return match ? Number(match[1]) : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Process start times in epoch ms. Linux reads /proc (no spawn; starttime is
  * in USER_HZ=100 ticks); elsewhere one `ps -o lstart=` call (1s resolution).
@@ -97,21 +85,8 @@ export async function getProcessStartTimesMs(pids: readonly string[]): Promise<M
     return starts;
   }
 
-  const bootSeconds = readBootTimeSeconds();
-  if (bootSeconds !== null) {
-    for (const pid of valid) {
-      try {
-        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-        const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
-        if (Number.isFinite(ticks)) {
-          starts.set(pid, (bootSeconds + ticks / 100) * 1000);
-        }
-      } catch {
-        // exited between the table walk and now
-      }
-    }
-    return starts;
-  }
+  const proc = readProcStartTimes(valid);
+  if (proc) return proc;
 
   // Share individual PID observations, not the completion of a whole
   // request. A caller needing only one PID can finish independently.

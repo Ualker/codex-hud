@@ -3,6 +3,7 @@ import { filteredSessions, isLiveOverviewTarget, selectedSession } from '../ui/s
 import { colors, sanitizeTerminalText, theme, truncate, visualLength } from './colors.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderPagedRows, wrapOverlayText } from './viewport.js';
+import { quotaFreshness } from './lines/quota-line.js';
 
 /** Keep the selected target separate from the local HUD's collector state. */
 export function renderInspection(data: HudData, width: number, maxLines = 5): string[] {
@@ -104,7 +105,9 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
     add(`Session: ${session?.id ?? 'not bound yet'}`);
     if (selected?.tmuxPane && !showPaneFirst) add(`Pane: ${selected.tmuxPane}`, theme.value, true);
     if (!inOverview) {
-      add(`Binding: ${binding?.source ?? 'unknown'}`, theme.value, true);
+      const reliability = binding?.reliability;
+      add(`Binding: ${binding?.source ?? 'unknown'}${reliability ? ' · ' + reliability : ''}`,
+        reliability && reliability !== 'verified' ? theme.warning : theme.value, true);
       if (binding?.paneId) add(`Main pane: ${binding.paneId}`, theme.value, true);
       if (binding?.tuiPid) add(`Codex PID: ${binding.tuiPid}`, theme.value, true);
       if (binding?.daemonConnectionId !== undefined) add(`Connection: ${binding.daemonConnectionId}`, theme.value, true);
@@ -121,7 +124,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   }
   if (!collectors.length) add('Collectors on this HUD: unavailable', theme.dim);
   if (!data.pendingBytes) add(backlog);
-  add(`Quota: ${data.rateLimitsSource ?? 'unavailable'}${age(data.rateLimitsObservedAt)}`);
+  add(quotaFreshness(data, now));
   if (!needsDoctor) add(doctor, theme.info);
   add('r: rename this HUD for an easier-to-recognize title', theme.dim);
   return renderPagedRows('HUD info', 'i', lines, data.inspectionPage ?? 0, width, maxLines,

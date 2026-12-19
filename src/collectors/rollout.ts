@@ -1,3 +1,4 @@
+import { PendingPlans, createPlanProgress, parsePlanSteps, planRequest, type PlanEvent } from './plan-updates.js';
 import { PendingQuestions, questionEvent, type QuestionEvent } from './async-questions.js';
 import { reconcilePendingQuestions } from './fleet-question-closures.js';
 /**
@@ -10,7 +11,7 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES,
-  isTurnStart, normalizeRolloutRecord, parseRfc3339Ms, turnTimestampMs,
+  isTurnStart, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId, turnTimestampMs,
 } from '../protocol/rollout-record.js';
 import { readApprovalPolicy } from '../protocol/approval-policy.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
@@ -24,7 +25,6 @@ import type {
   ToolCall,
   ToolActivity,
   PlanProgress,
-  PlanStep,
   ProtocolHealth,
   RateLimitSnapshot,
   SessionInfo,
@@ -37,7 +37,7 @@ import { runsShellCommand } from '../utils/tool-names.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import {
   MAX_TOOL_SUMMARY_LENGTH, MAX_TOOL_TARGET_LENGTH, MAX_WORKDIR_LENGTH,
-  type ToolDisplayDetails, parseArgumentsValue, isRecord, stringValue,
+  type ToolDisplayDetails, isRecord, stringValue,
   analyzeToolCall, isToolCallPayload, isToolCallOutputPayload, parseToolCompletion,
 } from '../protocol/tool-call.js';
 export { normalizeCustomToolName } from '../protocol/tool-call.js';
@@ -105,6 +105,7 @@ export interface RolloutParseOutput {
 /** CommandExecution events and their enclosing output may arrive in different reads. */
 interface ExecutionState {
   questions: PendingQuestions;
+  plans: PendingPlans;
   openCallId: string | null;
   sawCommand?: boolean;
   failures: Map<string, number>;
@@ -113,7 +114,7 @@ interface ExecutionState {
 }
 
 function emptyExecutionState(): ExecutionState {
-  return { openCallId: null, failures: new Map(), questions: new PendingQuestions() };
+  return { openCallId: null, failures: new Map(), questions: new PendingQuestions(), plans: new PendingPlans() };
 }
 
 export function computeNextOffset(
@@ -160,13 +161,6 @@ function sessionTitleFromMessage(
     return undefined;
   }
   return sanitizeDisplayText(text, MAX_SESSION_TITLE_LENGTH);
-}
-
-function isTitleMessageRecord(record: BatchRecord): boolean {
-  return !(historyQuestion in record) && (
-    record.type === 'response_item' &&
-    sessionTitleFromMessage(record.payload as ResponseItemPayload) !== undefined
-  );
 }
 
 /** Codex repeats the detailed profile in settings after naming the sandbox in turn_context. */
@@ -217,53 +211,6 @@ function mergeCounters(
   }
 }
 
-function parsePlanSteps(value: unknown): PlanStep[] | undefined {
-  if (!isRecord(value) || !Array.isArray(value.plan)) {
-    return undefined;
-  }
-
-  const steps: PlanStep[] = [];
-  for (const candidate of value.plan) {
-    if (!isRecord(candidate)) {
-      return undefined;
-    }
-    const rawStep = stringValue(candidate.step);
-    const step = rawStep
-      ? sanitizeDisplayText(rawStep, 512)
-      : undefined;
-    const status = candidate.status;
-    if (
-      !step ||
-      (status !== 'pending' &&
-        status !== 'in_progress' &&
-        status !== 'completed')
-    ) {
-      return undefined;
-    }
-    steps.push({ step, status });
-  }
-  return steps;
-}
-
-function createPlanProgress(
-  steps: readonly PlanStep[],
-  timestamp: Date
-): PlanProgress {
-  const copiedSteps = steps.map((step) => ({ ...step }));
-  const completed = copiedSteps.filter(
-    (step) => step.status === 'completed'
-  ).length;
-  return {
-    steps: copiedSteps,
-    todos: [],
-    completedSteps: completed,
-    totalSteps: copiedSteps.length,
-    completedTodos: 0,
-    totalTodos: 0,
-    lastUpdate: timestamp,
-  };
-}
-
 function transitionTurn(
   previous: TurnActivity | null,
   phase: TurnActivity['phase'],
@@ -277,7 +224,7 @@ function transitionTurn(
   } = {}
 ): TurnActivity {
   const sameTurn = options.starting
-    ? !!options.turnId && previous?.turnId === options.turnId
+    ? !!options.turnId && previous?.turnId === options.turnId && acceptsProgress(previous, options.turnId)
     : !options.turnId || !previous?.turnId || options.turnId === previous.turnId;
   const samePhase = previous?.phase === phase && sameTurn;
   const prior = sameTurn ? previous : null;
@@ -316,9 +263,10 @@ const MAX_TURN_ERROR_MESSAGE_LENGTH = 200;
  * needs to be told about, and every one previously rendered as a completion.
  */
 function parseTurnError(raw: unknown): TurnActivity['lastTurnError'] {
-  if (!isRecord(raw)) {
-    return undefined;
-  }
+  // The verdict is independent of the error's display format. A provider
+  // adding a new error shape must never generate a completion notification.
+  if (raw == null) return undefined;
+  if (!isRecord(raw)) return { code: 'unknown' };
   const code =
     typeof raw.codex_error_info === 'string'
       ? sanitizeDisplayText(raw.codex_error_info, MAX_TURN_ERROR_CODE_LENGTH)
@@ -327,9 +275,7 @@ function parseTurnError(raw: unknown): TurnActivity['lastTurnError'] {
     typeof raw.message === 'string'
       ? sanitizeDisplayText(raw.message, MAX_TURN_ERROR_MESSAGE_LENGTH)
       : undefined;
-  if (!code && !message) {
-    return undefined;
-  }
+  if (!code && !message) return { code: 'unknown' };
   return { ...(code ? { code } : {}), ...(message ? { message } : {}) };
 }
 
@@ -345,6 +291,42 @@ function matchesActiveTurn(
     return allowMissingEventId;
   }
   return eventTurnId === previous.turnId;
+}
+
+/** Untagged messages are still emitted by older clients without turn starts. */
+function acceptsProgress(turn: TurnActivity | null, turnId: string | undefined): boolean {
+  if (!turnId || !turn?.turnId) return true;
+  return turnId === turn.turnId && turn.phase !== 'idle' && turn.phase !== 'failed' && turn.phase !== 'aborted';
+}
+
+/** Ignore delayed progress before changing clocks, tools, or the visible turn. */
+function isStaleProgress(record: RolloutLine, turn: TurnActivity | null): boolean {
+  if (record.type === 'response_item') {
+    const item = record.payload as ResponseItemPayload;
+    return (isToolCallPayload(item) || isToolCallOutputPayload(item) ||
+      (item.type === 'message' && item.role === 'assistant')) &&
+      !acceptsProgress(turn, responseTurnId(item));
+  }
+  if (record.type !== 'event_msg') return false;
+  const event = record.payload as EventMsgPayload;
+  switch (event.type) {
+    case 'task_complete':
+      return !matchesActiveTurn(turn, event.turn_id, false);
+    case 'turn_aborted':
+      return !matchesActiveTurn(turn, event.turn_id, true);
+    case 'plan_update':
+    case 'item_completed':
+    case 'agent_reasoning':
+    case 'agent_message':
+    case 'mcp_tool_call_begin':
+    case 'mcp_tool_call_end':
+      return !acceptsProgress(turn, event.turn_id);
+    default:
+      // A newer explicit start can reuse the preceding ID. A replay of the
+      // original start must not undo the terminal event.
+      if (!isTurnStart(event.type) || !turn || event.turn_id !== turn.turnId || acceptsProgress(turn, event.turn_id)) return false;
+      return (turnTimestampMs(event.started_at) ?? Date.parse(record.timestamp)) < turn.lastActivityAt.getTime();
+  }
 }
 
 function getMcpToolName(payload: EventMsgPayload): string | undefined {
@@ -411,26 +393,24 @@ const INITIAL_HEAD_BYTES = 64 * 1024;
  * at the end, while the middle is transcript the HUD never displays.
  */
 const INITIAL_TAIL_BYTES = 2 * 1024 * 1024;
+// Match quoted values so valid spaces or tabs around a JSON colon do not
+// change the reconstructed state. The parsed envelope decides the actual kind.
 const HISTORY_STATE_MARKERS = [
-  '"type":"session_meta"',
-  '"type":"turn_context"',
-  '"type":"compacted"',
-  '"type":"plan_update"',
-  '"type":"context_compacted"',
-  '"type":"thread_settings_applied"',
-  '"type":"configuration_update"',
-  '"role":"user"', '"role": "user"', '"user_message"',
-  '"name":"update_plan"',
-  'tools.update_plan',
+  '"session_meta"', '"turn_context"', '"compacted"', '"plan_update"',
+  '"context_compacted"', '"thread_settings_applied"', '"configuration_update"',
+  '"user"', '"user_message"', '"update_plan"', 'tools.update_plan',
   'request_user_input_async', 'send_user_message_question_reply', '"accepted',
   '"turn_started"', '"task_started"', '"turn_aborted"', '"task_complete"',
 ].map((marker) => Buffer.from(marker));
 const HISTORY_WITH_TOKENS = [...HISTORY_STATE_MARKERS, Buffer.from('"token_count"'), Buffer.from('"rate_limit"')];
+const HISTORY_WAIT = Buffer.from('"wait"');
 const HISTORY_MARKER_OVERLAP = Math.max(...HISTORY_WITH_TOKENS.map(marker => marker.length - 1));
 
-// Historical tool calls are replayed only as question state, never as running tools.
+// Historical tool calls can update questions or plans without creating orphaned running tools.
 const historyQuestion = Symbol('question');
-type BatchRecord = RolloutLine | { [historyQuestion]: QuestionEvent };
+const historyPlan = Symbol('plan');
+type BatchRecord = RolloutLine | { [historyQuestion]: QuestionEvent }
+  | { [historyPlan]: PlanEvent; turnId?: string; timestamp: string };
 
 interface RolloutBatch {
   pendingBytes?: number;
@@ -462,6 +442,8 @@ function mergeTokenUsage(previous: TokenUsageInfo | null, update: TokenUsageInfo
 }
 
 interface HistoricalReadings {
+  planCalls: Map<string, Buffer>;
+  planCells: Set<string>;
   usage?: { info: TokenUsageInfo | null; timestamp: string };
   quota?: { limits: RateLimitSnapshot | null; timestamp: string };
 }
@@ -482,9 +464,8 @@ function historicalSettings(settings: TurnContextPayload): TurnContextPayload {
 /**
  * Convert a skipped-history record into state that is safe to replay.
  *
- * Tool calls themselves are intentionally excluded: their matching output may
- * be outside the bounded windows. `update_plan` is converted to a synthetic
- * plan event so its latest state survives without creating an orphaned call.
+ * Keep only the candidate plan and its acknowledgement. The main reducer
+ * still checks turn identity and owns the decision to publish the update.
  */
 function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], readings: HistoricalReadings): RolloutLine | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
@@ -529,7 +510,7 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
       case 'context_compacted':
         return { ...record, payload: { type: payload.type } };
       case 'plan_update':
-        return { ...record, payload: { type: payload.type, plan: parsePlanSteps(payload) } };
+        return { ...record, payload: { type: payload.type, turn_id: payload.turn_id, plan: parsePlanSteps(payload) } };
       case 'thread_settings_applied': {
         const settings = payload.thread_settings;
         return { ...record, payload: { type: payload.type, thread_settings: settings && {
@@ -566,7 +547,7 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
   if (question) {
     history.push({ [historyQuestion]: question });
     // A quoted answer may also be the first substantive prompt in a resumed session.
-    if (question.kind !== 'quotedReply') return;
+    if (question.kind !== 'quotedReply' && question.kind !== 'receipt') return;
   }
   const payload = record.payload as ResponseItemPayload;
   if (payload.type === 'configuration_update') {
@@ -586,26 +567,24 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
       payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: title }] },
     };
   }
-  if (!isToolCallPayload(payload)) {
-    return undefined;
+  const call = payload.call_id ?? payload.id;
+  if (!call) return;
+  let event: PlanEvent | undefined;
+  if (isToolCallPayload(payload)) {
+    const tool = analyzeToolCall(payload);
+    event = planRequest(call, tool.name, tool.parsedArguments);
+    if (!event || (event.kind === 'poll' && !readings.planCells.delete(event.cell))) return;
+    // A missing acknowledgement must not force us to decode every subsequent
+    // tool output. Probe just a prefix that fits across stream boundaries.
+    const probe = /^[a-zA-Z0-9_.:-]+$/.test(call) ? JSON.stringify(call).slice(0, HISTORY_MARKER_OVERLAP) : '"call_id"';
+    readings.planCalls.set(call, Buffer.from(probe));
+  } else if (isToolCallOutputPayload(payload) && readings.planCalls.delete(call)) {
+    event = { kind: 'output', call, ...parseToolCompletion('update_plan', payload.output, payload.status) };
+    if (!event.failed && event.result?.cellId) readings.planCells.add(event.result.cellId);
   }
-
-  const analyzed = analyzeToolCall(payload);
-  if (analyzed.name.toLowerCase() !== 'update_plan') {
-    return undefined;
+  if (event) {
+    history.push({ [historyPlan]: event, timestamp: record.timestamp, turnId: responseTurnId(payload) });
   }
-  const plan = parsePlanSteps(
-    analyzed.parsedArguments ?? parseArgumentsValue(payload.arguments)
-  );
-  if (!plan) {
-    return undefined;
-  }
-
-  return {
-    timestamp: record.timestamp,
-    type: 'event_msg',
-    payload: { type: 'plan_update', plan },
-  };
 }
 
 interface HistoryStateScan {
@@ -638,6 +617,14 @@ async function readSkippedHistoryState(
   let scannedBytes = 0;
   let recoveredTitle = false;
   const markers = readings.usage || readings.quota ? HISTORY_WITH_TOKENS : HISTORY_STATE_MARKERS;
+  const matchesMarker = (fragment: Buffer): boolean => {
+    if (markers.some(marker => fragment.includes(marker))) return true;
+    if (readings.planCells.size && fragment.includes(HISTORY_WAIT)) return true;
+    for (const probe of readings.planCalls.values()) {
+      if (fragment.includes(probe)) return true;
+    }
+    return false;
+  };
 
   const resetLine = (): void => {
     lineFragments = [];
@@ -668,17 +655,13 @@ async function readSkippedHistoryState(
     }
 
     if (!candidate) {
-      candidate = markers.some(
-        (marker) => fragment.indexOf(marker) >= 0
-      );
+      candidate = matchesMarker(fragment);
       if (!candidate && markerTail.length > 0) {
         const boundaryProbe = Buffer.concat([
           markerTail,
           fragment.subarray(0, HISTORY_MARKER_OVERLAP),
         ]);
-        candidate = markers.some(
-          (marker) => boundaryProbe.indexOf(marker) >= 0
-        );
+        candidate = matchesMarker(boundaryProbe);
       }
     }
 
@@ -707,7 +690,8 @@ async function readSkippedHistoryState(
           JSON.parse(line.toString('utf8')) as RolloutLine, records, readings
         );
         if (recovered) {
-          const isTitle = isTitleMessageRecord(recovered);
+          const isTitle = recovered.type === 'response_item' &&
+            sessionTitleFromMessage(recovered.payload as ResponseItemPayload) !== undefined;
           if (!isTitle || !recoveredTitle) records.push(recovered);
           recoveredTitle ||= isTitle;
         }
@@ -825,6 +809,8 @@ async function readRolloutBatch(
   // Usage and quota can arrive on separate events. Recover only the readings
   // the tail cannot supply, including windows preceding a credit-only event.
   const readings: HistoricalReadings = {
+    planCalls: new Map(),
+    planCells: new Set(),
     usage: tailHasUsage ? undefined : { info: null, timestamp: '' },
     quota: tailHasBothWindows ? undefined : { limits: null, timestamp: '' },
   };
@@ -877,9 +863,7 @@ export async function parseRolloutFile(
   fromOffset: number = 0,
   maxRecentCalls: number = 10,
   runningCalls: Map<string, ToolCall> = new Map(),
-  existingSession: SessionInfo | null = null,
-  existingTurnActivity: TurnActivity | null = null,
-  existingQuota: Pick<RolloutParseResult, 'rateLimits' | 'rateLimitsAt'> | null = null,
+  previous: RolloutParseResult | null = null,
   executionState: ExecutionState = emptyExecutionState()
 ): Promise<RolloutParseOutput> {
   const toolActivity: ToolActivity = {
@@ -889,6 +873,7 @@ export async function parseRolloutFile(
     lastUpdateTime: new Date(0),
   };
 
+  const existingSession = previous?.session;
   let session: SessionInfo | null = existingSession ? { ...existingSession } : null;
   let sessionModel: string | undefined = existingSession?.model;
   let sessionReasoningEffort: string | undefined = existingSession?.reasoningEffort;
@@ -899,9 +884,7 @@ export async function parseRolloutFile(
   let tokenUsage: TokenUsageInfo | null = null;
   let rateLimits: RateLimitSnapshot | null = null;
   let rateLimitsAt: Date | null = null;
-  let turnActivity: TurnActivity | null = existingTurnActivity
-    ? { ...existingTurnActivity }
-    : null;
+  let turnActivity: TurnActivity | null = previous?.turnActivity ? { ...previous.turnActivity } : null;
   let compactTopLevelCount = 0;
   let compactEventCount = 0;
   let lastCompactTime: Date | null = null;
@@ -967,7 +950,7 @@ export async function parseRolloutFile(
   if (batch.truncated) {
     runningCalls.clear();
     executionState = emptyExecutionState();
-    existingQuota = null;
+    previous = null;
     session = null;
     sessionModel = undefined;
     sessionReasoningEffort = undefined;
@@ -975,6 +958,14 @@ export async function parseRolloutFile(
     sessionSandboxMode = undefined;
     sessionServiceTier = undefined;
     turnActivity = null;
+  } else if (previous) {
+    // Stage the same ordered list and counters a cold replay would have at
+    // this offset. MCP renames and parallel outputs update the original slot.
+    const prior = previous.toolActivity;
+    toolActivity.totalCalls = prior.totalCalls;
+    toolActivity.callsByType = { ...prior.callsByType };
+    toolActivity.recentCalls = prior.recentCalls.map(call => runningCalls.get(call.id) ?? { ...call });
+    toolActivity.lastUpdateTime = prior.lastUpdateTime;
   }
 
   // Within a turn Codex emits a CommandExecution between the script call
@@ -1118,22 +1109,29 @@ export async function parseRolloutFile(
     return toolCall;
   };
 
+  const applyPlan = (event: PlanEvent, timestamp: Date): void => {
+    const steps = executionState.plans.apply(event);
+    if (steps) planProgress = createPlanProgress(steps, timestamp);
+  };
+
   const completeToolCall = (
     callId: string,
     timestamp: Date,
-    output: ResponseItemPayload['output']
+    payload: ResponseItemPayload
   ): void => {
     const runningCall = runningCalls.get(callId);
-    if (!runningCall) {
-      return;
-    }
-    const completion = parseToolCompletion(runningCall.name, output);
+    const confirmsPlan = executionState.plans.hasCall(callId);
+    const name = confirmsPlan ? 'update_plan' : runningCall?.name;
+    if (!name) return;
+    const completion = parseToolCompletion(name, payload.output, payload.status);
     // A command that exited non-zero inside the script is a failure even
     // though the script itself succeeded; the envelope cannot see it.
     const execExitCode = execFailures.get(callId);
     execFailures.delete(callId);
-    runningCall.status =
-      completion.failed || execExitCode !== undefined ? 'error' : 'completed';
+    const failed = completion.failed || execExitCode !== undefined;
+    if (confirmsPlan) applyPlan({ kind: 'output', call: callId, failed, result: completion.result }, timestamp);
+    if (!runningCall) return;
+    runningCall.status = failed ? 'error' : 'completed';
     runningCall.duration = timestamp.getTime() - runningCall.timestamp.getTime();
     runningCall.result =
       execExitCode !== undefined && completion.result?.exitCode === undefined
@@ -1149,6 +1147,7 @@ export async function parseRolloutFile(
   };
 
   const finishRunningCalls = (timestamp: Date, status: 'completed' | 'error'): void => {
+    executionState.plans.clear();
     for (const [callId, runningCall] of runningCalls) {
       const exitCode = execFailures.get(callId);
       runningCall.status = exitCode === undefined ? status : 'error';
@@ -1174,6 +1173,10 @@ export async function parseRolloutFile(
   };
   for (const [recordIndex, raw] of batch.records.entries()) {
     if (historyQuestion in raw) { applyQuestion(raw[historyQuestion]); continue; }
+    if (historyPlan in raw) {
+      if (acceptsProgress(turnActivity, raw.turnId)) applyPlan(raw[historyPlan], new Date(raw.timestamp));
+      continue;
+    }
     const entry = normalizeRolloutRecord(raw);
     if (!entry) { protocolHealth.malformedLines++; continue; }
     const timestamp = new Date(entry.timestamp);
@@ -1181,10 +1184,11 @@ export async function parseRolloutFile(
       continue;
     }
 
+    if (isStaleProgress(entry, turnActivity)) continue;
     const question = questionEvent(entry, call => executionState.questions.has(call));
     if (question) applyQuestion(question);
     lastEventTime = timestamp;
-    toolActivity.lastUpdateTime = timestamp;
+    if (timestamp > toolActivity.lastUpdateTime) toolActivity.lastUpdateTime = timestamp;
     if (!KNOWN_TOP_LEVEL_TYPES.has(entry.type)) {
       incrementCounter(protocolHealth.unknownTopLevelTypes, entry.type);
       continue;
@@ -1291,6 +1295,7 @@ export async function parseRolloutFile(
           analyzeToolCall(payload);
         const callId =
           payload.call_id ?? payload.id ?? `call_${timestamp.getTime()}`;
+        if (runningCalls.has(callId)) continue;
         addToolCall(toolName, callId, timestamp, details);
         executionState.openCallId = callId;
         executionState.sawCommand = false;
@@ -1300,20 +1305,14 @@ export async function parseRolloutFile(
           timestamp
         );
 
-        if (toolName.toLowerCase() === 'update_plan') {
-          const plan = parsePlanSteps(
-            parsedArguments ?? parseArgumentsValue(payload.arguments)
-          );
-          if (plan) {
-            planProgress = createPlanProgress(plan, timestamp);
-          }
-        }
+        const request = planRequest(callId, toolName, parsedArguments);
+        if (request) applyPlan(request, timestamp);
       } else if (isToolCallOutputPayload(payload) && payload.call_id) {
         lastToolActivityTime = timestamp;
         if (executionState.openCallId === payload.call_id) {
           executionState.openCallId = null;
         }
-        completeToolCall(payload.call_id, timestamp, payload.output);
+        completeToolCall(payload.call_id, timestamp, payload);
         if (
           turnActivity?.phase === 'running-tool' &&
           runningCalls.size === 0
@@ -1357,10 +1356,10 @@ export async function parseRolloutFile(
     if (payload.type === 'plan_update' && payload.plan) {
       const plan = parsePlanSteps({ plan: payload.plan });
       if (plan) {
+        executionState.plans.clear();
         planProgress = createPlanProgress(plan, timestamp);
       }
     } else if (payload.type === 'item_completed') {
-      if (!matchesActiveTurn(turnActivity, payload.turn_id, true)) continue;
       // Unified items enrich the still-open call but never create another
       // call: counting them would duplicate the response_item stream.
       const item = (payload as { item?: unknown }).item;
@@ -1373,10 +1372,10 @@ export async function parseRolloutFile(
       }
     } else if ((payload.type === 'token_count' || payload.type === 'rate_limit') && payload.rate_limits) {
       rateLimits = retainRateLimitWindows(
-        rateLimits ?? existingQuota?.rateLimits,
+        rateLimits ?? previous?.rateLimits,
         payload.rate_limits,
         timestamp.getTime(),
-        (rateLimitsAt ?? existingQuota?.rateLimitsAt)?.getTime()
+        (rateLimitsAt ?? previous?.rateLimitsAt)?.getTime()
       );
       rateLimitsAt = timestamp;
     } else if (payload.type === 'context_compacted') {
@@ -1384,7 +1383,9 @@ export async function parseRolloutFile(
       lastCompactTime = timestamp;
     } else if (isTurnStart(payload.type)) {
       const startedAt = new Date(turnTimestampMs(payload.started_at) ?? timestamp.getTime());
-      if (!payload.turn_id || payload.turn_id !== turnActivity?.turnId || !executionState.turn) {
+      if (!payload.turn_id || payload.turn_id !== turnActivity?.turnId ||
+          !acceptsProgress(turnActivity, payload.turn_id) || !executionState.turn) {
+        executionState.plans.clear();
         executionState.turn = {
           calls: 0,
           partial: recordIndex < (batch.historyRecords ?? 0) || batch.malformedLines > 0,
@@ -1406,9 +1407,6 @@ export async function parseRolloutFile(
         { turnId: payload.turn_id, starting: true }
       );
     } else if (payload.type === 'task_complete') {
-      if (!matchesActiveTurn(turnActivity, payload.turn_id, false)) {
-        continue;
-      }
       const completedAt = new Date(turnTimestampMs(payload.completed_at) ?? timestamp.getTime());
       // A task_complete carrying `error` is the provider ending the turn, not
       // the turn finishing: it must not read (or notify) as a completion.
@@ -1432,9 +1430,6 @@ export async function parseRolloutFile(
       );
       finishRunningCalls(completedAt, turnError ? 'error' : 'completed');
     } else if (payload.type === 'turn_aborted') {
-      if (!matchesActiveTurn(turnActivity, payload.turn_id, true)) {
-        continue;
-      }
       turnActivity = transitionTurn(
         turnActivity,
         'aborted',
@@ -1445,7 +1440,6 @@ export async function parseRolloutFile(
       // calls would spin as "running" forever and hold the current-tool slot.
       finishRunningCalls(timestamp, 'error');
     } else if (payload.type === 'agent_reasoning' || payload.type === 'agent_message') {
-      if (!matchesActiveTurn(turnActivity, payload.turn_id, true)) continue;
       const responding = payload.type === 'agent_message';
       if (responding) lastAssistantMessageTime = timestamp;
       turnActivity = transitionTurn(
@@ -1504,7 +1498,6 @@ export async function parseRolloutFile(
       payload.type === 'mcp_tool_call_begin' ||
       payload.type === 'mcp_tool_call_end'
     ) {
-      if (!matchesActiveTurn(turnActivity, payload.turn_id, true)) continue;
       const mcpName = getMcpToolName(payload);
       const callId = getMcpCallId(payload);
       if (!mcpName || !callId) {
@@ -1512,8 +1505,11 @@ export async function parseRolloutFile(
       }
 
       lastToolActivityTime = timestamp;
-      const existingCall = runningCalls.get(callId);
+      // Some clients emit the correlated generic output before the MCP
+      // result. Enrich its recent entry instead of counting a second call.
+      const existingCall = runningCalls.get(callId) ?? toolActivity.recentCalls.find(call => call.id === callId);
       if (payload.type === 'mcp_tool_call_begin') {
+        if (existingCall && existingCall.status !== 'running') continue;
         if (!existingCall) {
           addToolCall(mcpName, callId, timestamp);
         }
@@ -1541,8 +1537,8 @@ export async function parseRolloutFile(
           toolActivity.callsByType[mcpName] =
             (toolActivity.callsByType[mcpName] ?? 0) + 1;
         }
-        existingCall.status = status;
-        existingCall.duration = duration;
+        if (existingCall.status !== 'error') existingCall.status = status;
+        existingCall.duration = duration ?? existingCall.duration;
         runningCalls.delete(callId);
         execFailures.delete(callId);
         if (executionState.openCallId === callId) executionState.openCallId = null;
@@ -1653,22 +1649,15 @@ export class RolloutParser {
 
     if (generation !== this.generation) return this.cachedResult;
     const stagedCalls = new Map(Array.from(this.runningCalls, ([id,call]) => [id,{...call}]));
-    const previousRunningCalls = new Map(
-      Array.from(stagedCalls.entries()).map(([id, call]) => [
-        id,
-        { call, name: call.name },
-      ])
-    );
     const { result, newOffset, runningCalls, wasTruncated, executionState } = await parseRolloutFile(
       rolloutPath,
       this.lastOffset,
       this.maxRecentCalls,
       stagedCalls,
-      this.cachedResult?.session ?? null,
-      this.cachedResult?.turnActivity ?? null,
       this.cachedResult,
       { ...this.executionState, failures: new Map(this.executionState.failures),
         turn: this.executionState.turn && { ...this.executionState.turn },
+        plans: new PendingPlans(this.executionState.plans),
         questions: new PendingQuestions(this.executionState.questions) }
     );
 
@@ -1689,40 +1678,6 @@ export class RolloutParser {
     }
     this.fileVersion = version;
 
-    // Some rollouts first emit a generic function_call and later enrich that
-    // same call_id with mcp_tool_call_end. The running ToolCall object is
-    // renamed in place, so migrate the already-cached type counter as well.
-    // Keep the object reference here instead of relying on recentCalls: a long
-    // incremental chunk may have already trimmed the completed call from view.
-    if (this.cachedResult && !wasTruncated) {
-      for (const { call, name: previousName } of previousRunningCalls.values()) {
-        if (call.name === previousName) {
-          continue;
-        }
-
-        const previousCount =
-          this.cachedResult.toolActivity.callsByType[previousName] ?? 0;
-        if (previousCount <= 1) {
-          delete this.cachedResult.toolActivity.callsByType[previousName];
-        } else {
-          this.cachedResult.toolActivity.callsByType[previousName] =
-            previousCount - 1;
-        }
-        this.cachedResult.toolActivity.callsByType[call.name] =
-          (this.cachedResult.toolActivity.callsByType[call.name] ?? 0) + 1;
-
-        // The end event incremented the new name in this incremental result
-        // while renaming the cached call. Remove that local increment before
-        // merging the accumulated counters below.
-        const currentCount = result.toolActivity.callsByType[call.name] ?? 0;
-        if (currentCount <= 1) {
-          delete result.toolActivity.callsByType[call.name];
-        } else {
-          result.toolActivity.callsByType[call.name] = currentCount - 1;
-        }
-      }
-    }
-
     this.lastOffset = newOffset;
     this.runningCalls = runningCalls;
     this.executionState = executionState;
@@ -1731,51 +1686,7 @@ export class RolloutParser {
       this.cachedResult = null;
     }
 
-    // Merge with cached result for session info and accumulated stats
     if (this.cachedResult) {
-      // Keep the stable session identity while retaining fields updated by
-      // incremental turn_context, thread settings and configuration updates.
-      if (this.cachedResult.session && result.session) {
-        result.session = { ...this.cachedResult.session, ...result.session };
-      } else {
-        result.session = this.cachedResult.session ?? result.session;
-      }
-
-      // Merge tool activity
-      result.toolActivity.totalCalls += this.cachedResult.toolActivity.totalCalls;
-      for (const [type, count] of Object.entries(
-        this.cachedResult.toolActivity.callsByType
-      )) {
-        result.toolActivity.callsByType[type] =
-          (result.toolActivity.callsByType[type] ?? 0) + count;
-      }
-
-      // Prepend cached recent calls, then trim
-      const allCalls = [
-        ...this.cachedResult.toolActivity.recentCalls,
-        ...result.toolActivity.recentCalls,
-      ];
-      const deduped: ToolCall[] = [];
-      const seen = new Set<string>();
-      for (let i = allCalls.length - 1; i >= 0; i--) {
-        const call = allCalls[i];
-        // A new turn may have retired this cached call without an output.
-        if (call.status === 'running' && !runningCalls.has(call.id)) continue;
-        if (seen.has(call.id)) {
-          continue;
-        }
-        seen.add(call.id);
-        deduped.unshift(call);
-      }
-      result.toolActivity.recentCalls = deduped.slice(-this.maxRecentCalls);
-      if (
-        this.cachedResult.toolActivity.lastUpdateTime.getTime() >
-        result.toolActivity.lastUpdateTime.getTime()
-      ) {
-        result.toolActivity.lastUpdateTime =
-          this.cachedResult.toolActivity.lastUpdateTime;
-      }
-
       // Merge compact tracking: accumulate each record kind separately, then
       // derive the displayed count as their max (paired records would double
       // the count if summed).

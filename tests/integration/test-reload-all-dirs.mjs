@@ -49,9 +49,9 @@ function checkout(name) {
 }
 const local = checkout("local's HUD 中文"), foreign = checkout('foreign');
 const wrapper = (dir = local) => path.join(dir, 'bin/codex-hud');
-function run(args, expected = 0) {
+function run(args, expected = 0, overrides = {}) {
   const result = spawnSync(wrapper(), args, {
-    ...opts, env: { ...env, CODEX_HUD_NOTIFY_CMD: 'caller-secret', CODEX_HUD_HEIGHT: '9' }, timeout: 30000,
+    ...opts, env: { ...env, CODEX_HUD_NOTIFY_CMD: 'caller-secret', CODEX_HUD_HEIGHT: '9', ...overrides }, timeout: 30000,
   });
   const output = result.stdout + result.stderr;
   assert.equal(result.status, expected, args.join(' ') + '\n' + output);
@@ -105,6 +105,12 @@ try {
   const initial = snapshot();
   assert.equal(run(['--list']).match(/HUD: outdated/g)?.length, 2, 'the live list agrees with selective reload');
   const preview = run([...filtered, '--dry-run']);
+  assert.match(preview, /main %\d+ \| HUD %\d+ \(\d+ rows\) \| running [a-f0-9]{12} -> disk [a-f0-9]{12}/);
+  assert.match(preview, /replay command .*height preserved .*notifications on/);
+  const targeted = run(['--reload', '--target', a.name, '--dry-run'], 0,
+    { CODEX_HUD_HIDE_TITLES: '1', CODEX_HUD_LABEL: 'sensitive-name' });
+  assert.match(targeted, /rebuild command .*titles visible -> hidden .*height fixed 9/);
+  assert.doesNotMatch(targeted, /sensitive-name/);
   assert.match(preview, /2 would reload, 0 failed, 2 skipped/);
   for (const s of [a, b]) assert.ok(preview.includes('Would reload ' + s.name + ' (build: outdated)'));
   assert.ok(preview.includes('Skipped ' + c.name + ' (build: current)'));
@@ -197,6 +203,16 @@ try {
   assert.equal(pane(a.hud, 'pane_start_command'), legacyCmd);
   assert.equal(option(a.name, 'isolated'), 'yes');
 
+  const start = option(a.name, 'session_start'), beforePrivacy = pid(a.hud);
+  tmux('set-option', '-u', '-t', a.name, '@codex_hud_session_start');
+  for (const flags of [[], ['--dry-run']]) {
+    const refusal = run(['--reload', '--target', a.name, ...flags], 1, { CODEX_HUD_HIDE_TITLES: '1' });
+    assert.match(refusal, /Cannot change title privacy/);
+    assert.equal(pid(a.hud), beforePrivacy);
+    assert.equal(option(a.name, 'hide_titles'), '0');
+  }
+  set(a.name, 'session_start', start);
+
   // An even older direct Node command has no such isolation point. It can
   // only be upgraded by a targeted reload using the saved launch metadata.
   await startLegacy('node', 'dist/index.js');
@@ -207,6 +223,14 @@ try {
   run(['--reload', '--target', a.name]);
   assert.equal(option(a.name, 'isolated'), 'yes');
   assert.match(pane(a.hud, 'pane_start_command'), /bin\/codex-hud-renderer/);
+  const peer = await launch(local, here);
+  const [short, tall] = [a, peer].sort((left, right) => left.name < right.name ? -1 : 1);
+  tmux('resize-window', '-t', short.name + ':', '-y', '7');
+  tmux('resize-window', '-t', tall.name + ':', '-y', '40');
+  assert.match(run(['--reload', '--all']), /2 succeeded/);
+  assert.equal(option(short.name, 'base_height'), '5');
+  assert.equal(option(tall.name, 'base_height'), '9', 'the first window cannot clip another session’s fixed height');
+  assert.equal(pane(tall.hud, 'pane_height'), '9');
   console.log('test-reload-all-dirs: PASS');
 } finally {
   spawnSync('tmux', ['kill-server'], opts);

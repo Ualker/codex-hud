@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as wait } from 'node:timers/promises';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-process-starts-'));
 const originalEnv = { ...process.env }, originalNow = Date.now;
@@ -32,7 +33,7 @@ for pid in $4; do printf '%s %s\\n' "$pid" "$observed"; done
 Object.assign(process.env, { HOME: root, CODEX_HOME: root, XDG_STATE_HOME: path.join(root, 'state'), PATH: `${bin}:${process.env.PATH}`, HUD_TEST_PS_COUNT: count, HUD_TEST_PS_TIME: timestamp });
 try {
   const { getProcessStartTimesMs } = await import('../../dist/collectors/process-start-times.js');
-  const { readProcessTable } = await import('../../dist/collectors/process-probes.js');
+  const { readProcessTable, readProcStartTimes } = await import('../../dist/collectors/process-probes.js');
   const { getProbeDiagnostics } = await import('../../dist/utils/probe-latency.js');
   const pid = String(process.pid);
   assert.equal((await getProcessStartTimesMs(['bad', ''])).size, 0);
@@ -146,6 +147,29 @@ try {
         assert.doesNotMatch(fs.readFileSync(path.join(dir, name), 'utf8'), /PRIVATE_ARGUMENT|hooks\.example/);
       }
     }
+  }
+  // Exercise Linux generation checks on macOS too. The command name can
+  // include spaces and parentheses and an unrelated process may have exited.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const read = fs.readFileSync;
+  const seen = [];
+  try {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    fs.readFileSync = file => {
+      seen.push(file);
+      if (file === '/proc/stat') return 'cpu 1 2 3\nbtime 1700000000\n';
+      if (file === '/proc/42/stat') return '42 (test ) tool) S ' + '0 '.repeat(18) + '1234 0';
+      throw new Error('exited');
+    };
+    syncBuiltinESMExports();
+    const expected = new Map([['42', 1_700_000_012_340]]);
+    assert.deepEqual(readProcStartTimes(['42', 'bad', '43']), expected);
+    assert.deepEqual(seen, ['/proc/stat', '/proc/42/stat', '/proc/43/stat']);
+    assert.deepEqual(await getProcessStartTimesMs(['42', '43']), expected, 'renderer and doctor use identical births');
+  } finally {
+    fs.readFileSync = read;
+    syncBuiltinESMExports();
+    Object.defineProperty(process, 'platform', platform);
   }
   console.log('test-process-start-times: PASS');
 } finally {

@@ -133,9 +133,9 @@ kill_sessions() {
     done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
     # Other checkouts may still depend on the shared binding.
     if ! tmux list-panes -a -F '#{@codex_hud_pane}' 2>/dev/null | grep -q '%'; then
-        if [[ "$(hud_toggle_binding)" == hud ]]; then
-            tmux unbind-key -T prefix H 2>/dev/null || true
-        fi
+        case "$(hud_toggle_binding)" in
+            hud|legacy) tmux unbind-key -T prefix H 2>/dev/null || true ;;
+        esac
     fi
 }
 

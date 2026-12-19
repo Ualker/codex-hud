@@ -98,14 +98,16 @@ async function readTail(file: string, version: string): Promise<Tail | null> {
 /** A short index can rule out work only for a cursor inside its coverage.
  * A cold reader, a broken index or an unreliable revision uses the ordinary scan. */
 export async function ledgerWindow(
-  file: string, version: string | null, cursor: number, pid: string, managed: boolean
+  file: string, version: string | null, cursor: number, pid: string | readonly string[], managed: boolean
 ): Promise<{ watermark: number; skip: boolean } | null> {
   if (cursor > 0 && version) {
     const tail = await readTail(file, version);
     if (tail) {
       const { watermark, owners } = tail;
+      const pids = typeof pid === 'string' ? [pid] : pid;
       const skip = cursor <= watermark && cursor >= watermark - WIDTH &&
-        (owners.get('p' + pid) ?? 0) <= cursor && (!managed || (owners.get('connect') ?? 0) <= cursor);
+        pids.every(owner => (owners.get('p' + owner) ?? 0) <= cursor) &&
+        (!managed || (owners.get('connect') ?? 0) <= cursor);
       if (skip) counts.skipped++;
       return { watermark, skip };
     }

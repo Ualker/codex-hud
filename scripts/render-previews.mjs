@@ -132,3 +132,11 @@ preview('coexist-pressure', 'Codex HUD / coexist / critical context / 5 rows', {
 preview('help-narrow', 'Codex HUD / paginated help / 40 columns', { ...data, helpVisible: true }, 40, 5);
 
 preview('inspection', 'Codex HUD / target and diagnostics / 60 columns', { ...overviewData, inspectionVisible: true, hudSession: 'codex-hud-review-20261106120000-12345' }, 60, 5);
+preview('overview-compact', 'Codex HUD / quota and collection warnings / 4 rows', {
+  ...overviewData,
+  rateLimits: {
+    primary: { used_percent: 100, window_minutes: 300, resets_at: now / 1000 + 3000 },
+    secondary: { used_percent: 100, window_minutes: 10080, resets_at: now / 1000 + 45000 },
+  },
+  collectorHealth: { overview: { status: 'error' } },
+}, 139, 4);

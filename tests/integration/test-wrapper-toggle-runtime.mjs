@@ -89,6 +89,13 @@ try {
   assert.equal(fs.existsSync(otherInput), false, 'a session without a HUD must receive no keys');
   assert.deepEqual(fs.readFileSync(input), Buffer.from([0x14]),
     'a different session must not toggle this HUD');
+  const replaced = path.join(root, 'replacement');
+  const hud = tmux(['show-option', '-qv', '-t', session, '@codex_hud_pane']);
+  tmux(['respawn-pane', '-k', '-t', hud, process.execPath, helper, replaced]);
+  await waitFor(() => fs.existsSync(replaced + '.ready'), 'replacement reader must start');
+  executeBinding(main);
+  await delay(150);
+  assert.equal(fs.existsSync(replaced), false, 'a reused HUD pane must receive no control keystrokes');
   console.log('test-wrapper-toggle-runtime: PASS (Ctrl+T delivered, focus preserved, other session untouched)');
 } finally {
   started?.stdin.destroy();

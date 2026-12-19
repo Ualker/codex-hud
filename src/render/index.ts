@@ -5,7 +5,6 @@
 
 import type { HudData, RenderOptions, LayoutConfig, LayoutMode, SessionOverviewItem } from '../types.js';
 import { renderHud } from './header.js';
-import { hudDetailsNotice } from './detail-level.js';
 import { compactHeaderControls, markHiddenRows } from './viewport.js';
 import type { MouseControl } from '../utils/mouse-input.js';
 import {
@@ -126,6 +125,15 @@ export function renderFallbackFrame(summary: string): void {
   }
 }
 
+/** Keep the selected setting visible when its full label would be clipped. */
+function fitNotice(notice: string, width: number): string {
+  const short = notice.split(' · ')[0];
+  if (visualLength(notice) <= width) return notice;
+  if (visualLength(short) <= width) return short;
+  const compact = short.replace(/^Tool text: /, 't ').replace(/^History\/info: /, 'd ').replace(/^Layout: /, 'c ');
+  return truncateAnsi(compact, width);
+}
+
 function applyStatusHint(lines: string[], width: number, height: number, hint: string, notice: string | null,
   summaryRow?: number): string[] {
   headerButtons = undefined;
@@ -144,19 +152,17 @@ function applyStatusHint(lines: string[], width: number, height: number, hint: s
   // Use an empty row first, otherwise use spare cells on the shortest row.
   if (notice) {
     if (lines.length < height) {
-      nextLines.push(colors.dim(truncateAnsi(notice, width)));
+      nextLines.push(colors.dim(fitNotice(notice, width)));
     } else {
       const free = lines.map((line, index) => width - visualLength(line) - 2 - (index === 0 ? statusLen + 1 : 0));
       const room = Math.max(...free);
       const row = free.indexOf(room);
-      const short = notice.split(' · ')[0];
       if (room < visualLength(notice) && summaryRow !== undefined && summaryRow < nextLines.length) {
         const budget = width - (summaryRow === 0 ? statusLen + 1 : 0);
-        nextLines[summaryRow] = colors.dim(truncateAnsi(visualLength(notice) <= budget ? notice : short, budget));
-      } else if (room < visualLength(notice) && visualLength(short) <= room + 1) {
-        nextLines[row] += ' ' + colors.dim(short);
+        nextLines[summaryRow] = colors.dim(fitNotice(notice, budget));
       } else if (room >= 4) {
-        nextLines[row] += '  ' + colors.dim(truncateAnsi(notice, room));
+        const fitted = fitNotice(notice, room + 1);
+        nextLines[row] += (visualLength(fitted) > room ? ' ' : '  ') + colors.dim(fitted);
       }
     }
   }
@@ -302,8 +308,8 @@ export function renderToStdout(data: HudData): RenderedFrame {
   peerButton = peerRow !== undefined && peerWidth && peerRow < fitted.length && fitted[peerRow] === prepared[peerRow]
     ? { row: peerRow + 1, start: peerSummaryColumn + 1, width: peerWidth } : undefined;
   // The one/two-row overview composes notices with the target and quota itself.
-  const headerNoticeFits = data.displayMode === 'overview' ? maxLines > 2 : maxLines > 1;
-  const notice = headerNoticeFits ? data.uiNotice ?? hudDetailsNotice() : null;
+  const headerNoticeFits = data.displayMode !== 'overview' || maxLines > 2;
+  const notice = headerNoticeFits ? data.uiNotice ?? null : null;
   const lines = truncateLines(
     applyStatusHint(fitted, width, maxLines, hint, notice, options.measure?.overviewSummaryRow),
     width

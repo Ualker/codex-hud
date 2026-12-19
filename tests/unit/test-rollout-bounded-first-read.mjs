@@ -190,6 +190,41 @@ try {
   assert.equal(reopenedPartial.rateLimits.windowsRetained, undefined);
   assert.deepEqual(reopenedPartial.rateLimitsAt, new Date(partial.timestamp));
 
+  // Re-serialized JSONL can contain spaces or tabs around colons. Its
+  // runtime state, plan and failure verdict must survive a bounded reopen.
+  const spacedFile = rolloutPath('spaced-history');
+  const spaced = [
+    sessionMeta('spaced-history'), filler(0), filler(1),
+    at(1, 'event_msg', { type: 'task_started', turn_id: 'new' }),
+    turnContext({ model: 'spaced-model', effort: 'high' }),
+    at(2, 'event_msg', { type: 'thread_settings_applied', thread_settings: { sandbox_mode: 'read-only', service_tier: 'fast' } }),
+    at(3, 'response_item', { type: 'configuration_update', reasoning: { effort: 'medium' } }),
+    at(4, 'event_msg', { type: 'plan_update', turn_id: 'new', plan: [{ step: 'current', status: 'pending' }] }),
+    at(5, 'event_msg', { type: 'plan_update', turn_id: 'other', plan: [{ step: 'old', status: 'completed' }] }),
+    at(6, 'event_msg', { type: 'task_complete', turn_id: 'new', error: { detail: 'unrecognized error shape' } }),
+    at(7, 'compacted', {}),
+  ];
+  fs.writeFileSync(spacedFile, spaced.map(row => JSON.stringify(row).replaceAll('":', '" \t: ') + '\n').join(''));
+  const liveSpaced = new RolloutParser();
+  liveSpaced.setRolloutPath(spacedFile);
+  await liveSpaced.parse();
+  const trailingOutput = at(8, 'response_item', { type: 'function_call_output', call_id: 'pad', output: 'x'.repeat(2400000) });
+  fs.appendFileSync(spacedFile, [trailingOutput, tokenCount(48000)].map(row => JSON.stringify(row) + '\n').join(''));
+  const warmSpaced = await liveSpaced.parse();
+  const coldSpaced = await liveSpaced.fullParse();
+  assert.equal(coldSpaced.partialHistory, true);
+  assert.equal(coldSpaced.runtimeStateComplete, true);
+  assert.equal(coldSpaced.session.model, 'spaced-model');
+  assert.equal(coldSpaced.session.reasoningEffort, 'medium');
+  assert.equal(coldSpaced.session.sandboxMode, 'read-only');
+  assert.equal(coldSpaced.session.serviceTier, 'fast');
+  assert.equal(coldSpaced.compactCount, 1);
+  assert.equal(coldSpaced.planProgress.steps[0].step, 'current');
+  assert.equal(coldSpaced.turnActivity.phase, 'failed');
+  for (const key of ['session', 'planProgress', 'turnActivity', 'protocolHealth']) {
+    assert.deepEqual(coldSpaced[key], warmSpaced[key], key);
+  }
+
   // Complete usage at EOF does not replace an earlier quota. Exercise both
   // locations the bounded reader recovers: the head and the skipped middle.
   for (const inMiddle of [false, true]) {
@@ -241,6 +276,11 @@ try {
       payload: {},
     },
     updatePlan(['completed', 'in_progress', 'pending']),
+    {
+      timestamp: '2026-08-12T01:31:01.000Z',
+      type: 'response_item',
+      payload: { type: 'custom_tool_call_output', call_id: 'middle-plan', output: 'Script completed' },
+    },
     // 40 fillers ≈ 2.6MB, comfortably past the 64KB head + 2MB tail budget.
     ...Array.from({ length: 40 }, (_, i) => filler(100 + i)),
     {

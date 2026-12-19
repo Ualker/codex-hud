@@ -56,7 +56,7 @@ data.toolActivity = { runningCalls: [], recentCalls: [{ id: 'old', name: 'exec_c
   status: 'error', timestamp: new Date(now - 3600_000), summary: 'old-command', result: { kind: 'exited', exitCode: 1 } }],
   totalCalls: 40, callsByType: {}, lastUpdateTime: new Date(now) };
 assert.doesNotMatch(frame(), /Last call:|Total:|Session:|old-command/);
-cycleToolDetailsMode(now); // targets -> full
+cycleToolDetailsMode(); // targets -> full
 assert.equal(hudDetailsExpanded(), false);
 assert.doesNotMatch(frame(), /MCP configured:|Skills enabled:|Last call:|Total:|Session:/,
   'tool details never change overall HUD density');

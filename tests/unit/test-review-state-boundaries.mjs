@@ -1,4 +1,5 @@
-import { rateLimitAlertKind, renderRateLimitLine } from '../../dist/render/lines/activity-line.js';
+import { rateLimitAlertKind } from '../../dist/collectors/rate-limit-windows.js';
+import { renderRateLimitLine } from '../../dist/render/lines/quota-line.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

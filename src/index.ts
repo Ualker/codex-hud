@@ -28,7 +28,7 @@ import {
   parseAgentInactivityTimeoutMs,
 } from './collectors/agent-activity.js';
 import { RolloutIdentityError, RolloutParser } from './collectors/rollout.js';
-import { latestWindowObservedAt } from './collectors/rate-limit-windows.js';
+import { latestWindowObservedAt, liveWindows, rateLimitAlertKind, windowObservedAtMs } from './collectors/rate-limit-windows.js';
 import {
   collectSlowProjectSnapshot,
   type SlowProjectSnapshot,
@@ -78,7 +78,6 @@ import {
   cycleToolDetailsMode,
   setToolDetailsMode,
   toolDetailsMode,
-  rateLimitAlertKind,
 } from './render/lines/activity-line.js';
 import { toggleHudDetails, setHudDetails, hudDetailsExpanded } from './render/detail-level.js';
 import { HudNotifier, isCompletedTurnNotifiable, rateLimitNotificationScope, stopNotifications } from './notify.js';
@@ -208,14 +207,22 @@ let uiPreferences = normalizePreferences({});
 let overlay: 'help' | 'inspection' | 'agents' | undefined;
 let overlayPage = 0;
 let labelEditor: LineEditor | undefined;
-const overviewView = new OverviewView();
+const overviewView = new OverviewView(() => showUiNotice('Read status not saved · this session only'));
 const currentFilter = () => overviewView.peersOnly ? 'attention' : uiPreferences.filter;
 let uiNotice: string | undefined;
 let uiNoticeUntil = 0;
-function persistUi(): void {
+let preferenceSave = Promise.resolve();
+function persistUi(confirmation?: string): void {
   uiPreferences = { ...uiPreferences, mode: overviewView.peersOnly ? 'single' : displayMode,
     details: hudDetailsExpanded() ? 'full' : 'compact', tools: toolDetailsMode() };
-  void savePreferences(HUD_TMUX_SESSION, uiPreferences);
+  const snapshot = uiPreferences;
+  preferenceSave = savePreferences(HUD_TMUX_SESSION, snapshot).then(saved => {
+    if (confirmation && snapshot === uiPreferences) {
+      showUiNotice(saved ? confirmation : 'Label changed · this session only');
+    }
+  }, () => {
+    if (snapshot === uiPreferences) showUiNotice('Save failed · this session only');
+  });
 }
 function showUiNotice(message: string): void {
   uiNotice = message;
@@ -813,7 +820,7 @@ function collectData(): HudData {
   const rateLimits = quotaReading?.limits;
   const boundSession = rolloutData?.session ?? session?.metadata ?? undefined;
   const freshness = { rateLimitsSource: quotaReading?.source ?? 'unavailable',
-    rateLimitsObservedAt: latestWindowObservedAt(rateLimits, quotaReading?.observedAt) ?? quotaReading?.observedAt,
+    rateLimitsObservedAt: latestWindowObservedAt(rateLimits, quotaReading?.observedAt, Date.now()) ?? quotaReading?.observedAt,
     pendingBytes: rolloutData?.pendingBytes };
   const codexExited = codexLiveness.isCodexGone() && isLivenessProbeCandidate({
     turnActivity: rolloutData?.turnActivity, lastEventAt: rolloutData?.lastEventTime,
@@ -1041,13 +1048,17 @@ function observeNotifications(data: HudData): void {
 /** Snapshot only on publication. Most render ticks need no diagnostic
  * allocations, probe histograms or worker resource requests. */
 function sampleRuntime(data: HudData, plan: CadencePlan) {
+  const windows = liveWindows(data.rateLimits, Date.now()).map(w => ({
+    minutes: w.window_minutes, observedAtMs: windowObservedAtMs(w, data.rateLimitsObservedAt),
+  }));
   return {
     build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
     probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
     processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
     rollout: rolloutParser.getDiagnostics(), cliVersion: data.session?.cliVersion,
     collectors: data.collectorHealth, protocol: data.protocolHealth,
-    quota: { source: data.rateLimitsSource, observedAt: data.rateLimitsObservedAt },
+    quota: { source: data.rateLimitsSource, observedAt: data.rateLimitsObservedAt,
+      windows: windows.length ? windows : undefined },
     cadence: plan, preferences: uiPreferences, mainPane: process.env.CODEX_HUD_MAIN_PANE,
     resources: {
       rssBytes: process.memoryUsage.rss(),
@@ -1113,7 +1124,7 @@ async function shutdown(): Promise<void> {
   if (publicationRetry) clearTimeout(publicationRetry);
   if (overviewWakeTimer) clearTimeout(overviewWakeTimer);
   sessionFinder.stop();
-  await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush()]);
+  await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush(), preferenceSave]);
   await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
   cleanupRenderer();
   process.exit(0);
@@ -1221,18 +1232,19 @@ function renderNow(): void {
   }
 }
 
-function editLine(action: ReturnType<LineEditor['input']>): void {
+function editLine(action: Exclude<ReturnType<LineEditor['input']>, 'switch'>): void {
   if (action === 'shutdown') { void shutdown(); return; }
   if (action && overviewView.editor) {
     overviewView.finishSearch(action === 'save', currentFilter());
   } else if (action && labelEditor) {
     if (action === 'save') {
       uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor.value });
-      persistUi();
+      persistUi('Label saved');
       void publishCurrentHudBinding();
     }
     labelEditor = undefined;
-    showUiNotice(action === 'save' ? 'Label saved' : 'Rename cancelled');
+    if (action === 'save') { uiNoticeUntil = 0; renderNow(); }
+    else showUiNotice('Rename cancelled');
     return;
   }
   renderNow();
@@ -1312,6 +1324,13 @@ function overviewKey(input: string, direction: number): boolean {
   return true;
 }
 
+function cycleToolText(): void {
+  noteWakeSignal();
+  cycleToolDetailsMode();
+  persistUi();
+  showUiNotice(`Tool text: ${toolDetailsMode()} · t cycle`);
+}
+
 function setupKeyListener(): void {
   const handleKey = (input: string): void => {
     // Raw mode suppresses the terminal's SIGINT; handle Ctrl+C explicitly so
@@ -1389,18 +1408,13 @@ function setupKeyListener(): void {
       return;
     }
     if (displayMode === 'overview' && overviewKey(input, navigation ? direction : 0)) return;
-    let notice: string;
     if (input === 't' || input === 'T') {
-      cycleToolDetailsMode();
-      notice = `Tool text: ${toolDetailsMode()}`;
+      cycleToolText();
     } else if (input === 'd' || input === 'D') {
       toggleHudDetails();
-      notice = `History/info: ${hudDetailsExpanded() ? 'full' : 'compact'}`;
-    } else {
-      return;
+      persistUi();
+      showUiNotice(`History/info: ${hudDetailsExpanded() ? 'full' : 'compact'}`);
     }
-    persistUi();
-    showUiNotice(notice);
   };
   setupHudInput({
     wake: noteWakeSignal,
@@ -1434,7 +1448,7 @@ async function main(): Promise<void> {
   displayMode = uiPreferences.mode;
   setHudDetails(uiPreferences.details === 'full');
   setToolDetailsMode(uiPreferences.tools);
-  await savePreferences(HUD_TMUX_SESSION, uiPreferences);
+  persistUi();
   const inactivityTimeoutMs = parseAgentInactivityTimeoutMs(
     process.env[AGENT_INACTIVITY_TIMEOUT_ENV]
   );
@@ -1450,12 +1464,7 @@ async function main(): Promise<void> {
   // kept the old frame until the next tick — up to three seconds when idle.
   process.on('SIGUSR1', toggleDisplayMode);
   // `codex-hud --cycle-details`: the `t` key without focusing the pane.
-  process.on('SIGUSR2', () => {
-    noteWakeSignal();
-    cycleToolDetailsMode();
-    persistUi();
-    renderNow();
-  });
+  process.on('SIGUSR2', cycleToolText);
 
   installFatalHandlers();
 

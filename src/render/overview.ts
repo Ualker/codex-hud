@@ -96,6 +96,29 @@ const OVERVIEW_ADDRESS_MIN_WIDTH = 12;
 /** First pass reserves room for state, model and age. Use spare cells below. */
 const OVERVIEW_TITLE_WIDTH = 48;
 
+/** Keep familiar thread prefixes unless they collide. UUIDs created close
+ * together often share the entire timestamp prefix. Never use the abbreviated
+ * address for navigation or hit testing. */
+function logAddresses(sessions: readonly SessionOverviewItem[]): Map<string, string> {
+  const ids = sessions.filter(row => !row.tmuxSession && !row.tmuxPane).map(row => row.id);
+  const prefixes = ids.map(id => id.slice(0, 8));
+  if (new Set(prefixes).size === ids.length) return new Map();
+  const byId = new Map<string, string>();
+  const used = new Set<string>();
+  for (const id of ids.sort()) {
+    let label = id.slice(-8);
+    // Imported histories can share the suffix too. Walk left to the first
+    // distinguishing fragment, keeping the table width stable.
+    for (let end = id.length - 1; end >= 8 && used.has(label); end--) {
+      label = id.slice(end - 8, end);
+    }
+    if (used.has(label)) label = '#' + (byId.size + 1);
+    used.add(label);
+    byId.set(id, label);
+  }
+  return byId;
+}
+
 /**
  * The one field on an overview row the user can act on.
  *
@@ -108,7 +131,8 @@ const OVERVIEW_TITLE_WIDTH = 48;
  */
 function overviewAddress(
   session: SessionOverviewItem,
-  maxWidth: number = OVERVIEW_ADDRESS_WIDTH
+  maxWidth: number = OVERVIEW_ADDRESS_WIDTH,
+  logId?: string
 ): string {
   if (session.tmuxPane && /^%\d+$/.test(session.tmuxPane) && (!hudDetailsExpanded() ||
       (maxWidth < OVERVIEW_ADDRESS_MIN_WIDTH && (session.tmuxSession?.length ?? 0) > maxWidth))) {
@@ -120,8 +144,8 @@ function overviewAddress(
       Math.min(OVERVIEW_ADDRESS_WIDTH, maxWidth)
     );
   }
-  const id = sanitizeTerminalText(session.id.slice(0, 8));
-  return maxWidth >= 4 + visualLength(id) ? 'log ' + id : truncate('log', maxWidth);
+  const id = sanitizeTerminalText(logId ?? session.id.slice(0, 8));
+  return maxWidth >= 7 ? 'log ' + truncateStart(id, maxWidth - 4) : truncate('log', maxWidth);
 }
 
 function rowTitle(row: SessionOverviewItem): string {
@@ -173,7 +197,8 @@ export function renderOverviewLayout(
   const allSessions = filteredSessions(fallback ? [fallback] : sessions, filter, data.overviewSearch, data.overviewSelectionId);
   const compactColumns = width < 72;
   const now = Date.now();
-  const quotaAlert = renderRateLimitLine(data, width, now);
+  const quotaWidth = searching ? width : headingWidth;
+  const quotaAlert = renderRateLimitLine(data, quotaWidth, now);
   const summaryWidth = quotaAlert && !searching ? width : headingWidth;
   const buildNotice = renderBuildNotice(data.hudBuildUpdated, width);
   const healthLine = renderHealthLine({
@@ -198,7 +223,7 @@ export function renderOverviewLayout(
     if (measure && !searching && room > 0 && summary) measure.overviewSummaryRow = Number(Boolean(quotaAlert));
     const rows = [searching && summary, quotaAlert, !searching && room > 0 && summary, healthLine,
       message && colors.dim(message), buildNotice].filter((row): row is string => Boolean(row));
-    return finish(rows.slice(0, maxLines).map(row => truncateAnsi(row, width)), rows.length);
+    return finish(rows.slice(0, maxLines).map((row, i) => truncateAnsi(row, i ? width : headingWidth)), rows.length);
   }
 
   // The weekly quota is the one number that describes the whole fleet rather
@@ -215,7 +240,11 @@ export function renderOverviewLayout(
   const overviewWarning = healthLine ?? (unavailableCount > 0
     ? theme.warning(`${unavailableCount} session log${unavailableCount === 1 ? '' : 's'} unavailable · retrying`)
     : null);
-  const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(overviewWarning));
+  // With four rows, two independent alerts and the heading can leave only
+  // one selectable target. Share a row only when both messages fit intact.
+  const joinAlerts = maxLines >= 3 && maxLines <= 4 && quotaAlert && overviewWarning &&
+    visualLength(quotaAlert) + 3 + visualLength(overviewWarning) <= quotaWidth;
+  const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(overviewWarning)) - Number(Boolean(joinAlerts));
   const wantsSummary = showFilters || allSessions.length + warnings > maxLines || Boolean(data.uiNotice);
   const showSummary = wantsSummary && (searching || maxLines > warnings + 1);
   const remaining = maxLines - warnings - Number(showSummary) - 1;
@@ -277,7 +306,7 @@ export function renderOverviewLayout(
   };
 
   if (maxLines <= 2) {
-    const shortQuota = quotaAlert && renderRateLimitLine(data, width, now, { compact: true });
+    const shortQuota = quotaAlert && renderRateLimitLine(data, headingWidth, now, { compact: true });
     const warning = healthLine ?? (unavailableCount ? theme.warning(`${unavailableCount} unavailable`) : '');
     const alerts = [data.uiNotice, shortQuota, warning, scanningNote].filter((line): line is string => Boolean(line));
     if (maxLines === 1 && searching && heading) return finish([heading.line], wanted);
@@ -304,11 +333,15 @@ export function renderOverviewLayout(
 
   // Keep row IDs with the cells that were actually given space. No hit tests
   // need to parse ANSI, ellipses, or the whitespace of a shared project.
-  const top = [searching && heading?.line, quotaAlert, !searching && showSummary && heading?.line, overviewWarning]
-    .filter((line): line is string => Boolean(line)).map(line => truncateAnsi(line, width));
+  const top = [searching && heading?.line,
+    joinAlerts ? quotaAlert + ' · ' + overviewWarning : quotaAlert,
+    !searching && showSummary && heading?.line, !joinAlerts && overviewWarning]
+    .filter((line): line is string => Boolean(line)).map((line, i) => truncateAnsi(line, i ? width : headingWidth));
   if (measure && !searching && showSummary) measure.overviewSummaryRow = Number(Boolean(quotaAlert));
   if (!visible.length) return finish(top, wanted);
   const tableWidth = top.length ? width : headingWidth;
+  const logIds = logAddresses(sessions);
+  const address = (row: SessionOverviewItem, room?: number) => overviewAddress(row, room, logIds.get(row.id));
   const prefixes = visible.map(session => [
     indicators(session), session.id === data.overviewSelfSessionId ? '[me]' : '',
   ].filter(Boolean).join(' '));
@@ -373,7 +406,7 @@ export function renderOverviewLayout(
   // Reserve identity, phase, context number and the distinguishing end of
   // the address before adding model, age or a progress bar. A project that
   // would collapse into a lone ellipsis yields its column to the task.
-  const addressWidth = Math.max(...visible.map(row => visualLength(overviewAddress(row))));
+  const addressWidth = Math.max(...visible.map(row => visualLength(address(row))));
   let addressBudget = Math.min(OVERVIEW_ADDRESS_MIN_WIDTH, addressWidth);
   const markerWidth = 2;
   const fixed = markerWidth + phaseColumnWidth + ctxColumnWidth + 3 * separatorWidth;
@@ -420,7 +453,9 @@ export function renderOverviewLayout(
     ctxColumnWidth += barWidth + 1;
     spare -= barWidth + 1;
   }
-  if (titleColumnWidth) titleColumnWidth += Math.max(0, Math.min(spare, longestTitle - titleColumnWidth));
+  // Keep the phase, numbers and pane at the same right edge when the
+  // selected title changes. Avoid padding away the only space for a notice.
+  if (titleColumnWidth) titleColumnWidth += Math.max(0, data.uiNotice ? Math.min(spare, longestTitle - titleColumnWidth) : spare);
 
   const rows = visible.map((session, index) => {
     const isSelected = session === selected;
@@ -436,6 +471,7 @@ export function renderOverviewLayout(
       return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, contextText(session)], isSelected);
     }
     const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);
+    const destination = address(session, addressBudget);
     const parts = [
       ...(projectColumnWidth ? [padEnd((desiredTitleWidth > 0 ? colors.dim : theme.projectName)(project), projectColumnWidth)] : []),
       ...(titleColumnWidth ? [padEnd(colors.bold(fitSessionTitle(titles[index], titleColumnWidth)), titleColumnWidth)] : []),
@@ -443,7 +479,7 @@ export function renderOverviewLayout(
       padEnd(phaseLabels[index], phaseColumnWidth),
       padEnd(ctxDisplays[index], ctxColumnWidth),
       ...(showAge ? [padEnd(ageDisplays[index], ageColumnWidth)] : []),
-      colors.dim(overviewAddress(session, addressBudget)),
+      colors.dim(' '.repeat(Math.max(0, addressBudget - visualLength(destination))) + destination),
     ];
     const marker = isSelected ? theme.info('> ') : '  ';
     const row = marker + parts.join(columnSeparator);

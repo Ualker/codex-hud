@@ -542,6 +542,47 @@ build_hud() {
     fi
 }
 
+# The pane runs Bash on the launcher, not the compiled JS directly. Keep
+# preflight and the pane on the same Node even across an old tmux server.
+check_renderer_launcher() {
+    local launcher="$HUD_DIR/bin/codex-hud-renderer"
+    if [[ ! -f "$launcher" || ! -r "$launcher" ]] || ! bash -n "$launcher"; then
+        warn "Cannot start the HUD renderer. Restore a readable, valid $launcher."
+        return 1
+    fi
+    RENDERER_NODE=$(type -P node) || return 1
+    [[ "$RENDERER_NODE" == /* ]] || RENDERER_NODE="$PWD/$RENDERER_NODE"
+    [[ -f "$RENDERER_NODE" && -x "$RENDERER_NODE" ]]
+}
+
+check_renderer_settings() {
+    case "${CODEX_HUD_HIDE_TITLES:-}" in
+        ''|0|1) ;;
+        *) warn 'CODEX_HUD_HIDE_TITLES must be 0 or 1.'; return 1 ;;
+    esac
+    if [[ -n "${CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS+x}" ]]; then
+        "$RENDERER_NODE" "$SCRIPT_DIR/lib/reload-check.mjs" --config || return 1
+    fi
+}
+
+prepare_reload_batch() {
+    case "$RELOAD_BUILD_READY" in
+        1) return 0 ;;
+        failed) return 1 ;;
+    esac
+    RELOAD_BUILD_READY=failed
+    check_renderer_launcher || return 1
+    if [[ "$RELOAD_DRY_RUN" != 1 ]]; then
+        build_hud || return 1
+    fi
+    # A runtime-only checkout may have no build inputs. Preview the current
+    # installation without compiling a pending source tree.
+    if [[ "$RELOAD_DRY_RUN" != 1 || -f "$HUD_DIR/dist/.codex-hud-build.json" ]]; then
+        verify_renderer_imports "$HUD_DIR" || return 1
+    fi
+    RELOAD_BUILD_READY=1
+}
+
 # Both the HUD directory and subcommand scans must skip the same option values.
 codex_option_takes_value() {
     case "$1" in
@@ -624,8 +665,9 @@ get_main_pane_id_for_session() {
     stored_main=$(tmux show-option -t "$session_name" -qv @codex_hud_main_pane) || return 1
     hud_pane=$(tmux show-option -t "$session_name" -qv @codex_hud_pane) || return 1
     if [[ -n "$hud_pane" ]]; then
-        [[ "$hud_pane" =~ ^%[0-9]+$ ]] && pane_exists_in_session "$session_name" "$hud_pane" || return 1
+        [[ "$hud_pane" =~ ^%[0-9]+$ ]] || return 1
         if [[ -z "$stored_main" ]]; then
+            pane_exists_in_session "$session_name" "$hud_pane" || return 1
             command=$(tmux display-message -p -t "$hud_pane" '#{pane_start_command}') || return 1
             [[ "$command" =~ [[:space:]]CODEX_HUD_MAIN_PANE=(%[0-9]+)[[:space:]] ]] || return 1
             stored_main="${BASH_REMATCH[1]}"
@@ -1073,10 +1115,6 @@ set_fixed_hud_height() {
     fi
     if [[ -n "$main_pane_id" ]]; then
         tmux set-option -t "$session_name" -q @codex_hud_main_pane "$main_pane_id" || return 1
-        # A reattach keeps the running renderer, including its privacy policy.
-        case "${CODEX_HUD_HIDE_TITLES:-}" in
-            0|1) tmux set-option -t "$session_name" @codex_hud_hide_titles "$CODEX_HUD_HIDE_TITLES" || return 1 ;;
-        esac
     fi
 
     if [[ -x "$resize_helper" ]]; then
@@ -1223,6 +1261,7 @@ build_hud_pane_command() {
     local toggle_key="$5"
     local height="$6"
     local width="$7"
+    local original_command="${8:-}"
     local cwd_escaped
     cwd_escaped=$(printf "%q" "$cwd")
     local env_parts=""
@@ -1235,7 +1274,13 @@ build_hud_pane_command() {
                 # A plain reload must not unexpectedly reveal private titles.
                 # Explicit 0 turns the setting off for this session.
                 if [[ -z "$value" ]]; then
-                    value=$(tmux show-option -qv -t "$session_name" @codex_hud_hide_titles 2>/dev/null || true)
+                    value=$(tmux show-option -qv -t "$session_name" @codex_hud_hide_titles) || return 1
+                    # Older sessions may have lost the option. Never downgrade
+                    # a private launch command without an explicit override.
+                    if [[ "$value" != 1 && -n "$original_command" ]]; then
+                        source "$SCRIPT_DIR/lib/tmux-session.sh"
+                        value=$(hud_command_privacy "$original_command") || return 1
+                    fi
                 fi
                 ;;
             CODEX_HUD_TMUX_STYLE)
@@ -1278,6 +1323,7 @@ create_session() {
     local codex_args=("$@")
     local cwd_escaped
     local bind_toggle
+    check_renderer_launcher && check_renderer_settings || return 1
     # Keep argv relative to the caller. Codex applies --cd itself exactly once;
     # only the HUD and session identity use the effective working directory.
     cwd_escaped=$(printf "%q" "$PWD")
@@ -1335,6 +1381,9 @@ create_session() {
     SESSION_CREATED="true"
     tmux set-option -q -t "$SESSION_NAME" @codex_hud_root "$HUD_DIR"
     tmux set-option -q -t "$SESSION_NAME" @codex_hud_namespace "$DATA_NAMESPACE"
+    tmux set-option -q -t "$SESSION_NAME" @codex_hud_node "$RENDERER_NODE"
+    tmux set-option -q -t "$SESSION_NAME" @codex_hud_position "$HUD_POSITION"
+    tmux set-option -q -t "$SESSION_NAME" @codex_hud_hide_titles "${CODEX_HUD_HIDE_TITLES:-0}"
     local data_var
     # A server first launched inside cmux may still carry that surface's
     # identity globally. Mask stale identity vars without erasing global hook
@@ -1594,8 +1643,12 @@ main() {
 
     # Check for existing session
     if check_existing_session "$has_codex_args"; then
-        local main_pane_id="$CLAIMED_MAIN_PANE" hud_pane_id command
+        local main_pane_id="$CLAIMED_MAIN_PANE" hud_pane_id command private
         hud_pane_id=$(tmux show-option -t "$SESSION_NAME" -qv @codex_hud_pane)
+        if [[ -n "$hud_pane_id" ]] && ! pane_exists_in_session "$SESSION_NAME" "$hud_pane_id"; then
+            repair_hud_pane "$SESSION_NAME" "$main_pane_id" "$hud_pane_id" || return 1
+            hud_pane_id=$(tmux show-option -t "$SESSION_NAME" -qv @codex_hud_pane)
+        fi
         if [[ "${CODEX_HUD_HIDE_TITLES:-}" == 1 ]]; then
             # A saved option may predate the actual renderer. Do not show a
             # single public frame, or discard a session's settings on attach.
@@ -1604,7 +1657,8 @@ main() {
                 command=$(tmux display-message -p -t "$hud_pane_id" '#{pane_start_command}')
             fi
             source "$SCRIPT_DIR/lib/tmux-session.sh"
-            if [[ "$command" != *" CODEX_HUD_HIDE_TITLES=1 "* ]] ||
+            private=$(hud_command_privacy "$command") || return 1
+            if [[ "$private" != 1 ]] ||
                ! hud_checkout_from_command "$command" "$main_pane_id" "$SESSION_NAME" 0 >/dev/null; then
                 error "Cannot verify hidden titles. Run CODEX_HUD_HIDE_TITLES=1 codex-hud --reload --target $SESSION_NAME before attaching."
             fi
@@ -1663,7 +1717,7 @@ Options:
   --reload [--all]    Restart the current/unique HUD pane (--all: every session in this directory)
   --all-dirs          With --reload: all directories on this tmux server, same checkout and Codex data
   --outdated          With --reload: only verified build mismatches, skipping unknown builds
-  --dry-run           With --reload: preview without building or changing tmux
+  --dry-run           With --reload: preview pane, builds, effective settings and blockers
   --toggle-mode       Toggle single/overview without focusing the HUD pane
   --cycle-details     Cycle tool details (targets -> full -> off) without focusing the HUD pane
   --target NAME|%ID   Select an exact session or pane for a control command
@@ -1864,8 +1918,121 @@ find_all_hud_sessions() {
         | sort
 }
 
+save_renderer_settings() {
+    local session="$1" private
+    source "$SCRIPT_DIR/lib/tmux-session.sh"
+    private=$(hud_command_privacy "$2") || return 1
+    tmux set-option -q -t "$session" @codex_hud_hide_titles "$private" || return 1
+    upgrade_toggle_binding
+}
+
+# Only display allowlisted settings. A pane command can contain labels,
+# prompts and arbitrary notification scripts that must never enter a preview.
+preview_hud_settings() {
+    local session="$1" before after fields action="$4"
+    source "$SCRIPT_DIR/lib/tmux-session.sh"
+    before=$(hud_command_privacy "$2") || return 1
+    after=$(hud_command_privacy "$3") || return 1
+    fields=$(hud_command_fields "$3") || return 1
+    local current=visible privacy=visible height=preserved notify=off manual adaptive
+    [[ "$before" != 1 ]] || current=hidden
+    [[ -n "$2" ]] || current=unknown
+    [[ "$after" != 1 ]] || privacy=hidden
+    [[ "$fields" != *" CODEX_HUD_NOTIFY_CMD="* ]] || notify=on
+    if [[ "$action" == rebuild ]]; then
+        if [[ "$HUD_HEIGHT_EXPLICIT" == 1 ]]; then
+            height="fixed $HUD_HEIGHT"
+        else
+            manual=$(tmux show-option -qv -t "$session" @codex_hud_manual_height) || return 1
+            adaptive=$(tmux show-option -qv -t "$session" @codex_hud_height_adaptive) || return 1
+            if [[ "$manual" =~ ^[1-9][0-9]*$ ]]; then
+                height="manual $manual"
+            elif [[ "$adaptive" == 0 ]]; then
+                height="fixed $(tmux show-option -qv -t "$session" @codex_hud_base_height)"
+            else
+                height=adaptive
+            fi
+        fi
+    fi
+    printf '  %s command | titles %s -> %s | height %s | notifications %s | Node %s\n' \
+        "$action" "$current" "$privacy" "$height" "$notify" "$RENDERER_NODE"
+}
+
+# A closed split leaves its pane ID registered. Restore only that split,
+# after checking the main pane and ruling out a HUD moved to another session.
+repair_hud_pane() {
+    local session="$1" main="$2" missing="$3"
+    local owner namespace cwd start toggle position main_pid panes width command new guard claimed
+    local HUD_HEIGHT="${CODEX_HUD_HEIGHT:-}" binding started split=(-v -d)
+    [[ "$main" =~ ^%[0-9]+$ && "$missing" =~ ^%[0-9]+$ && "$main" != "$missing" ]] || return 1
+    panes=$(tmux list-panes -a -F '#{pane_id}') || return 1
+    if grep -Fxq "$missing" <<< "$panes"; then
+        warn "HUD $missing moved outside $session. Restore it to the original session before retrying."
+        return 1
+    fi
+    owner=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session" @codex_hud_root) || return 1
+    namespace=$(tmux show-option -qv -t "$session" @codex_hud_namespace) || return 1
+    cwd=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session" @codex_hud_cwd) || return 1
+    start=$(tmux show-option -qv -t "$session" @codex_hud_session_start) || return 1
+    resolve_data_namespace || return 1
+    if [[ ! "$owner" -ef "$HUD_DIR" || "$namespace" != "$DATA_NAMESPACE" ||
+          "$cwd" != /* || ! -d "$cwd" || ! "$start" =~ ^[0-9]+$ ]]; then
+        warn "Cannot restore the missing HUD in $session. Check its checkout, Codex data and saved directory. The main pane is unchanged."
+        return 1
+    fi
+    if [[ "$RELOAD_OUTDATED" == 1 ]]; then
+        info "Skipped $session (build: unknown, missing HUD)."
+        return 2
+    fi
+    if [[ "$CONTROL_ALL_DIRS" == 1 ]]; then
+        warn "No original HUD command to replay in $session. Run codex-hud --reload --target $session."
+        return 1
+    fi
+    main_pid=$(tmux display-message -pt "$main" '#{?pane_dead,dead,#{pane_pid}}') || return 1
+    if [[ ! "$main_pid" =~ ^[1-9][0-9]*$ ]] || ! pane_exists_in_session "$session" "$main"; then
+        warn "Cannot restore the HUD in $session without its live Codex pane."
+        return 1
+    fi
+    prepare_reload_batch && check_renderer_settings || return 1
+    toggle=$(tmux show-option -qv -t "$session" @codex_hud_toggle_key) || return 1
+    position=$(tmux show-option -qv -t "$session" @codex_hud_position) || return 1
+    [[ "$position" != top ]] || split+=(-b)
+    resolve_hud_height_for_tmux_target "$main" || return 1
+    width=$(tmux display-message -pt "$main" '#{pane_width}') || return 1
+    command=$(build_hud_pane_command "$cwd" "$main" "$session" "$start" "$toggle" "$HUD_HEIGHT" "$width") || return 1
+    if [[ "$RELOAD_DRY_RUN" == 1 ]]; then
+        printf 'Would restore %s (missing HUD %s, main %s)  %s\n' "$session" "$missing" "$main" "$cwd"
+        preview_hud_settings "$session" '' "$command" rebuild
+        return
+    fi
+    binding=$(tmux show-option -qv -t "$session" @codex_hud_bound) || return 1
+    started=$(node -e 'process.stdout.write(String(Date.now()))') || return 1
+    tmux set-option -q -t "$session" @codex_hud_node "$RENDERER_NODE" || return 1
+    new=$(tmux split-window "${split[@]}" -t "$main" -l "$HUD_HEIGHT" -P -F '#{pane_id}' bash -c "$command") || return 1
+    [[ "$new" =~ ^%[0-9]+$ ]] || return 1
+    # Commit the replacement only while the registration and main generation
+    # still match. A concurrent repair cannot claim the same missing split.
+    guard="#{==:#{?pane_dead,dead,#{pane_pid}},$main_pid}"
+    guard="#{&&:$guard,#{==:#{@codex_hud_main_pane},$main}}"
+    guard="#{&&:$guard,#{==:#{@codex_hud_pane},$missing}}"
+    guard="#{&&:$guard,#{==:#{@codex_hud_namespace},$namespace}}"
+    claimed=$(tmux if-shell -F -t "$main" "$guard" \
+        "set-option -q -t '$main' @codex_hud_pane '$new'; display-message -p repaired") || claimed=""
+    if [[ "$claimed" != repaired ]]; then
+        tmux kill-pane -t "$new" 2>/dev/null || true
+        warn "Pane registration changed during HUD restoration in $session."
+        return 1
+    fi
+    tmux set-option -p -t "$new" remain-on-exit on || return 1
+    set_fixed_hud_height "$session" "$new" "$HUD_HEIGHT" "$main" || return 1
+    wait_for_hud_process "$session" "$new" "$main" "$main_pid" missing "" "$binding" "$started" "$HUD_DIR" "$namespace" || return 1
+    save_renderer_settings "$session" "$command" || return 1
+    info "Restored HUD pane $new in $session. Kept main pane $main."
+}
+
 reload_hud_pane_for_session() {
     local session_name="$1"
+    local HUD_HEIGHT="${CODEX_HUD_HEIGHT:-}"
     local hud_pane main_pane main_pid pane_pid old_node old_binding owner started
     local mode="${RELOAD_CHECKOUT_MODE:-reload}" status root="" namespace=""
     if [[ "$mode" == inspect ]]; then
@@ -1881,23 +2048,33 @@ reload_hud_pane_for_session() {
     # old PID. Use the explicit dead flag for both, including the final check.
     local pane_state='#{?pane_dead,dead,#{pane_pid}}'
     hud_pane=$(tmux show-option -t "$session_name" -qv @codex_hud_pane) || return 1
-    [[ "$hud_pane" =~ ^%[0-9]+$ ]] && pane_exists_in_session "$session_name" "$hud_pane" || return 1
-    pane_pid=$(tmux display-message -p -t "$hud_pane" "$pane_state") || return 1
+    [[ "$hud_pane" =~ ^%[0-9]+$ ]] || { warn "No registered HUD pane in $session_name."; return 1; }
     main_pane=$(tmux show-option -t "$session_name" -qv @codex_hud_main_pane) || return 1
     # A missing legacy marker can be recovered. A vanished registered main
     # must never silently bind the new HUD to an unrelated sibling pane.
     if [[ -z "$main_pane" && "$mode" == reload ]]; then
         main_pane=$(get_main_pane_id_for_session "$session_name") || return 1
     fi
-    [[ "$main_pane" =~ ^%[0-9]+$ && "$main_pane" != "$hud_pane" ]] || return 1
-    pane_exists_in_session "$session_name" "$main_pane" || return 1
+    if [[ ! "$main_pane" =~ ^%[0-9]+$ || "$main_pane" == "$hud_pane" ]] ||
+       ! pane_exists_in_session "$session_name" "$main_pane"; then
+        warn "Missing or invalid main pane in $session_name."
+        return 1
+    fi
+    if ! pane_exists_in_session "$session_name" "$hud_pane"; then
+        repair_hud_pane "$session_name" "$main_pane" "$hud_pane"
+        return
+    fi
+    pane_pid=$(tmux display-message -p -t "$hud_pane" "$pane_state") || return 1
     owner=$(hud_session_checkout "$session_name" "$hud_pane" "$mode" "$main_pane") || return 1
     if [[ ! "$owner" -ef "$HUD_DIR" ]]; then
         "$owner/bin/codex-hud" --reload --target "$session_name" || return 1
         return 0
     fi
-    main_pid=$(tmux display-message -p -t "$main_pane" '#{pane_pid}') || return 1
-    [[ "$main_pid" =~ ^[0-9]+$ && ( "$pane_pid" == dead || "$pane_pid" =~ ^[0-9]+$ ) ]] || return 1
+    main_pid=$(tmux display-message -p -t "$main_pane" "$pane_state") || return 1
+    if [[ ! "$main_pid" =~ ^[1-9][0-9]*$ || ( "$pane_pid" != dead && ! "$pane_pid" =~ ^[1-9][0-9]*$ ) ]]; then
+        warn "Cannot verify a live main and registered HUD pane in $session_name."
+        return 1
+    fi
     local stored_cwd
     local stored_start
     local stored_toggle
@@ -1913,31 +2090,26 @@ reload_hud_pane_for_session() {
     fi
     # Check compiler inputs once per batch. Every actual replacement still
     # verifies its own renderer against the JavaScript currently on disk.
-    if [[ "$RELOAD_DRY_RUN" != 1 && "$RELOAD_BUILD_READY" != 1 ]]; then
-        [[ "$RELOAD_BUILD_READY" != failed ]] || return 1
-        RELOAD_BUILD_READY=failed
-        build_hud || return 1
-        verify_renderer_imports "$HUD_DIR" || return 1
-        RELOAD_BUILD_READY=1
-    fi
+    prepare_reload_batch || { warn "Renderer preflight blocked $session_name."; return 1; }
     old_node=$(resolve_hud_node_pid "$session_name" "$hud_pane") || old_node=""
     old_binding=$(tmux show-option -qv -t "$session_name" @codex_hud_bound) || return 1
     if [[ "$mode" == inspect ]]; then
-        status=$(node "$SCRIPT_DIR/lib/reload-check.mjs" --inspect "$session_name" "$hud_pane" "$main_pane" \
+        local report running disk actual_height
+        report=$(node "$SCRIPT_DIR/lib/reload-check.mjs" --inspect "$session_name" "$hud_pane" "$main_pane" \
             "$main_pid" "$pane_pid" "$old_node" "$old_binding" 0 "$root" "$namespace") || return 1
+        IFS='|' read -r status running disk actual_height <<< "$report"
         if [[ "$RELOAD_OUTDATED" == 1 && "$status" != outdated ]]; then
             printf 'Skipped %s (build: %s)  %s\n' "$session_name" "$status" "$stored_cwd"
             return 2
-        fi
-        if [[ "$RELOAD_DRY_RUN" == 1 ]]; then
-            printf 'Would reload %s (build: %s)  %s\n' "$session_name" "$status" "$stored_cwd"
-            return 0
         fi
     fi
     # Across directories keep the original tmux argv, hooks and layout.
     # In particular never copy a caller's labels or notification command to
     # other projects. Ordinary reload still picks up the caller's settings.
     local respawn=(respawn-pane)
+    local original pane_command action=replay
+    original=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$hud_pane" '#{pane_start_command}') || return 1
+    pane_command="$original"
     # A dead pane can be revived without killing a racing replacement.
     if [[ "$pane_pid" != dead ]]; then respawn+=(-k); fi
     respawn+=(-t "$hud_pane")
@@ -1950,20 +2122,36 @@ reload_hud_pane_for_session() {
             if ! [[ "$pane_width" =~ ^[0-9]+$ ]]; then
                 pane_width=$(tput cols 2>/dev/null || echo 80)
             fi
-            local pane_command
-            pane_command=$(build_hud_pane_command "$stored_cwd" "$main_pane" "$session_name" "$stored_start" "$stored_toggle" "$HUD_HEIGHT" "$pane_width") || return 1
+            check_renderer_settings || return 1
+            pane_command=$(build_hud_pane_command "$stored_cwd" "$main_pane" "$session_name" "$stored_start" "$stored_toggle" "$HUD_HEIGHT" "$pane_width" "$original") || return 1
+            action=rebuild
             respawn+=(bash -c "$pane_command")
         else
             # A legacy command without reconstructible metadata can only be
             # replayed through the supervisor that applies today's isolation.
             source "$SCRIPT_DIR/lib/tmux-session.sh"
-            local original
-            original=$(tmux display-message -p -t "$hud_pane" '#{pane_start_command}') || return 1
             hud_checkout_from_command "$original" replay >/dev/null || {
                 warn "Cannot safely replay the legacy HUD in $session_name. No pane was replaced."
                 return 1
             }
+            local privacy="${CODEX_HUD_HIDE_TITLES:-}" was_private
+            was_private=$(hud_command_privacy "$original") || return 1
+            if [[ -z "$privacy" ]]; then
+                privacy=$(tmux show-option -qv -t "$session_name" @codex_hud_hide_titles) || return 1
+            fi
+            if [[ -n "$privacy" && "$privacy" != "$was_private" ]]; then
+                warn "Cannot change title privacy by replaying the legacy HUD in $session_name. Use --new-session or restore its saved directory and start time."
+                return 1
+            fi
         fi
+    fi
+    if [[ "$RELOAD_DRY_RUN" == 1 ]]; then
+        printf 'Would reload %s (build: %s)  %s\n' "$session_name" "$status" "$stored_cwd"
+        printf '  main %s | HUD %s (%s rows) | running %s -> disk %s\n' "$main_pane" "$hud_pane" "$actual_height" "$running" "$disk"
+        preview_hud_settings "$session_name" "$original" "$pane_command" "$action"
+        return
+    fi
+    if [[ "$CONTROL_ALL_DIRS" != 1 ]]; then
         configure_session_attachments "$session_name" || return 1
         set_fixed_hud_height "$session_name" "$hud_pane" "$HUD_HEIGHT" "$main_pane" || return 1
     fi
@@ -1973,11 +2161,12 @@ reload_hud_pane_for_session() {
         owner=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session_name" @codex_hud_root) || return 1
         [[ "$owner" -ef "$HUD_DIR" ]] || return 1
     fi
-    if [[ "$(tmux display-message -p -t "$main_pane" '#{pane_pid}')" != "$main_pid" ||
+    if [[ "$(tmux display-message -p -t "$main_pane" "$pane_state")" != "$main_pid" ||
           "$(tmux display-message -p -t "$hud_pane" "$pane_state")" != "$pane_pid" ]]; then
         warn "Pane changed during reload preparation in $session_name. No pane was replaced."
         return 1
     fi
+    tmux set-option -q -t "$session_name" @codex_hud_node "$RENDERER_NODE" || return 1
     if [[ "$CONTROL_ALL_DIRS" == 1 ]]; then
         # Recheck the live pane inside the tmux command queue too. Only
         # validated pane IDs, PID and namespace are interpolated here.
@@ -1998,6 +2187,7 @@ reload_hud_pane_for_session() {
         warn "Could not verify the new HUD and session binding in $session_name ($hud_pane). Check codex-hud --doctor --json."
         return 1
     fi
+    save_renderer_settings "$session_name" "$pane_command" || return 1
     info "Reloaded HUD pane in session: $session_name"
 }
 
@@ -2118,20 +2308,32 @@ signal_hud() {
     local verb="$2"
     local session_name
     local hud_pane
-    local hud_pid
+    local hud_pid main main_pid pane_pid owner actual command
     session_name=$(resolve_control_session) || return 1
     if [[ -z "$session_name" ]]; then
         error "No codex-hud session found for the current directory."
     fi
     hud_pane=$(tmux show-option -t "$session_name" -qv @codex_hud_pane)
-    if ! pane_exists_in_session "$session_name" "$hud_pane"; then
+    if [[ ! "$hud_pane" =~ ^%[0-9]+$ ]] || ! pane_exists_in_session "$session_name" "$hud_pane"; then
         error "HUD pane is unavailable in session: $session_name"
     fi
+    main=$(get_main_pane_id_for_session "$session_name") || error "No live Codex pane in $session_name."
+    main_pid=$(tmux display-message -pt "$main" '#{pane_pid}') || return 1
+    pane_pid=$(tmux display-message -pt "$hud_pane" '#{?pane_dead,dead,#{pane_pid}}') || return 1
+    owner=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session_name" @codex_hud_root) || return 1
+    command=$(LC_ALL=C.UTF-8 tmux display-message -pt "$hud_pane" '#{pane_start_command}') || return 1
+    source "$SCRIPT_DIR/lib/tmux-session.sh"
+    actual=$(hud_checkout_from_command "$command") || actual=""
+    if [[ ! "$pane_pid" =~ ^[1-9][0-9]*$ || ! "$main_pid" =~ ^[1-9][0-9]*$ ||
+          ! "$actual" -ef "${owner:-$HUD_DIR}" || ! -x "$actual/bin/codex-hud" ]]; then
+        error "Cannot verify the HUD entrypoint in $session_name. No signal sent."
+    fi
     hud_pid=$(resolve_hud_node_pid "$session_name" "$hud_pane" || true)
-    if ! [[ "$hud_pid" =~ ^[0-9]+$ ]]; then
+    if ! [[ "$hud_pid" =~ ^[1-9][0-9]*$ ]]; then
         error "Unable to resolve the HUD Node process for session: $session_name. Try codex-hud --reload."
     fi
-    kill "-$signal" "$hud_pid"
+    node "$SCRIPT_DIR/lib/reload-check.mjs" --signal "$session_name" "$hud_pane" "$main" \
+        "$main_pid" "$pane_pid" "$hud_pid" "$signal" "$owner" || return 1
     info "$verb in session: $session_name"
 }
 

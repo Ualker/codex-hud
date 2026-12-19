@@ -19,7 +19,10 @@ case "$1" in
   @codex_hud_main_pane) echo %11;;
   @codex_hud_bound) echo "$HUD_TEST_BOUND";;
  esac;;
- set-option) printf '%s' "$6" > "$HUD_TEST_UI"; echo write >> "$HUD_TEST_UI.calls";;
+ set-option)
+  if [ -n "$HUD_TEST_FAIL_WRITE" ]; then echo fail >> "$HUD_TEST_UI.calls"; exit 1; fi
+  [ "$3" = '=target:' ] || exit 1
+  printf '%s' "$5" > "$HUD_TEST_UI"; echo write >> "$HUD_TEST_UI.calls";;
  display-message) case "$5" in
   *'#{@codex_hud_ui}'*'#{@codex_hud_read}'*)
     echo read >> "$HUD_TEST_UI.calls"
@@ -39,6 +42,16 @@ esac
  const loaded = await loadUiState('target');
  assert.deepEqual(loaded.receipts, { rows: [] });
  assert.equal(fs.readFileSync(state + '.calls','utf8'), 'write\nread\n', 'one tmux client reads both options');
+ process.env.HUD_TEST_FAIL_WRITE='1';
+ const draft = { ...prefs, label: 'unsaved' };
+ await assert.rejects(savePreferences('target', draft), /Command failed/);
+ assert.equal(fs.readFileSync(state + '.calls','utf8').match(/fail/g).length, 2, 'one bounded retry');
+ delete process.env.HUD_TEST_FAIL_WRITE;
+ assert.equal(await savePreferences('target',draft),true,'failed values are not reported as saved');
+ const older = savePreferences('target',prefs);
+ const newest = savePreferences('target',draft);
+ assert.deepEqual(await Promise.all([older,newest]),[false,true], 'only the latest snapshot is acknowledged');
+ assert.equal((await loadUiState('target')).preferences.label, draft.label);
  assert.deepEqual(loaded.preferences,{ ...prefs, pinned: [], group: 'status' },
    'existing preferences retain the original status order and start without pins');
  const pinned = { ...prefs, pinned: ['thread', 'other-task'], filter: 'waiting', group: 'project' };

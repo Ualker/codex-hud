@@ -288,16 +288,18 @@ export function deriveAgentActivity({
 
   const rows: AgentActivityRow[] = [];
   let visibleAgentCount = 0;
-
+  const visited = new Set([rootThreadId]);
   for (const directChild of childrenByParent.get(rootThreadId) ?? []) {
-    const subtree: AgentState[] = [];
-    const visit = (node: AgentState): void => {
-      subtree.push(node);
+    if (visited.has(directChild.threadId)) continue;
+    const subtree = [directChild];
+    visited.add(directChild.threadId);
+    for (const node of subtree) {
       for (const child of childrenByParent.get(node.threadId) ?? []) {
-        visit(child);
+        if (visited.has(child.threadId)) continue;
+        visited.add(child.threadId);
+        subtree.push(child);
       }
-    };
-    visit(directChild);
+    }
 
     let hasError = false;
     let hasRunning = false;
@@ -452,12 +454,18 @@ interface RootTracker {
   canonicalValidated: boolean;
   forkedFromId: string | null;
   pendingFork?: PendingFork;
+  invalidSource?: {
+    path: string; version: FileVersion; rootVersion: FileVersion;
+    error: InvalidJsonlRecord; retryAtMs: number; backoffMs: number;
+  };
   trackingError: string | null;
   needsReplay: boolean;
   invalidRecord?: { error: InvalidJsonlRecord; version?: FileVersion };
 }
 
 interface TrackedAgentNode extends AgentState {
+  /** The date directory is fixed at spawn, even after a later turn starts. */
+  readonly spawnedAtMs: number;
   rolloutPath: string | null;
   offset: number;
   physicalTurnIds: Set<string>;
@@ -548,7 +556,7 @@ function collectPhysicalTurnId(record: unknown, turnIds: Set<string>): string | 
   if (start) return payload.turn_id;
 }
 
-function pendingSourceChanged(source: PendingFork): boolean {
+function sourceChanged(source: Pick<PendingFork, 'path' | 'version'>): boolean {
   try {
     return !sameFileVersion(source.version, readFileVersion(source.path, source.version));
   } catch (error) {
@@ -607,6 +615,7 @@ function validateChildCanonicalMeta(
 
 function resetNode(node: TrackedAgentNode): TrackedAgentNode {
   return { ...node, lifecycle: 'starting', activeTurnId: null,
+    startedAtMs: node.spawnedAtMs,
     lastCompleteLocalRecordAtMs: null, offset: 0,
     physicalTurnIds: new Set(), canonicalValidated: false,
     localBoundaryFound: false, lastObservedVersion: null, nextCheckAtMs: 0 };
@@ -679,7 +688,7 @@ export class AgentActivityCollector {
     }
 
     const generation = this.generation;
-    const rootReady = await this.collectRoot();
+    const rootReady = await this.collectRoot(nowMs);
     if (generation !== this.generation) return this.snapshot(nowMs);
     if (!rootReady) {
       return deriveAgentActivity({
@@ -733,7 +742,7 @@ export class AgentActivityCollector {
       nodes: [...this.nodes.values()], nowMs, inactivityTimeoutMs: this.inactivityTimeoutMs });
   }
 
-  private async collectRoot(): Promise<boolean> {
+  private async collectRoot(nowMs: number): Promise<boolean> {
     const generation = this.generation;
     const root = this.root;
     if (root === null) {
@@ -747,8 +756,25 @@ export class AgentActivityCollector {
     if (generation !== this.generation) return false;
     if (stillInvalid) throw invalid.error;
     const observedVersion = readFileVersion(root.session.path, root.lastObservedVersion);
+    const failure = root.invalidSource;
+    if (failure && sameFileVersion(failure.rootVersion, observedVersion) && !sourceChanged(failure)) {
+      // Check the offending line only at retry time. A changed file, including
+      // a moved archive, bypasses the delay and revalidates the ancestry.
+      if (nowMs < failure.retryAtMs) return false;
+      try {
+        if (await failure.error.stillPresent()) {
+          failure.backoffMs = this.retryDelay(failure.backoffMs);
+          failure.retryAtMs = nowMs + failure.backoffMs;
+          return false;
+        }
+      } catch (error) {
+        if (!isMissingFileError(error)) throw error;
+      }
+    }
+    if (generation !== this.generation) return false;
+    const forkChanged = root.pendingFork !== undefined && sourceChanged(root.pendingFork);
     if (
-      root.canonicalValidated &&
+      root.canonicalValidated && !forkChanged &&
       !root.needsReplay &&
       root.trackingError === null &&
       root.lastObservedVersion && sameFileVersion(root.lastObservedVersion, observedVersion)
@@ -759,7 +785,7 @@ export class AgentActivityCollector {
     // Replay into a private candidate. No offsets, seeds or lifecycle state
     // become visible until every complete record in this snapshot validates.
     const replaced = root.needsReplay || root.trackingError !== null ||
-      (root.pendingFork !== undefined && pendingSourceChanged(root.pendingFork)) ||
+      forkChanged ||
       (root.lastObservedVersion !== null && fileWasReplaced(root.lastObservedVersion, observedVersion));
     // A failed transaction leaves the old tree visible, but its file may
     // have been rewritten again before the retry. Revalidate from the start.
@@ -768,6 +794,7 @@ export class AgentActivityCollector {
       ...root,
       needsReplay: false,
       invalidRecord: undefined,
+      invalidSource: undefined,
       ...(replaced ? {
         offset: 0, canonicalValidated: false, forkedFromId: null, pendingFork: undefined,
         physicalTurnIds: new Set<string>(),
@@ -789,7 +816,11 @@ export class AgentActivityCollector {
           );
           if (candidate.forkedFromId !== null) {
             try {
-              candidate.pendingFork = await this.readRootForkTurnIds(candidate.forkedFromId);
+              candidate.pendingFork = await this.readRootForkTurnIds(candidate.forkedFromId, (path, version, error) => {
+                const backoffMs = this.retryDelay(0);
+                candidate.invalidSource = { path, version, rootVersion: observedVersion, error, backoffMs,
+                  retryAtMs: nowMs + backoffMs };
+              });
             } catch (error) {
               forkError = `Root fork source ${candidate.forkedFromId}: ${errorMessage(error)}`;
               throw error;
@@ -812,6 +843,7 @@ export class AgentActivityCollector {
     } catch (error) {
       if (generation !== this.generation) return false;
       if (forkError !== undefined) {
+        root.invalidSource = candidate.invalidSource;
         this.setRootTrackingError(forkError);
         return false;
       }
@@ -852,7 +884,9 @@ export class AgentActivityCollector {
     return true;
   }
 
-  private async readRootForkTurnIds(sourceThreadId: string): Promise<PendingFork> {
+  private async readRootForkTurnIds(sourceThreadId: string,
+    onInvalid: (path: string, version: FileVersion, error: InvalidJsonlRecord) => void
+  ): Promise<PendingFork> {
     const source = this.resolveRollout(sourceThreadId);
     if (source === null) {
       throw new Error('exact active/archive rollout is unavailable.');
@@ -871,6 +905,9 @@ export class AgentActivityCollector {
         canonicalValidated = true;
       }
       collectPhysicalTurnId(record, turnIds);
+    }).catch(error => {
+      if (error instanceof InvalidJsonlRecord) onInvalid(source.path, version, error);
+      throw error;
     });
     if (!canonicalValidated) {
       requireCanonicalSessionMeta([], sourceThreadId, `Root fork source ${sourceThreadId}`);
@@ -915,10 +952,7 @@ export class AgentActivityCollector {
 
     // Spawn time bounds the rollout search window; rollout files are created
     // lazily but never predate their thread by more than the slack.
-    const resolveSinceMs =
-      current.startedAtMs !== null
-        ? current.startedAtMs - ROLLOUT_RESOLVE_SLACK_MS
-        : undefined;
+    const resolveSinceMs = current.spawnedAtMs - ROLLOUT_RESOLVE_SLACK_MS;
 
     let readSource: { file: string; version: FileVersion } | undefined;
     try {
@@ -1053,9 +1087,15 @@ export class AgentActivityCollector {
     parentThreadId: string,
     rebuilding: boolean
   ): void {
-    if (staged.has(seed.childThreadId) || (!rebuilding && this.nodes.has(seed.childThreadId))) return;
+    const id = seed.childThreadId;
+    if (id === parentThreadId || id === this.root?.session.sessionId || staged.has(id)) return;
+    // During subtree replay only that parent's previous children can be replaced.
+    const existing = this.nodes.get(id);
+    if (existing && (!rebuilding || (parentThreadId !== this.root?.session.sessionId &&
+      existing.parentThreadId !== parentThreadId))) return;
     staged.set(seed.childThreadId, {
       ...createAgentState(seed, parentThreadId),
+      spawnedAtMs: seed.occurredAtMs,
       rolloutPath: null,
       offset: 0,
       physicalTurnIds: new Set<string>(),
@@ -1083,16 +1123,17 @@ export class AgentActivityCollector {
     }
   }
 
+  private retryDelay(previous: number): number {
+    return Math.min(Math.max(previous * 2, this.trackingErrorRetryMinMs), this.trackingErrorRetryMaxMs);
+  }
+
   private setNodeTrackingError(
     node: TrackedAgentNode,
     concreteCause: string,
     nowMs: number = Date.now(),
     invalidRecord?: TrackedAgentNode['invalidRecord']
   ): void {
-    const retryBackoffMs = Math.min(
-      Math.max(node.retryBackoffMs * 2, this.trackingErrorRetryMinMs),
-      this.trackingErrorRetryMaxMs
-    );
+    const retryBackoffMs = this.retryDelay(node.retryBackoffMs);
     this.nodes.set(node.threadId, {
       ...node,
       trackingError: concreteCause,

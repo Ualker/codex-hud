@@ -47,7 +47,7 @@ assert.equal(current.connections.get(order[2]).events.at(-1).threadId, 'new-root
 const reused = [{ ...clients[0], startMs: clients[0].startMs + 1000 }, ...clients.slice(1)];
 assert.equal(pair([first], current, reused).has(clients[0].pid), false, 'old selection predates reused PID');
 
-current.pairOwners(clients, expected);
+current.pairOwners(clients, expected, new Set());
 const restored = cold(current);
 assert.deepEqual(mapConnectionsToClients(clients, restored.connections, new Map(), next + 60_000,
   undefined, { daemonStartedAtMs: next }), expected, 'a later HUD can use the current generation after log rotation');

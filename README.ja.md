@@ -45,6 +45,8 @@ Windows サポートは Ubuntu WSL 経由で `feature/windows-support-dual-entry
 
 `codex-hud --reload --all-dirs --dry-run` で、同じ tmux サーバー、インストール先、Codex データ範囲の対象を確認できます。`--dry-run` を外すと再読み込みします。`--outdated` はビルド内容の指紋の不一致が確認できた HUD だけが対象です。旧版からの初回更新時はこの指定を外してください。
 
+プレビューには対象のペイン、ビルド、タイトルの公開設定、高さ、通知の有無、Node と実行を妨げる原因が表示されます。HUD ペインだけを閉じた場合は、切り離したセッションに `codex` で再接続するか、`codex-hud --reload --target SESSION_NAME` を実行してください。元のペインと起動情報を確認できれば、メインペインを維持したまま HUD を復元します。単一表示で `i` を押すと、セッションの判定根拠と各使用枠の更新時刻を確認できます。
+
 ![Codex HUD — マルチセッション概要](./doc/fig/overview.svg)
 
 **Q: tmux を手動で設定する必要がありますか？**

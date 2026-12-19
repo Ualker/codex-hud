@@ -185,7 +185,12 @@ for (const width of [40, 60, 80]) {
     process.stdout.write = chunk => { painted += chunk; return true; };
     const frames = [];
     for (const action of ['full', 'compact', 'expire']) {
-      if (action !== 'expire') toggleHudDetails(now); else now += 4000;
+      if (action !== 'expire') {
+        data.uiNotice = 'History/info: ' + (toggleHudDetails() ? 'full' : 'compact');
+      } else {
+        now += 4000;
+        data.uiNotice = undefined;
+      }
       painted = '';
       render.invalidateRenderedFrame();
       render.renderToStdout(data);
@@ -197,9 +202,9 @@ for (const width of [40, 60, 80]) {
     console.log(JSON.stringify(frames));
   `, { COLUMNS: String(width), LINES: '3' });
   const [full, compact, expired] = JSON.parse(out);
-  assert.match(full.text, /Details: full/);
-  assert.match(compact.text, /Details: compact/);
-  assert.doesNotMatch(expired.text, /Details: /);
+  assert.match(full.text, /History\/info: full/);
+  assert.match(compact.text, /History\/info: compact/);
+  assert.doesNotMatch(expired.text, /History\/info: /);
   for (const frame of [full, compact, expired]) {
     assert.equal(frame.clickable, true, `${width}: [view] remains clickable`);
     assert.match(frame.text, /80% left.*↻3/);

@@ -435,6 +435,7 @@ try {
   waiting.getProcessTree = async () => { pendingProbes++; return probe(); };
   assert.equal(await waiting.check(), null);
   assert.equal(waiting.getDiagnostics().waitingReason, 'Waiting for confirmed connection ownership');
+  assert.equal(waiting.getDiagnostics().reliability, 'pending');
   for (const expected of [6000, 9000, 12000, 12000]) {
     waiting.lastFullResolveAt = 0;
     assert.equal(await waiting.check(), null);
@@ -443,6 +444,10 @@ try {
   waiting.lastFullResolveAt = Date.now() - 4001;
   await waiting.check();
   assert.equal(pendingProbes, 5, 'an unchanged pending client avoids the four-second full ps scan');
+  executeSql(pendingLogs, "INSERT INTO logs VALUES (2, 1, 0, 'INFO', 'other', 'noise', NULL, 'pid:0:other');");
+  await waiting.check();
+  assert.equal(pendingProbes, 5, 'an unrelated append does not wake a full process scan');
+  assert.equal(waiting.fullResolveIntervalMs, 12000);
   await waiting.check(true);
   assert.equal(pendingProbes, 6, 'a watcher can always request a fresh probe');
   assert.equal(waiting.fullResolveIntervalMs, 4000);
@@ -450,11 +455,12 @@ try {
   await waiting.check();
   assert.equal(pendingProbes, 7, 'a disconnected process bypasses the backoff');
   const start = 'app_server.request{rpc.method="thread/start" rpc.request_id=1 app_server.connection_id=0 app_server.client_name="codex-tui"}: handled';
-  executeSql(pendingLogs, `INSERT INTO logs VALUES (2, ${Math.floor(Date.now() / 1000)}, 0, 'INFO',
+  executeSql(pendingLogs, `INSERT INTO logs VALUES (3, ${Math.floor(Date.now() / 1000)}, 0, 'INFO',
     'codex_core', ${quote(start)}, ${quote(newId)}, ${pid});`);
   assert.equal((await waiting.check())?.path, newPath, 'new connection evidence immediately rechecks the pane');
   assert.equal(pendingProbes, 8);
   assert.equal(waiting.pendingOwnership, undefined);
+  assert.equal(waiting.getDiagnostics().reliability, 'verified');
 } finally {
   for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
   Object.assign(process.env, saved);

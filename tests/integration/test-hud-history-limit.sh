@@ -77,10 +77,12 @@ if grep -q 'history-limit 200000' "$valid_log"; then
 fi
 
 invalid_log="$TEST_ROOT/invalid.log"
+: > "$invalid_log"
 if run_wrapper 99 "$invalid_log" >"$TEST_ROOT/invalid.out" 2>&1; then
   echo "Expected an invalid HUD history limit to fail" >&2
   exit 1
 fi
+grep -Fq 'CODEX_HUD_HISTORY_LIMIT must be an integer of at least 100' "$TEST_ROOT/invalid.out"
 if grep -q '^new-session ' "$invalid_log"; then
   echo "Invalid history limit must fail before creating a tmux session" >&2
   exit 1

@@ -684,6 +684,7 @@ export interface HudData {
   hudSession?: string;
   bindingInfo?: {
     source: string;
+    reliability?: 'verified' | 'inferred' | 'pending';
     error: string | null;
     waitingReason?: string;
     lastCheckAt?: number | null;

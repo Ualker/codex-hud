@@ -32,6 +32,7 @@
  */
 
 import { readCodexInvocation } from './runtime-hooks.js';
+import { pidOfProcessUuid } from './process-probes.js';
 
 /** Codex subcommands that never host an interactive session (bin/codex-hud). */
 const NON_INTERACTIVE_SUBCOMMANDS = new Set([
@@ -130,6 +131,8 @@ export interface LedgerSnapshot {
   lastRowId: number;
   connections: Array<[number, DaemonConnection]>;
   connectedAtMs: Array<[string, number]>;
+  /** Earlier writers also remembered assignments based on startup order alone. */
+  confirmedOwners?: true;
   /** In-process recovery after per-thread pruning removed a resume request. */
   turns?: Array<[string, number]>;
 }
@@ -142,12 +145,6 @@ export function isManagedDaemonCommand(command: string): boolean {
 export function isInteractiveCodexCommand(command: string): boolean {
   const invocation = readCodexInvocation(command);
   return invocation !== null && (invocation.subcommand === null || !NON_INTERACTIVE_SUBCOMMANDS.has(invocation.subcommand));
-}
-
-/** `pid:<PID>:<UUID>` -> PID, or null for any other shape. */
-export function pidOfProcessUuid(processUuid: string): string | null {
-  const match = /^pid:(\d+):/.exec(processUuid);
-  return match ? match[1] : null;
 }
 
 export function parseConnectionSpan(
@@ -202,9 +199,13 @@ function mergeSelections(connection: DaemonConnection, incoming: Selections): vo
   }
   const selectable = (event: ThreadEvent) =>
     !isTemporary(event) && !(event.threadId && temporary.has(event.threadId));
-  const first = (history: Selections) => history.initial && selectable(history.initial)
-    ? history.initial : history.events.find(selectable);
-  const initial = firstSelection(first(connection), first(incoming));
+  let initial = connection.initial && selectable(connection.initial)
+    ? connection.initial : connection.events.find(selectable);
+  if (incoming.initial && selectable(incoming.initial)) initial = firstSelection(initial, incoming.initial);
+  // A single batch may contain both a fresh prompt and its resolved ID.
+  for (const event of incoming.events) {
+    if (selectable(event)) initial = firstSelection(initial, event);
+  }
   if (initial) connection.initial = initial;
   else delete connection.initial;
   if (temporary.size) connection.temporaryThreadIds = [...temporary];
@@ -233,18 +234,22 @@ function compactEvents(events: readonly ThreadEvent[]): ThreadEvent[] {
     return left.atMs - right.atMs;
   });
   const compacted: ThreadEvent[] = [];
+  const forks = new Set<string>();
   for (const event of ordered) {
+    // Interleaving main and /side turns must not lose the fork's origin.
+    // A later explicit start or resume is new selection evidence.
+    const id = event.threadId;
+    if (id) {
+      if (event.method === 'thread/fork' || event.forked) forks.add(id);
+      else if (event.method === 'thread/start' || event.method === 'thread/resume') forks.delete(id);
+    }
+    const selection = id && event.method === 'turn/start' && forks.has(id)
+      ? { ...event, forked: true } : event;
     const previous = compacted[compacted.length - 1];
     if (previous?.threadId === event.threadId) {
-      // Temporary side threads can use the TUI's own connection. Keep their
-      // fork origin when later turns compact the creation row; an explicit
-      // thread/start or thread/resume is separate selection evidence.
-      compacted[compacted.length - 1] = event.method === 'turn/start' &&
-        (previous.method === 'thread/fork' || previous.forked)
-        ? { ...event, forked: true }
-        : event;
+      compacted[compacted.length - 1] = selection;
     } else {
-      compacted.push(event);
+      compacted.push(selection);
     }
   }
   return compacted;
@@ -254,7 +259,7 @@ const isFiniteNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
 /** A LedgerSnapshot read back from disk; malformed entries are dropped. */
-export function reviveLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
+export function reviveLedgerSnapshot(raw: unknown, daemonStartedAt?: number): LedgerSnapshot | null {
   const value = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
   if (
     typeof value.processUuid !== 'string' ||
@@ -303,10 +308,24 @@ export function reviveLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
     (entry): entry is [string, number] =>
       Array.isArray(entry) && /^\d+$/.test(String(entry[0])) && isFiniteNumber(entry[1])
   );
+  if (value.confirmedOwners !== true) {
+    // An old HUD can still write a timing guess into the shared file. Keep
+    // its pruned history and owners backed by a connect line or reconnect,
+    // but never let an uncorroborated startup guess veto a later connect.
+    const lines = new Map(connectedAtMs);
+    for (const [, connection] of connections) {
+      const owner = connection.owner;
+      if (!owner || connection.firstMs > owner.startMs + STARTUP_WINDOW_MS ||
+        (daemonStartedAt !== undefined && owner.startMs < daemonStartedAt - START_SLACK_MS)) continue;
+      const connected = lines.get(owner.pid);
+      if (connected === undefined || connected < owner.startMs - START_SLACK_MS ||
+        !matchesConnectLine(connection, connected)) delete connection.owner;
+    }
+  }
   const turns = Array.isArray(value.turns) ? value.turns.filter(
     (entry): entry is [string, number] => Array.isArray(entry) && typeof entry[0] === 'string' &&
       entry[0] !== '' && isFiniteNumber(entry[1])).slice(-64) : undefined;
-  return { processUuid: value.processUuid, lastRowId: value.lastRowId, connections, connectedAtMs,
+  return { processUuid: value.processUuid, lastRowId: value.lastRowId, confirmedOwners: true, connections, connectedAtMs,
     ...(turns ? { turns } : {}) };
 }
 
@@ -327,6 +346,8 @@ export class DaemonLedger {
   constructor(readonly daemonPid: string) {}
 
   ingest(rows: readonly LedgerRow[]): void {
+    // Sort and compact once per connection per page, not once per row.
+    const pending = new Map<DaemonConnection, ThreadEvent[]>();
     for (const row of rows) {
       if (row.id > this.lastRowId) {
         this.lastRowId = row.id;
@@ -344,6 +365,7 @@ export class DaemonLedger {
       }
       if (this.processUuid && this.processUuid !== row.processUuid) {
         // PID reuse is a new server, even if its connection numbers repeat.
+        pending.clear();
         this.connections.clear();
         this.connectedAtMs.clear();
         this.turns.clear();
@@ -386,9 +408,12 @@ export class DaemonLedger {
       if ((row.threadId || freshStart) && span.method && THREAD_METHODS.has(span.method)) {
         const event = { atMs: row.tsMs, method: span.method, threadId: row.threadId || null,
           ...(requestId ? { requestId } : {}) };
-        mergeSelections(connection, { events: [event] });
+        const events = pending.get(connection);
+        if (events) events.push(event);
+        else pending.set(connection, [event]);
       }
     }
+    for (const [connection, events] of pending) mergeSelections(connection, { events });
   }
 
   /** Facts as plain JSON; null until a row of the daemon itself was read. */
@@ -398,6 +423,7 @@ export class DaemonLedger {
     }
     return {
       processUuid: this.processUuid,
+      confirmedOwners: true,
       lastRowId: this.lastRowId,
       connections: [...this.connections].map(([id, connection]) => [
         id,
@@ -445,8 +471,11 @@ export class DaemonLedger {
     return true;
   }
 
-  pairOwners(clients: readonly DaemonClient[], pairs: ReadonlyMap<string, number>): void {
+  pairOwners(clients: readonly DaemonClient[], pairs: ReadonlyMap<string, number>, inferred: ReadonlySet<string>): void {
     for (const client of clients) {
+      // Timing is enough to show a tentative selection, never to publish a
+      // permanent owner that could veto another client's later connect line.
+      if (inferred.has(client.pid)) continue;
       const id = pairs.get(client.pid);
       const connection = id === undefined ? undefined : this.connections.get(id);
       if (connection && Number.isFinite(client.startMs)) connection.owner = mergeOwner(connection.owner, client);
@@ -498,8 +527,9 @@ export function mapConnectionsToClients(
   connectedAtMs: ReadonlyMap<string, number>,
   _nowMs: number,
   fixed?: ReadonlyMap<string, number>,
-  lifecycle?: { daemonStartedAtMs: number | undefined }
+  lifecycle?: { daemonStartedAtMs: number | undefined; inferred?: Set<string> }
 ): Map<string, number> {
+  lifecycle?.inferred?.clear();
   const candidates = [...connections.entries()]
     .filter(([, connection]) => {
       const client = (connection.client ?? '').toLowerCase();
@@ -555,7 +585,9 @@ export function mapConnectionsToClients(
     pairs.set(owner, id);
   }
 
-  // A client without a known start time can only pair by its connect line.
+  // Without a birth or an exact match, this client could be another owner
+  // of any remaining connection. Do not silently remove it from contention.
+  if (clients.some(client => !Number.isFinite(client.startMs) && !pairs.has(client.pid))) return pairs;
   const ordered = clients
     .filter((client) => Number.isFinite(client.startMs))
     .sort((left, right) => left.startMs - right.startMs);
@@ -591,6 +623,7 @@ export function mapConnectionsToClients(
     for (const [pid, ids] of possible) {
       if (ids.length === 1 && [...possible.values()].filter(other => other.includes(ids[0])).length === 1) {
         pairs.set(pid, ids[0]);
+        lifecycle?.inferred?.add(pid);
         changed = true;
       }
     }

@@ -2,8 +2,10 @@ import { execFile } from 'node:child_process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
 import { sessionTitle } from '../utils/privacy.js';
+import { exactSession } from '../utils/tmux-server.js';
 import { sanitizeTerminalText } from '../render/colors.js';
 import { attentionKind } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
@@ -12,7 +14,7 @@ import { hudBindingRowId, isHudBindingOwnerAlive } from '../collectors/open-huds
 const exec = promisify(execFile);
 export async function saveWorkingDirectory(session: string | undefined, cwd: string): Promise<void> {
   if (!session) return;
-  await exec('tmux', ['set-option', '-q', '-t', session, '@codex_hud_cwd', cwd], { timeout: 1500 });
+  await exec('tmux', ['set-option', '-t', exactSession(session), '@codex_hud_cwd', cwd], { timeout: 1500 });
 }
 export interface UiPreferences {
   mode: HudDisplayMode;
@@ -60,24 +62,34 @@ function decodeOption(encoded?: string): unknown {
   catch { return; } // Ignore a malformed option without discarding its sibling.
 }
 
-/** Coalesce identical writes without confusing preferences and read receipts. */
-const savedValues = new Map<string, string>();
-let saves = Promise.resolve();
-export function writeUiState(session: string | undefined, name: UiOption, state: unknown): Promise<void> {
-  if (!session) return Promise.resolve();
+/** Serialize per option. A newer snapshot supersedes queued writes and retries. */
+const uiWrites = new Map<string, { value: string; result: Promise<boolean> }>();
+export function writeUiState(session: string | undefined, name: UiOption, state: unknown): Promise<boolean> {
+  if (!session) return Promise.resolve(false);
   const key = name + ':' + session;
   const value = Buffer.from(JSON.stringify(state)).toString('base64');
-  if (savedValues.get(key) === value) return saves;
-  savedValues.set(key, value);
-  saves = saves.then(async () => {
-    if (savedValues.get(key) !== value) return;
-    try {
-      await exec('tmux', ['set-option', '-q', '-t', session, name, value], { timeout: 1500, maxBuffer: 16384 });
-    } catch {
-      if (savedValues.get(key) === value) savedValues.delete(key);
+  const previous = uiWrites.get(key);
+  if (previous?.value === value) return previous.result;
+  const write = async (): Promise<boolean> => {
+    for (let attempt = 0; uiWrites.get(key)?.result === result; attempt++) {
+      try {
+        // tmux -q reports success even if the target disappeared.
+        await exec('tmux', ['set-option', '-t', exactSession(session), name, value], { timeout: 1500, maxBuffer: 16384 });
+        return uiWrites.get(key)?.result === result;
+      } catch (error) {
+        if (uiWrites.get(key)?.result !== result) return false;
+        if (attempt > 0) {
+          uiWrites.delete(key);
+          throw error;
+        }
+        await delay(180);
+      }
     }
-  });
-  return saves;
+    return false;
+  };
+  const result: Promise<boolean> = (previous?.result ?? Promise.resolve()).then(write, write);
+  uiWrites.set(key, { value, result });
+  return result;
 }
 
 /** A single startup snapshot. Both options are base64 so an empty field stays unambiguous. */
@@ -87,13 +99,13 @@ export async function loadUiState(session?: string): Promise<{ preferences: UiPr
   if (session) {
     const format = `#{${option}}\t#{${receiptsOption}}`;
     try {
-      const { stdout } = await exec('tmux', ['display-message', '-p', '-t', session, format],
+      const { stdout } = await exec('tmux', ['display-message', '-p', '-t', exactSession(session), format],
         { timeout: 1500, maxBuffer: 2 * 16384 + 2 });
       const [ui, read] = stdout.trimEnd().split('\t');
       preferences = decodeOption(ui);
       receipts = decodeOption(read);
-      if (preferences) savedValues.set(option + ':' + session, ui);
-      else savedValues.delete(option + ':' + session);
+      if (preferences) uiWrites.set(option + ':' + session, { value: ui, result: Promise.resolve(true) });
+      else uiWrites.delete(option + ':' + session);
     } catch { /* An unavailable tmux session uses the launch defaults. */ }
   }
   const env = seeds();
@@ -108,7 +120,7 @@ export async function loadUiState(session?: string): Promise<{ preferences: UiPr
   }
   return { preferences: normalizePreferences(values), receipts };
 }
-export function savePreferences(session: string | undefined, preferences: UiPreferences): Promise<void> {
+export function savePreferences(session: string | undefined, preferences: UiPreferences): Promise<boolean> {
   return writeUiState(session, option, { version: 1, preferences, seeds: seeds() });
 }
 export function needsAttention(row: SessionOverviewItem): boolean {

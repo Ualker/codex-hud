@@ -3,6 +3,7 @@ import { createPasteReader, LineEditor } from '../../dist/ui/line-editor.js';
 import { renderLabelEditor } from '../../dist/render/label-editor.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
 import { normalizePreferences } from '../../dist/ui/state.js';
+import { createHudInput } from '../../dist/ui/input.js';
 
 const editor = new LineEditor('old');
 editor.input('\x15');
@@ -30,4 +31,25 @@ const bounded = new LineEditor('');
 bounded.input('😀'.repeat(100));
 assert.equal(Array.from(bounded.value).length, 80);
 for (const width of [16, 28, 80]) assert.ok(renderLabelEditor(bounded.value, width).every(line => visualLength(line) <= width));
+for (const prefix of ['\x1b[I', '\x1b[A', '\x1b[1;5D']) {
+  const packet = 'r标签' + prefix + '\x14\r';
+  for (let split = 1; split <= packet.length; split++) {
+    let draft;
+    const actions = [];
+    const reader = createHudInput({
+      editor: () => draft,
+      key(key) {
+        if (key === 'r') draft = new LineEditor('');
+        else { draft = undefined; actions.push(key); }
+      },
+      edited(action) { if (action) actions.push(action); },
+    });
+    reader.write(packet.slice(0, split));
+    reader.write(packet.slice(split));
+    reader.flush();
+    assert.deepEqual(actions, ['\x14'], 'focus and cursor CSI before a view switch cannot submit the draft or activate a row');
+    reader.write('\r');
+    assert.deepEqual(actions, ['\x14', '\r'], 'a later intentional Enter still works');
+  }
+}
 console.log('test-label-editor: PASS');

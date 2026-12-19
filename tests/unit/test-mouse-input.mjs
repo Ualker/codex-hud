@@ -30,10 +30,10 @@ assert.deepEqual(
 );
 
 // The focused tool-detail control can also walk its cycle backwards.
-assert.equal(cycleToolDetailsMode(Date.now(), 1), 'full');
-assert.equal(cycleToolDetailsMode(Date.now(), -1), 'targets');
-assert.equal(cycleToolDetailsMode(Date.now(), -1), 'off');
-assert.equal(cycleToolDetailsMode(Date.now(), 1), 'targets');
+assert.equal(cycleToolDetailsMode(1), 'full');
+assert.equal(cycleToolDetailsMode(-1), 'targets');
+assert.equal(cycleToolDetailsMode(-1), 'off');
+assert.equal(cycleToolDetailsMode(1), 'targets');
 
 assert.equal(interpretMouseInput(press(0, 10, 1), hitTest).click, null, 'clicking text does not toggle');
 assert.equal(interpretMouseInput(press(0, 20, 1), hitTest).click, 'view', 'only the displayed button toggles');

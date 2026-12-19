@@ -3,6 +3,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import type { SessionOverview } from '../types.js';
 import { readFileVersion, type FileVersion } from '../utils/file-version.js';
 import { claimSharedRefresh, readSharedSnapshot } from '../utils/shared-snapshot.js';
+import { tmuxServer } from '../utils/tmux-server.js';
 
 export interface SharedOverview extends SessionOverview {
   /** Only fully parsed rows receive a revision. Never persist raw file excerpts. */
@@ -12,9 +13,9 @@ export interface SharedOverview extends SessionOverview {
 export function overviewKey(namespace: string): string {
   // A new server can reuse a socket path. Include the server PID, but not
   // the per-session index, so only valid navigation targets are shared.
-  const server = process.env.TMUX?.split(',').slice(0, 2).join(',') ?? process.env.TMUX_TMPDIR ?? 'default';
+  const server = tmuxServer(process.env.TMUX) ?? process.env.TMUX ?? process.env.TMUX_TMPDIR ?? 'default';
   const privacy = process.env.CODEX_HUD_HIDE_TITLES === '1' ? '-private' : '';
-  return `overview-v6-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
+  return `overview-v7-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
 }
 
 export function overviewRevision(file: FileVersion): string {
