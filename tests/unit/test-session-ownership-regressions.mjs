@@ -19,7 +19,8 @@ const stamp = Math.floor(Date.now() / 1000);
 const quote = s => "'" + s.replaceAll("'", "''") + "'";
 
 function fixture(name, managed = false) {
-  const home = path.join(root, name);
+  // Keep each CODEX_HOME separate from the Linux HUD cache in XDG_STATE_HOME.
+  const home = path.join(root, `codex-${name}`);
   fs.mkdirSync(home);
   process.env.CODEX_HOME = home;
   const db = path.join(home, 'logs_2.sqlite');
