@@ -61,24 +61,26 @@ codex
 
 新会话在分屏和连接成功后才启动 Codex。`--cloud exec`、`--env NAME exec` 等命令直接交给 CLI，保留输出和退出码。`--reload` 先确认当前 pane 的启动命令确实属于 HUD，重启后再核对新进程、主 pane、原会话绑定和采集状态。验证失败时请看 `codex-hud --doctor --json` 的 `diagnosticsStatus`、`diagnosticsAgeMs` 和 `runtime.binding`。
 
-跨目录操作会沿用各 pane 原有的启动参数、工作目录、通知命令、标签和布局。用 `codex-hud --reload --all-dirs --dry-run` 预览，预览只比较磁盘上的现有产物。真实重载会先构建有变化的源码。渲染器启动脚本也计入构建指纹。加 `--outdated` 可只重载确认内容有变化的 HUD。指纹相同、已退出或版本未知的实例都会跳过。相同内容重新编译不会触发过期提示。
+跨目录操作会沿用各 pane 原有的启动参数、工作目录、通知命令、标签和布局。用 `codex-hud --reload --all-dirs --dry-run` 预览，预览会列出目标窗格、运行与磁盘构建、标题隐私、窗口高度策略、通知开关、Node 路径及阻塞原因。它不会构建源码、替换窗格或打印通知脚本。真实重载会先构建有变化的源码。渲染器启动脚本也计入构建指纹。加 `--outdated` 可只重载确认内容有变化的 HUD。指纹相同、已退出或版本未知的实例都会跳过。相同内容重新编译不会触发过期提示。
 
-重载前会用当前 Node 加载运行依赖。缺少内部模块时，旧进程继续运行，可用 `codex-hud-sync` 修复。旧版直接启动 Node 的命令不能跨目录原样重放。若目录和启动信息完整，可用 `codex-hud --reload --target SESSION_NAME` 单独更新。
+重载前检查渲染器脚本和设置，并用实际启动的 Node 加载运行依赖。预检失败会保留原进程。缺少内部模块可用 `codex-hud-sync` 修复。旧版直接启动 Node 的命令不能跨目录原样重放。若目录和启动信息完整，可用 `codex-hud --reload --target SESSION_NAME` 单独更新。
 
-标题和工具摘要会遮盖 Cookie、Authorization 等常见凭据。若需要共享终端，`CODEX_HUD_HIDE_TITLES=1` 可隐藏自动标题，`CODEX_HUD_TOOL_DETAILS=off` 可隐藏工具目标。手动标签仍会显示。显式要求隐藏标题时，若无法确认现有 HUD 已隐藏标题，连接会在展示画面前停止。先运行 `CODEX_HUD_HIDE_TITLES=1 codex-hud --reload --target SESSION_NAME`，再重新连接。
+如果只关掉 HUD 分屏，直接用 `codex` 重连原有的分离会话，或执行 `codex-hud --reload --target SESSION_NAME`。安装目录、数据范围、主窗格和原启动信息均可核实，且旧 HUD 没有被移到别处时，启动器会补回 HUD 分屏，保留原主窗格。
+
+标题和工具摘要会遮盖常见认证头、URL 登录信息、敏感查询参数、命令行认证参数及 JSON 和变量赋值中的密钥。自动识别可能遗漏自定义格式。若需要共享终端，`CODEX_HUD_HIDE_TITLES=1` 可隐藏自动标题，`CODEX_HUD_TOOL_DETAILS=off` 可隐藏工具目标。手动标签仍会显示。显式要求隐藏标题时，若无法确认现有 HUD 已隐藏标题，连接会在展示画面前停止。先运行 `CODEX_HUD_HIDE_TITLES=1 codex-hud --reload --target SESSION_NAME`，再重新连接。旧会话缺少重建命令所需的信息时，无法通过重放旧命令来更改隐私设置，此时请用 `--new-session` 新建私密会话。
 
 使用 `--remote-auth-token-env NAME` 时，请提供已导出、非空、单行的专用变量。新建会话通过 tmux 隐藏环境变量一次性交给主窗格中的 Codex。令牌不会写进窗格启动命令。此功能要求 tmux 支持隐藏环境变量。
 
-Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根据每个前台进程的 PID、启动时间和原会话，核对新服务首次恢复的会话，再跟踪该终端后续的 `/new` 或 `/resume`。遇到两个连接同时恢复同一会话时，HUD 等待进一步的归属证据。
+Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根据每个前台进程的 PID、启动时间和原会话，核对新服务首次恢复的会话，再跟踪该终端后续的 `/new` 或 `/resume`。遇到两个连接同时恢复同一会话时，HUD 等待进一步的归属证据。启动时间推断可由后到的连接记录纠正。临时 `/side` 任务不会因交错执行而接管主会话。
 
 启动参数可以按任意顺序放在 Codex 参数之前，例如 `codex-hud --new-session --label "接口调试"`。
 
-以下按键在 HUD pane 获得焦点时使用；主 pane 中仍可通过 `Prefix+H` 切换视图。
+以下按键在 HUD pane 获得焦点时使用；主 pane 中仍可通过 `Prefix+H` 切换视图。快捷键会核对目标窗格和管理进程，旧窗格缺少登记信息时请先重载 HUD。
 
 | 按键 | 操作 |
 | --- | --- |
 | `?` | 优先显示当前视图的常用快捷键。用 `j/k` 翻页，`Esc` 关闭 |
-| `i` | 先查看目标、待处理事项和异常原因。用 `j/k` 或滚轮翻页查看完整路径和采集详情 |
+| `i` | 查看目标与异常。单会话显示绑定来源、确认程度和上次检查时间。用 `j/k` 或滚轮查看完整路径和各额度窗口的数据年龄 |
 | `r` | 修改当前 HUD 短标签；`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空 |
 | `a` | 在单会话视图打开活跃子代理列表，用 `j/k`、方向键或滚轮翻页 |
 | `Esc` | 逐层退出编辑、面板、搜索、临时列表和筛选，最后返回 Codex 主 pane |
@@ -104,7 +106,7 @@ Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根�
 
 成功回合有明确耗时且没有待答或错误时，活动行会短暂显示 `✓ Completed in … · Idle`，8 秒后恢复空闲提示。空间足够时会预留工具耗时和计数的位置，减少数字变化造成的跳动。
 
-视图、详情、工具信息、布局、短标签、筛选、分组和最近 32 个置顶会话按 tmux session 保存，重载 HUD 后继续使用。显式环境设置发生变化时优先采用新设置。短标签可替代长提示词标题，并同步到 overview：
+视图、详情、工具信息、布局、短标签、筛选、分组和最近 32 个置顶会话按 tmux session 保存，重载 HUD 后继续使用。写入失败时会重试最新设置，仍失败会提示仅本次生效。标签写入成功后才显示 `Label saved`。显式环境设置发生变化时优先采用新设置。短标签可替代长提示词标题，并同步到 overview：
 
 ```bash
 codex-hud --label "HUD review" --layout coexist --tmux-style blue-purple
@@ -125,7 +127,7 @@ HUD 参数放在 Codex 参数或控制命令前。`standard` 保留常规布局�
 
 任务标题使用加粗文字，项目与地址作为辅助信息；5／8／12 行布局都优先保留审批、失败和额度耗尽，环境清单与历史随后显示。`t` 只调整工具文本，`d` 展开历史与环境信息，`c` 切换常规／原生底栏共存布局，偏好只作用于当前 HUD。按 `r` 可直接修改当前 HUD 的标签：`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空；空标签恢复任务标题。也可以使用上面的 `--label NAME --reload --target SESSION_NAME`，单独 `--label` 是启动参数。
 
-紧凑详情将协议警告按类型汇总；`d` 展示类型名称及异常记录数量，完整详情也显示额度来源和观测时间。`--doctor --json` 提供绑定依据、CLI/Node 版本、读取位置／积压、采集器健康状态和偏好。即使没有 tmux 服务，诊断也会核验显式设置的 `CODEX_HOME` 和 `CODEX_SESSIONS_PATH`。
+紧凑详情将协议警告按类型汇总；`d` 展示类型名称及异常记录数量，完整详情也显示额度来源和每个有效窗口的观测时间。`--doctor --json` 提供绑定依据、CLI/Node 版本、读取位置／积压、采集器健康状态和偏好。即使没有 tmux 服务，诊断也会核验显式设置的 `CODEX_HOME` 和 `CODEX_SESSIONS_PATH`。
 
 `--doctor` 发现环境错误时返回非零。普通 `--doctor --json` 成功输出报告时返回 0，错误列在 `errors` 数组中。重载后可用 `--doctor --strict --json` 验收，查看 `strict.checked` 和 `strict.issues`。验收只覆盖当前安装和 Codex 数据范围。等待首条消息的就绪会话可以通过，窗格缺失、诊断过期、进程归属冲突、旧构建或持续的 SQLite 故障会导致验收失败。
 
@@ -161,7 +163,7 @@ session。方向键和滚轮按连续会话顺序移动。自身会话滚出窗�
 确认到的状态——等待审批、被 stream error 打断的回合、Codex 已退出——会随其发布的绑定
 一起传播，所以任何一块面板上都显示 `Approval`/`Interrupted`/`Exited`，而不是陈旧的
 `Thinking` 或 `Idle`；已退出的 session 排在空闲的之后。确认到的 `/clear` 或 `/new` 新会话
-也同样传播：该行显示 `Ready`，并撤下上一任务的标题、Context 和活动状态。同一线程在多个 HUD 打开时，审批和中断状态会合并。在自己的 HUD 上进入这一行会回到自己的 pane，从其他 HUD 进入时优先打开需要处理的 pane。在线行默认显示可用于 `--target` 的窗格编号，如 `%11`。按 `d` 可展开 tmux 会话名。只有日志的行标为 `log`，可用 `i` 查看详情，按回车会提示没有在线目标。
+也同样传播：该行显示 `Ready`，并撤下上一任务的标题、Context 和活动状态。同一线程在多个 HUD 打开时，审批和中断状态会合并。在自己的 HUD 上进入这一行会回到自己的 pane，从其他 HUD 进入时优先打开需要处理的 pane。在线行默认显示可用于 `--target` 的窗格编号，如 `%11`。按 `d` 可展开 tmux 会话名。只有日志的行标为 `log`，ID 前缀重复时显示能区分会话的片段。可用 `i` 查看完整 ID，按回车会提示没有在线目标。
 概览只在模型不同时显示模型列。标题取第一条实质请求，跳过单独的“你好”等问候。手动标签优先显示，搜索同时匹配标签和允许显示的原标题。长标题尽量保留首尾，方便区分同一项目的任务。单视图使用相同的标题。同一目录的多个会话在窄窗中共用一个项目名，给任务标题留出更多空间。
 异步提问送达后，活动状态旁会出现 `1 to answer`（窄概览显示 `Q1`），也能用 `f` 筛出。在提问卡片上作答，或完整引用原题并在下方回复，都会扣掉对应的一项。引用的题目必须只匹配一条已送达的待答提问。安装了 Agent Fleet 时，HUD 也会读取它为当前会话记录核实的已回答、已取消或已被替代的提问，空闲时也会更新。取消发起提问的回合会清掉该回合的待答项。任务继续运行或完成时，仍可看到待回答的问题。帮助和诊断页中，Enter 不会打开背后选中的会话。
 
@@ -190,7 +192,7 @@ session。方向键和滚轮按连续会话顺序移动。自身会话滚出窗�
 
 概览的紧凑地址列显示 `%11` 这样的完整 pane 标识，可直接用于 `--target`；完整详情保留会话名称。按 `i` 可查看完整目标、绑定状态、采集错误、日志积压与额度数据年龄；告警行也会提示该入口。
 
-预览：[目标与诊断详情](./doc/fig/inspection.svg) · [浅色终端](./doc/fig/single-light.svg) · [60 列窄窗](./doc/fig/single-narrow.svg) · [概览选中行](./doc/fig/overview-narrow.svg) · [浅色概览](./doc/fig/overview-light.svg) · [面板内改名](./doc/fig/label-edit.svg) · [窄屏分页帮助](./doc/fig/help-narrow.svg) · [5 行 coexist 容量告警](./doc/fig/coexist-pressure.svg)。预览来自实际渲染器，可用 `npm run docs:previews` 重新生成。
+预览：[目标与诊断详情](./doc/fig/inspection.svg) · [浅色终端](./doc/fig/single-light.svg) · [60 列窄窗](./doc/fig/single-narrow.svg) · [概览选中行](./doc/fig/overview-narrow.svg) · [4 行概览与告警](./doc/fig/overview-compact.svg) · [浅色概览](./doc/fig/overview-light.svg) · [面板内改名](./doc/fig/label-edit.svg) · [窄屏分页帮助](./doc/fig/help-narrow.svg) · [5 行 coexist 容量告警](./doc/fig/coexist-pressure.svg)。预览来自实际渲染器，可用 `npm run docs:previews` 重新生成。
 
 ```text
 my-project git:(main *)  gpt-5.6-sol high  fix the flaky e2e run  up 12m
@@ -215,9 +217,9 @@ Ctx: ███████▁▁▁▁▁ 55% left (70.4K) · ↻3
 
 自适应高度在需要更多内容时立即展开，受 `CODEX_HUD_HEIGHT_MAX` 和实际窗口空间限制。目标行数和布局稳定两分钟后才会收缩。临时帮助、详情页和改名不会改变高度。手动拖动的高度保留到内容需要的行数发生变化，终端缩放时仍会尽量保留。`CODEX_HUD_HEIGHT_FIT=0` 可关闭自动调整。布局更新会保留焦点，新建会话时默认选择 Codex 主 pane，沿用 tmux 服务的 `escape-time` 设置。
 
-空间有限时优先显示当前任务、审批和待答问题。空闲时已完成计划收进 `d` 完整详情。工具计数按当前回合统计，历史不全时 `≥` 表示下限。最近一次失败在本轮执行期间最多保留 60 秒。展开工具历史后，只有连续、同目标且同结果的调用才会合并。合计耗时只涵盖该组可见调用，多个工具并发时可能超过回合实际用时。
+空间有限时优先显示当前任务、审批和待答问题。计划在工具返回成功或收到明确的计划事件后生效，更新失败会保留原计划并显示失败信息。已完成的计划在空闲和新回合中收进 `d` 完整详情。工具计数按当前回合统计，历史不全时 `≥` 表示下限。最近一次失败在本轮执行期间最多保留 60 秒。展开工具历史后，只有连续、同目标且同结果的调用才会合并。合计耗时只涵盖该组可见调用，多个工具并发时可能超过回合实际用时。
 
-窄 pane 上按"整个单元"舍弃，而不是把词截断。标题行保住项目名、收缩分支名；环境行取其优先级序列中能放下的最长前缀——权限在前、清单计数在后——实在放不下就整行让出，而不是显示半句安全状态。因为取的是前缀而不是能塞就塞，把 pane 拖宽只会增加单元，短的低优先单元也不会再占掉高优先单元的位置。
+窄窗会为按钮、隐藏行数和输入光标预留空间，优先保留审批、待答问题数和退出码。完整详情按权限和环境项分行，空间足够时会列出 MCP、Skills 和 Hooks。四行总览会在宽度足够时合并额度和采集告警，为任务行留出空间。
 
 工具活动默认仍只占一行。默认 `CODEX_HUD_TOOL_DETAILS=targets`：执行类工具只显示保护隐私的**命令头部**——程序名加一个已知子命令或脚本名（如 `npm test`、`sed && rg`），不含任何参数、路径或标志；文件类工具只显示脱敏后的目标。heredoc 正文是数据不是命令：`python3 <<PY` 显示为 `python3`，正文行既不会造出假命令头，也不会抢占后续真实命令的显示名额。`full` 才显示已脱敏、限长后的完整命令摘要，`off` 隐藏目标细节，仍保留运行数量与失败结果。原始 stdout/stderr 和原始工具参数不会被保留或显示。
 
@@ -339,7 +341,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | `CODEX_HUD_SHOW_OTHER_AGENT_SKILLS` | `0` | 保留兼容；`.agents` 已计入 Codex skill 清单，不再单列 |
 | `CODEX_HUD_NOTIFY_CMD` | （未设置） | 会话进入需要人来处理的状态——等待审批、回合被打断、撞上限额（`approval-needed` / `turn-interrupted` / `limit-reached`）——或跑完一个三分钟以上的回合（`turn-completed`，payload 带 `turnDurationMs`；更短的回合结束时你多半正看着屏幕）时执行的 shell 命令；被 Codex 以错误结束的回合不论长短都改发 `turn-failed`，payload 带 `turnDurationMs` 与提供方的 `error`（`code`、`message`）。事件 JSON 通过 stdin 与 `CODEX_HUD_EVENT_JSON` 传入，事件名单独放在 `CODEX_HUD_EVENT`。只在状态跃迁时触发——启动或换绑后的首次观察只记基线不通知，同一次审批的重复检测每五分钟至多通知一次；同一回合内不同待批调用或审批提示分别通知。示例：`CODEX_HUD_NOTIFY_CMD='osascript -e "display notification \"$CODEX_HUD_EVENT\" with title \"codex-hud\""'` |
 | `CODEX_HUD_ASCII` | `0` | 使用 ASCII 进度条和状态符号 |
-| `NO_COLOR` | （未设置） | 设置任意值后禁用 ANSI 颜色 |
+| `NO_COLOR` | （未设置） | 设置非空值后禁用 ANSI 颜色 |
 | `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | running agent 的界面 timeout；只接受正 safe integer 毫秒值 |
 | `CODEX_HUD_CWD` | （未设置） | 覆盖工作目录 |
 | `CODEX_HOME` | `~/.codex` | Codex home 目录 |

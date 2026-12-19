@@ -5,7 +5,8 @@
 
 export { renderIdentityLine } from './identity-line.js';
 export { renderProjectLine } from './project-line.js';
-export { renderEnvironmentLine } from './environment-line.js';
+export { renderEnvironmentLine, renderEnvironmentRows } from './environment-line.js';
+export { renderRateLimitLine } from './quota-line.js';
 export { renderUsageLine } from './usage-line.js';
 export {
   renderToolsLine,
@@ -13,7 +14,6 @@ export {
   renderTokenLine,
   renderSessionDetailLine,
   renderTurnActivityLine,
-  renderRateLimitLine,
   renderHealthLine,
   renderProtocolNoteLine,
   renderNoteLine,
@@ -21,6 +21,5 @@ export {
   renderAgentLines,
   renderAgentSummaryLine,
   renderBindingHintLine,
-  renderToolDetailsNotice,
   toolDetailsMode,
 } from './activity-line.js';

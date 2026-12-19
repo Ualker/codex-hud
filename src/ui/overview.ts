@@ -45,6 +45,7 @@ export class OverviewView {
   private namespace = '';
   private readonly history = new CompletionHistory();
   private pendingSave = Promise.resolve();
+  constructor(private readonly onSaveError?: () => void) {}
   private peers?: { search: string; selectedId?: string; signals: Set<string> };
 
   get query(): string { return this.editor?.value ?? this.search; }
@@ -76,7 +77,10 @@ export class OverviewView {
   }
 
   private save(): void {
-    if (this.viewer) this.pendingSave = writeUiState(this.viewer, receiptsOption, this.history.checkpoint(this.namespace));
+    if (this.viewer) {
+      this.pendingSave = writeUiState(this.viewer, receiptsOption, this.history.checkpoint(this.namespace))
+        .then(() => {}, () => this.onSaveError?.());
+    }
   }
 
   flush(): Promise<void> { return this.pendingSave; }

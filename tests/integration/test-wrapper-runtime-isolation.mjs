@@ -115,6 +115,8 @@ try {
 
   const mainPid = paneValue(first.main, '#{pane_pid}');
   const oldHudPid = readPane(first.hud).pid;
+  // The command remains authoritative if an older session lost its marker.
+  tmux('set-option', '-u', '-t', first.session, '@codex_hud_hide_titles');
   for (const hook of resizeHooks) tmux('set-hook', '-t', first.session, hook + '[42]', 'set-option -q @user_local_hook yes');
   execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session], {
     cwd: fixture, env: { ...caller, CODEX_HOME: path.join(root, 'different-reload-home'),
@@ -129,6 +131,7 @@ try {
   assert.equal(readPane(first.hud).NO_COLOR, '1', 'an explicit no-color reload reaches the renderer');
   assert.equal(readPane(first.hud).CODEX_HUD_TMUX_STYLE, 'blue-purple', 'theme survives reload from an unstyled shell');
   assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '1', 'a plain reload must not reveal private titles');
+  assert.equal(option(first.session, '@codex_hud_hide_titles'), '1', 'rebuild restores the private marker');
   assert.equal(paneValue(first.main, '#{pane_pid}'), mainPid);
   const darkPid = readPane(first.hud).pid;
   execFileSync(path.join(fixture, 'bin/codex-hud'), ['--tmux-style', 'blue-purple-light', '--reload', '--target', first.session], {
@@ -141,7 +144,8 @@ try {
   assert.equal(paneValue(first.main, '#{pane_pid}'), mainPid);
   const themedPid = readPane(first.hud).pid;
   execFileSync(path.join(fixture, 'bin/codex-hud'), ['--tmux-style', 'default', '--reload', '--target', first.session], {
-    cwd: fixture, env: { ...caller, CODEX_HUD_HIDE_TITLES: '0' }, stdio: 'pipe', timeout: 15_000,
+    cwd: fixture, env: { ...caller, CODEX_HUD_HIDE_TITLES: '0',
+      CODEX_HUD_NOTIFY_CMD: "printf '%s' 'example\n CODEX_HUD_HIDE_TITLES=1 text'" }, stdio: 'pipe', timeout: 15_000,
   });
   await until(() => readPane(first.hud).pid !== themedPid, 'explicit default theme reload');
   for (const hook of resizeHooks) {
@@ -153,6 +157,11 @@ try {
   assert.equal(readPane(first.hud).CODEX_HUD_TMUX_STYLE, 'default');
   assert.equal(option(first.session, '@codex_hud_tmux_style'), 'default');
   assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '0', 'explicit 0 disables title privacy');
+  assert.equal(option(first.session, '@codex_hud_hide_titles'), '0', 'a quoted example cannot enable privacy');
+  const privacyPreview = execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session, '--dry-run'],
+    { cwd: fixture, env: caller, encoding: 'utf8', timeout: 15_000 });
+  assert.match(privacyPreview, /titles visible -> hidden/);
+  assert.doesNotMatch(privacyPreview, /printf|example/);
   assert.equal(readPane(first.hud).NO_COLOR, null, 'a corrected reload clears both the old command and server color override');
 
   const attach = () => spawn(path.join(fixture, 'bin/codex-hud'), ['--attach'],
@@ -249,6 +258,21 @@ try {
   assert.equal(paneValue(first.hud, '#{pane_height}'), '7', 'new explicit height supersedes a drag');
   assert.equal(option(first.session, '@codex_hud_manual_height'), '');
   assert.equal(option(first.session, '@codex_hud_fit_height'), '');
+  // Closing just the HUD must not create a second Codex on the next launch.
+  const beforeRepair = tmux('list-sessions', '-F', '#{session_id}');
+  tmux('detach-client', '-s', '=' + first.session);
+  tmux('kill-pane', '-t', first.hud);
+  const preview = execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session, '--dry-run'],
+    { cwd: fixture, env: caller, encoding: 'utf8', timeout: 15_000 });
+  assert.match(preview, /Would restore .*missing HUD/);
+  assert.equal(option(first.session, '@codex_hud_pane'), first.hud, 'preview keeps the original registration');
+  children.push(attach());
+  await until(() => paneValue(first.session, '#{session_attached}') === '1', 'reattach restores the missing split');
+  const replacement = option(first.session, '@codex_hud_pane');
+  assert.notEqual(replacement, first.hud);
+  assert.equal(readPane(replacement).CODEX_HUD_HIDE_TITLES, '1');
+  assert.equal(paneValue(replacement, '#{pane_height}'), '7', 'the restored split keeps the saved fixed height');
+  assert.equal(tmux('list-sessions', '-F', '#{session_id}'), beforeRepair, 'no duplicate session');
   assert.equal(paneValue(first.main, '#{pane_pid}'), mainPid);
   assert.equal(paneValue('unrelated', '#{pane_pid}'), unrelated);
   console.log('test-wrapper-runtime-isolation: PASS (roots, unset, reload, escape-time, manual height, focus)');

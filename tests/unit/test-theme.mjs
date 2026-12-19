@@ -27,6 +27,19 @@ for (const text of light.slice(0, 2)) {
   assert.ok(1.05 / (luminance + 0.05) >= 4.5, 'light accents must remain legible on white');
 }
 assert.deepEqual(render({ CODEX_HUD_THEME: 'blue-purple', NO_COLOR: '1' }), ['model', 'info', 'warning', 'error']);
+for (const TERM of ['linux', 'screen', 'tmux', 'xterm-color']) {
+  const limited = render({ TERM, COLORTERM: '', CODEX_HUD_THEME: 'blue-purple' });
+  assert.deepEqual(limited, render({ TERM, COLORTERM: '', CODEX_HUD_THEME: 'default' }));
+  assert.deepEqual(limited.slice(2), themed.slice(2), 'semantic status colors survive on a basic terminal');
+}
+assert.deepEqual(render({ TERM: 'tmux', COLORTERM: 'truecolor', CODEX_HUD_THEME: 'blue-purple' }), themed);
+const ascii = spawnSync(process.execPath, ['--input-type=module', '-e', `
+  const { icons, progressChars } = await import('./dist/render/colors.js');
+  console.log([icons.ahead, icons.behind, icons.deleted, icons.refresh, icons.multiply, icons.descendant,
+    icons.atLeast, icons.plan, icons.check, icons.cross, ...Object.values(progressChars)].join(''));
+`], { env: { ...process.env, CODEX_HUD_ASCII: '1' }, encoding: 'utf8' });
+assert.equal(ascii.status, 0, ascii.stderr);
+assert.match(ascii.stdout.trim(), /^[\x20-\x7e]+$/, 'the active status glyphs have ASCII fallbacks');
 assert.match(render({ CODEX_HUD_THEME: 'default' })[0], /\x1b\[36m/);
 console.log('test-theme: PASS');
 

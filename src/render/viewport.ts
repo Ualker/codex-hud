@@ -19,14 +19,15 @@ export function renderBuildNotice(updated: boolean | undefined, width: number): 
   return colors.dim(truncateAnsi(width >= message.length ? message : width >= short.length ? short : 'codex-hud --reload', width));
 }
 
-const hiddenRowsLabel = (hidden: number) => `+${hidden} hidden`;
+const hiddenRowsLabel = (hidden: number, width: number) =>
+  width < 32 ? `+${hidden}` : `+${hidden} hidden`;
 
 export function hiddenRowContentWidth(hidden: number, width: number): number {
-  return Math.max(0, width - hiddenRowsLabel(hidden).length - 1);
+  return Math.max(0, width - hiddenRowsLabel(hidden, width).length - 1);
 }
 
 export function markHiddenRows(line: string, hidden: number, width: number): string {
-  const indicator = colors.dim(hiddenRowsLabel(hidden));
+  const indicator = colors.dim(hiddenRowsLabel(hidden, width));
   const available = hiddenRowContentWidth(hidden, width);
   return available > 0
     ? `${truncateAnsi(line, available)} ${indicator}`

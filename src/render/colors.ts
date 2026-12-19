@@ -55,7 +55,11 @@ const palettes = new Map([
   ['blue-purple', { activity: '38;2;146;180;255', model: '38;2;185;163;227' }],
   ['blue-purple-light', { activity: '38;2;36;79;153', model: '38;2;104;67;139' }],
 ]);
-const palette = palettes.get(process.env.CODEX_HUD_THEME ?? process.env.CODEX_HUD_TMUX_STYLE ?? '');
+// Classic terminals can interpret the RGB parameters as separate SGR
+// attributes. Keep semantic colors and use the base ANSI palette there.
+const basicTerminal = /^(?:ansi|linux|vt\d+|screen|tmux|xterm|rxvt)(?:-color)?$/i.test(process.env.TERM ?? '') &&
+  !/^(?:truecolor|24bit)$/i.test(process.env.COLORTERM ?? '');
+const palette = basicTerminal ? undefined : palettes.get(process.env.CODEX_HUD_THEME ?? process.env.CODEX_HUD_TMUX_STYLE ?? '');
 const foreground = (text: string) => text;
 const accentMark = (text: string) => ansi(palette?.activity ?? '36', text);
 const accent = HIGH_CONTRAST ? foreground : accentMark;
@@ -142,11 +146,11 @@ export const progressChars = {
 export const icons = {
   // Git
   dirty: '*',
-  ahead: '↑',
-  behind: '↓',
+  ahead: ASCII_MODE ? '^' : '↑',
+  behind: ASCII_MODE ? 'v' : '↓',
   modified: '!',
   added: '+',
-  deleted: '✘',
+  deleted: ASCII_MODE ? '-' : '✘',
   untracked: '?',
   
   // Activity. The half-filled circles ◐◓◑◒ and the pause glyph ⏸ are absent
@@ -166,9 +170,11 @@ export const icons = {
   plan: ASCII_MODE ? '=' : '≡',
   // Hollow counterpart of the spinner family, for "nothing is running yet".
   pending: ASCII_MODE ? 'o' : '○',
-  bullet: '▸',
-  multiply: '×',
-  refresh: '↻',  // For compact count indicator
+  bullet: ASCII_MODE ? '>' : '▸',
+  multiply: ASCII_MODE ? 'x' : '×',
+  refresh: ASCII_MODE ? '~' : '↻',
+  descendant: ASCII_MODE ? '>' : '↳',
+  atLeast: ASCII_MODE ? '>=' : '≥',
   arrow: ASCII_MODE ? '->' : '→',  // Trend / projection
   
   // Separators

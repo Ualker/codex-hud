@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SessionFinder } from '../../dist/collectors/session-finder.js';
+import { releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
+import { getSqliteDiagnostics } from '../../dist/utils/sqlite-probe.js';
+import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
+import { executeSql } from '../helpers/sqlite.mjs';
+
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-ownership-')));
+const saved = { ...process.env };
+const main = '019fffff-0000-7000-8000-000000000001';
+const side = '019fffff-0000-7000-8000-000000000002';
+const child = '019fffff-0000-7000-8000-000000000003';
+const pid = String(process.pid);
+const daemon = String(process.ppid);
+const stamp = Math.floor(Date.now() / 1000);
+const quote = s => "'" + s.replaceAll("'", "''") + "'";
+
+function fixture(name, managed = false) {
+  const home = path.join(root, name);
+  fs.mkdirSync(home);
+  process.env.CODEX_HOME = home;
+  const db = path.join(home, 'logs_2.sqlite');
+  executeSql(db, `CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER,
+    level TEXT, target TEXT, feedback_log_body TEXT, thread_id TEXT, process_uuid TEXT);
+    CREATE INDEX idx_logs_ts ON logs(ts);
+    CREATE INDEX idx_logs_process_uuid_threadless_ts ON logs(process_uuid, ts) WHERE thread_id IS NULL;`);
+  const changes = [];
+  const finder = () => {
+    const value = new SessionFinder(root, session => changes.push(session?.sessionId ?? null), new Date());
+    const tree = { processIds: [pid], commands: ['/usr/local/bin/codex'], codexPids: [pid],
+      tuiPids: [pid], daemonPids: managed ? [daemon] : [] };
+    value.getPanePid = async () => pid;
+    value.getProcessTree = async () => tree;
+    return value;
+  };
+  const request = (id, method, thread, connection = 0, ts = stamp) => {
+    const body = `app_server.request{rpc.method="${method}" rpc.request_id=${id} app_server.connection_id=${connection} app_server.client_name="codex-tui"}: ` +
+      (thread ? 'handled' : 'app-server event: thread/started');
+    executeSql(db, `INSERT INTO logs VALUES (${id}, ${ts}, ${id}, 'INFO', 'codex_app_server::outgoing_message',
+      ${quote(body)}, ${thread ? quote(thread) : 'NULL'}, 'pid:${managed ? daemon : pid}:fixture');`);
+  };
+  const rollout = (id, hour = '00') => {
+    const now = new Date();
+    const dir = path.join(home, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'),
+      String(now.getDate()).padStart(2, '0'));
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `rollout-2026-12-19T${hour}-00-00-${id}.jsonl`);
+    fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, cwd: root, source: 'cli' } }) + '\n');
+    return file;
+  };
+  return { home, db, request, finder, changes, rollout };
+}
+
+try {
+  process.env.HOME = root;
+  process.env.XDG_STATE_HOME = path.join(root, 'state');
+  process.env.CODEX_HUD_MAIN_PANE = '%3';
+  delete process.env.CODEX_SESSIONS_PATH;
+
+  {
+    const { request, finder, rollout } = fixture('side-only');
+    request(1, 'thread/fork', side);
+    request(2, 'turn/start', side);
+    const cold = finder();
+    assert.equal(await cold.check(true), null, 'a pruned parent must not expose /side via process fallback');
+    assert.equal(cold.getDiagnostics().error, null);
+    const file = rollout(side);
+    assert.equal(await cold.noteRolloutAppeared(file), true);
+    assert.equal(cold.getCurrentSession()?.path, file, 'a persisted fork becomes selectable');
+  }
+
+  {
+    const { request, finder, rollout } = fixture('side-interleaved');
+    const file = rollout(main);
+    const warm = finder();
+    request(1, 'thread/start', main);
+    assert.equal((await warm.check(true))?.path, file);
+    request(2, 'thread/fork', side);
+    request(3, 'turn/start', side);
+    request(4, 'turn/start', main);
+    request(5, 'turn/start', side);
+    assert.equal((await warm.check())?.path, file, 'interleaved main and side turns retain their origin');
+    assert.equal((await finder().check(true))?.path, file);
+    request(6, 'thread/resume', side);
+    assert.equal((await warm.check())?.sessionId, side, 'explicit resume is a new selection');
+  }
+
+  {
+    const { db, request, finder, changes, rollout } = fixture('managed', true);
+    const client = finder();
+    const discover = client.getProcessTree;
+    let scans = 0;
+    client.getProcessTree = async () => { scans++; return discover(); };
+    request(1, 'thread/start', null);
+    assert.equal(await client.check(true), null);
+    assert.equal(client.isAwaitingSessionId(), true);
+    assert.equal(client.getDiagnostics().reliability, 'inferred');
+    assert.equal(client.daemonLink.ledger.connections.get(0).owner, undefined);
+    executeSql(db, `INSERT INTO logs VALUES (2, ${stamp}, 2, 'INFO', 'codex_tui', 'unrelated', NULL, 'pid:2147483647:other');`);
+    assert.equal(await client.check(), null);
+    assert.equal(scans, 1, 'an unrelated write does not force new ownership discovery');
+    executeSql(db, `INSERT INTO logs VALUES (3, ${stamp}, 3, 'INFO', 'codex_tui', 'connected app-server', NULL, 'pid:2147483647:other');`);
+    assert.equal(await client.check(), null, 'a competing connect line must revoke a startup guess immediately');
+    assert.equal(client.isAwaitingSessionId(), false);
+    assert.equal(client.getDiagnostics().source, 'unbound');
+    assert.equal(client.getDiagnostics().reliability, 'pending');
+    assert.match(client.getDiagnostics().waitingReason, /confirmed connection/);
+    await client.check(true);
+    assert.deepEqual(changes, [null, null], 'enter and revoke the fresh prompt exactly once each');
+    const file = rollout(main);
+    executeSql(db, `INSERT INTO logs VALUES (4, ${stamp + 5}, 4, 'INFO', 'codex_tui', 'connected app-server', NULL, 'pid:${pid}:client');`);
+    request(5, 'thread/start', main, 1, stamp + 5);
+    assert.equal((await client.check())?.path, file);
+    assert.equal(client.getDiagnostics().reliability, 'verified');
+  }
+
+  {
+    const { home, request, finder, rollout } = fixture('state');
+    const state = path.join(home, 'state_6.sqlite');
+    const oldPath = rollout(main);
+    executeSql(state, `CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);
+      INSERT INTO threads VALUES (${quote(main)}, ${quote(oldPath)});`);
+    executeSql(path.join(home, 'state_5.sqlite'), `CREATE TABLE thread_spawn_edges(child_thread_id TEXT);
+      INSERT INTO thread_spawn_edges VALUES (${quote(child)});`);
+    const before = getSqliteDiagnostics().access.failures;
+    const warm = finder();
+    request(1, 'thread/start', main);
+    assert.equal((await warm.check(true))?.path, oldPath);
+    assert.equal(warm.threadFactsCache.get(main).rank, 2, 'a path does not require the thread_source column');
+    const queries = getProbeDiagnostics().sqlite.count;
+    await warm.annotateCandidates([{ threadId: side, lastTs: Date.now() }]);
+    assert.equal(getProbeDiagnostics().sqlite.count - queries, 2, 'the next lookup uses one query per unchanged database');
+    const moved = rollout(main, '01');
+    executeSql(state, `UPDATE threads SET rollout_path=${quote(moved)};`);
+    request(2, 'thread/start', child);
+    assert.equal((await warm.check(true))?.sessionId, main);
+    assert.equal(warm.threadFactsCache.get(child).isSubagent, true, 'an edge-only schema still protects the parent');
+    warm.setDeepIdle(true);
+    warm.lastFullResolveAt = 0;
+    assert.equal((await warm.check())?.path, moved, 'looking up a child cannot renew the parent state revision');
+    assert.equal(getSqliteDiagnostics().access.failures, before, 'missing optional state fields are not failed reads');
+  }
+
+  {
+    const { db, request, finder, changes, rollout } = fixture('watermark');
+    rollout(main);
+    const file = rollout(side);
+    request(1, 'thread/start', main);
+    executeSql(db, `WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<40000)
+      INSERT INTO logs SELECT i, ${stamp}, i, 'INFO', 'codex_core',
+        'app_server.request{rpc.method="thread/read" rpc.request_id=' || i || ' app_server.connection_id=0 app_server.client_name="codex-tui"}: handled',
+        printf('019fffff-0000-7000-8000-%012d', 100+(i%50)), 'pid:${pid}:fixture' FROM n;`);
+    request(40001, 'thread/resume', side);
+    const cold = finder();
+    assert.equal(await cold.check(true), null, 'a 40,000-row prefix must not publish a stale selection');
+    assert.equal(cold.getDiagnostics().reliability, 'pending');
+    assert.match(cold.getDiagnostics().waitingReason, /catching up/i);
+    assert.deepEqual(changes, []);
+    assert.equal((await cold.check())?.path, file, 'the next poll resumes before the usual backoff expires');
+    assert.deepEqual(changes, [side]);
+    assert.equal(cold.getDiagnostics().daemonLogRowId, 40001);
+    request(40002, 'thread/resume', main);
+    executeSql(db, `INSERT INTO logs SELECT id+40001, ts, ts_nanos, level, target, feedback_log_body, thread_id,
+      process_uuid FROM logs WHERE id BETWEEN 2 AND 40000;`);
+    request(80002, 'thread/resume', side);
+    assert.equal((await cold.check())?.path, file, 'a warm binding holds its last verified selection');
+    assert.equal(cold.getDiagnostics().daemonLogRowId, 40001, 'a partial page cannot advance the published cursor');
+    assert.equal(cold.getDiagnostics().reliability, 'pending');
+    assert.equal((await cold.check())?.path, file);
+    assert.equal(cold.getDiagnostics().daemonLogRowId, 80002);
+    assert.deepEqual(changes, [side], 'no transient switch while the cursor is catching up');
+  }
+} finally {
+  await releaseIdleSqliteWorker();
+  for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+  Object.assign(process.env, saved);
+  fs.rmSync(root, { recursive: true, force: true });
+}
+console.log('test-session-ownership-regressions: PASS');

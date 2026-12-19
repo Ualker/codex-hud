@@ -35,8 +35,14 @@ try {
     }
   });
 
-  await test('sensitive header values are masked in both the title and tool details', async () => {
+  await test('nested credentials and headers are masked in titles and tool details', async () => {
     const commands = [
+      '检查 URL=https://example.test/a?token=SYNTH1&next=ok',
+      'URL="https://user:SYNTH1@example.test/?x=ok&access_token=SYNTH2"',
+      'curl -u bob:SYNTH1 --proxy-user="alice:SYNTH2" https://example.test',
+      'curl -u"bob:SYNTH1 with spaces" https://example.test',
+      'curl --user bob:SYNTH1 https://example.test',
+      'CONFIG={"secret_key":"SYNTH1","nested":{"api-key":"SYNTH2"}}',
       'curl -H "Cookie: session=SYNTH1; sid=SYNTH2; uid=SYNTH3" https://example.test',
       `curl -H 'Authorization: Digest username="SYNTH1", response="SYNTH2"' https://example.test`,
       'Authorization: Token SYNTH1\r\nSet-Cookie: id=SYNTH2; path=/SYNTH3',

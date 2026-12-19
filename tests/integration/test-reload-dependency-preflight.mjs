@@ -46,6 +46,23 @@ try {
   const owner = () => JSON.parse(Buffer.from(option('diagnostics'), 'base64').toString()).pid;
   const panes = () => tmux('list-panes', '-t', name, '-F', '#{pane_id}:#{pane_pid}:#{pane_dead}');
   const original = [panes(), owner()];
+  const rejected = (expected, overrides = {}) => {
+    for (const flags of [[], ['--dry-run']]) {
+      const result = spawnSync(wrapper, ['--reload', '--target', name, ...flags],
+        { ...opts, env: { ...env, ...overrides } });
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.match(result.stderr, expected);
+      assert.deepEqual([panes(), owner()], original, 'preflight keeps the healthy renderer running');
+    }
+  };
+  rejected(/CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS/, { CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS: '0' });
+  rejected(/CODEX_HUD_HIDE_TITLES/, { CODEX_HUD_HIDE_TITLES: 'invalid' });
+  const launcher = path.join(checkout, 'bin/codex-hud-renderer');
+  fs.renameSync(launcher, launcher + '.saved');
+  rejected(/Restore a readable, valid/);
+  fs.writeFileSync(launcher, 'if true; then\n');
+  rejected(/Restore a readable, valid/);
+  fs.renameSync(launcher + '.saved', launcher);
   const internal = path.join(checkout, 'node_modules/chokidar/handler.js');
   // Only mutate the private copy, even when the source uses linked modules.
   assert.ok(fs.realpathSync(internal).startsWith(checkout + path.sep));
@@ -65,6 +82,13 @@ try {
   process.kill(original[1], 0);
   fs.renameSync(internal + '.saved', internal);
   run('bash', '-c', 'source scripts/build-lock.sh && verify_renderer_imports "$PWD"');
+  // A server started under a different Node installation must not switch
+  // the renderer away from the Node that successfully checked the checkout.
+  const stale = dir('stale-node');
+  fs.writeFileSync(path.join(stale, 'node'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+  tmux('set-environment', '-t', name, 'PATH', stale + path.delimiter + env.PATH);
+  assert.match(run(wrapper, '--reload', '--target', name), /Reloaded HUD pane/);
+  assert.notEqual(owner(), original[1]);
   fs.appendFileSync(path.join(checkout, 'bin/codex-hud-renderer'), '\n# launcher update\n');
   const updated = JSON.parse(run(process.execPath, 'dist/doctor.js', '--json'));
   assert.notEqual(updated.hud.buildId, doctor.hud.buildId, 'launcher-only changes invalidate the resident build');

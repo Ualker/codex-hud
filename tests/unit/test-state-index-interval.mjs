@@ -37,6 +37,11 @@ try {
   fs.renameSync(file, file + '.previous');
   executeSql(file, "CREATE TABLE threads (rollout_path TEXT, archived INTEGER, updated_at INTEGER); INSERT INTO threads VALUES ('replacement',0,8);");
   assert.deepEqual(await recentIndexedRolloutPaths(5000), ['replacement']);
+  executeSql(file, 'ALTER TABLE threads RENAME TO saved; CREATE TABLE threads (rollout_path TEXT, updated_at INTEGER);' +
+    " INSERT INTO threads VALUES ('no-archive', 10);");
+  assert.deepEqual(await recentIndexedRolloutPaths(5000), ['no-archive'], 'archived is optional in older databases');
+  executeSql(file, 'DROP TABLE threads; CREATE TABLE threads(updated_at INTEGER);');
+  assert.equal(await recentIndexedRolloutPaths(5000), null, 'an index without paths is unavailable');
   const log = path.join(home, 'logs_1.sqlite');
   const first = '01a0e6ac-2c67-7550-aa6a-112ce7bfc2fe';
   const second = '01a0ebe5-3ebf-7d71-a33a-c18494544858';

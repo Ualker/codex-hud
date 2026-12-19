@@ -39,7 +39,8 @@ tmux() {
     display-message)
       if [[ "\${!#}" == '#{pane_start_command}' ]]; then
         if [[ "$FAILURE" == direct ]]; then echo "node $HUD_DIR/dist/index.js"; else echo "bash $HUD_DIR/bin/codex-hud-renderer"; fi
-      elif [[ "$FAILURE" == dead && "\${!#}" == '#{?pane_dead,dead,#{pane_pid}}' ]]; then
+      elif [[ "\${!#}" == '#{?pane_dead,dead,#{pane_pid}}' &&
+              (( "$FAILURE" == dead && "$4" == %2 ) || ( "$FAILURE" == main-dead && "$4" == %1 )) ]]; then
         echo dead
       elif [[ "$FAILURE" == missing && "$4" == %2 ]]; then
         echo ''
@@ -53,6 +54,10 @@ tmux() {
   esac
 }
 ${definition('configure_session_attachments')}
+${definition('check_renderer_launcher')}
+${definition('check_renderer_settings')}
+${definition('prepare_reload_batch')}
+${definition('save_renderer_settings')}
 ${definition('reload_hud_pane_for_session')}
 ${definition('reload_hud_all')}
 if [[ "$SCOPE" == all ]]; then
@@ -62,13 +67,13 @@ else
 fi
 `;
 for (const stored of ['yes', 'no']) {
-  for (const failure of ['none', 'dead', 'missing', 'respawn', 'startup', 'height', 'attachment', 'imports', stored === 'yes' ? 'command' : 'direct']) {
+  for (const failure of ['none', 'dead', 'main-dead', 'missing', 'respawn', 'startup', 'height', 'attachment', 'imports', stored === 'yes' ? 'command' : 'direct']) {
     const result = spawnSync('bash', ['-c', script], { encoding: 'utf8',
       env: { ...process.env, STORED: stored, FAILURE: failure, SCOPE: 'one' } });
     const succeeds = failure === 'none' || failure === 'dead';
     assert.equal(result.status, succeeds ? 0 : 1, `${stored}/${failure}: ${result.stderr}`);
     assert.equal(result.stdout.includes('Reloaded HUD pane'), succeeds, 'failure never reports success');
-    if (['height', 'command', 'attachment', 'missing', 'imports', 'direct'].includes(failure)) {
+    if (['height', 'command', 'attachment', 'missing', 'main-dead', 'imports', 'direct'].includes(failure)) {
       assert.doesNotMatch(result.stderr, /RESPAWN/, 'preparation failure must not kill the old HUD');
     }
   }

@@ -4,8 +4,9 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
-import { DaemonLedger, mapReconnectedClients, pidOfProcessUuid, reviveLedgerSnapshot,
+import { DaemonLedger, mapReconnectedClients, reviveLedgerSnapshot,
   type DaemonClient, type LedgerRow, type LedgerSnapshot } from './codex-daemon.js';
+import { pidOfProcessUuid } from './process-probes.js';
 import { invalidateInProcessTuis, logHistory, type LogHistory } from './in-process-tuis.js';
 import { ledgerPredicate, ledgerWindow } from './ledger-tail.js';
 import { verifyLegacyDaemonLedger } from './legacy-daemon-ledger.js';
@@ -43,6 +44,10 @@ function parseLedgerRows(output: string): LedgerRow[] | null {
 export class DatabaseLedger extends DaemonLedger {
   /** A complete, successful scan through the watermark of this exact revision. */
   revision: string | null = null;
+  /** A budget-limited scan still has rows left in its original window. */
+  catchingUp = false;
+  /** Excludes cursor advances over unrelated writes in the same database. */
+  lastEvidenceRowId = 0;
   sharedReadAt = Number.NEGATIVE_INFINITY;
   sharedWriteAt = Number.NEGATIVE_INFINITY;
   readonly sharedName: string;
@@ -123,7 +128,8 @@ async function mergeSharedDaemonLedger(
           const legacy = !Object.hasOwn(value, 'dbIdentity');
           if (!legacy && value.dbIdentity !== ledger.dbIdentity) return null;
           if (conflictsWithHistory(ledger.history, value.fingerprints)) return null;
-          const snapshot = reviveLedgerSnapshot(value.ledger);
+          const snapshot = reviveLedgerSnapshot(value.ledger,
+            value.ledger?.processUuid === ledger.processUuid ? ledger.ownerStartedAt : undefined);
           if (!snapshot || snapshot.lastRowId > watermark) return null;
           const current = snapshot.processUuid === ledger.processUuid;
           const prior = current ? reviveLedgerSnapshot(value.predecessor) : snapshot;
@@ -157,7 +163,7 @@ export function shareDaemonLedger(
   nowMs: number,
   retainedConnections: ReadonlySet<number>
 ): void {
-  if (!ledger.processUuid || nowMs - ledger.sharedWriteAt < LEDGER_SHARE_INTERVAL_MS) {
+  if (ledger.catchingUp || !ledger.processUuid || nowMs - ledger.sharedWriteAt < LEDGER_SHARE_INTERVAL_MS) {
     return;
   }
   ledger.sharedWriteAt = nowMs;
@@ -250,6 +256,7 @@ LIMIT ${DAEMON_LEDGER_BATCH}
     const rows = parseLedgerRows(output);
     if (!rows) return null;
     ledger.ingest(rows);
+    if (rows.length) ledger.lastEvidenceRowId = rows[rows.length - 1].id;
     if (rows.length < DAEMON_LEDGER_BATCH) {
       ledger.lastRowId = Math.max(ledger.lastRowId, watermark);
       break;
@@ -265,7 +272,9 @@ LIMIT ${DAEMON_LEDGER_BATCH}
     if (daemonLedgers.size >= 4) daemonLedgers.delete(daemonLedgers.keys().next().value!);
     daemonLedgers.set(key, ledger);
   }
-  if (ledger.lastRowId === watermark && after.version === before.version) ledger.revision = after.version;
+  ledger.catchingUp = ledger.lastRowId < watermark;
+  if (ledger.catchingUp) return ledger;
+  if (after.version === before.version) ledger.revision = after.version;
   await mergeSharedDaemonLedger(ledger, watermark, nowMs, clients);
   return ledger;
 }

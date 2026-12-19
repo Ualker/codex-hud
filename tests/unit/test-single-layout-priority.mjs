@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { renderHud } from '../../dist/render/header.js';
 import { fitLinesToViewport } from '../../dist/render/index.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
+import { rateLimitAlertKind } from '../../dist/collectors/rate-limit-windows.js';
 import {
-  rateLimitAlertKind, renderToolsLine, renderTurnActivityLine, setToolDetailsMode, visibleToolActivity,
+  renderToolsLine, renderTurnActivityLine, setToolDetailsMode, visibleToolActivity,
 } from '../../dist/render/lines/activity-line.js';
 
 const now = Date.now();

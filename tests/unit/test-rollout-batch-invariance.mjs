@@ -101,5 +101,34 @@ try {
         [['npm', 'completed'], ['git', 'completed']]);
     }
   }
-  console.log('test-rollout-batch-invariance: PASS (64 partitions, terminal/reset paths, turn isolation)');
+  // Renaming A after starting a second generic call B must not decrement
+  // B's counter. The intermediate prefix matters as much as the final turn.
+  const generic = call_id => record('response_item', {
+    type: 'function_call', name: 'search', call_id, arguments: '{}',
+  }, ++second);
+  const mcpEnd = call_id => record('event_msg', {
+    type: 'mcp_tool_call_end', turn_id: 'parallel', call_id,
+    invocation: { server: 'docs', tool: 'search' }, result: { Ok: {} },
+  }, ++second);
+  for (const maxRecent of [1, 10]) {
+    fs.writeFileSync(file, encode([canonicalSessionMeta(), start('parallel'), generic('a')]));
+    const incremental = new RolloutParser(maxRecent);
+    incremental.setRolloutPath(file);
+    const prior = await incremental.parse();
+    for (const [index, records] of [[generic('b'), mcpEnd('a')], [output('b')], [mcpEnd('b')]].entries()) {
+      fs.appendFileSync(file, encode(records));
+      const updated = await incremental.parse();
+      const cold = new RolloutParser(maxRecent);
+      cold.setRolloutPath(file);
+      const activity = updated.toolActivity;
+      assert.deepEqual(activity, (await cold.parse()).toolActivity);
+      assert.equal(activity.totalCalls, 2);
+      assert.equal(activity.turn.calls, 2);
+      assert.deepEqual(activity.callsByType, index < 2 ? { search: 1, 'docs/search': 1 } : { 'docs/search': 2 });
+      if (maxRecent === 10) assert.deepEqual(activity.recentCalls.map(call => call.id), ['a', 'b']);
+      assert.deepEqual(prior.toolActivity.callsByType, { search: 1 }, 'published snapshots are immutable');
+      assert.equal(prior.toolActivity.recentCalls[0].status, 'running');
+    }
+  }
+  console.log('test-rollout-batch-invariance: PASS (64 partitions, terminal/reset paths, turn isolation, parallel MCP)');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

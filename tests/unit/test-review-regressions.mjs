@@ -89,15 +89,15 @@ try {
     assert.match(line, /6 tools running/);
     assert.ok(visualLength(line) <= width);
   }
-  cycleToolDetailsMode(now); // targets -> full
+  cycleToolDetailsMode(); // targets -> full
   assert.match(stripAnsi(renderTokenLine(data)), /cache:/);
-  cycleToolDetailsMode(now); // full -> off
+  cycleToolDetailsMode(); // full -> off
   assert.match(stripAnsi(renderToolsLine(result.toolActivity, 60)), /6 tools running/);
   fs.appendFileSync(file, Array.from({ length: 6 }, (_, i) => record('response_item', {
     type: 'function_call_output', call_id: `call-${i}`, output: 'Process exited with code 0',
   })).join(''));
   assert.equal((await parser.parse()).toolActivity.runningCalls.length, 0, 'completed calls leave the live count');
-  cycleToolDetailsMode(now); // off -> targets
+  cycleToolDetailsMode(); // off -> targets
 
   const homeA = path.join(root, 'home-a');
   const homeB = path.join(root, 'home-b');

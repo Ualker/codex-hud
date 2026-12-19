@@ -10,7 +10,7 @@ import {
   renderProtocolNoteLine,
   renderRateLimitLine,
   renderTurnActivityLine,
-} from '../../dist/render/lines/activity-line.js';
+} from '../../dist/render/lines/index.js';
 
 const now = Date.parse('2026-07-30T12:00:10.000Z');
 const data = {

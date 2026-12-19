@@ -56,4 +56,64 @@ late.ingest([{
 assert.equal(late.connections.get(5).events.at(-1).threadId, null, 'a late response cannot undo /clear');
 late.ingest([response(33)]);
 assert.equal(late.connections.get(5).events.at(-1).threadId, threadId, 'a later explicit resume still wins');
+
+// A timing-only assignment must remain reversible after a sibling reloads
+// the ledger, including when an older HUD wrote the cached owner.
+const guess = new DaemonLedger('500');
+guess.ingest([{
+  id: 1, tsMs: epoch + 500, processUuid: 'pid:500:daemon', threadId,
+  body: 'app_server.request{rpc.method="thread/start" rpc.request_id=1 app_server.connection_id=3 app_server.client_name="codex-tui"}',
+}]);
+const potential = [clients[0], { pid: '42', startMs: Number.NaN }];
+const inferred = new Set();
+const assign = (book, candidates) => mapConnectionsToClients(candidates, book.connections, book.connectedAtMs,
+  epoch + 1000, undefined, { daemonStartedAtMs: epoch - 10_000, inferred });
+assert.equal(assign(guess, potential).size, 0, 'a client without a birth time cannot be excluded by timing');
+const guessed = assign(guess, potential.slice(0, 1));
+assert.deepEqual(guessed, new Map([['41', 3]]));
+assert.deepEqual(inferred, new Set(['41']));
+guess.pairOwners(potential, guessed, inferred);
+const clean = JSON.parse(JSON.stringify(guess.snapshot()));
+assert.equal(clean.connections[0][1].owner, undefined);
+const old = structuredClone(clean);
+delete old.confirmedOwners;
+old.connections[0][1].owner = clients[0];
+for (const raw of [old, clean]) {
+  const book = new DaemonLedger('500');
+  book.processUuid = guess.processUuid;
+  book.merge(reviveLedgerSnapshot(raw, epoch - 10_000));
+  assert.equal(book.connections.get(3).owner, undefined);
+  book.ingest([{ id: 2, tsMs: epoch + 501, processUuid: 'pid:42:client', threadId: '', body: 'connected app-server' }]);
+  const owners = [clients[0], { pid: '42', startMs: epoch + 100 }];
+  const corrected = assign(book, owners);
+  assert.deepEqual(corrected, new Map([['42', 3]]));
+  assert.equal(inferred.size, 0);
+  book.pairOwners(owners, corrected, inferred);
+  book.connectedAtMs.clear();
+  assert.deepEqual(reviveLedgerSnapshot(book.snapshot()).connections[0][1].owner, owners[1],
+    'a confirmed owner survives loss of the supporting line');
+}
+old.connectedAtMs.push(['41', epoch + 490]);
+assert.deepEqual(reviveLedgerSnapshot(old).connections[0][1].owner, clients[0], 'a legacy connect line is sufficient');
+old.connectedAtMs.length = 0;
+old.connections[0][1].owner = { pid: '41', startMs: epoch - 30_000 };
+assert.deepEqual(reviveLedgerSnapshot(old, epoch).connections[0][1].owner, old.connections[0][1].owner,
+  'a legacy reconnect predating the daemon was never a startup guess');
+
+// Page boundaries must not change selection order or the initial anchor,
+// including a successful start that receives its ID later in the batch.
+const page = Array.from({ length: 4000 }, (_, id) => ({
+  id: id + 1, tsMs: epoch + id, processUuid: 'pid:500:test', target: 'codex_app_server::outgoing_message',
+  threadId: id ? 'task-' + id % 16 : '',
+  body: `app_server.request{rpc.method="${id < 2 ? 'thread/start' : 'thread/resume'}" rpc.request_id=${id || 1} ` +
+    'app_server.connection_id=7 app_server.client_name="codex-tui"}: ' + (id ? 'handled' : 'app-server event: thread/started'),
+}));
+const whole = new DaemonLedger('500'), paged = new DaemonLedger('500');
+whole.ingest(page);
+paged.ingest(page.slice(0, 1));
+paged.ingest(page.slice(1, 2000));
+paged.ingest(page.slice(2000));
+assert.deepEqual(whole.snapshot(), paged.snapshot());
+assert.equal(whole.connections.get(7).initial.threadId, 'task-1');
+assert.equal(whole.connections.get(7).events.length, 3999);
 console.log('test-daemon-startup-timing: PASS');

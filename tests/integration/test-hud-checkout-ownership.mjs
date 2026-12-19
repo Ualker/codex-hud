@@ -111,6 +111,17 @@ try {
     assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), userPid);
     assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
   }
+  const app = path.join(project, 'dist', 'index.js');
+  fs.mkdirSync(path.dirname(app));
+  fs.writeFileSync(app, 'setInterval(() => {}, 1000);');
+  tmux('respawn-pane', '-k', '-t', pane, 'node', app);
+  const appPid = tmux('display', '-pt', pane, '#{pane_pid}');
+  for (const action of ['--toggle-mode', '--cycle-details']) {
+    assert.throws(() => control(a, 'codex-hud', action, '--target', reused),
+      error => error.status !== 0 && error.stderr.includes('No signal sent'));
+    assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), appPid);
+    assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
+  }
   tmux('kill-session', '-t', reused);
   control(a, 'codex-hud-uninstall');
   assert.equal(toggle(), userKey, 'uninstall must leave the custom binding intact');

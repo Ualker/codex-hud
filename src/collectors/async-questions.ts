@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { EventMsgPayload, ResponseItemPayload, RolloutLine } from '../types.js';
-import { asRecord, isTurnStart } from '../protocol/rollout-record.js';
+import { asRecord, isTurnStart, responseTurnId } from '../protocol/rollout-record.js';
 
 type QuestionId = { call: string; index: number };
 export type QuestionEvent =
@@ -83,9 +83,8 @@ export function questionEvent(record: RolloutLine, awaitingReceipt?: (call: stri
     const questions = asRecord(decoded(item.arguments))?.questions;
     if (!Array.isArray(questions) || !questions.length ||
         !questions.every(q => typeof q?.title === 'string' && q.title.trim())) return;
-    const turn = asRecord(item.internal_chat_message_metadata_passthrough)?.turn_id;
     return { kind: 'request', call, askedAtMs: questionTimeMs(record.timestamp),
-      quoteKeys: questions.map(q => quoteKey(q.title)), turn: typeof turn === 'string' ? turn : undefined };
+      quoteKeys: questions.map(q => quoteKey(q.title)), turn: responseTurnId(item) };
   }
   if (item.type === 'function_call_output' && call) {
     const known = awaitingReceipt?.(call);

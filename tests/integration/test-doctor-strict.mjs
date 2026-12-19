@@ -79,6 +79,19 @@ try {
   const text = command('--strict');
   assert.equal(text.status, 0, text.stdout + text.stderr);
   assert.match(text.stdout, /passed.*2 HUDs/);
+  publish(a, {}, { reliability: 'pending', waitingReason: 'Catching up on connection history' });
+  strict(['binding-pending']);
+
+  // Stale freshPrompt publications cannot override an explicit loss of
+  // ownership. On Linux, all three generations come from /proc, not ps.
+  publish(a, {}, { tuiPid: pid(a.main), tuiStartedAt: 1, daemonProcessUuid: 'pid:2147483647:gone',
+    daemonConnectionId: 2 }, { ownerStartedAt: 1 });
+  publish(b, {}, { sessionId: null, source: 'unbound', awaitingSessionId: false,
+    waitingReason: 'Waiting for confirmed connection ownership' }, { freshPrompt: true });
+  strict(['client-generation', 'binding-generation', 'daemon-unverified', 'unbound']);
+  publish(a, {}, { daemonProcessUuid: 'pid:' + pid(a.main) + ':live', daemonConnectionId: 1, daemonStartedAt: 1 });
+  publish(b, {}, { sessionId: null, source: 'unbound', awaitingSessionId: false }, { freshPrompt: true });
+  strict(['daemon-generation', 'unbound']);
 
   // A live renderer can publish a fresh status while the binder has stalled
   // or its reported TUI no longer exists in the process table.

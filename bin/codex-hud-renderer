@@ -5,9 +5,17 @@ set -u
 # flags. Enforce the same boundary on every launch, including crash recovery.
 unset CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN
 HUD_RUNTIME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+node_bin=node
 # A batch reload replays this pane's own command. Its original working
 # directory may have changed since launch via /resume or a worktree switch.
 if [[ -n "${CODEX_HUD_TMUX_SESSION:-}" ]]; then
+    # Keep the executable that passed preflight, even when replaying an old
+    # command on a long-lived tmux server with a different PATH.
+    selected=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$CODEX_HUD_TMUX_SESSION" @codex_hud_node) || exit 1
+    if [[ -n "$selected" ]]; then node_bin="$selected"; fi
+    if [[ -n "${TMUX_PANE:-}" ]]; then
+        tmux set-option -pq -t "$TMUX_PANE" @codex_hud_supervisor "$$" || exit 1
+    fi
     saved_cwd=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$CODEX_HUD_TMUX_SESSION" @codex_hud_cwd) || exit 1
     if [[ "$saved_cwd" == /* && ! "$saved_cwd" -ef "$PWD" ]]; then
         cd -- "$saved_cwd" || exit 1
@@ -28,7 +36,7 @@ trap stop_renderer TERM INT HUP
 while :; do
     started=$SECONDS
     # Explicit stdin redirection prevents a background shell job getting /dev/null.
-    node "$HUD_RUNTIME_DIR/dist/index.js" <&0 &
+    "$node_bin" "$HUD_RUNTIME_DIR/dist/index.js" <&0 &
     renderer_pid=$!
     wait "$renderer_pid"
     status=$?

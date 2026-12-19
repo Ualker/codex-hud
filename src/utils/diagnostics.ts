@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { attentionKind } from './detector-phases.js';
+import { exactSession } from './tmux-server.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './diagnostics-contract.js';
 import type { HudData, PeerSummary } from '../types.js';
 
@@ -11,7 +12,7 @@ type Attention = keyof PeerSummary;
 type DiagnosticData = {
   startedAt: Date;
   binding: { lastCheckAt: number | null; sessionId: string | null; lastChange?: { at: Date; reason: string };
-    publicationPending?: boolean };
+    publicationPending?: boolean; reliability?: string; waitingReason?: string };
   namespace: string;
   attention?: Attention;
   sample: () => object;
@@ -90,7 +91,8 @@ export function publishDiagnostics(
   const id = data.binding.sessionId;
   const kind = data.attention;
   const signal = kind && id ? kind + ':' + id : '';
-  const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending]);
+  const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending,
+    data.binding.reliability, data.binding.waitingReason]);
   if (!firstCheck && bindingKey === previousBinding && single === previousSingle && signal === previousSignal &&
       now >= lastWrite && now - lastWrite < PERIOD_MS) return;
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64');
@@ -99,11 +101,12 @@ export function publishDiagnostics(
     schemaVersion: 1, pid: process.pid, parentPid: process.ppid,
     node: process.version, updatedAt: new Date(now), ...status, ...sample(),
   });
-  const args = ['set-option', '-q', '-t', session, DIAGNOSTICS_OPTION, payload];
+  const target = exactSession(session);
+  const args = ['set-option', '-t', target, DIAGNOSTICS_OPTION, payload];
   if (signal || previousSignal || !lastWrite) {
     const status = id && kind ? encode({ namespace: data.namespace, id, kind, at: now,
       pid: process.pid, parent: process.ppid } satisfies Peer) : '';
-    args.push(';', 'set-option', '-q', '-t', session, ATTENTION_OPTION, status);
+    args.push(';', 'set-option', '-t', target, ATTENTION_OPTION, status);
   }
   if (single) args.push(';', 'list-panes', '-a', '-F', peerFormat);
   inFlight = true;

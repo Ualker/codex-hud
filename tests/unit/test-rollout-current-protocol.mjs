@@ -433,6 +433,54 @@ try {
     assert.equal(result.turnActivity.phase, 'idle');
     assert.equal(isCompletedTurnNotifiable(result.turnActivity.phase, result.turnActivity.lastTurnDurationMs), true);
   }
+  const late = (ms, fields) => ({
+    timestamp: new Date(base + ms).toISOString(), type: 'response_item',
+    payload: { internal_chat_message_metadata_passthrough: { turn_id: 'next' }, ...fields },
+  });
+  const settled = await parser.parse();
+  appendRecords([evt(base + 491000, { type: 'task_started', turn_id: 'next', started_at: Math.floor(base / 1000) })]);
+  assert.deepEqual((await parser.parse()).turnActivity, settled.turnActivity, 'a replayed start cannot reopen a completed turn');
+  appendRecords([evt(base + 491000, { type: 'agent_reasoning', turn_id: 'next' }),
+    evt(base + 491500, { type: 'plan_update', turn_id: 'next', plan: [] }),
+    late(492000, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'late' }] }),
+    evt(base + 493000, { type: 'mcp_tool_call_begin', turn_id: 'next', call_id: 'late',
+      invocation: { server: 'stale', tool: 'late' } })]);
+  const unchanged = await parser.parse();
+  assert.deepEqual(unchanged.turnActivity, settled.turnActivity);
+  assert.deepEqual(unchanged.planProgress, settled.planProgress);
+  assert.deepEqual(unchanged.toolActivity, settled.toolActivity);
+  assert.deepEqual(unchanged.lastEventTime, settled.lastEventTime);
+  const plan = step => [{ step, status: 'in_progress' }];
+  appendRecords([evt(base + 500000, { type: 'task_started', turn_id: 'current' }),
+    evt(base + 501000, { type: 'plan_update', turn_id: 'current', plan: plan('current') })]);
+  const current = await parser.parse();
+  appendRecords([late(502000, { type: 'message', role: 'assistant' }),
+    evt(base + 502500, { type: 'turn_aborted', turn_id: 'next' }),
+    evt(base + 502750, { type: 'task_complete', turn_id: 'next' }),
+    evt(base + 503000, { type: 'plan_update', turn_id: 'next', plan: plan('old') }),
+    late(504000, { type: 'function_call', call_id: 'late', name: 'exec_command', arguments: '{}' })]);
+  for (const result of [await parser.parse(), await reopened.fullParse()]) {
+    assert.deepEqual(result.turnActivity, current.turnActivity);
+    assert.deepEqual(result.planProgress, current.planProgress);
+    assert.deepEqual(result.toolActivity, current.toolActivity);
+    assert.deepEqual(result.lastAssistantMessageTime, current.lastAssistantMessageTime);
+    assert.deepEqual(result.lastEventTime, current.lastEventTime);
+  }
+  for (const [idx, error] of [{ codex_error_info: { server_error: { code: 502 } } }, 'disconnect', {}].entries()) {
+    const turn_id = 'failed-' + idx;
+    appendRecords([evt(base + 510000 + idx * 500000, { type: 'turn_started', turn_id }),
+      evt(base + 810000 + idx * 500000, { type: 'task_complete', turn_id, duration_ms: 300000, error }),
+      evt(base + 811000 + idx * 500000, { type: 'agent_message', turn_id })]);
+    const { turnActivity } = await parser.parse();
+    assert.equal(turnActivity.phase, 'failed', 'a new provider error shape still means failure');
+    assert.deepEqual(turnActivity.lastTurnError, { code: 'unknown' });
+    assert.equal(isCompletedTurnNotifiable(turnActivity.phase, turnActivity.lastTurnDurationMs), false);
+  }
+  appendRecords([evt(base + 2000000, { type: 'task_started', turn_id: 'failed-2' })]);
+  const restarted = (await parser.parse()).turnActivity;
+  assert.equal(restarted.phase, 'thinking', 'a later explicit start is authoritative even if the ID is reused');
+  assert.equal(restarted.lastTurnError, undefined);
+  assert.equal(restarted.turnStartedAtMs, base + 2000000);
   console.log('test-rollout-current-protocol: PASS');
 } finally {
   const resolvedRoot = fs.realpathSync(tempRoot);

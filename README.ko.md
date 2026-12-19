@@ -45,6 +45,8 @@ Windows 지원은 Ubuntu WSL을 통해 `feature/windows-support-dual-entry` bran
 
 `codex-hud --reload --all-dirs --dry-run` 으로 같은 tmux 서버, 설치 경로 및 Codex 데이터 범위의 대상을 미리 확인합니다. `--dry-run` 을 빼면 다시 불러옵니다. `--outdated` 는 빌드 지문이 서로 다르다고 확인된 HUD에만 적용됩니다. 기존 버전에서 처음 업데이트할 때는 이 옵션을 빼세요.
 
+미리보기에서 대상 창, 빌드, 제목 공개 설정, 높이, 알림 사용 여부, Node 경로와 차단 사유를 확인할 수 있습니다. HUD 창만 닫았다면 `codex` 로 분리된 세션에 다시 연결하거나 `codex-hud --reload --target SESSION_NAME` 을 실행하세요. 기존 창과 시작 정보를 확인할 수 있으면 기본 창을 유지한 채 HUD를 복원합니다. 단일 화면에서 `i` 를 누르면 세션 연결 근거와 각 사용량 한도의 갱신 시점을 볼 수 있습니다.
+
 ![Codex HUD — 멀티 세션 개요](./doc/fig/overview.svg)
 
 **Q: tmux를 수동으로 설정해야 하나요?**

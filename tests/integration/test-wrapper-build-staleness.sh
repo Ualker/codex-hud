@@ -14,7 +14,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$TEMP_ROOT/bin" "$TEMP_ROOT/src/collectors" "$TEMP_ROOT/dist" "$TEMP_ROOT/node_modules"
-cp "$ROOT_DIR/bin/codex-hud" "$TEMP_ROOT/bin/codex-hud"
+cp "$ROOT_DIR/bin/codex-hud" "$ROOT_DIR/bin/codex-hud-renderer" "$TEMP_ROOT/bin/"
 cp -R "$ROOT_DIR/bin/lib" "$TEMP_ROOT/bin/"
 mkdir -p "$TEMP_ROOT/scripts"
 cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/build.mjs" "$ROOT_DIR/scripts/build-identity.mjs" "$ROOT_DIR/scripts/build-identity.d.mts" \

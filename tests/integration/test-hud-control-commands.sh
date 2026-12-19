@@ -77,14 +77,17 @@ session_hash="$(hash_cwd "$PROJECT_DIR")"
 session_name="codex-hud-control-project-${session_hash}-20990101000000-test"
 cat > "$TEST_ROOT/bin/node" <<'EOF'
 #!/bin/sh
-exec "$HUD_TEST_NODE" "$HUD_TEST_HELPER"
+if [ "$1" = "$HUD_TEST_RENDERER" ]; then exec "$HUD_TEST_NODE" "$HUD_TEST_HELPER"; fi
+exec "$HUD_TEST_NODE" "$@"
 EOF
 chmod +x "$TEST_ROOT/bin/node"
+export HUD_TEST_NODE="$(command -v node)" HUD_TEST_RENDERER="$ROOT_DIR/dist/index.js"
+export PATH="$TEST_ROOT/bin:$PATH"
 # Keep the actual renderer supervisor as parent. The old-style pane command
 # is recognizable even though it lacks the stored cwd and start-time options.
-main_pane="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" HUD_TEST_NODE="$(command -v node)" \
+main_pane="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" \
   HUD_TEST_HELPER="$HELPER_FILE" HUD_TEST_DIAGNOSTICS="$ROOT_DIR/tests/helpers/fixture-diagnostics.mjs" \
-  HUD_TEST_COUNTER="$COUNTER_FILE" HUD_TEST_SIGNAL="$SIGNAL_FILE" PATH="$TEST_ROOT/bin:$PATH" \
+  HUD_TEST_COUNTER="$COUNTER_FILE" HUD_TEST_SIGNAL="$SIGNAL_FILE" \
   CODEX_HUD_TMUX_SESSION="$session_name" HUD_TEST_THREAD_ID=original tmux -f /dev/null \
   new-session -d -s "$session_name" -P -F '#{pane_id}' 'exec sleep 120')"
 fixture_command="cd / && exec env CODEX_HUD_MAIN_PANE=$main_pane PATH=$(printf '%q' "$TEST_ROOT/bin:$PATH") bash $(printf '%q' "$ROOT_DIR/bin/codex-hud-renderer")"
@@ -110,6 +113,30 @@ for control in --kill --reload --toggle-mode --cycle-details; do
   grep -q -- '--target' "$TEST_ROOT/ambiguous.log"
 done
 fixture_socket="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux display-message -p -t "$hud_pane" '#{socket_path}')"
+
+binding="$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux show-option -qv -t "$session_name" @codex_hud_bound)"
+birth_binding() {
+  node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const { readProcStartTimes, readProcessTable, processTableStarts } = await import(pathToFileURL(process.argv[1]));
+    const binding = JSON.parse(Buffer.from(process.argv[2], "base64"));
+    const pid = String(binding.ownerPid);
+    let starts = readProcStartTimes([pid]);
+    if (!starts) { await readProcessTable(); starts = (await processTableStarts()).births; }
+    binding.ownerStartedAt = starts.get(pid) + Number(process.argv[3]);
+    if (!Number.isFinite(binding.ownerStartedAt)) throw new Error("missing fixture birth");
+    process.stdout.write(Buffer.from(JSON.stringify(binding)).toString("base64"));
+  ' "$ROOT_DIR/dist/collectors/process-probes.js" "$binding" "$1"
+}
+env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-option -t "$session_name" @codex_hud_bound "$(birth_binding -1000)"
+if env -u TMUX TMUX_TMPDIR="$TMUX_DIR" "$ROOT_DIR/bin/codex-hud" --cycle-details --target "$session_name" \
+    >"$TEST_ROOT/recycled.log" 2>&1; then
+  echo "A recycled PID must not receive a signal" >&2
+  exit 1
+fi
+grep -q 'start time changed' "$TEST_ROOT/recycled.log"
+[[ ! -e "$SIGNAL_FILE" ]]
+env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux set-option -t "$session_name" @codex_hud_bound "$(birth_binding 0)"
 
 (cd "$PROJECT_DIR" && env TMUX="$fixture_socket,0,0" TMUX_PANE="$hud_pane" TMUX_TMPDIR="$TMUX_DIR" \
   "$ROOT_DIR/bin/codex-hud" --toggle-mode >/dev/null)

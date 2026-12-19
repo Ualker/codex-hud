@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {
   renderToolsLine,
   cycleToolDetailsMode,
-  renderToolDetailsNotice,
 } from '../../dist/render/lines/activity-line.js';
+import { renderToStdout, invalidateRenderedFrame } from '../../dist/render/index.js';
 import { stripAnsi } from '../../dist/render/colors.js';
 
 process.env.CODEX_HUD_TOOL_DETAILS = 'targets';
@@ -51,31 +51,41 @@ assert.ok(
   'a runtime override takes precedence over the environment variable'
 );
 
-// Cycling to `off` removes the tool row entirely, and nothing else on screen
-// says which key brought it back. A short-lived receipt confirms the mode.
-{
-  // Past the notices the cycles above already armed on the real clock.
-  const at = Date.now() + 60_000;
-  assert.equal(
-    renderToolDetailsNotice(80, at),
-    null,
-    'no notice without a recent mode change'
-  );
-
-  const mode = cycleToolDetailsMode(at);
-  const notice = stripAnsi(renderToolDetailsNotice(80, at + 500));
-  assert.ok(notice.includes(mode), 'the notice names the mode just selected');
-  assert.match(notice, /press t to cycle/, 'the notice names the key');
-
-  assert.ok(
-    renderToolDetailsNotice(80, at + 2999) !== null,
-    'the notice stays up long enough to read'
-  );
-  assert.equal(
-    renderToolDetailsNotice(80, at + 3000),
-    null,
-    'the notice expires instead of occupying the row for good'
-  );
+// The same UI notice is used by keyboard and CLI. The renderer must not
+// also start a private timer that takes a row away from the quota.
+const data = {
+  config: {}, git: { isGitRepo: false }, project: { cwd: '/work', projectName: 'demo' },
+  session: { title: 'Verify', sandboxMode: 'danger-full-access', approvalPolicy: 'never' },
+  turnActivity: { phase: 'idle', since: new Date(), lastActivityAt: new Date() },
+  contextUsage: { percent: 20, used: 20, total: 100 },
+  rateLimits: { primary: { window_minutes: 300, used_percent: 35, resets_at: Date.now() / 1000 + 3600 } },
+};
+function frame(uiNotice) {
+  const write = process.stdout.write;
+  process.stdout.columns = 60;
+  process.stdout.rows = 4;
+  let text = '';
+  process.stdout.write = chunk => { text += chunk; return true; };
+  invalidateRenderedFrame();
+  try {
+    renderToStdout({ ...data, uiNotice });
+  } finally {
+    process.stdout.write = write;
+  }
+  return stripAnsi(text);
+}
+const initial = frame();
+assert.match(initial, /5h 65% left/);
+assert.doesNotMatch(initial, /tool details|Tool text/);
+for (const expected of ['full', 'off', 'targets']) {
+  const mode = cycleToolDetailsMode();
+  assert.equal(mode, expected);
+  const painted = frame('Tool text: ' + mode + ' · t cycle');
+  assert.ok(painted.includes('Tool text: ' + mode), 'feedback identifies the selected tool text mode');
+  assert.match(painted, /t cycle/);
+  assert.equal(painted.match(/tool details:|Tool text:/gi)?.length, 1);
+  assert.match(painted, /5h 65% left/, 'the quota retains its row');
+  assert.doesNotMatch(frame(), /tool details|Tool text/, 'clearing the notice clears all feedback');
 }
 
 console.log('test-tool-details-cycle: PASS');

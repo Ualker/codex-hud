@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { displayedOverviewRow, displayedOverviewRowAt, headerControlAt, invalidateRenderedFrame,
   renderToStdout } from '../../dist/render/index.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
+import { overviewKey } from '../../dist/collectors/overview-snapshot.js';
 
 const sessions = Array.from({ length: 7 }, (_, i) => ({
   id: 'task-id-' + i, projectName: 'prj', cwd: '/work/prj',
@@ -58,4 +59,29 @@ const busy = paint(48, 3, { ...selectedLog, collectorHealth: { overview: { statu
   rateLimits: { primary: { used_percent: 100, window_minutes: 300, resets_at: Math.round(Date.now() / 1000) + 3600 } } });
 assert.match(busy.frame, /Log only/);
 assert.match(busy.frame, /0% left/);
+const exhausted = { ...data, rateLimits: {
+  primary: { used_percent: 100, window_minutes: 300 },
+  secondary: { used_percent: 100, window_minutes: 10080 },
+} };
+assert.match(paint(25, 4, exhausted).frame.split('\n')[0], /5h 0% 7d 0%.*\[view\] \[\?\]/);
+const both = paint(139, 4, { ...exhausted, collectorHealth: { overview: { status: 'error' } } });
+assert.match(both.frame.split('\n')[0], /5h 0%.*7d 0%.*overview/i);
+assert.ok(displayedOverviewRowAt(3) && displayedOverviewRowAt(4), 'two targets stay actionable below both alerts');
+const same = sessions.slice(0,3).map((item, i) => ({
+  ...item, tmuxSession: undefined, tmuxPane: undefined, title: '继续', id: '01a27cef-aaaa-7666-9999-12345678900' + i,
+}));
+const duplicate = paint(139, 4, { ...data, overviewSelfSessionId: undefined, overviewSelectionId: same[0].id,
+  overview: { ...data.overview, sessions: same } });
+assert.equal(new Set(duplicate.frame.match(/log \w{8}/g)).size, 3, 'same timestamp, same title, three distinct addresses');
+const tmux = process.env.TMUX;
+try {
+  process.env.TMUX = '/tmp/with,commas/socket,123,4';
+  const key = overviewKey('demo');
+  process.env.TMUX = '/tmp/with,commas/socket,123,5';
+  assert.equal(overviewKey('demo'), key);
+  process.env.TMUX = '/tmp/with,commas/socket,456,5';
+  assert.notEqual(overviewKey('demo'), key);
+} finally {
+  if (tmux === undefined) delete process.env.TMUX; else process.env.TMUX = tmux;
+}
 console.log('test-overview-feedback: PASS');

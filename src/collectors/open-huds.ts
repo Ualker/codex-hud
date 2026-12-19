@@ -17,6 +17,7 @@ import { execFile } from 'child_process';
 
 import { startProbe } from '../utils/probe-latency.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { exactSession } from '../utils/tmux-server.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { isProcessAlive } from './codex-liveness.js';
 
@@ -210,7 +211,7 @@ export async function publishHudBinding(
     if (payload) {
       payload.ownerStartedAt = await getOwnerStart();
       const value = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
-      if (await tmux(['set-option', '-t', tmuxSession, '-q', BOUND_OPTION, value]) !== null) {
+      if (await tmux(['set-option', '-t', exactSession(tmuxSession), BOUND_OPTION, value]) !== null) {
         publishedValues.set(tmuxSession, value);
         return true;
       }
@@ -231,7 +232,7 @@ async function clearPublishedBinding(tmuxSession: string): Promise<boolean> {
   if (!expected) {
     // A killed predecessor cannot run its shutdown handler. A fresh,
     // unbound HUD may remove that advertisement, but never a live owner's.
-    const stored = await tmux(['show-option', '-qv', '-t', tmuxSession, BOUND_OPTION]);
+    const stored = await tmux(['show-option', '-qv', '-t', exactSession(tmuxSession), BOUND_OPTION]);
     if (stored === null) return false;
     expected = stored.trim();
     if (!expected) return true;
@@ -239,10 +240,10 @@ async function clearPublishedBinding(tmuxSession: string): Promise<boolean> {
     if (!old?.ownerPid || (old.ownerPid !== process.pid &&
         (await liveOwners([old], { keepUnverified: true })).has(old))) return true;
   }
-  const target = tmuxSession.replace(/'/g, "'\\''");
-  const result = await tmux(['if-shell', '-F', '-t', tmuxSession,
+  const target = exactSession(tmuxSession).replace(/'/g, "'\\''");
+  const result = await tmux(['if-shell', '-F', '-t', exactSession(tmuxSession),
     `#{==:#{${BOUND_OPTION}},${expected}}`,
-    `set-option -q -t '${target}' ${BOUND_OPTION} ''`]);
+    `set-option -t '${target}' ${BOUND_OPTION} ''`]);
   if (result === null) return false;
   publishedValues.delete(tmuxSession);
   return true;

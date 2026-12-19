@@ -4,8 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { RolloutParser } from '../../dist/collectors/rollout.js';
-import { retainRateLimitWindows } from '../../dist/collectors/rate-limit-windows.js';
-import { rateLimitAlertKind } from '../../dist/render/lines/activity-line.js';
+import { retainRateLimitWindows, rateLimitAlertKind } from '../../dist/collectors/rate-limit-windows.js';
 import {
   renderRateLimitLine,
   renderTurnActivityLine,

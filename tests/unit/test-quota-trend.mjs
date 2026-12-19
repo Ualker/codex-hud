@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 
 import { QuotaTrendTracker } from '../../dist/collectors/quota-trend.js';
-import { retainRateLimitWindows, latestWindowObservedAt, windowObservedAtMs } from '../../dist/collectors/rate-limit-windows.js';
-import { renderRateLimitLine } from '../../dist/render/lines/index.js';
+import { rateLimitAlertKind, retainRateLimitWindows, latestWindowObservedAt, windowObservedAtMs } from '../../dist/collectors/rate-limit-windows.js';
+import { quotaFreshness, renderRateLimitLine } from '../../dist/render/lines/quota-line.js';
 import { stripAnsi } from '../../dist/render/colors.js';
 
 const now = Date.parse('2026-08-20T12:00:00.000Z');
@@ -104,6 +104,27 @@ function dualSnapshot(fiveHourUsed, weeklyUsed, options = {}) {
   assert.equal(retainRateLimitWindows(credit, other, now, now - HOUR), other, 'different pools never exchange windows');
   const moved = { limit_id: 'codex', primary: null, secondary: weeklyWindow(61) };
   assert.equal(retainRateLimitWindows(snapshot(60), moved, now, now - HOUR), moved, 'a reclassified window is not duplicated');
+}
+
+{
+  const previous = { ...snapshot(98), rate_limit_reached_type: 'primary' };
+  const current = { limit_id: 'codex', primary: fiveHourWindow(10), secondary: null };
+  const combined = retainRateLimitWindows(previous, current, now, now - 2 * HOUR);
+  assert.equal(combined.primary.used_percent, 10);
+  assert.equal(combined.secondary.used_percent, 98);
+  assert.equal(combined.rate_limit_reached_type, 'secondary', 'the alert follows the reclassified window');
+  assert.equal(rateLimitAlertKind(combined, now), 'reached');
+  assert.match(stripAnsi(renderRateLimitLine({ rateLimits: combined }, 100, now)), /7d 2% left/);
+  assert.match(quotaFreshness({ rateLimits: combined, rateLimitsObservedAt: at(0) }, now), /5h 0s ago · 7d 2h ago/);
+  const elapsed = now + 4 * HOUR;
+  assert.deepEqual(latestWindowObservedAt(combined, at(0), elapsed), at(-2 * HOUR), 'an expired window cannot make a visible one look fresh');
+  assert.doesNotMatch(quotaFreshness({ rateLimits: combined, rateLimitsObservedAt: at(0) }, elapsed), /5h/);
+  const restored = retainRateLimitWindows(combined, { primary: null, secondary: weeklyWindow(1, RESETS_AT + DAY / 1000) }, now + 1, now);
+  assert.equal(restored.rate_limit_reached_type, undefined, 'a fresh weekly reading clears the previous block');
+  const limited = { ...current, rate_limit_reached_type: 'five_hour' };
+  const partial = retainRateLimitWindows(limited, { secondary: weeklyWindow(20) }, now + 1, now);
+  assert.equal(partial.rate_limit_reached_type, 'five_hour');
+  assert.equal(rateLimitAlertKind(partial, elapsed), null);
 }
 
 // ---- silence --------------------------------------------------------------

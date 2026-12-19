@@ -1,4 +1,4 @@
-import type { RolloutLine } from '../types.js';
+import type { ResponseItemPayload, RolloutLine } from '../types.js';
 export type JsonRecord = Record<string, unknown>;
 
 export function isTurnStart(type: unknown): type is 'task_started' | 'turn_started' {
@@ -32,6 +32,12 @@ export function asRecord(value: unknown): JsonRecord | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as JsonRecord : null;
 }
+
+export function responseTurnId(item: ResponseItemPayload): string | undefined {
+  const id = asRecord(item)?.turn_id ?? asRecord(item.internal_chat_message_metadata_passthrough)?.turn_id;
+  return typeof id === 'string' ? id : undefined;
+}
+
 function stringFields(record: JsonRecord, keys: string[]): boolean {
   return keys.every(key => record[key] == null || typeof record[key] === 'string');
 }

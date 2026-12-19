@@ -77,7 +77,7 @@ try {
   const realTmux = execFileSync('which', ['tmux'], { env, encoding: 'utf8' }).trim();
   fs.writeFileSync(path.join(tools, 'tmux'), `#!/bin/sh
 if [ -e ${quote(blocked)} ]; then
-  if [ "$1" = set-option ] && [ "$5" = @codex_hud_bound ]; then exit 1; fi
+  if [ "$1" = set-option ] && [ "$4" = @codex_hud_bound ]; then exit 1; fi
   if [ "$1" = if-shell ]; then case "$6" in *'@codex_hud_bound'*) exit 1;; esac; fi
 fi
 exec ${quote(realTmux)} "$@"

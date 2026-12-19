@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { AgentActivityCollector } from '../../dist/collectors/agent-activity.js';
+import { AgentActivityCollector, deriveAgentActivity } from '../../dist/collectors/agent-activity.js';
 import { makeAgentTestRoot, cleanupAgentTestRoot, canonicalSessionMeta, taskStarted, taskComplete,
   legacyAgentStart, rolloutSessionFile } from '../helpers/agent-rollout-fixture.mjs';
 import path from 'node:path';
@@ -222,5 +222,41 @@ try {
   assert.equal((await fork.collect(now + 5000)).rootTrackingError, true);
   fs.writeFileSync(source, encode([canonicalSessionMeta({ id: sourceId, timestamp }), ...inherited]));
   assert.equal((await fork.collect(now + 6000)).rootTrackingError, false);
+  const healthy = fs.readFileSync(source);
+  fs.appendFileSync(source, 'x'.repeat(8 * 1024 * 1024) + '\n');
+  const damaged = create({ resolveRollout: id => id === sourceId ? rolloutSessionFile(source, id) : null });
+  const sourceReads = countReads(source);
+  try {
+    assert.equal((await damaged.collect(now)).rootTrackingError, true);
+    const first = sourceReads.bytes();
+    assert.ok(first > 8 * 1024 * 1024);
+    for (let i = 1; i <= 5; i++) assert.equal((await damaged.collect(now + i * 100)).rootTrackingError, true);
+    assert.equal(sourceReads.bytes(), first, 'no repeated scan of a damaged fork between retries');
+    assert.equal((await damaged.collect(now + 1000)).rootTrackingError, true);
+    const retry = sourceReads.bytes();
+    assert.equal((await damaged.collect(now + 2100)).rootTrackingError, true);
+    assert.equal(sourceReads.bytes(), retry, 'second backoff doubles');
+    fs.writeFileSync(source, healthy);
+    assert.equal((await damaged.collect(now + 2101)).rootTrackingError, false, 'a repaired source bypasses backoff');
+  } finally { sourceReads.restore(); }
+
+  const birth = now - 10 * 86400_000;
+  fs.writeFileSync(main, encode([...rootRecords.slice(0,2),
+    legacyAgentStart({ childThreadId: childId, agentPath, timestamp: new Date(birth).toISOString(), occurredAtMs: birth })]));
+  fs.writeFileSync(child, running);
+  let location = child;
+  const locate = { resolveRollout: (id, since) => id === childId && since <= birth ? rolloutSessionFile(location, id) : null };
+  const restored = create(locate);
+  assert.equal((await restored.collect(now)).rows[0].status, 'running');
+  location = path.join(root, 'restored.jsonl');
+  fs.renameSync(child, location);
+  const afterMove = await restored.collect(now + 10);
+  assert.equal(afterMove.rows[0].status, 'running', 'archive lookup uses birth, not the most recent turn');
+  assert.deepEqual(afterMove, await create(locate).collect(now + 10));
+
+  const cycle = { threadId: rootId, parentThreadId: rootId, lifecycle: 'starting', startedAtMs: now };
+  assert.deepEqual(deriveAgentActivity({ nodes: [cycle], rootThreadId: rootId, nowMs: now, inactivityTimeoutMs: 1000 }).rows, []);
+  fs.writeFileSync(main, encode([...rootRecords.slice(0,2), legacyAgentStart({ childThreadId: rootId, timestamp })]));
+  assert.deepEqual((await create().collect(now)).rows, [], 'a malformed self reference is never tracked');
   console.log('test-agent-file-generations: PASS');
 } finally { cleanupAgentTestRoot(root); }

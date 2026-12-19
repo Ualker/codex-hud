@@ -45,29 +45,48 @@ function redactHeaders(value: string): string {
   return result + value.slice(cursor);
 }
 
+// Match keys independently of values. Skipping a whole non-secret assignment
+// would hide URL query fields and nested assignments from the scanner.
+function redactFields(value: string): string {
+  const key = /\b([A-Za-z_][A-Za-z0-9_-]*)["']?\s*[:=]\s*/g;
+  const sensitive = /token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|credential|authorization|cookie/i;
+  const quoted = /"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)/y;
+  const assignment = /[^\s;&|]+/y;
+  const jsonValue = /[^\s,;}'"]+/y;
+  let result = '';
+  let cursor = 0;
+  for (let match; (match = key.exec(value));) {
+    if (!sensitive.test(match[1])) continue;
+    const start = key.lastIndex;
+    const field = value[start] === '"' || value[start] === "'" ? quoted
+      : match[0].includes('=') ? assignment : jsonValue;
+    field.lastIndex = start;
+    if (!field.test(value)) continue;
+    result += value.slice(cursor, start) + '***';
+    cursor = key.lastIndex = field.lastIndex;
+  }
+  return result + value.slice(cursor);
+}
+
 function redactSensitiveText(value: string): string {
   let redacted = redactHeaders(value);
 
   redacted = redacted.replace(
-    /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^@\s/]+)@/gi,
+    /\b([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]+@/gi,
     '$1***:***@'
   );
   redacted = redacted.replace(
     /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
     '$1 ***'
   );
+  redacted = redactFields(redacted);
   redacted = redacted.replace(
-    /\b([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s;&|]+)/g,
-    (assignment, key: string, separator: string) =>
-      /token|secret|password|passwd|api_?key|access_?key|private_?key|credential|authorization|cookie/i.test(key)
-        ? `${key}${separator}***` : assignment
-  );
-  redacted = redacted.replace(
-    /(--(?:api[-_]?key|token|access[-_]?token|password|passwd|secret|client[-_]?secret|authorization|cookie|credential)(?:\s*=\s*|\s+))(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s;&|]+)/gi,
+    /(--(?:api[-_]?key|token|access[-_]?token|password|passwd|secret|client[-_]?secret|authorization|cookie|credential|(?:proxy-)?user)(?:\s*=\s*|\s+))(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s;&|]+)/gi,
     '$1***'
   );
+  // -u also means unrelated things (e.g. python -u). Require user:pass.
   redacted = redacted.replace(
-    /((?:"|')?(?:api_?key|token|access[-_]?token|password|passwd|secret|client[-_]?secret|credential)(?:"|')?\s*:\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;}'"]+)/gi,
+    /((?:^|\s)-[uU]\s*)(?:"(?=[^"]*:)(?:\\.|[^"\\])*(?:"|$)|'(?=[^']*:)(?:\\.|[^'\\])*(?:'|$)|[^\s:;&|]*:[^\s;&|]+)/g,
     '$1***'
   );
 

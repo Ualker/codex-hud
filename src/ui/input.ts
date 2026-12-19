@@ -6,25 +6,25 @@ import { createPasteReader, type LineEditor } from './line-editor.js';
 interface InputHandlers {
   wake(): void;
   editor(): LineEditor | undefined;
-  edited(action: ReturnType<LineEditor['input']>): void;
+  edited(action: Exclude<ReturnType<LineEditor['input']>, 'switch'>): void;
   key(input: string): void;
   mouse(event: MouseIntent): void;
 }
 
 /** Decode terminal framing once, before dispatching any HUD commands. */
-export function setupHudInput(handlers: InputHandlers): void {
-  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') return;
-  process.stdin.setRawMode(true);
-  enableMouseReporting();
+export function createHudInput(handlers: InputHandlers) {
   const parseInput = createMouseInputParser((column, row) =>
     headerControlAt(column, row) ?? displayedOverviewRowAt(row) ?? null);
-  const decoder = new StringDecoder('utf8');
+  let cancelledEditor = false;
   const edit = (editor: LineEditor, keys: string): void => {
     if (!keys) return;
     // A view switch cancels the draft. Trailing Enter belongs to the old
     // editor and must never activate a target in the newly painted view.
-    if (/^[^\r\n\u0003\u001b]*\u0014/.test(keys)) handlers.key('\u0014');
-    else handlers.edited(editor.input(keys));
+    const action = editor.input(keys);
+    if (action === 'switch') {
+      cancelledEditor = true;
+      handlers.key('\u0014');
+    } else handlers.edited(action);
   };
   const input = createPasteReader(chunk => {
     const { mouse, keys } = parseInput(chunk);
@@ -42,7 +42,7 @@ export function setupHudInput(handlers: InputHandlers): void {
     const commands = start < 0 ? keys : keys.slice(0, start + 1);
     const tokens = commands.match(/\u001b\[[ABIO]|[?acdtfgjkprimnuACDTFGJKPRIMNU/0-5\r\n\u0003\u0014]/g) ?? [];
     if (tokens.join('') !== commands) return;
-    let switched = mouse.handled;
+    let switched = mouse.handled || cancelledEditor;
     for (const token of tokens) {
       if (switched && (token === '\r' || token === '\n')) continue;
       handlers.key(token);
@@ -57,17 +57,30 @@ export function setupHudInput(handlers: InputHandlers): void {
       handlers.edited(undefined);
     }
   });
+  return {
+    write: input.write,
+    flush() {
+      cancelledEditor = false;
+      input.flushEscape();
+      if (parseInput.flush() !== '\u001b') return;
+      const editor = handlers.editor();
+      if (editor) edit(editor, '\u001b');
+      else handlers.key('\u001b');
+    },
+  };
+}
+
+export function setupHudInput(handlers: InputHandlers): void {
+  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') return;
+  process.stdin.setRawMode(true);
+  enableMouseReporting();
+  const decoder = new StringDecoder('utf8');
+  const input = createHudInput(handlers);
   let escapeTimer: NodeJS.Timeout | undefined;
   process.stdin.on('data', (data: Buffer) => {
     handlers.wake();
     if (escapeTimer) clearTimeout(escapeTimer);
     input.write(decoder.write(data));
-    escapeTimer = setTimeout(() => {
-      input.flushEscape();
-      if (parseInput.flush() !== '\u001b') return;
-      const editor = handlers.editor();
-      if (editor) handlers.edited(editor.input('\u001b'));
-      else handlers.key('\u001b');
-    }, 80);
+    escapeTimer = setTimeout(input.flush, 80);
   });
 }

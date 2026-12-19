@@ -79,7 +79,11 @@ try {
  tmux(['send-keys','-t',hud,'i']);await waitFor(()=>capture().includes('HUD info'),'info reopens');
  tmux(['send-keys','-t',hud,'C-t']);await waitFor(()=>!capture().includes('HUD info'),'switching view closes info');
  tmux(['send-keys','-t',hud,'C-t']);
- tmux(['send-keys','-t',hud,'c','d','t','C-t']);
+ tmux(['send-keys','-t',hud,'c','d','t']);
+ await waitFor(()=>capture().includes('Tool text: full'),'one visible tool confirmation');
+ assert.equal(capture().match(/tool (text|details):/ig)?.length,1);
+ await waitFor(()=>!capture().includes('Tool text:'),'tool confirmation expires');
+ tmux(['send-keys','-t',hud,'C-t']);
  await waitFor(()=>{try{const v=JSON.parse(Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_ui']),'base64'));return v.preferences.mode==='overview' && v.preferences.layout==='coexist' && v.preferences.details==='full' && v.preferences.tools==='full';}catch{return false;}},'keyboard choices persisted');
  const mainPid=tmux(['display-message','-p','-t',main,'#{pane_pid}']);
  tmux(['respawn-pane','-k','-t',hud,command]);
