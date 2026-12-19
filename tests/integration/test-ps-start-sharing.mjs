@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
-import { Worker, isMainThread, parentPort } from 'node:worker_threads';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { once } from 'node:events';
 
 if (!isMainThread) {
@@ -13,6 +13,16 @@ if (!isMainThread) {
   // even on Linux CI, with a private ps fixture and a shared state directory.
   const read = fs.readFileSync;
   fs.readFileSync = (file, ...args) => file === '/proc/stat' ? '' : read(file, ...args);
+  // Pause a publisher while it owns the shared lock. Other readers should
+  // join its probe even if the scheduler stalls it past a few timer ticks.
+  const stall = new Int32Array(workerData);
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).includes('shared-process-starts-') && Atomics.exchange(stall, 0, 0)) {
+      Atomics.wait(stall, 0, 0, 120);
+    }
+    return rename(from, to);
+  };
   syncBuiltinESMExports();
   const { getProcessStartTimesMs } = await import('../../dist/collectors/process-start-times.js');
   const { getProbeDiagnostics } = await import('../../dist/utils/probe-latency.js');
@@ -38,7 +48,9 @@ IFS= read -r observed < "$HOME/time" || exit 1
 IFS=,
 for pid in $4; do printf '%s %s\\n' "$pid" "$observed"; done
 `, { mode: 0o755 });
-  const workers = Array.from({ length: 7 }, () => new Worker(new URL(import.meta.url), { env }));
+  const stall = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  Atomics.store(stall, 0, 1);
+  const workers = Array.from({ length: 7 }, () => new Worker(new URL(import.meta.url), { env, workerData: stall.buffer }));
   const clients = [spawn('sleep', ['30']), spawn('sleep', ['30'])];
   try {
     await Promise.all(workers.map(worker => once(worker, 'message')));
@@ -68,6 +80,7 @@ for pid in $4; do printf '%s %s\\n' "$pid" "$observed"; done
       return results.reduce((sum, count) => sum + count);
     }
     const cold = await wave(start, 'Mon Jan 1 00:00:00 2024', () => pids);
+    assert.equal(Atomics.load(stall, 0), 0, 'the cold publisher held the lock');
     const hot = await wave(start + 500, 'Mon Jan 1 00:00:00 2024', () => pids);
     const renewed = await wave(start + 751, 'Tue Jan 2 00:00:00 2024', i => [pids[i % 2]]);
     assert.deepEqual([cold, hot, renewed], [1, 1, 2], 'each wave should have only one fresh process probe');
@@ -84,6 +97,7 @@ for pid in $4; do printf '%s %s\\n' "$pid" "$observed"; done
     for (let i = 0; i < 200 && !fs.statSync(calls).size; i++) await wait(10);
     assert.ok(fs.statSync(calls).size, 'the old ps call has started');
     const fresh = clients.map(child => String(child.pid));
+    Atomics.store(stall, 0, 1);
     const pairs = fresh.map((pid, i) => read(workers[i], at, [pids[0], pid]));
     const subsets = fresh.map((pid, i) => read(workers[i], at, [pid]));
     let timeout;
@@ -101,6 +115,7 @@ for pid in $4; do printf '%s %s\\n' "$pid" "$observed"; done
       assert.deepEqual(pair.births.map(([pid]) => pid).sort(), [pids[0], fresh[i]].sort());
     }
     const observed = fs.readFileSync(calls, 'utf8').trim().split(/[,\n]/);
+    assert.equal(Atomics.load(stall, 0), 0, 'a writer stalled during overlapping requests');
     for (const pid of [pids[0], ...fresh]) {
       assert.equal(observed.filter(value => value === pid).length, 1, 'each overlapping PID is probed only once');
     }

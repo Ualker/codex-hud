@@ -13,6 +13,7 @@ const PROBE_TIMEOUT_MS = 8000;
 const START_TTL_MS = 750;
 const PARTICIPANT_TTL_MS = 60_000;
 const GATHER_MS = 12;
+const CLAIM_WAIT_MS = 500;
 
 interface Participant {
   pid: string;
@@ -52,7 +53,11 @@ function recentParticipants(key: string, now: number): Map<string, Participant> 
 async function updateParticipants(
   key: string, edit: (rows: Map<string, Participant>, now: number) => boolean
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < 24; attempt++) {
+  // The publisher can be descheduled between claiming and writing. A
+  // fixed number of short retries let every reader fall back to its own ps.
+  const deadline = performance.now() + CLAIM_WAIT_MS;
+  let misses = 0;
+  for (let delay = 1; ; delay = Math.min(delay * 2, 16)) {
     const release = claimSharedRefresh(key);
     if (typeof release === 'function') {
       try {
@@ -66,11 +71,14 @@ async function updateParticipants(
         release();
       }
     }
-    // The previous holder can unlink between the failed exclusive create
-    // and the stat. In that race the helper returns undefined, not 'busy'.
-    await pause(1);
+    // An unlink between exclusive create and stat also returns undefined.
+    // Retry that race briefly, but fall back promptly on unwritable storage.
+    if (release === 'busy') misses = 0;
+    else if (++misses >= 4) return false;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await pause(Math.min(delay, remaining));
   }
-  return false;
 }
 
 /**
@@ -168,9 +176,12 @@ async function refreshStarts(
       // sets (one daemon, many TUIs) to register before launching one ps.
       if (!registered && [...targets].some(pid => rows.get(pid)?.birth === undefined)) {
         registered = true;
-        for (const pid of targets) rows.set(pid, { pid, checked: 0, requested: now });
+        const before = rows.size;
+        for (const pid of targets) {
+          if (!rows.has(pid)) rows.set(pid, { pid, checked: 0, requested: now });
+        }
         targets.clear();
-        return true;
+        return rows.size !== before;
       }
       for (const row of rows.values()) {
         if (targets.size >= 128) break;
