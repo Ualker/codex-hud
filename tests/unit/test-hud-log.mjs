@@ -33,7 +33,7 @@ function logInChild(env) {
       `const { logHudError } = await import(${JSON.stringify(modulePath)});
        logHudError('scope', new Error('child-message'));`,
     ],
-    { env: { ...process.env, ...env }, encoding: 'utf8' }
+    { env: { ...process.env, XDG_STATE_HOME: undefined, ...env }, encoding: 'utf8' }
   );
   assert.equal(result.status, 0, result.stderr);
 }
@@ -58,6 +58,18 @@ try {
       'exactly one per-user default receives the diagnostic'
     );
     assert.match(fs.readFileSync(written[0], 'utf8'), /\[scope\] Error: child-message/);
+  }
+
+  {
+    // An explicit state directory takes precedence over ~/.local/state on
+    // Linux. On macOS ~/Library/Logs remains the first choice.
+    const home = path.join(dir, 'home-xdg');
+    const state = path.join(dir, 'custom-state');
+    fs.mkdirSync(home);
+    logInChild({ HOME: home, XDG_STATE_HOME: state, CODEX_HUD_LOG_FILE: undefined });
+    const base = process.platform === 'darwin' ? path.join(home, 'Library', 'Logs') : state;
+    assert.match(fs.readFileSync(path.join(base, 'codex-hud', 'hud.log'), 'utf8'), /child-message/);
+    assert.equal(fs.existsSync(path.join(home, '.local', 'state', 'codex-hud', 'hud.log')), false);
   }
 
   {
