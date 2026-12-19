@@ -155,6 +155,27 @@ try {
   assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '0', 'explicit 0 disables title privacy');
   assert.equal(readPane(first.hud).NO_COLOR, null, 'a corrected reload clears both the old command and server color override');
 
+  const attach = () => spawn(path.join(fixture, 'bin/codex-hud'), ['--attach'],
+    { cwd: fixture, env: caller, stdio: ['pipe', 'ignore', 'pipe'] });
+  tmux('detach-client', '-s', '=' + first.session);
+  // A stale marker left by a previous attach cannot certify the visible frame.
+  tmux('set-option', '-t', first.session, '@codex_hud_hide_titles', '1');
+  const refused = attach();
+  children.push(refused);
+  let message = '';
+  refused.stderr.on('data', chunk => { message += chunk; });
+  await until(() => refused.exitCode !== null, 'public session must refuse a private attach before showing its screen');
+  assert.equal(refused.exitCode, 1);
+  assert.match(message, /CODEX_HUD_HIDE_TITLES=1 codex-hud --reload --target/);
+  assert.equal(paneValue(first.session, '#{session_attached}'), '0');
+  assert.equal(option(first.session, '@codex_hud_attach_owner'), '');
+  assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '0');
+  execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session],
+    { cwd: fixture, env: caller, stdio: 'pipe', timeout: 15_000 });
+  assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '1');
+  children.push(attach());
+  await until(() => paneValue(first.session, '#{session_attached}') === '1', 'private renderer is safe to reattach');
+
   const noRoots = { ...caller };
   delete noRoots.CODEX_HOME;
   delete noRoots.CMUX_SURFACE_ID;

@@ -245,7 +245,7 @@ build_project_at() {
     step "Building TypeScript project..."
     (cd "$project_dir" && npm run build) || return 2
     # Reject incomplete output before an upgrade can move the active HEAD.
-    if runtime_needs_build "$project_dir"; then
+    if runtime_needs_build "$project_dir" || ! verify_renderer_imports "$project_dir"; then
         warn "Staged build verification failed."
         return 2
     fi
@@ -518,7 +518,8 @@ configure_shells() {
 main() {
     case "$MODE" in
         ensure-runtime)
-            if ! runtime_dependencies_present "$SCRIPT_DIR" && ! adopt_legacy_dependencies "$SCRIPT_DIR"; then
+            if { ! runtime_dependencies_present "$SCRIPT_DIR" && ! adopt_legacy_dependencies "$SCRIPT_DIR"; } ||
+                ! verify_renderer_imports "$SCRIPT_DIR"; then
                 build_local_checkout install
             elif runtime_needs_build "$SCRIPT_DIR"; then
                 build_local_checkout reuse

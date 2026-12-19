@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
 import { QuotaTrendTracker } from '../../dist/collectors/quota-trend.js';
+import { retainRateLimitWindows, latestWindowObservedAt, windowObservedAtMs } from '../../dist/collectors/rate-limit-windows.js';
 import { renderRateLimitLine } from '../../dist/render/lines/index.js';
 import { stripAnsi } from '../../dist/render/colors.js';
 
@@ -80,6 +81,29 @@ function dualSnapshot(fiveHourUsed, weeklyUsed, options = {}) {
     now + 8 * HOUR,
     'points are paired by snapshot time, not arrival order'
   );
+}
+
+{
+  const tracker = new QuotaTrendTracker();
+  const full = dualSnapshot(50, 60);
+  const partial = retainRateLimitWindows(full, {
+    limit_id: 'codex', primary: fiveHourWindow(65), secondary: null,
+  }, now - HOUR, now - 2 * HOUR);
+  assert.equal(partial.windowsRetained, undefined, 'a partial update is not credit exhaustion');
+  assert.equal(windowObservedAtMs(partial.primary, at(-HOUR)), now - HOUR);
+  assert.equal(windowObservedAtMs(partial.secondary, at(-HOUR)), now - 2 * HOUR);
+  const credit = retainRateLimitWindows(partial, {
+    limit_id: 'premium', credits: { balance: '0' }, primary: null, secondary: null,
+  }, now, now - HOUR);
+  assert.deepEqual(latestWindowObservedAt(credit, at(0)), at(-HOUR));
+  tracker.observe(dualSnapshot(30, 50), at(-3 * HOUR));
+  tracker.observe(credit, at(0));
+  assert.equal(tracker.projectWindow(credit.primary, now).baselineMs, 2 * HOUR);
+  assert.equal(tracker.projectWindow(credit.secondary, now).baselineMs, HOUR);
+  const other = { limit_id: 'other', primary: null, secondary: weeklyWindow(10) };
+  assert.equal(retainRateLimitWindows(credit, other, now, now - HOUR), other, 'different pools never exchange windows');
+  const moved = { limit_id: 'codex', primary: null, secondary: weeklyWindow(61) };
+  assert.equal(retainRateLimitWindows(snapshot(60), moved, now, now - HOUR), moved, 'a reclassified window is not duplicated');
 }
 
 // ---- silence --------------------------------------------------------------

@@ -164,7 +164,8 @@ codex-hud --self-check       # 環境診断を実行
 | `CODEX_HUD_HEIGHT_MAX` | `12` | 自動モードの最大高さ |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | Codex 引数がある場合も、同じディレクトリの最も古い未接続セッションを優先して再利用（接続中・予約中は除外） |
 | `CODEX_HUD_ALTERNATE_SCREEN` | `0` | codex ペインの tmux alternate-screen |
-| `CODEX_HUD_BIND_TOGGLE` | `0` | tmux server 全体の `Prefix+H` HUD 切替を有効化 |
+| `CODEX_HUD_BIND_TOGGLE` | `auto` | tmux の `Prefix+H` の既存割り当てを保持。`1` で上書きを許可、`0` で設定を省略 |
+| `CODEX_HUD_HIDE_TITLES` | `0` | `1` で自動タイトルを非表示にします。手動ラベルは表示されます。再接続時に非表示を確認できない場合は `CODEX_HUD_HIDE_TITLES=1 codex-hud --reload --target SESSION_NAME` で対象を更新してください |
 | `CODEX_HUD_CLEAR_SCROLLBACK` | `0` | 初回レンダリング時にスクロールバックをクリア |
 | `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | running agent の表示 timeout。正の safe integer ミリ秒値のみ |
 | `CODEX_HUD_CWD` | （未設定） | 作業ディレクトリを上書き |

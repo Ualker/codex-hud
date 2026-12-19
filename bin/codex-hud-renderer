@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Restart only renderer fatal failures; ordinary exits and config errors stay stopped.
 set -u
+# Batch respawns can replay an older pane command without the current env -u
+# flags. Enforce the same boundary on every launch, including crash recovery.
+unset CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN
 HUD_RUNTIME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # A batch reload replays this pane's own command. Its original working
 # directory may have changed since launch via /resume or a worktree switch.

@@ -176,6 +176,22 @@ try {
     false
   );
 
+  const invocation = { server: 'example', tool: 'read' };
+  const append = (...payloads) => fs.appendFileSync(file, payloads.map(payload => JSON.stringify({
+    timestamp: '2026-07-28T14:00:08.000Z', type: 'event_msg', payload,
+  }) + '\n').join(''));
+  append({ type: 'turn_started', turn_id: 'mcp-turn', started_at: 1785247205 },
+    { type: 'mcp_tool_call_begin', invocation, call_id: 'nested' });
+  const running = await parser.parse();
+  assert.equal(running.turnActivity.turnStartedAtMs, 1785247205000);
+  append({ type: 'mcp_tool_call_end', invocation, call_id: 'nested',
+    result: { Ok: { isError: true, content: [{ type: 'text', text: 'failed' }] } } },
+    { type: 'mcp_tool_call_end', invocation, call_id: 'success', result: { Ok: { isError: false } } },
+    { type: 'task_complete', turn_id: 'mcp-turn', completed_at: 1785247212 });
+  const ended = await parser.parse();
+  assert.deepEqual(ended.toolActivity.recentCalls.slice(-2).map(call => call.status), ['error', 'completed']);
+  assert.equal(ended.toolActivity.turn.lastFailure.id, 'nested');
+  assert.equal(ended.turnActivity.lastTurnDurationMs, 7000, 'duration uses payload seconds, not write times');
   console.log('test-rollout-mcp: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

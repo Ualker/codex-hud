@@ -36,6 +36,9 @@ function checkout(name) {
     import { execFileSync } from 'node:child_process';
     const session = process.env.CODEX_HUD_TMUX_SESSION;
     process.env.HUD_TEST_THREAD_ID = session + '-original-thread';
+    const forbidden = ['CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PASSWORD', 'CMUX_SESSION_OUTER_ZSH', 'CMUX_SESSION_PLAN'];
+    execFileSync('tmux', ['set-option', '-t', session, '@codex_hud_isolated',
+      forbidden.some(name => name in process.env) ? 'no' : 'yes']);
     execFileSync('tmux', ['set-option', '-t', session, '@codex_hud_test', JSON.stringify([
       process.cwd(), process.env.CODEX_HUD_CWD, process.env.CODEX_HUD_NOTIFY_CMD,
     ])]);
@@ -166,6 +169,44 @@ try {
   assert.equal(pid(c.hud), c.hudPid, 'do not replace another namespace');
   assert.equal(pid(d.hud), d.hudPid, 'do not replace another installation');
   for (const s of sessions) assert.equal(pid(s.main), s.mainPid);
+
+  // A pre-isolation supervisor command has no env -u prefix. A batch reuses
+  // that command, so the supervisor must clean the child on every replay.
+  for (const other of [b, c, d]) tmux('kill-session', '-t', other.name);
+  for (const key of ['CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PASSWORD', 'CMUX_SESSION_OUTER_ZSH', 'CMUX_SESSION_PLAN']) {
+    tmux('set-environment', '-t', a.name, key, 'synthetic');
+  }
+  const oldRoot = path.join(root, 'old-launcher');
+  fs.symlinkSync(local, oldRoot);
+  async function startLegacy(runtime, entry) {
+    const previous = option(a.name, 'diagnostics');
+    const command = `cd ${here} && exec env CODEX_HUD_MAIN_PANE=${a.main} CODEX_HUD_TMUX_SESSION=${a.name} ${runtime} ${oldRoot}/${entry}`;
+    tmux('respawn-pane', '-k', '-t', a.hud, 'bash', '-c', command);
+    for (let i = 0; i < 150; i++) {
+      if (option(a.name, 'diagnostics') !== previous) return;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    assert.fail('legacy renderer did not publish new diagnostics');
+  }
+  await startLegacy('bash', 'bin/codex-hud-renderer');
+  const legacyPid = pid(a.hud);
+  const legacyCmd = pane(a.hud, 'pane_start_command');
+  assert.doesNotMatch(legacyCmd, /-u CMUX_/);
+  assert.match(run(all), /1 succeeded, 0 failed/);
+  assert.notEqual(pid(a.hud), legacyPid);
+  assert.equal(pane(a.hud, 'pane_start_command'), legacyCmd);
+  assert.equal(option(a.name, 'isolated'), 'yes');
+
+  // An even older direct Node command has no such isolation point. It can
+  // only be upgraded by a targeted reload using the saved launch metadata.
+  await startLegacy('node', 'dist/index.js');
+  const directPid = pid(a.hud);
+  assert.equal(option(a.name, 'isolated'), 'no');
+  assert.match(run(all, 1), /Cannot verify the HUD entrypoint/);
+  assert.equal(pid(a.hud), directPid);
+  run(['--reload', '--target', a.name]);
+  assert.equal(option(a.name, 'isolated'), 'yes');
+  assert.match(pane(a.hud, 'pane_start_command'), /bin\/codex-hud-renderer/);
   console.log('test-reload-all-dirs: PASS');
 } finally {
   spawnSync('tmux', ['kill-server'], opts);

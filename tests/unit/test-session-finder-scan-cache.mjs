@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
 import {
   SessionFinder,
   findActiveRollouts,
+  findRolloutBySessionId,
 } from '../../dist/collectors/session-finder.js';
 
 function makeTempCodexHome() {
@@ -68,6 +70,38 @@ const originalSessionsPath = process.env.CODEX_SESSIONS_PATH;
 const originalMainPane = process.env.CODEX_HUD_MAIN_PANE;
 
 try {
+  // Looking for a single new thread should never open unrelated JSONLs.
+  {
+    const home = makeTempCodexHome();
+    process.env.CODEX_HOME = home;
+    delete process.env.CODEX_SESSIONS_PATH;
+    const id = '019d7291-a135-7fe1-b46f-8f3eca4fa451';
+    const missing = '019d7291-a135-7fe1-b46f-8f3eca4fa452';
+    const file = fs.realpathSync(writeRollout(home, { sessionId: id, cwd: home }));
+    for (let i = 0; i < 32; i++) {
+      writeRollout(home, { sessionId: '019d7291-a135-7fe1-b46f-' + String(i).padStart(12, '0'), cwd: home });
+    }
+    const touched = new Set();
+    const originals = { openSync: fs.openSync, statSync: fs.statSync };
+    for (const [name, original] of Object.entries(originals)) {
+      fs[name] = (path, ...args) => {
+        if (typeof path === 'string' && path.endsWith('.jsonl')) touched.add(path);
+        return original(path, ...args);
+      };
+    }
+    syncBuiltinESMExports();
+    try {
+      assert.equal(findRolloutBySessionId(missing), null);
+      assert.equal(touched.size, 0, 'a miss only reads directory entries');
+      assert.equal(findRolloutBySessionId(id)?.path, file);
+      assert.deepEqual([...touched], [file], 'a hit validates only the matching file');
+    } finally {
+      Object.assign(fs, originals);
+      syncBuiltinESMExports();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
   // --- Rollout cwd cache: resolved first lines refresh on replacement. ---
   {
     const home = makeTempCodexHome();
@@ -207,6 +241,22 @@ try {
   } else {
     process.env.CODEX_HUD_MAIN_PANE = originalMainPane;
   }
+}
+
+// Shared daemon clients from other panes can disappear while our own pane
+// and the daemon are still live. Retire them before the next history query.
+{
+  const finder = new SessionFinder('/work');
+  const pid = String(process.pid);
+  const snapshot = { processIds: [pid], commands: ['codex'], codexPids: [pid],
+    daemonPids: [String(process.ppid)], tuiPids: [pid, '2147483647'], multipleTmuxServers: false };
+  const now = Date.now();
+  finder.processTree = { capturedAtMs: now, snapshot };
+  const current = await finder.getProcessTree(pid, now + 100);
+  assert.deepEqual(current.tuiPids, [pid]);
+  assert.equal(current.commands, snapshot.commands, 'removing a departed peer needs no new ps walk');
+  assert.equal(snapshot.tuiPids.length, 2, 'do not mutate a previous ownership proof');
+  assert.equal(await finder.getProcessTree(pid, now + 200), current, 'stable live clients reuse the snapshot');
 }
 
 console.log('test-session-finder-scan-cache: PASS');

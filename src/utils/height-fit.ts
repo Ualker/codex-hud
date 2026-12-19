@@ -31,6 +31,7 @@ export class HeightFitPolicy {
   private readonly maxRows: number;
   private readonly shrinkAfterMs: number;
   private expectedRows?: number;
+  private retryAfterMs = 0;
   private manual = false;
   private manualTarget?: number;
   private shrink?: { rows: number; layout: Layout; since: number };
@@ -88,9 +89,20 @@ export class HeightFitPolicy {
         this.shrink = { rows: target, layout, since: nowMs };
       }
       if (nowMs - this.shrink.since < this.shrinkAfterMs) return null;
+    } else {
+      this.shrink = undefined;
     }
-    this.shrink = undefined;
-    this.expectedRows = target;
-    return target === currentRows ? null : target;
+    return target === currentRows || nowMs < this.retryAfterMs ? null : target;
+  }
+
+  /** An unsuccessful guard or command didn't move the pane. Keep the
+   * observed height and the elapsed quiet period, then retry at most every
+   * two seconds. A real drag still changes the observed height. */
+  resizeCompleted(rows: number, applied: boolean, nowMs: number): void {
+    this.retryAfterMs = applied ? 0 : nowMs + 2000;
+    if (applied) {
+      this.shrink = undefined;
+      this.expectedRows = rows;
+    }
   }
 }

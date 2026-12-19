@@ -6,6 +6,24 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 ## English
 
+### Binding, privacy and recovery
+
+The TUI connect line can match the first daemon request or an explicit initial `startup-thread-start-*` selection within one second. Both directions must be unique. A regular `/new` cannot supply startup evidence. Stable unresolved lookups back off from 4 to 12 seconds in normal operation. New evidence can wake them sooner. Press `i` for the last check, pane, TUI and connection. Strict diagnostics flag a stale binding check and a reported TUI that cannot be verified.
+
+An explicit sessions directory outside the default tree limits discovery and binding to its real path. A symlink to the default tree retains the normal archive lookup. Agent metadata and parent links in any available state database keep child threads out of root selection. A file rotation or thread ID mismatch invalidates the parser snapshot. SQLite cursor checks compare a bounded set of historical rows to recognize an in-place restore. An edit confined to unsampled rows can escape detection.
+
+If publishing the current binding fails, the HUD tries to withdraw its previous value, marks `binding.publicationPending` and retries the latest selection after 300 ms, doubling the delay up to 8 seconds. A jump validates the live owner, selected thread and matching diagnostics when available. A log-only row has no live destination. An expired main pane cannot be replaced by an unrelated sibling during reattachment.
+
+Starting a new session, staging an installation, strict diagnostics and reloading all test imports with the selected Node. A batch reload tests dependencies once before the first replacement. The build identity includes `bin/codex-hud-renderer`. Replaying its saved command drops inherited cmux credentials. For older direct Node commands, use targeted reload with intact launch metadata. A request to hide titles stops before attachment if the running pane's command cannot prove it already hides them.
+
+### Activity and quotas
+
+The bound rollout drains complete backlog batches with an event-loop yield between batches. Partial records wait for more bytes. Pending forks keep their parent and child cursors and track turn IDs for the lifetime of the tracked thread. Both `task_started` and `turn_started` open a turn. A yielded script stays active while polling its cell. Nested MCP `isError` results count as failures.
+
+Each quota window keeps its own observation time, reset and trend. A credits-only update cannot make an older window look new. The displayed age uses the newest visible window. When a named pool has only one window, discovery can continue through the eight-day lookback in batches, reusing cached tails for unchanged files.
+
+### Operations and diagnostics
+
 The wrapper passes the renderer command to Bash explicitly on split and reload. This preserves non-ASCII paths and quoted settings even when tmux uses `/bin/sh`. Reload checks `pane_dead` before considering the PID. tmux 3.8 can leave a dead pane's PID empty. A verified dead HUD is revived without `-k`, so an intervening live process cannot be replaced.
 
 For a new session, tmux queues the Codex launch after a successful attach. A failed initial attach or split can remove only this launcher's unfinished, unattached session. A later attach reuses the existing shell. Reload verifies the pane command and process generation before replacing the renderer. It then checks two consecutive readings of the new PID, main pane, scope, collector health and any previously bound session ID. A concurrent thread switch fails verification and leaves the main pane running.
@@ -89,6 +107,24 @@ Unexpected global exceptions stop the renderer. The wrapper restarts only that p
 The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and four concurrent long-log readers. `npm run bench:runtime` also exercises 1/5/20 full HUD processes, process binding, SQLite, tmux, Git, watchers and continuous log appends. Use `--mode single` or `--mode mixed` for individual views or one overview with the remaining HUDs in single view. `--active 1 --background-logs` adds one busy peer and unrelated log traffic. `--reconnect` replaces a simulated daemon and renumbers its connections. Supported tmux tests and runtime benchmarks use private servers or substitutes. Legacy manual tmux/install entry points are retired. Runtime benchmarks clean up on success; failures retain per-HUD metrics, bounded stdout/stderr and exit details, and print their diagnostics directory.
 
 ## 中文
+
+### 绑定、隐私与恢复
+
+TUI 的连接时间与 daemon 的首条请求或首次明确的 `startup-thread-start-*` 选择相差不超过 1 秒时，仍须双向唯一匹配。普通 `/new` 不提供启动证据。进程和日志稳定但归属未明时，正常模式的完整检查间隔从 4 秒逐步延长到 12 秒。新证据可以提前唤醒。按 `i` 查看上次检查、窗格、TUI 进程和连接。严格诊断会报告绑定检查过期和已上报的 TUI 无法核实。
+
+显式指定独立的 sessions 目录后，候选文件的真实路径必须在该目录内。指向默认目录的符号链接仍可使用默认归档。日志元数据或任一可用 state 库确认的子代理都不会接管主会话。日志轮换或线程 ID 不符时，解析器会丢弃旧快照。SQLite 游标通过有限的历史行抽样识别原地恢复，仅修改未采样行时可能无法检出。
+
+发布绑定失败时，HUD 会尝试撤销自己之前的公告，标记 `binding.publicationPending`，300 毫秒后重试最新选择，间隔逐次翻倍，最长 8 秒。跳转时重新核对在线进程、选中线程及可用的诊断信息。仅有日志的行没有在线目标。原主窗格退出后，重连不会把旁边的窗格认成主窗格。
+
+新建会话、安装候选版本、严格诊断和重载都用选定的 Node 实际加载运行依赖。批量重载在首次替换前检查一次。构建指纹包含 `bin/codex-hud-renderer`。重放启动命令时，渲染器会清除继承的 cmux 凭据。旧版直启 Node 的窗格如保留了完整启动信息，可定向重载。显式要求隐藏标题时，若运行中的命令不能证明已启用隐藏，连接会在展示画面前停止。
+
+### 活动与额度
+
+主会话对完整的积压记录连续分批读取，每批之间让出事件循环，末尾不完整的记录等后续写入。尚未开始新回合的 fork 会保留父子日志游标。跟踪中的线程保留其回合 ID 集合。`task_started` 和 `turn_started` 都能开启新回合。脚本让出执行后，轮询 cell 时仍标为进行中。嵌套的 MCP `isError` 也计入失败。
+
+各额度窗口独立保留观测时间、重置时间和趋势。只更新 credits 不会刷新旧窗口的时间。界面按最近观测的窗口计算数据年龄。指定额度池缺少其中一个窗口时，采集器可在最近 8 天的候选日志中分批补查，未变化的文件复用尾部缓存。
+
+### 操作与诊断
 
 创建分屏和重载时，启动器明确使用 Bash 解析 HUD 命令。即使 tmux 默认使用 `/bin/sh`，包含中文或引号的路径和设置也能原样传入。重载会先核对 `pane_dead`，兼容 tmux 3.8 在进程退出后不再返回 PID 的情况。已确认退出的 HUD 恢复时不使用 `-k`，避免替换期间新启动的进程。
 

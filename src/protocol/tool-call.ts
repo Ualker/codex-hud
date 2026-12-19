@@ -597,10 +597,7 @@ function parseWallTimeMs(line: string | undefined): number | undefined {
 }
 
 function parseProcessEnvelope(text: string): ToolResult | undefined {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  while (lines.length > 0 && lines[0].trim() === '') {
-    lines.shift();
-  }
+  const lines = text.trimStart().split(/\r\n?|\n/, 7);
 
   if (!/^Chunk ID:\s*\S+/i.test(lines[0]?.trim() ?? '')) {
     return undefined;
@@ -653,15 +650,13 @@ function parseScriptEnvelope(text: string): {
   failed: boolean;
   result?: ToolResult;
 } | null {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  while (lines.length > 0 && lines[0].trim() === '') {
-    lines.shift();
-  }
+  const lines = text.trimStart().split(/\r\n?|\n/, 2);
 
   const statusLine = lines[0]?.trim() ?? '';
   const failed = /^Script (?:failed\b|error:)/i.test(statusLine);
   const completed = /^Script completed\b/i.test(statusLine);
-  if (!failed && !completed) {
+  const running = /^Script running with cell ID ([A-Za-z0-9._:-]+)$/i.exec(statusLine);
+  if (!failed && !completed && !running) {
     return null;
   }
 
@@ -669,7 +664,8 @@ function parseScriptEnvelope(text: string): {
   return {
     failed,
     result: {
-      kind: 'completed',
+      kind: running ? 'yielded' : 'completed',
+      ...(running && { cellId: running[1] }),
       ...(wallTimeMs !== undefined ? { wallTimeMs } : {}),
     },
   };

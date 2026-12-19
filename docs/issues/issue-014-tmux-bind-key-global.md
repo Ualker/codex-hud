@@ -4,7 +4,7 @@
 
 2026-01-30 曾尝试 `bind-key -t "$SESSION_NAME"`，但 tmux 3.5a 的 `bind-key` 不支持该参数，因此没有采用 session 级绑定。2026-08-04 的默认值曾为 `0`；该历史值不代表当前行为。
 
-实现：`bin/codex-hud` 中的 `resolve_bind_toggle` / `prefix_h_is_free`。回归入口：`tests/integration/test-wrapper-toggle-binding.sh`，覆盖已有用户绑定、自动安装、显式强制/禁用及安装失败时的提示。
+`bin/codex-hud` 在 tmux 加载配置后执行 `install_toggle_binding`。`bin/lib/tmux-session.sh` 中的 `hud_toggle_binding` 检查整张 prefix 表，安装和卸载都按完整命令识别 HUD 自己的按键。`tests/integration/test-wrapper-toggle-binding.sh` 覆盖已有用户绑定、自动安装、显式强制或禁用及安装失败时的提示。
 
 
 ## 当前核验

@@ -112,12 +112,21 @@ fi
 
 # A binding of our own (an earlier session) is re-installed, not treated as
 # taken.
-ours_log="$(run_case ours "" success "bind-key -T prefix H run-shell \"tmux if-shell -F '#{@codex_hud_pane}' ...\"")"
+ours_log="$(run_case ours "" success "bind-key -T prefix H run-shell \"tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''\"")"
 if ! grep -q '^bind-key -T prefix H ' "$ours_log"; then
   echo "our own earlier binding counts as free" >&2
   cat "$ours_log" >&2
   exit 1
 fi
+
+for log in "$(run_case custom "" success 'bind-key -r -T prefix H display-message "#{@codex_hud_pane}"')" \
+           "$(TMUX_FAIL_LIST_KEYS=1 run_case unavailable "")" \
+           "$(TMUX_FAIL_BIND_KEY=1 run_case failed "")"; do
+  if grep -Fq 'CODEX_HUD_TOGGLE_KEY=Prefix+H' "$log"; then
+    echo "A custom, unreadable or failed binding must not advertise Prefix+H" >&2
+    exit 1
+  fi
+done
 
 disabled_log="$(run_case disabled 0)"
 if grep -q '^bind-key ' "$disabled_log"; then

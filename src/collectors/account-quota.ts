@@ -5,8 +5,9 @@ import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { resolveHudStateFile } from '../utils/state-dir.js';
 import {
-  findLatestAccountRateLimits, hasRateLimitSignal, selectRateLimits, type AccountRateLimits,
+  findLatestAccountRateLimits, selectRateLimits, type AccountRateLimits,
 } from './account-limits.js';
+import { hasRateLimitSignal } from './rate-limit-windows.js';
 import { QuotaTrendTracker } from './quota-trend.js';
 
 export const ACCOUNT_LIMITS_INTERVAL_MS = 60_000;
@@ -18,8 +19,13 @@ function reviveReading(raw: unknown): AccountRateLimits | typeof confirmedMiss |
   if (!raw || typeof raw !== 'object') return null;
   const { limits, observedAt } = raw as Record<string, unknown>;
   if (!validRateLimits(limits) || typeof observedAt !== 'string') return null;
+  const snapshot = limits as RateLimitSnapshot;
+  // Older HUDs stamped retained windows with the time of the credit event.
+  if (snapshot.windowsRetained && [snapshot.primary, snapshot.secondary].some(
+    window => window?.used_percent != null && window.windowObservedAtMs == null
+  )) return null;
   const date = new Date(observedAt);
-  return Number.isFinite(date.getTime()) ? { limits: limits as RateLimitSnapshot, observedAt: date } : null;
+  return Number.isFinite(date.getTime()) ? { limits: snapshot, observedAt: date } : null;
 }
 
 function poolKey(pool: string | undefined): string {

@@ -10,6 +10,7 @@ import { buildState, formatRuntime, summarizeRuntime } from './utils/runtime-sum
 import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
 import { checkDeployment, decodeOption, type Registration } from './utils/strict-doctor.js';
+import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './utils/diagnostics-contract.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors: string[] = [];
@@ -91,12 +92,7 @@ async function inspectRuntime(namespace: string, strict = false) {
   const panes = [];
   const sessions = new Map<string, Registration>();
   let errorMessage: string | undefined;
-  let source = 'diagnostics';
   try {
-    // Loading the renderer's diagnostics can itself fail after a partial
-    // install. Keep the deployment report usable in that case.
-    const { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } = await import('./utils/diagnostics.js');
-    source = 'tmux';
     const noStart = await exec('tmux', ['-N', '-V'], { timeout: 3000 }).then(() => ['-N'], () => []);
     // Request ownership and binding from the same server snapshot as the
     // diagnostic. Keep these extra fields out of the public pane payload.
@@ -152,7 +148,7 @@ async function inspectRuntime(namespace: string, strict = false) {
   catch (error) {
     const { stderr } = error as { stderr?: string };
     const noServer = /(?:no server running|(?:error connecting to|connect failed).*\((?:No such file or directory|Connection refused)\))/.test(stderr ?? '');
-    if (!noServer) errorMessage = `${source}: ${error instanceof Error ? error.message : String(error)}`;
+    if (!noServer) errorMessage = `tmux: ${error instanceof Error ? error.message : String(error)}`;
   }
   return { mtime, buildId, panes, sessions: [...sessions.values()], summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
 }

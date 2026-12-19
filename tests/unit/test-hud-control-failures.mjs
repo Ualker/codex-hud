@@ -12,6 +12,7 @@ const definition = (name) => {
 // Exercise the actual functions in the conditional contexts that disable
 // Bash errexit. Stub only the tmux boundary, never the function under test.
 const script = `set -e
+SCRIPT_DIR="$PWD/bin"
 HUD_DIR="$PWD"\nhud_session_checkout() { echo "$HUD_DIR"; }\ninfo() { echo "$*"; }
 warn() { echo "$*" >&2; }
 error() { echo "$*" >&2; exit 1; }
@@ -22,6 +23,7 @@ resolve_hud_height_for_tmux_target() { HUD_HEIGHT=6; }
 set_fixed_hud_height() { [[ "$FAILURE" != height ]]; }
 build_hud_pane_command() { [[ "$FAILURE" != command ]] || return 1; echo 'node /hud/dist/index.js'; }
 build_hud() { return 0; }
+verify_renderer_imports() { echo "PREFLIGHT $1" >&2; [[ "$1" == "$HUD_DIR" && "$FAILURE" != imports ]]; }
 wait_for_hud_process() { [[ "$FAILURE" != startup ]]; }
 find_all_hud_sessions() { printf 'first\nsecond\n'; }
 tmux() {
@@ -35,7 +37,9 @@ tmux() {
     show-options) [[ "$FAILURE" != attachment ]] || return 1; printf '%s\n' DISPLAY ATTACH_TEST ;;
     display) echo 80 ;;
     display-message)
-      if [[ "$FAILURE" == dead && "\${!#}" == '#{?pane_dead,dead,#{pane_pid}}' ]]; then
+      if [[ "\${!#}" == '#{pane_start_command}' ]]; then
+        if [[ "$FAILURE" == direct ]]; then echo "node $HUD_DIR/dist/index.js"; else echo "bash $HUD_DIR/bin/codex-hud-renderer"; fi
+      elif [[ "$FAILURE" == dead && "\${!#}" == '#{?pane_dead,dead,#{pane_pid}}' ]]; then
         echo dead
       elif [[ "$FAILURE" == missing && "$4" == %2 ]]; then
         echo ''
@@ -58,13 +62,13 @@ else
 fi
 `;
 for (const stored of ['yes', 'no']) {
-  for (const failure of ['none', 'dead', 'missing', 'respawn', 'startup', 'height', 'attachment', ...(stored === 'yes' ? ['command'] : [])]) {
+  for (const failure of ['none', 'dead', 'missing', 'respawn', 'startup', 'height', 'attachment', 'imports', stored === 'yes' ? 'command' : 'direct']) {
     const result = spawnSync('bash', ['-c', script], { encoding: 'utf8',
       env: { ...process.env, STORED: stored, FAILURE: failure, SCOPE: 'one' } });
     const succeeds = failure === 'none' || failure === 'dead';
     assert.equal(result.status, succeeds ? 0 : 1, `${stored}/${failure}: ${result.stderr}`);
     assert.equal(result.stdout.includes('Reloaded HUD pane'), succeeds, 'failure never reports success');
-    if (['height', 'command', 'attachment', 'missing'].includes(failure)) {
+    if (['height', 'command', 'attachment', 'missing', 'imports', 'direct'].includes(failure)) {
       assert.doesNotMatch(result.stderr, /RESPAWN/, 'preparation failure must not kill the old HUD');
     }
   }
@@ -72,8 +76,15 @@ for (const stored of ['yes', 'no']) {
 const partial = spawnSync('bash', ['-c', script], { encoding: 'utf8',
   env: { ...process.env, STORED: 'yes', FAILURE: 'partial', SCOPE: 'all' } });
 assert.equal(partial.status, 1, 'partial reload failure is a failing command');
+assert.equal(partial.stderr.match(/^PREFLIGHT /gm)?.length, 1, 'check imports once per batch');
 assert.match(partial.stdout, /1 succeeded, 1 failed/);
 assert.doesNotMatch(partial.stdout, /Reloaded HUD pane in session: second/);
+const imports = spawnSync('bash', ['-c', script], { encoding: 'utf8',
+  env: { ...process.env, STORED: 'yes', FAILURE: 'imports', SCOPE: 'all' } });
+assert.equal(imports.status, 1, imports.stderr);
+assert.equal(imports.stderr.match(/^PREFLIGHT /gm)?.length, 1, 'an invalid checkout is checked once too');
+assert.doesNotMatch(imports.stderr, /RESPAWN/);
+assert.match(imports.stdout, /0 succeeded, 2 failed/);
 
 // Large unrelated trees cannot steal a control signal; descendants may occur
 // before their parents in ps output, and a shell parent remains supported.

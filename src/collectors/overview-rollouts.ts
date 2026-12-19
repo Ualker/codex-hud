@@ -1,9 +1,9 @@
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { getCodexDataNamespace, getCodexHome, getSessionsDir } from '../utils/codex-path.js';
+import { getCodexDataNamespace, getSessionsDir } from '../utils/codex-path.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
-import { addDirectoryFiles, dateDirectory, normalizePath, parseRolloutFilename, peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
+import { addDirectoryFiles, customSessionsRoot, dateDirectory, parseRolloutFilename, peekRolloutMetadata, type SessionFile } from './rollout-discovery.js';
 import { recentIndexedRolloutPaths } from './state-databases.js';
 import type { FileVersion } from '../utils/file-version.js';
 
@@ -108,8 +108,7 @@ export class OverviewRollouts {
     const paths = new Set<string>();
     const indexed = await recentIndexedRolloutPaths(since);
     // The default state database may describe a different sessions override.
-    const customRoot = process.env.CODEX_SESSIONS_PATH && root !== normalizePath(path.join(getCodexHome(), 'sessions'));
-    const needsHistory = indexed === null || !!customRoot;
+    const needsHistory = indexed === null || customSessionsRoot() !== null;
     const nearby = new Set<string>();
     const yesterday = new Date(now);
     yesterday.setDate(yesterday.getDate() - 1);

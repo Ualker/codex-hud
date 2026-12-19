@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+
+// Exercise the real renderer and tmux while the user is typing in Codex.
+// A late policy write and one failed resize must both recover without focus.
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hf-')));
+const env = {
+  HOME: root, TMUX_TMPDIR: root, PATH: process.env.PATH, TERM: 'xterm-256color',
+  LANG: 'en_US.UTF-8', SHELL: '/bin/sh', REAL_TMUX: execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim(),
+};
+const tmux = (...args) => execFileSync(env.REAL_TMUX, args, { env, encoding: 'utf8', timeout: 8000 }).trim();
+const session = 'height-test';
+const set = (key, value) => tmux('set-option', '-t', session, '@codex_hud_' + key, value);
+const pane = (id, field) => tmux('display-message', '-p', '-t', id, '#{' + field + '}');
+async function until(check, label) {
+  const start = Date.now();
+  while (Date.now() - start < 12_000) {
+    if (check()) return;
+    await delay(50);
+  }
+  assert.fail(label);
+}
+
+try {
+  fs.writeFileSync(path.join(root, 'tmux'), `#!/bin/sh
+if [ "$1" = show-options ] && [ "$2" = -t ]; then
+  "$REAL_TMUX" "$@" || exit 1
+  touch "$HOME/policy-read"
+  exit 0
+fi
+case "$*" in
+  if-shell*"@codex_hud_fit_height"*)
+    if [ ! -e "$HOME/failed" ]; then touch "$HOME/failed"; exit 1; fi ;;
+esac
+exec "$REAL_TMUX" "$@"
+`, { mode: 0o755 });
+  const main = tmux('-f', '/dev/null', 'new-session', '-d', '-s', session, '-x', '139', '-y', '48',
+    '-P', '-F', '#{pane_id}', 'sleep 60');
+  const hud = tmux('split-window', '-d', '-v', '-t', main, '-l', '3', '-P', '-F', '#{pane_id}',
+    'env', 'PATH=' + root + ':' + env.PATH, 'CODEX_HUD_CWD=' + root, 'CODEX_HUD_MAIN_PANE=' + main,
+    'CODEX_HUD_TMUX_SESSION=' + session, process.execPath, path.resolve('dist/index.js'));
+  set('main_pane', main);
+  set('pane', hud);
+  await until(() => fs.existsSync(path.join(root, 'policy-read')), 'renderer did not read tmux options');
+  set('height_adaptive', '1');
+  set('height_min', '7');
+  set('height_max', '12');
+  set('height', '3');
+  await until(() => fs.existsSync(path.join(root, 'failed')), 'missing startup options were never retried');
+  await until(() => pane(hud, 'pane_height') === '7', 'failed resize was mistaken for a user drag');
+  assert.equal(pane(hud, '@codex_hud_fit_height'), '7');
+  assert.equal(pane(main, 'pane_active'), '1');
+  tmux('send-keys', '-t', hud, 'C-c');
+  await until(() => tmux('list-panes', '-t', session, '-F', '#{pane_id}') === main, 'renderer did not exit');
+  console.log('test-height-fit: PASS (main focused, delayed registration, retry after failed resize)');
+} finally {
+  try { tmux('kill-server'); } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}

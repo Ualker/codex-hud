@@ -95,7 +95,7 @@ export async function applyPaneHeight(
   // and positive integers; the session name stays in an argv value.
   if (!/^%\d+$/.test(paneId) || !Number.isSafeInteger(rows) || rows < 1 ||
       !Number.isSafeInteger(observedRows) || observedRows < 1) return false;
-  const owned = '#{==:#{@codex_hud_pane},#{pane_id}}';
+  const owned = `#{&&:#{==:#{pane_id},${paneId}},#{==:#{@codex_hud_pane},${paneId}}}`;
   const adaptive = '#{==:#{@codex_hud_height_adaptive},1}';
   const unchanged = `#{==:#{pane_height},${observedRows}}`;
   const guard = `#{&&:${owned},#{&&:${adaptive},${unchanged}}}`;
@@ -108,6 +108,8 @@ export async function applyPaneHeight(
     `resize-pane -t ${paneId} -y ${rows}`,
     'display-message -p resized',
   ].join(' ; ');
-  const output = await tmux(['if-shell', '-F', '-t', `${tmuxSession}:${paneId}`, guard, command]);
+  // The colon introduces a window, the dot a pane. With "session:%id"
+  // tmux 3.7c tested the focused Codex pane instead of the HUD.
+  const output = await tmux(['if-shell', '-F', '-t', `${tmuxSession}:.${paneId}`, guard, command]);
   return output?.trim() === 'resized';
 }

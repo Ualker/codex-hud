@@ -46,45 +46,82 @@ function isLiveDatedWindow(
 }
 
 /** Whether a snapshot states any window level of its own. */
-export function statesRateLimitWindow(snapshot: RateLimitSnapshot): boolean {
+function statesRateLimitWindow(snapshot: RateLimitSnapshot): boolean {
   return (
     snapshot.primary?.used_percent != null ||
     snapshot.secondary?.used_percent != null
   );
 }
 
+/** The quota reading can predate the record that last updated the credits. */
+export function windowObservedAtMs(
+  window: RateLimitWindow | null | undefined, observedAt: Date | number | null | undefined
+): number | undefined {
+  if (window?.used_percent == null) return undefined;
+  const ms = window.windowObservedAtMs ?? (typeof observedAt === 'number' ? observedAt : observedAt?.getTime());
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+export function latestWindowObservedAt(
+  limits: RateLimitSnapshot | null | undefined, observedAt: Date | null | undefined
+): Date | undefined {
+  const latest = Math.max(
+    windowObservedAtMs(limits?.primary, observedAt) ?? -Infinity,
+    windowObservedAtMs(limits?.secondary, observedAt) ?? -Infinity
+  );
+  return Number.isFinite(latest) ? new Date(latest) : undefined;
+}
+
+export function hasRateLimitSignal(limits: RateLimitSnapshot): boolean {
+  return statesRateLimitWindow(limits) ||
+    Boolean(limits.rate_limit_reached_type) ||
+    limits.spend_control_reached === true;
+}
+
+/** Bare credit records can name a separate pool (premium) from the windows (codex). */
+export function differentQuotaPools(a: RateLimitSnapshot, b: RateLimitSnapshot): boolean {
+  return a.limit_id != null && b.limit_id != null && a.limit_id !== b.limit_id &&
+    hasRateLimitSignal(a) && hasRateLimitSignal(b);
+}
+
 /**
- * The snapshot to keep after `incoming` arrives on top of `previous`: the
- * incoming one itself whenever it states a window, otherwise the incoming
- * one with every null slot filled from the previous reading that has not
- * reset yet, marked `windowsRetained`.
+ * Keep metadata from the latest event, but compare each window at its own
+ * observation time. The latest event may already have borrowed an older
+ * reading in another file. A partial update is not a credit-only event.
  */
 export function retainRateLimitWindows(
   previous: RateLimitSnapshot | null | undefined,
   incoming: RateLimitSnapshot,
-  nowMs: number
+  nowMs: number,
+  previousObservedAtMs?: number
 ): RateLimitSnapshot {
-  if (!previous || statesRateLimitWindow(incoming)) {
-    return incoming;
-  }
-  const primary =
-    incoming.primary ??
-    (isLiveDatedWindow(previous.primary, nowMs) ? previous.primary : null);
-  const secondary =
-    incoming.secondary ??
-    (isLiveDatedWindow(previous.secondary, nowMs) ? previous.secondary : null);
-  if (!primary && !secondary) {
-    return incoming;
-  }
-  // The windows belong to the pool the previous reading named (`codex`);
-  // the windowless record names the credit pool (`premium`). Keeping the
-  // former lets the account-wide chooser compare this against other panes'
-  // plain readings as one pool rather than refusing the substitution.
+  if (!previous || differentQuotaPools(previous, incoming)) return incoming;
+  const slot = (key: 'primary' | 'secondary') => {
+    const current = incoming[key];
+    const prior = previous[key];
+    if (current?.used_percent != null && current.windowObservedAtMs == null) return current;
+    if (prior?.used_percent == null || !isLiveDatedWindow(prior, nowMs)) return current;
+    const priorMs = windowObservedAtMs(prior, previousObservedAtMs);
+    if (current?.windowObservedAtMs != null && (priorMs == null || priorMs <= current.windowObservedAtMs)) {
+      return current;
+    }
+    // The weekly window moved from primary to secondary in Codex 0.150.
+    const other = incoming[key === 'primary' ? 'secondary' : 'primary'];
+    if (other?.used_percent != null && prior.window_minutes != null && other.window_minutes === prior.window_minutes) {
+      return current;
+    }
+    return priorMs == null || prior.windowObservedAtMs === priorMs ? prior : { ...prior, windowObservedAtMs: priorMs };
+  };
+  const primary = slot('primary');
+  const secondary = slot('secondary');
+  if (primary === incoming.primary && secondary === incoming.secondary) return incoming;
   return {
     ...incoming,
-    limit_id: previous.limit_id ?? incoming.limit_id,
+    limit_id: hasRateLimitSignal(incoming)
+      ? incoming.limit_id ?? previous.limit_id
+      : previous.limit_id ?? incoming.limit_id,
     primary,
     secondary,
-    windowsRetained: true,
+    ...(!statesRateLimitWindow(incoming) && { windowsRetained: true }),
   };
 }

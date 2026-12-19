@@ -26,7 +26,11 @@ import {
   type DaemonClient,
 } from './codex-daemon.js';
 import type { SessionInfo } from '../types.js';
-import { DEFAULT_LOOKBACK_DAYS, normalizePath, parseRolloutFilename, peekRolloutMetadata, peekRolloutCwd, findRolloutsInDays, findMostRecentRollout, findActiveRollouts, findRolloutBySessionId, type SessionFile } from './rollout-discovery.js';
+import {
+  DEFAULT_LOOKBACK_DAYS, customSessionsRoot, findActiveRollouts, findMostRecentRollout, findRolloutBySessionId,
+  findRolloutsInDays, isSubagentSessionSource, normalizePath, parseRolloutFilename, peekRolloutCwd,
+  peekRolloutMetadata, scopedRolloutPath, type SessionFile,
+} from './rollout-discovery.js';
 export { peekRolloutMetadata, findMostRecentRollout, findActiveRollouts, findRolloutBySessionId, type SessionFile } from './rollout-discovery.js';
 import { databaseCandidates } from './state-databases.js';
 
@@ -198,11 +202,11 @@ function latestMsForDatePrefix(parts: readonly number[]): number {
   return new Date(year, month - 1, day + 1).getTime();
 }
 
-function findRolloutPathBySessionIdInRoot(
+function findRolloutInRoot(
   rootDir: string,
   sessionId: string,
   sinceMs?: number
-): string | null {
+): SessionFile | null {
   if (!fs.existsSync(rootDir)) {
     return null;
   }
@@ -247,7 +251,7 @@ function findRolloutPathBySessionIdInRoot(
       }
 
       if (
-        entry.isFile() &&
+        entry.isFile() && entry.name.includes(sessionId) &&
         parseRolloutFilename(entry.name)?.sessionId === sessionId
       ) {
         const candidate = buildSessionFile(fullPath, sessionId);
@@ -259,12 +263,13 @@ function findRolloutPathBySessionIdInRoot(
     }
   }
 
-  return newest?.path ?? null;
+  return newest;
 }
 
 function buildSessionFile(filePath: string, expectedThreadId?: string): SessionFile | null {
   const parsed = parseRolloutFilename(path.basename(filePath));
-  if (!parsed || peekRolloutMetadata(filePath)?.sessionId !== (expectedThreadId ?? parsed.sessionId)) {
+  const metadata = parsed && peekRolloutMetadata(filePath);
+  if (!parsed || metadata?.sessionId !== (expectedThreadId ?? parsed.sessionId)) {
     return null;
   }
 
@@ -273,6 +278,7 @@ function buildSessionFile(filePath: string, expectedThreadId?: string): SessionF
     return {
       path: filePath,
       sessionId: expectedThreadId ?? parsed.sessionId,
+      source: metadata.source,
       timestamp: parsed.timestamp,
       size: stats.size,
       modifiedAt: stats.mtime,
@@ -291,23 +297,9 @@ export function findRolloutByThreadId(
   threadId: string,
   sinceMs?: number
 ): SessionFile | null {
-  const codexHome = getCodexHome();
-  const activePath = findRolloutPathBySessionIdInRoot(
-    getSessionsDir(),
-    threadId,
-    sinceMs
-  );
-  if (activePath) {
-    return buildSessionFile(activePath);
-  }
-
-  const archivedPath = findRolloutPathBySessionIdInRoot(
-    path.join(codexHome, ARCHIVED_SESSIONS_SUBDIR),
-    threadId,
-    sinceMs
-  );
-
-  return archivedPath ? buildSessionFile(archivedPath) : null;
+  const active = findRolloutInRoot(getSessionsDir(), threadId, sinceMs);
+  if (active || customSessionsRoot()) return active;
+  return findRolloutInRoot(path.join(getCodexHome(), ARCHIVED_SESSIONS_SUBDIR), threadId, sinceMs);
 }
 
 async function findSessionByThreadId(
@@ -317,7 +309,8 @@ async function findSessionByThreadId(
 ): Promise<SessionFile | null> {
   if (knownRolloutPath) {
     // An authoritative path must not silently fall back to a superseded file.
-    return buildSessionFile(knownRolloutPath, sessionId);
+    const file = scopedRolloutPath(knownRolloutPath, customSessionsRoot());
+    if (file) return buildSessionFile(file, sessionId);
   }
 
   const rolloutSession = findRolloutByThreadId(sessionId);
@@ -669,18 +662,21 @@ async function queryThreadFactsFromState(
      FROM thread_spawn_edges WHERE child_thread_id IN (${idList})`,
   ];
 
+  const root = customSessionsRoot();
+  let read = false;
   for (const dbPath of stateDbs) {
     const output = await querySqlite(dbPath, statements, 'metadata');
     if (output === null) {
       continue;
     }
 
+    read = true;
     const now = Date.now();
     for (const line of output.split('\n')) {
       if (!line) {
         continue;
       }
-      const [kind, threadId, rolloutPath] = line.split('\x1f');
+      const [kind, threadId, rolloutPath, source] = line.split('\x1f');
       if (!threadId) {
         continue;
       }
@@ -690,24 +686,31 @@ async function queryThreadFactsFromState(
         rolloutPath: null,
         fetchedAt: now,
       };
-      if (kind === 'edge') {
-        existing.isSubagent = true;
-      } else if (kind === 'thread') {
-        // Normalize so the same file never appears under two path forms
-        // (/var vs /private/var on macOS) and triggers a spurious rebind.
-        existing.rolloutPath = normalizePath(rolloutPath) ?? null;
+      // A newer schema can be empty or only partially populated. Keep the
+      // first in-scope path, but a spawn edge in any schema rules out a root.
+      if (kind === 'edge' || source === 'subagent') existing.isSubagent = true;
+      if (kind === 'thread' && !existing.rolloutPath) {
+        const file = scopedRolloutPath(rolloutPath, root);
+        if (!file && root && rolloutPath && !existing.isSubagent) continue;
+        existing.rolloutPath = file;
       }
       facts.set(threadId, existing);
     }
-
-    return facts;
   }
-
-  return null;
+  return read ? facts : null;
 }
 
 function isLogBackedSession(session: SessionFile | null): boolean {
   return Boolean(session?.metadata && session.path.startsWith(LOG_SESSION_PATH_PREFIX));
+}
+
+/** Only positive evidence should evict a binding during a partial write. */
+function rolloutConflictsWith(session: SessionFile): boolean {
+  const root = customSessionsRoot();
+  if (root && !scopedRolloutPath(session.path, root)) return true;
+  const metadata = peekRolloutMetadata(session.path);
+  return !!metadata?.sessionId &&
+    (metadata.sessionId !== session.sessionId || isSubagentSessionSource(metadata.source));
 }
 
 /**
@@ -726,6 +729,7 @@ interface PaneThreadBinding {
   keepCurrent: boolean;
   freshKey?: string;
   waitingReason?: string;
+  pendingOwnership?: { revision: string; pids: string[] };
   /**
    * The pane's Codex is a managed-daemon client. Its binding comes from the
    * daemon's connection ledger only: the shell-snapshot and cwd fallbacks
@@ -793,6 +797,7 @@ async function uniqueOpenDatabase(candidates: DatabaseOwner[]): Promise<number> 
 export class SessionFinder {
   private lastCheckError: string | null = null;
   private bindingWaitReason?: string;
+  private pendingOwnership?: PaneThreadBinding['pendingOwnership'];
   private lastCheckAt = 0;
   private currentSession: SessionFile | null = null;
   private checkInterval: NodeJS.Timeout | null = null;
@@ -899,15 +904,32 @@ export class SessionFinder {
     // An append can accompany a historical correction. The periodic proof
     // must still run after writes stop, including in deep idle.
     if (paneChanged || needsInProcessTuiRecheck(this.observedLogs, now)) force = true;
-    let currentExists = !paneChanged && !!current && (fs.existsSync(current.path) || isLogBackedSession(current));
+    const pending = this.pendingOwnership;
+    if (pending && (force || !pending.pids.every(isProcessAlive) ||
+      pending.revision !== databaseRevisions(databaseCandidates('logs')))) {
+      this.pendingOwnership = undefined;
+      this.fullResolveIntervalMs = FULL_RESOLVE_INTERVAL_MS;
+      force = true;
+    }
+    let currentExists = !paneChanged && !!current;
 
-    if (current && currentExists) {
+    if (current && currentExists && !isLogBackedSession(current)) {
       try {
         const stats = fs.statSync(current.path);
+        currentExists = stats.isFile();
         current.modifiedAt = stats.mtime;
         current.size = stats.size;
       } catch {
-        // ignore stat errors
+        currentExists = false;
+      }
+      if (currentExists && (force || now - this.lastFullResolveAt >= this.fullResolveIntervalMs) && rolloutConflictsWith(current)) {
+        // An atomic rewrite can keep the pathname and replace session_meta.
+        // Revoke the old binding before any possibly failing async probes.
+        this.threadFactsCache.delete(current.sessionId);
+        this.currentThreadId = null;
+        this.resolveNextSession(null, false);
+        currentExists = false;
+        force = true;
       }
     }
 
@@ -938,12 +960,7 @@ export class SessionFinder {
         (ledger && (ledger !== link.ledger || ledger.processUuid !== link.processUuid))) {
         // The old cursor, thread selection and connection number cannot be
         // carried across a replaced database, a rewind or PID reuse.
-        this.daemonLink = null;
-        this.processTree = null;
-        this.boundViaProcess = false;
-        this.currentThreadId = null;
-        this.freshSessionKey = null;
-        this.threadFactsCache.clear();
+        this.retireConnection();
         currentExists = false;
         force = true;
       } else if (current && isTemporaryThread(link, current.sessionId)) {
@@ -991,6 +1008,22 @@ export class SessionFinder {
     }
 
     const binding = await this.resolvePaneThreadBinding(mainPaneId, now);
+    const previousWait = this.pendingOwnership;
+    this.pendingOwnership = binding.pendingOwnership;
+    if (binding.pendingOwnership) {
+      // A proved client without a unique owner cannot use any fallback.
+      // Avoid repeated full ps scans while log revisions and PIDs are stable.
+      const stable = previousWait && previousWait.revision === binding.pendingOwnership.revision &&
+        previousWait.pids.join(',') === binding.pendingOwnership.pids.join(',') &&
+        this.bindingWaitReason === binding.waitingReason;
+      this.fullResolveIntervalMs = stable
+        ? Math.min(FULL_RESOLVE_INTERVAL_MAX_MS, Math.round(this.fullResolveIntervalMs * FULL_RESOLVE_BACKOFF_FACTOR))
+        : FULL_RESOLVE_INTERVAL_MS;
+      this.bindingWaitReason = binding.waitingReason;
+      this.freshSessionKey = null;
+      this.currentThreadId = null;
+      return this.resolveNextSession(null, false);
+    }
     this.bindingWaitReason = binding.waitingReason;
     if (binding.freshKey) return this.enterFreshSession(binding.freshKey);
     if (binding.threadId) {
@@ -1001,6 +1034,7 @@ export class SessionFinder {
       );
     }
     if (this.freshSessionKey) return null;
+    if (current && this.threadFactsCache.get(current.sessionId)?.isSubagent) currentExists = false;
 
     // The pane process is known to be bound but this probe failed or came back
     // empty (sqlite hiccup, codex exited, idle beyond the log window): keep the
@@ -1104,41 +1138,25 @@ export class SessionFinder {
    * A thread we currently rank as log-only, or previously accepted from an
    * exact pane snapshot, just became an established session (typically the
    * first user message of a /new session); re-resolve it immediately instead
-   * of waiting out the facts TTL and poll interval.
+   * of waiting out the facts TTL and poll interval. Return true when the
+   * event already requested a forced check, so the caller need not repeat it.
    */
-  async noteRolloutAppeared(rolloutPath: string): Promise<void> {
+  async noteRolloutAppeared(rolloutPath: string): Promise<boolean> {
     // Appends to an established rollout do not upgrade its binding evidence.
     if (this.currentSession?.path === rolloutPath && !isLogBackedSession(this.currentSession)) {
-      return;
-    }
-    const parsed = parseRolloutFilename(path.basename(rolloutPath));
-    if (!parsed) {
-      return;
-    }
-
-    if (parsed.sessionId === this.acceptedSnapshotThreadId) {
-      // The exact pane snapshot can precede the rollout and disappear before
-      // the first user message creates it. Bypass resolve backoff for that one
-      // already-authorized thread; process/log binding still runs first.
+      if (!rolloutConflictsWith(this.currentSession)) return false;
+    } else {
+      const parsed = parseRolloutFilename(path.basename(rolloutPath));
+      if (!parsed) return false;
+      // The exact pane snapshot can disappear before the first user message
+      // creates its rollout. Keep that thread eligible alongside the bound ID.
+      const known = parsed.sessionId === this.acceptedSnapshotThreadId || parsed.sessionId === this.currentThreadId;
+      const facts = this.threadFactsCache.get(parsed.sessionId);
+      if (!known && (!facts || facts.rank >= THREAD_RANK_ROLLOUT || facts.isSubagent)) return false;
       this.threadFactsCache.delete(parsed.sessionId);
-      await this.check(true);
-      return;
     }
-
-    const facts = this.threadFactsCache.get(parsed.sessionId);
-    if (parsed.sessionId === this.currentThreadId) {
-      this.threadFactsCache.delete(parsed.sessionId);
-      await this.check(true);
-      return;
-    }
-    if (!facts || facts.rank >= THREAD_RANK_ROLLOUT || facts.isSubagent) {
-      // Unknown threads (other panes/instances) stay on the throttled path;
-      // established or excluded threads have nothing to upgrade.
-      return;
-    }
-
-    this.threadFactsCache.delete(parsed.sessionId);
     await this.check(true);
+    return true;
   }
 
   /**
@@ -1168,6 +1186,7 @@ export class SessionFinder {
     this.currentPaneId = mainPaneId;
     this.currentPaneServer = server;
     this.bindingWaitReason = undefined;
+    this.pendingOwnership = undefined;
     this.acceptedScopedSnapshot = false;
     this.currentThreadId = null;
     this.acceptedSnapshotThreadId = null;
@@ -1205,6 +1224,14 @@ export class SessionFinder {
       cached.snapshot.codexPids.every(isProcessAlive) &&
       cached.snapshot.daemonPids.every(isProcessAlive)
     ) {
+      // A sibling can exit while the pane and its daemon stay alive. A dead
+      // PID has no birth time and would force a full historical lookup. Keep
+      // its old connect line in the ledger to disqualify ambiguous owners.
+      const tree = cached.snapshot;
+      if (tree.daemonPids.length) {
+        const tuiPids = tree.tuiPids.filter(isProcessAlive);
+        if (tuiPids.length !== tree.tuiPids.length) cached.snapshot = { ...tree, tuiPids };
+      }
       return cached.snapshot;
     }
     const snapshot = await getProcessTreeSnapshot(panePid);
@@ -1247,10 +1274,15 @@ export class SessionFinder {
     threadId: string,
     currentExists: boolean
   ): Promise<SessionFile | null> {
-    this.freshSessionKey = null;
     const current = this.currentSession;
-    if (current && current.sessionId !== threadId) this.previousSessionId = current.sessionId;
     const facts = this.threadFactsCache.get(threadId);
+    const rejectChild = () => {
+      if (facts) facts.isSubagent = true;
+      if (this.currentThreadId === threadId) this.currentThreadId = null;
+      return this.resolveNextSession(null, currentExists && current?.sessionId !== threadId);
+    };
+    if (facts?.isSubagent) return rejectChild();
+    this.freshSessionKey = null;
     const logs = this.daemonLink?.threadId === threadId ? this.daemonLink.ledger.dbPath : undefined;
     const pathChanged = Boolean(facts?.rolloutPath && facts.rolloutPath !== current?.path);
 
@@ -1265,22 +1297,22 @@ export class SessionFinder {
       return current;
     }
 
-    const previousThreadId = this.currentThreadId;
-    this.currentThreadId = threadId;
-
     let next: SessionFile | null = null;
     if (current && isLogBackedSession(current) && current.sessionId === threadId) {
-      // Log-backed session: probe for the rollout file appearing (created on
-      // the first user message) without rescanning the whole sessions tree.
-      const rollout =
-        (facts?.rolloutPath && fs.existsSync(facts.rolloutPath)
-          ? buildSessionFile(facts.rolloutPath, threadId)
-          : null) ?? findRecentRolloutBySessionId(threadId, 2);
+      // annotateCandidates has already probed recent files. Reuse its
+      // negative until the short TTL expires or a watcher invalidates it.
+      const file = facts?.rolloutPath && scopedRolloutPath(facts.rolloutPath, customSessionsRoot());
+      const rollout = file ? buildSessionFile(file, threadId) : facts ? null : findRecentRolloutBySessionId(threadId, 2);
       next = rollout ?? (await buildLogBackedSession(threadId, this.targetCwd, logs)) ?? current;
     } else {
       next = await findSessionByThreadId(threadId, this.targetCwd, facts?.rolloutPath ?? null, logs);
     }
 
+    // A snapshot or an older archived rollout can bypass recent-file ranking.
+    if (isSubagentSessionSource(next?.source)) return rejectChild();
+    if (current && current.sessionId !== threadId) this.previousSessionId = current.sessionId;
+    const previousThreadId = this.currentThreadId;
+    this.currentThreadId = threadId;
     if (!next) {
       return this.resolveNextSession(null, previousThreadId === threadId && currentExists && !pathChanged);
     }
@@ -1387,16 +1419,33 @@ export class SessionFinder {
     return rows;
   }
 
+  private retireConnection(): void {
+    this.daemonLink = null;
+    this.processTree = null;
+    this.boundViaProcess = false;
+    this.currentThreadId = null;
+    this.freshSessionKey = null;
+    this.threadFactsCache.clear();
+    this.resolveNextSession(null, false);
+  }
+
   private async resolvePaneConnection(
     tree: ProcessTreeSnapshot, tui: string, databases: string[], now: number
   ): Promise<PaneThreadBinding | null> {
-    const previous = this.daemonLink;
+    let previous = this.daemonLink;
     const known = previous?.ledger.dbPath;
     const paths = known && databases.includes(known) ? [known, ...databases.filter(file => file !== known)] : databases;
     // Record revisions before discovery so a write racing this pass is checked
     // next time. A stable, proven connection only needs its own ledger.
-    const versions = new Map(paths.length > 1 ? paths.map(file => [file, readSqliteRevision(file)?.version ?? null]) : []);
+    const versions = new Map(paths.length > 1 || !previous
+      ? paths.map(file => [file, readSqliteRevision(file)?.version ?? null]) : []);
     const otherRevision = (file: string) => databaseRevisions(paths.filter(candidate => candidate !== file).sort(), versions);
+    const waiting = (waitingReason: string, unavailable = false): PaneThreadBinding => {
+      this.daemonLink = null;
+      const revision = !unavailable && databaseRevisions(databases, versions);
+      return { threadId: null, keepCurrent: false, daemonClient: true, waitingReason,
+        pendingOwnership: revision ? { revision, pids: [tui, ...tree.daemonPids] } : undefined };
+    };
     let unpaired = false, unavailable = false;
     const matches: DaemonLink[] = [];
     // Only a shared daemon needs to classify other panes. Use the same
@@ -1408,6 +1457,12 @@ export class SessionFinder {
       if (!inProcess) {
         unavailable = true;
         continue;
+      }
+      // A restore may remove all evidence of this client. In that case
+      // discovery never asks for another ledger, so revoke the old one now.
+      if (previous?.ledger.dbPath === file && previous.ledger.historyReplaced()) {
+        this.retireConnection();
+        previous = null;
       }
       if (!tree.daemonPids.length && !inProcess.has(tui)) {
         // The connect line can land after ps, before the next app-server
@@ -1421,9 +1476,7 @@ export class SessionFinder {
         ? await this.findInProcessConnection(tree, tui, file, now, starts.get(tui))
         : await this.findDaemonConnection(tree, tui, inProcess, file, now, starts);
       if (result === 'ambiguous') {
-        this.daemonLink = null;
-        return { threadId: null, keepCurrent: false, daemonClient: true,
-          waitingReason: 'Multiple connections match this pane' };
+        return waiting('Multiple connections match this pane');
       }
       if (result === 'unpaired') unpaired = true;
       else if (result === 'unavailable') unavailable = true;
@@ -1444,7 +1497,7 @@ export class SessionFinder {
       if (matches.length || unpaired || unavailable) {
         const waitingReason = matches.length ? 'Multiple log databases match this pane'
           : unavailable ? 'Connection logs unavailable' : 'Waiting for confirmed connection ownership';
-        return { threadId: null, keepCurrent: false, daemonClient: true, waitingReason };
+        return waiting(waitingReason, unavailable);
       }
       return null;
     }
@@ -1585,7 +1638,7 @@ export class SessionFinder {
     }
     // Rows of a long-idle connection may have rotated out of the logs.
     let threadId = selection?.threadId ?? (events.length === 0 ? link.threadId : null);
-    if (threadId && isTemporaryThread(link, threadId)) threadId = null;
+    if (threadId && (isTemporaryThread(link, threadId) || this.threadFactsCache.get(threadId)?.isSubagent)) threadId = null;
     // A long turn can prune its thread/start while the initial resume of an
     // older thread survives in that thread's own log bucket. On installations
     // with native writer locks, an unloaded root cannot still own this pane.
@@ -1636,7 +1689,7 @@ export class SessionFinder {
         needsFetch.push(candidate.threadId);
         continue;
       }
-      const isFinal = cached.rank >= THREAD_RANK_ROLLOUT || cached.isSubagent;
+      const isFinal = cached.rolloutPath || cached.isSubagent;
       if (now - cached.fetchedAt > (isFinal ? THREAD_FACTS_TTL_MS : THREAD_FACTS_NEGATIVE_TTL_MS)) {
         // The facts TTL and the worker retirement delay are both 30 s.
         // A periodic lookup of an unchanged row would recreate the worker
@@ -1654,27 +1707,27 @@ export class SessionFinder {
       const revision = databaseRevisions(stateDbs);
       const fetched = await queryThreadFactsFromState(needsFetch, stateDbs);
       this.stateRevision = fetched !== null && revision && revision === databaseRevisions(stateDbs) ? revision : null;
-      if (fetched !== null) {
-        for (const threadId of needsFetch) {
-          const stateFacts = fetched.get(threadId);
-          if (stateFacts) {
-            if (this.stateRevision && stateDbs.length === 1) stateFacts.stateVersion = this.stateRevision;
-            this.threadFactsCache.set(threadId, stateFacts);
-            continue;
-          }
-
-          // Not in the state DB (yet): an existing rollout file still marks a
-          // real session on installs without a state DB or before its row lands.
+      for (const threadId of needsFetch) {
+        // Preserve known facts on transient SQL failure. A new thread can
+        // still have a typed child source before its state or edge is visible.
+        if (!fetched && this.threadFactsCache.has(threadId)) continue;
+        const facts = fetched?.get(threadId) ?? {
+          rank: THREAD_RANK_LOG_ONLY, isSubagent: false, rolloutPath: null, fetchedAt: now,
+        };
+        if (facts.rolloutPath) {
+          if (this.stateRevision && stateDbs.length === 1) facts.stateVersion = this.stateRevision;
+          const metadata = peekRolloutMetadata(facts.rolloutPath);
+          if (metadata?.sessionId === threadId && isSubagentSessionSource(metadata.source)) facts.isSubagent = true;
+        } else if (!facts.isSubagent) {
           const rollout = findRecentRolloutBySessionId(threadId, 2);
-          this.threadFactsCache.set(threadId, {
-            rank: rollout ? THREAD_RANK_ROLLOUT : THREAD_RANK_LOG_ONLY,
-            isSubagent: false,
-            rolloutPath: rollout?.path ?? null,
-            fetchedAt: now,
-          });
+          if (rollout) {
+            facts.rank = Math.max(facts.rank, THREAD_RANK_ROLLOUT);
+            facts.isSubagent = isSubagentSessionSource(rollout.source);
+            facts.rolloutPath = rollout.path;
+          }
         }
+        this.threadFactsCache.set(threadId, facts);
       }
-      // On transient state-DB failure keep whatever facts we had.
     }
 
     // A long-lived pane can resume many different threads. Retain the
@@ -1781,7 +1834,7 @@ export class SessionFinder {
     currentExists: boolean
   ): SessionFile | null {
     if (next) {
-      if (!this.currentSession || this.currentSession.path !== next.path) {
+      if (!this.currentSession || this.currentSession.path !== next.path || this.currentSession.sessionId !== next.sessionId) {
         this.currentSession = next;
         this.onSessionChange?.(next);
         return next;

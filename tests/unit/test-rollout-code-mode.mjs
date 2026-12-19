@@ -179,5 +179,30 @@ const byId = new Map(result.toolActivity.recentCalls.map((c) => [c.id, c]));
   assert.match(stripAnsi(renderToolsLine(parsed.toolActivity, 146, clock, false)), /cell 57/);
 }
 
+{
+  const yielded = path.join(tempRoot, 'yielded.jsonl');
+  const records = [execCall('pending', 'text(await tools.exec_command({cmd:"make test"}))'),
+    output('pending', 'Script running with cell ID g17:24\r\nWall time 1.25 seconds\r\nOutput:\r\nScript failed'),
+    execCall('settled', 'text("Script running with cell ID 17")'),
+    output('settled', 'Script completed\nWall time 0.3 seconds\nOutput:\nScript running with cell ID 17')];
+  fs.writeFileSync(yielded, [lines[0], ...records.map(entry => JSON.stringify(entry))].join('\n') + '\n');
+  const { result } = await parseRolloutFile(yielded);
+  const [pending, settled] = result.toolActivity.recentCalls;
+  assert.deepEqual(pending.result, { kind: 'yielded', cellId: 'g17:24', wallTimeMs: 1250 });
+  assert.equal(settled.result.kind, 'completed', 'text inside stdout is never a control header');
+  assert.equal(result.toolActivity.runningCalls.length, 0, 'the yielded cell is polled by a separate wait');
+  assert.match(stripAnsi(renderToolsLine(result.toolActivity, 146, clock, false)), /cell g17:24/);
+  const wait = { timestamp: at(), type: 'response_item', payload: {
+    type: 'function_call', call_id: 'poll', name: 'wait', arguments: JSON.stringify({ cell_id: 'g17:24' }),
+  } };
+  const polled = { timestamp: at(), type: 'response_item', payload: {
+    type: 'function_call_output', call_id: 'poll', output: 'Script running with cell ID g17:24\nWall time 2 seconds',
+  } };
+  fs.appendFileSync(yielded, [wait, polled].map(record => JSON.stringify(record) + '\n').join(''));
+  const poll = (await parseRolloutFile(yielded, 0, 1)).result.toolActivity;
+  assert.deepEqual(poll.recentCalls[0].result, { kind: 'yielded', cellId: 'g17:24', wallTimeMs: 2000 });
+  assert.match(stripAnsi(renderToolsLine(poll, 146, clock, false) ?? ''), /wait.*cell g17:24/);
+}
+
 fs.rmSync(tempRoot, { recursive: true, force: true });
 console.log('test-rollout-code-mode: PASS');

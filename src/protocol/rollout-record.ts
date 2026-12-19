@@ -1,5 +1,33 @@
 import type { RolloutLine } from '../types.js';
 export type JsonRecord = Record<string, unknown>;
+
+export function isTurnStart(type: unknown): type is 'task_started' | 'turn_started' {
+  return type === 'task_started' || type === 'turn_started';
+}
+
+/** Date.parse also accepts ambiguous strings and normalizes impossible leap days. */
+export function parseRfc3339Ms(value: unknown): number | undefined {
+  if (typeof value !== 'string') return;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (!match) return;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1]) return;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** Codex uses both Unix seconds and date-time strings for lifecycle fields. */
+export function turnTimestampMs(value: unknown): number | undefined {
+  if (typeof value !== 'number') return parseRfc3339Ms(value);
+  if (!Number.isSafeInteger(value)) return;
+  const ms = value * 1000;
+  return Number.isFinite(new Date(ms).getTime()) ? ms : undefined;
+}
+
 export function asRecord(value: unknown): JsonRecord | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as JsonRecord : null;
@@ -21,7 +49,7 @@ export function validRateLimits(value: unknown): boolean {
   for (const key of ['primary', 'secondary']) {
     if (limits[key] == null) continue;
     const window = asRecord(limits[key]);
-    if (!window || !nonNegativeNumbers(window, ['used_percent', 'window_minutes', 'resets_at'])) return false;
+    if (!window || !nonNegativeNumbers(window, ['used_percent', 'window_minutes', 'resets_at', 'windowObservedAtMs'])) return false;
   }
   return true;
 }

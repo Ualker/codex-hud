@@ -1,17 +1,17 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { attentionKind } from './detector-phases.js';
+import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './diagnostics-contract.js';
 import type { HudData, PeerSummary } from '../types.js';
 
 const exec = promisify(execFile);
-export const DIAGNOSTICS_OPTION = '@codex_hud_diagnostics';
-export const DIAGNOSTICS_TTL_MS = 30_000;
 const ATTENTION_OPTION = '@codex_hud_attention';
 const PERIOD_MS = 10_000;
 type Attention = keyof PeerSummary;
 type DiagnosticData = {
   startedAt: Date;
-  binding: { lastCheckAt: number | null; sessionId: string | null; lastChange?: { at: Date; reason: string } };
+  binding: { lastCheckAt: number | null; sessionId: string | null; lastChange?: { at: Date; reason: string };
+    publicationPending?: boolean };
   namespace: string;
   attention?: Attention;
   sample: () => object;
@@ -77,6 +77,7 @@ let lastWrite = 0;
 let publishedFirstCheck = false;
 let previousSignal = '';
 let previousSingle = false;
+let previousBinding = '';
 
 /** Publish an atomic diagnostic snapshot. Piggyback a tiny attention feed on
  * the same tmux client so single view never scans peer logs or spawns a poller. */
@@ -89,7 +90,8 @@ export function publishDiagnostics(
   const id = data.binding.sessionId;
   const kind = data.attention;
   const signal = kind && id ? kind + ':' + id : '';
-  if (!firstCheck && single === previousSingle && signal === previousSignal &&
+  const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending]);
+  if (!firstCheck && bindingKey === previousBinding && single === previousSingle && signal === previousSignal &&
       now >= lastWrite && now - lastWrite < PERIOD_MS) return;
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64');
   const { sample, ...status } = data;
@@ -109,6 +111,7 @@ export function publishDiagnostics(
     .then(({ stdout }) => {
       lastWrite = now;
       previousSignal = signal;
+      previousBinding = bindingKey;
       previousSingle = single;
       if (firstCheck) publishedFirstCheck = true;
       if (!single) { peers = []; return; }

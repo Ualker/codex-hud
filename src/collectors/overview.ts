@@ -6,11 +6,11 @@ import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { withDetectorPhases } from '../utils/detector-phases.js';
 import { sessionTitle } from '../utils/privacy.js';
-import { isSubagentSessionSource } from './agent-activity.js';
 import { fleetQuestionRevisions } from './fleet-question-closures.js';
 import { OverviewRollouts, type OverviewFile } from './overview-rollouts.js';
 import { overviewKey, overviewRevision, readOverview, type SharedOverview } from './overview-snapshot.js';
-import { parseRolloutFilename, peekRolloutMetadata } from './rollout-discovery.js';
+import { customSessionsRoot, isSubagentSessionSource, parseRolloutFilename, peekRolloutMetadata,
+  scopedRolloutPath } from './rollout-discovery.js';
 import { hudBindingRowId, listOpenHudBindings, type OpenHudBinding } from './open-huds.js';
 import { compareOverviewSessions } from './overview-order.js';
 import { RolloutParser } from './rollout.js';
@@ -51,7 +51,9 @@ function forCurrentHud(snapshot: SessionOverview): SessionOverview {
   return { ...snapshot, sessions: snapshot.sessions.map(row => {
     const own = row.targets?.find(pane => pane.tmuxSession === current);
     const target = own && !own.codexExited ? own : row.targets?.find(pane => !pane.codexExited) ?? own ?? row.targets?.[0];
-    return target ? { ...row, ...target, title: sessionTitle(row.title, target.label) } : row;
+    // The label belongs to the selected pane. Keep the original (privacy
+    // filtered) title searchable even when the label wins on screen.
+    return target ? { ...row, ...target, title: sessionTitle(row.title) } : row;
   }) };
 }
 
@@ -206,13 +208,16 @@ export class OverviewCollector {
       }
     }
     const withoutRollout: OpenHudBinding[][] = [];
+    const root = customSessionsRoot();
     for (const [id, group] of byId) {
       group.sort((a, b) => panePriority(a) - panePriority(b) || a.tmuxSession.localeCompare(b.tmuxSession));
       // An explicit bound path wins over discovery. Two panes can have
       // resumed the same ID into different rollouts; prefer the latest one.
       filesById.delete(id);
       const paths = new Set(group.filter(pane => pane.sessionId && !pane.freshPrompt).map(pane => pane.rolloutPath));
-      for (const file of paths) {
+      for (const raw of paths) {
+        if (!raw) continue;
+        const file = root ? scopedRolloutPath(raw, root) : raw;
         if (!file) continue;
         const candidate = byPath.get(file) ?? boundRollout(file, id);
         if (candidate?.sessionId !== id) continue;
@@ -277,10 +282,8 @@ export class OverviewCollector {
       let parsed = false;
       if (deferred && this.lastParseCount < PARSES_PER_REFRESH &&
         (this.lastParseCount === 0 || performance.now() - started < WORK_BUDGET_MS)) {
-        if (!parser) {
-          parser = new RolloutParser(3);
-          parser.setRolloutPath(file.path);
-        }
+        if (!parser) parser = new RolloutParser(3);
+        parser.setRolloutPath(file.path, file.sessionId);
         this.parsers.delete(file.path);
         this.parsers.set(file.path, parser);
         while (this.parsers.size > PARSER_LIMIT) this.parsers.delete(this.parsers.keys().next().value!);

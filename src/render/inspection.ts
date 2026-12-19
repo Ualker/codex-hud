@@ -71,12 +71,17 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   if (selected && isLiveOverviewTarget(selected)) add('Enter in overview: open this target', theme.dim, true);
   if (binding?.error) add(`Binding error: ${binding.error}`, theme.error, true);
   if (binding?.waitingReason) add(`Reason: ${binding.waitingReason}`, theme.warning, true);
+  const now = Date.now();
+  if (binding) {
+    const checking = Boolean(binding.error || binding.waitingReason);
+    const check = binding.lastCheckAt ? `Checked ${formatCompactAge(now - binding.lastCheckAt)} ago` : '';
+    if (check || checking) add([check, checking && 'Retrying automatically'].filter(Boolean).join(' · '), theme.dim, true);
+  }
   if (!inOverview && !exited && !turn && !questions && !binding?.error && !binding?.waitingReason && (!data.session || awaitingFirst) &&
       !problems.some(([name]) => name === 'session' || name === 'rollout')) {
     add('Send a message in Codex to create a rollout', theme.value, true);
   }
 
-  const now = Date.now();
   const age = (at?: Date) => at ? ` · ${formatCompactAge(now - at.getTime())} old` : '';
   for (const [name, health] of problems) {
     const reason = health.errorSummary ?? health.errorKind;
@@ -88,7 +93,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   if (data.pendingBytes) add(backlog, theme.warning, true);
   if (data.hudBuildUpdated) add('New HUD build available · codex-hud --reload', theme.warning, true);
   const doctor = 'Diagnostics: codex-hud --doctor --json';
-  const needsDoctor = Boolean(binding?.error || problems.length || selected?.unavailable);
+  const needsDoctor = Boolean(binding?.error || binding?.waitingReason || problems.length || selected?.unavailable);
   if (needsDoctor) add(doctor, theme.info, true);
 
   // Only the lead line abbreviates a target. Each complete field can be
@@ -98,7 +103,12 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
     const session = inOverview ? selected : data.session;
     add(`Session: ${session?.id ?? 'not bound yet'}`);
     if (selected?.tmuxPane && !showPaneFirst) add(`Pane: ${selected.tmuxPane}`, theme.value, true);
-    if (!inOverview) add(`Binding: ${binding?.source ?? 'unknown'}`, theme.value, true);
+    if (!inOverview) {
+      add(`Binding: ${binding?.source ?? 'unknown'}`, theme.value, true);
+      if (binding?.paneId) add(`Main pane: ${binding.paneId}`, theme.value, true);
+      if (binding?.tuiPid) add(`Codex PID: ${binding.tuiPid}`, theme.value, true);
+      if (binding?.daemonConnectionId !== undefined) add(`Connection: ${binding.daemonConnectionId}`, theme.value, true);
+    }
     add(`Directory: ${inOverview ? selected?.cwd ?? 'unknown' : data.project.cwd}`);
     if (session?.rolloutPath) add(`Rollout: ${session.rolloutPath}`);
   }

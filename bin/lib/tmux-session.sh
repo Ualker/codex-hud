@@ -1,3 +1,22 @@
+# The single-key form of list-keys can be empty even for a bound key
+# (tmux 3.7c). Installation and removal must agree on the complete command.
+HUD_TOGGLE_COMMAND="tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
+hud_toggle_binding() {
+    local rows row
+    local prefix='^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+H[[:space:]]+(.+)$'
+    rows=$(tmux list-keys -T prefix 2>/dev/null) || return 1
+    while IFS= read -r row; do
+        [[ "$row" =~ $prefix ]] || continue
+        if [[ -z "${BASH_REMATCH[1]}" && "${BASH_REMATCH[2]}" == "run-shell \"$HUD_TOGGLE_COMMAND\"" ]]; then
+            echo hud
+        else
+            echo user
+        fi
+        return
+    done <<< "$rows"
+    echo free
+}
+
 # Decode one path emitted by Bash printf %q, never evaluate a pane command.
 hud_command_path() {
     local word="$1" entry quote="'" escaped_quote="\\'"
@@ -32,7 +51,7 @@ hud_checkout_from_command() {
         'cd '*' && exec env '*CODEX_HUD_MAIN_PANE=*|'bash '*|'node '*|'exec bash '*|'exec node '*) ;;
         *) return 1 ;;
     esac
-    if [[ "$#" -gt 1 ]]; then
+    if [[ "$#" -gt 2 ]]; then
         [[ "$command" == *" CODEX_HUD_MAIN_PANE=$2 "* || "$command" == *" CODEX_HUD_MAIN_PANE='$2' "* ]] || return 1
         [[ "$command" == *" CODEX_HUD_TMUX_SESSION=$3 "* || "$command" == *" CODEX_HUD_TMUX_SESSION='$3' "* ]] || return 1
         # Replaying the original argv runs its leading cd before the renderer
@@ -49,6 +68,11 @@ hud_checkout_from_command() {
         *' node '*'/dist/index.js'*) word="${command##* node }"; suffix=/dist/index.js ;;
         *) return 1 ;;
     esac
+    # Replaying a direct Node command bypasses the renderer's environment
+    # isolation. A targeted reload can migrate it when launch metadata exists.
+    if [[ "${4:-}" == 1 || "${2:-}" == replay ]]; then
+        [[ "$suffix" == /bin/codex-hud-renderer ]] || return 1
+    fi
     entry=$(hud_command_path "$word") || return 1
     [[ "$entry" == /*"$suffix" ]] || return 1
     printf '%s\n' "${entry%$suffix}"

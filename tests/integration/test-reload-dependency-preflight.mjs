@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { useControlClient } from '../helpers/attached-wrapper.mjs';
+
+const repo = fileURLToPath(new URL('../..', import.meta.url));
+const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-preflight-'));
+const dir = name => fs.mkdirSync(path.join(root, name), { recursive: true, mode: 0o700 });
+const checkout = dir('checkout'), bin = dir('bin');
+const env = {
+  HOME: dir('home'), TMPDIR: root, TMUX_TMPDIR: dir('socket'), TERM: 'xterm-256color',
+  PATH: bin + path.delimiter + process.env.PATH, SHELL: '/bin/sh', LANG: 'C.UTF-8',
+  npm_config_offline: 'true', npm_config_cache: dir('empty-cache'), CODEX_HUD_LOG_FILE: 'off',
+};
+const opts = { env, cwd: checkout, encoding: 'utf8', stdio: 'pipe', timeout: 30_000 };
+const run = (program, ...args) => execFileSync(program, args, opts).trim();
+const wrapper = path.join(checkout, 'bin/codex-hud');
+const tmux = (...args) => run('tmux', ...args);
+let client;
+try {
+  for (const name of ['bin', 'scripts', 'src', 'dist', 'install.sh', 'node_modules',
+    'package.json', 'package-lock.json', 'tsconfig.json', '.npmrc']) {
+    const source = path.join(repo, name);
+    if (fs.existsSync(source)) fs.cpSync(source, path.join(checkout, name), { recursive: true, verbatimSymlinks: true });
+  }
+  run('bash', '-c', 'source scripts/build-lock.sh && record_dependency_inputs "$PWD"');
+  run(process.execPath, 'scripts/build.mjs', 'check', checkout);
+  const ready = path.join(env.HOME, 'codex-ready');
+  fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\ntouch "$HOME/codex-ready"\nexec sleep 120\n', { mode: 0o755 });
+  useControlClient(bin);
+  tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120');
+  client = spawn(wrapper, ['--new-session'], { env, cwd: checkout, stdio: ['pipe', 'ignore', 'pipe'] });
+  let name, stderr = '';
+  client.stderr.on('data', data => { stderr += data; });
+  const option = key => tmux('show-option', '-qv', '-t', name, '@codex_hud_' + key);
+  for (let i = 0; i < 200; i++) {
+    name = tmux('list-sessions', '-F', '#{session_name}').split('\n').find(n => n !== 'bootstrap');
+    if (name && fs.existsSync(ready) && option('diagnostics')) break;
+    if (client.exitCode != null) break;
+    await delay(50);
+  }
+  assert.ok(name && fs.existsSync(ready) && option('diagnostics'), 'missing live HUD or main pane: ' + stderr);
+  const owner = () => JSON.parse(Buffer.from(option('diagnostics'), 'base64').toString()).pid;
+  const panes = () => tmux('list-panes', '-t', name, '-F', '#{pane_id}:#{pane_pid}:#{pane_dead}');
+  const original = [panes(), owner()];
+  const internal = path.join(checkout, 'node_modules/chokidar/handler.js');
+  // Only mutate the private copy, even when the source uses linked modules.
+  assert.ok(fs.realpathSync(internal).startsWith(checkout + path.sep));
+  fs.renameSync(internal, internal + '.saved');
+  run('bash', '-c', 'source scripts/build-lock.sh && runtime_dependencies_present "$PWD"');
+  const launch = spawnSync(process.execPath, ['scripts/build.mjs', 'check', checkout, '--namespace'], opts);
+  assert.equal(launch.status, 1, 'normal startup must request repair before splitting a new session');
+  assert.match(launch.stderr, /Cannot load HUD runtime/);
+  const failed = spawnSync(wrapper, ['--reload', '--target', name], opts);
+  assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+  assert.match(failed.stdout + failed.stderr, /Cannot load HUD dependencies/);
+  const doctor = JSON.parse(run(process.execPath, 'dist/doctor.js', '--json'));
+  assert.equal(doctor.hud.buildPending, false, 'the compiled files themselves are still intact');
+  const report = spawnSync(wrapper, ['--doctor', '--strict', '--json'], opts);
+  assert.ok(JSON.parse(report.stdout).strict.issues.some(i => i.code === 'dependencies'));
+  assert.deepEqual([panes(), owner()], original, 'failed preflight must leave both panes and the renderer untouched');
+  process.kill(original[1], 0);
+  fs.renameSync(internal + '.saved', internal);
+  run('bash', '-c', 'source scripts/build-lock.sh && verify_renderer_imports "$PWD"');
+  fs.appendFileSync(path.join(checkout, 'bin/codex-hud-renderer'), '\n# launcher update\n');
+  const updated = JSON.parse(run(process.execPath, 'dist/doctor.js', '--json'));
+  assert.notEqual(updated.hud.buildId, doctor.hud.buildId, 'launcher-only changes invalidate the resident build');
+  console.log('test-reload-dependency-preflight: PASS');
+} finally {
+  spawnSync('tmux', ['kill-server'], opts);
+  client?.stdin.end();
+  fs.rmSync(root, { recursive: true, force: true });
+}

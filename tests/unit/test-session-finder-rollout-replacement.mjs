@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SessionFinder, findRolloutByThreadId, findActiveRollouts } from '../../dist/collectors/session-finder.js';
+import { SessionFinder, findRolloutByThreadId, findRolloutBySessionId, findActiveRollouts } from '../../dist/collectors/session-finder.js';
 import { calculateContextUsage } from '../../dist/context-usage.js';
 import { releaseIdleSqliteWorker, getSqliteWorkerResources } from '../../dist/collectors/sqlite.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
@@ -39,8 +39,10 @@ try {
     CREATE TABLE thread_spawn_edges (child_thread_id TEXT);
     INSERT INTO threads VALUES ('${id}', '${q(old)}', 'user', 0);`);
   const changes = [];
+  let resolutions = 0;
   const finder = new SessionFinder(root, s => changes.push(s?.path ?? null));
   finder.resolvePaneThreadBinding = async () => {
+    resolutions++;
     await finder.annotateCandidates([{ threadId: id, lastTs: Date.now() }]);
     return { threadId: id, keepCurrent: true };
   };
@@ -62,8 +64,28 @@ try {
 
   const next = write('04', '_bbbb');
   executeSql(db, `UPDATE threads SET rollout_path='${q(next)}' WHERE id='${id}';`);
-  await finder.noteRolloutAppeared(next);
+  const beforeCreation = resolutions;
+  assert.equal(await finder.noteRolloutAppeared(next), true);
   assert.equal(finder.getCurrentSession()?.path, next, 'same-thread watcher bypasses the facts cache');
+  for (let i = 0; i < 20; i++) {
+    fs.appendFileSync(next, JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'working' } }) + '\n');
+    assert.equal(await finder.noteRolloutAppeared(next), false);
+  }
+  assert.equal(resolutions - beforeCreation, 1, 'only the initial appearance needs full resolution');
+
+  fs.copyFileSync(decoy, next + '.replacement');
+  fs.renameSync(next + '.replacement', next);
+  await finder.noteRolloutAppeared(next);
+  assert.equal(finder.getCurrentSession(), null, 'same path with a different metadata ID invalidates the binding');
+  assert.equal(changes.at(-1), null, 'the old parser must also be retired');
+  fs.copyFileSync(current, next);
+  await finder.noteRolloutAppeared(next);
+  assert.equal(finder.getCurrentSession()?.path, next, 'a corrected file can be rebound');
+  fs.copyFileSync(decoy, next);
+  finder.lastFullResolveAt = 0;
+  assert.equal(await finder.check(), null, 'periodic checks also catch in-place rewrites without a watcher');
+  fs.copyFileSync(current, next);
+  assert.equal((await finder.check(true))?.path, next);
 
   executeSql(db, `UPDATE threads SET rollout_path='${q(decoy)}' WHERE id='${id}';`);
   finder.threadFactsCache.get(id).fetchedAt = 0;
@@ -76,6 +98,28 @@ try {
   assert.equal((await finder.check(true))?.path, current);
   finder.resolvePaneThreadBinding = async () => ({ threadId: null, keepCurrent: false, daemonClient: true });
   assert.equal(await finder.check(true), null, 'ambiguous daemon reconnect must clear a previously bound rollout');
+
+  const archived = path.join(root, 'archived_sessions');
+  fs.mkdirSync(archived);
+  const archivedFile = path.join(archived, `rollout-${day.join('-')}T00-00-00-${other}.jsonl`);
+  fs.copyFileSync(decoy, archivedFile);
+  assert.equal(findRolloutByThreadId(other)?.path, fs.realpathSync(archivedFile));
+  const custom = path.join(root, 'custom');
+  const customDay = path.join(custom, ...day.map(String));
+  fs.mkdirSync(customDay, { recursive: true });
+  process.env.CODEX_SESSIONS_PATH = custom;
+  fs.symlinkSync(archivedFile, path.join(customDay, path.basename(archivedFile)));
+  assert.equal(findRolloutByThreadId(other), null, 'a custom root cannot inherit the default archive');
+  assert.equal(findRolloutBySessionId(other), null, 'a symlink cannot escape the custom root');
+  const customFile = path.join(customDay, path.basename(old));
+  fs.copyFileSync(old, customFile);
+  const isolated = new SessionFinder(root);
+  isolated.resolvePaneThreadBinding = async () => {
+    await isolated.annotateCandidates([{ threadId: id, lastTs: Date.now() }]);
+    return { threadId: id, keepCurrent: true };
+  };
+  assert.equal((await isolated.check(true))?.path, fs.realpathSync(customFile),
+    'the default state index must not override an explicit sessions root');
 
   assert.equal(100 - calculateContextUsage(205606, 258400).percent, 21);
   assert.equal(100 - calculateContextUsage(68871, 258400).percent, 77);

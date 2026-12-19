@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { processTableStarts, readProcessTable } from '../collectors/process-probes.js';
+import { recentDiagnostic } from './diagnostics-contract.js';
 
 const exec = promisify(execFile);
 type Data = Record<string, unknown>;
@@ -104,7 +105,13 @@ function checkBinding(
   const binding = object(runtime.binding);
   if (runtime.mainPane !== main || binding.paneId !== main) issue('binding-pane', 'Binding and registration disagree on the main pane.');
   if (binding.error) issue('binding-error', 'The latest session lookup failed.');
-  if (typeof binding.lastCheckAt !== 'number' || !(binding.lastCheckAt > 0)) issue('binding-pending', 'The first session lookup has not completed.');
+  if (binding.publicationPending) issue('binding-publication', 'The HUD is retrying publication of its binding.');
+  if (typeof binding.lastCheckAt !== 'number' || !(binding.lastCheckAt > 0)) {
+    issue('binding-pending', 'The first session lookup has not completed.');
+  } else if (!recentDiagnostic(binding.lastCheckAt)) {
+    // A renderer may keep publishing while a binding probe is stuck.
+    issue('binding-stale', 'No recent session lookup has completed.');
+  }
   const ready = binding.awaitingSessionId === true || binding.source === 'session-ready' || bound?.freshPrompt === true;
   const thread = typeof binding.sessionId === 'string' && binding.sessionId.trim();
   if (!thread && !(binding.sessionId === null && ready)) issue('unbound', 'No verified thread or ready prompt.');
@@ -131,7 +138,9 @@ function checkBinding(
   if (typeof binding.tuiPid === 'number' && binding.tuiPid > 0) {
     identities.push('client/' + binding.tuiPid);
     const actual = inventory.paneFor(binding.tuiPid);
-    if (actual && actual !== main) issue('client-owner', 'The Codex client belongs to another pane.');
+    if (inventory.parents.size && (!inventory.parents.has(binding.tuiPid) || !actual)) {
+      issue('client-unverified', 'Unable to trace the reported Codex client to its main pane.');
+    } else if (actual && actual !== main) issue('client-owner', 'The Codex client belongs to another pane.');
     const birth = inventory.starts?.get(String(binding.tuiPid));
     if (birth !== undefined && typeof binding.tuiStartedAt === 'number' && binding.tuiStartedAt !== birth) {
       issue('client-generation', 'The registered Codex client PID has been reused.');
@@ -153,7 +162,7 @@ export async function checkDeployment(
   try {
     await exec(process.execPath, [path.join(root, 'scripts/runtime-dependencies.mjs'), root, 'verify'], { timeout: 6000 });
   } catch {
-    issues.push({ code: 'dependencies', message: 'Could not verify installed dependencies against the lockfile.' });
+    issues.push({ code: 'dependencies', message: 'Could not verify the lockfile or load the HUD dependencies.' });
   }
 
   const table = sessions.length ? await readProcessTable() : null;

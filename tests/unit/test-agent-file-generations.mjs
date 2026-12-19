@@ -174,5 +174,53 @@ try {
     childReads.restore();
     restoreChildFailure();
   }
+  // The copied prefix can begin more than 1024 turns before the fork. Its
+  // first spawn belongs to the source, even before the fork starts work.
+  const source = path.join(root, 'source.jsonl');
+  const sourceId = '10000000-0000-7000-8000-000000000003';
+  const inherited = Array.from({ length: 1025 }, (_, index) =>
+    taskStarted({ turnId: 'source-' + index, timestamp, startedAt: now / 1000 }));
+  inherited.splice(1, 0, legacyAgentStart({ childThreadId: 'copied', timestamp }));
+  fs.writeFileSync(source, encode([canonicalSessionMeta({ id: sourceId, timestamp }), ...inherited]));
+  fs.writeFileSync(main, encode([canonicalSessionMeta({ id: rootId, timestamp, forkedFromId: sourceId }), ...inherited]));
+  const resolved = [];
+  const fork = create({ resolveRollout(id) {
+    resolved.push(id);
+    return id === sourceId ? rolloutSessionFile(source, id) : id === childId ? rolloutSessionFile(child, id) : null;
+  } });
+  const reads = countReads(main);
+  try {
+    const pending = await fork.collect(now);
+    assert.equal(pending.rootTrackingError, false, 'a fork can have valid ancestry before receiving work');
+    assert.deepEqual(pending.rows, []);
+    assert.deepEqual(resolved, [sourceId]);
+    const firstRead = reads.bytes();
+    await fork.collect(now + 1000);
+    assert.equal(reads.bytes(), firstRead, 'a pending fork does not replay its inherited prefix');
+
+    const turnStarted = turnId => ({ timestamp, type: 'event_msg',
+      payload: { type: 'turn_started', turn_id: turnId, started_at: new Date(now - 3000).toISOString() } });
+    fs.writeFileSync(child, encode([meta, ...inherited, turnStarted('child-local')]));
+    const appended = encode([turnStarted('local'), rootRecords[2]]);
+    fs.appendFileSync(main, appended);
+    const active = await fork.collect(now + 2000);
+    assert.deepEqual(resolved, [sourceId, childId], 'the copied child is never registered at either depth');
+    assert.equal(reads.bytes() - firstRead, Buffer.byteLength(appended));
+    assert.equal(active.rows[0].status, 'running');
+    assert.equal(active.rows[0].elapsedStartedAt.getTime(), now - 3000, 'turn_started respects an RFC3339 start time');
+    fs.appendFileSync(child, encode([taskComplete({ turnId: 'child-local', timestamp })]));
+    assert.deepEqual((await fork.collect(now + 3000)).rows, []);
+  } finally {
+    reads.restore();
+  }
+  // A source replaced while we wait must be revalidated before the local
+  // boundary is allowed to expose any of the fork's children.
+  fs.writeFileSync(main, encode([canonicalSessionMeta({ id: rootId, timestamp, forkedFromId: sourceId }), ...inherited]));
+  assert.equal((await fork.collect(now + 4000)).rootTrackingError, false);
+  fs.writeFileSync(source, encode([canonicalSessionMeta({ id: childId, timestamp })]));
+  fs.appendFileSync(main, encode(rootRecords.slice(1)));
+  assert.equal((await fork.collect(now + 5000)).rootTrackingError, true);
+  fs.writeFileSync(source, encode([canonicalSessionMeta({ id: sourceId, timestamp }), ...inherited]));
+  assert.equal((await fork.collect(now + 6000)).rootTrackingError, false);
   console.log('test-agent-file-generations: PASS');
 } finally { cleanupAgentTestRoot(root); }
