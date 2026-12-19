@@ -58,7 +58,7 @@ A TUI's in-process evidence is scoped to its PID and birth time when available. 
 
 When connection ownership is uncertain, the single-session info panel (`i`) and `runtime.binding.waitingReason` explain why binding is pending. Simultaneous binding and liveness probes share one pane PID lookup and one process table request. The table is discarded after the request. Background polling starts with a per-process offset under 250 ms. Initial collection, file events and keys remain immediate.
 
-On macOS, concurrent requests share process birth times per PID. A 12 ms collection window lets overlapping cold requests share one `ps` call. A new PID can be probed while an unrelated lookup is running. Up to 512 participants remain eligible for batching for one minute. Birth evidence for other processes expires after 750 ms. Only PIDs, timing and coordination data are shared. Linux uses `/proc`.
+On macOS, concurrent requests share process birth times per PID. A 12 ms collection window lets overlapping cold requests share one `ps` call. A new PID can be probed while an unrelated lookup is running. Readers back off for up to 500 ms if the shared cache writer holds the lock. An unavailable cache falls back to a local query. Up to 512 participants remain eligible for batching for one minute. Birth evidence for other processes expires after 750 ms. Only PIDs, timing and coordination data are shared. Linux uses `/proc` when available.
 
 For in-process server detection, up to 64 indexed threadless checks share one query. For the remaining PIDs, start with the latest 2,048 IDs, then search up to 24 hours of history. HUDs with matching commits, process generations and compatible time windows can share historical results for up to 30 seconds. On append, recheck the first row and up to five points near the previous tail. If pruning removed the tip, replay from the newest matching point only when at least two points survive and one is within 2,048 IDs of the old tip. Rewind, changed anchors or insufficient evidence require a fresh lookup. A historical rewrite outside the samples can temporarily escape detection when committed with an append. The first incremental miss starts a 60-second deadline. The next poll after that deadline rechecks the negative even if further writes have stopped.
 
@@ -166,7 +166,7 @@ TUI 的连接时间与 daemon 的首条请求或首次明确的 `startup-thread-
 
 连接归属尚未确认时，在单会话按 `i` 或查看 `runtime.binding.waitingReason` 可了解原因。会话绑定和存活检查同时发起时，共用一次 pane PID 查询和一次进程表扫描，扫描结束即释放完整进程表。不同 HUD 的后台轮询起点错开不到 250 毫秒，首次采集、文件事件和按键立即处理。
 
-macOS 按 PID 共享进程启动时间。冷查询预留 12 毫秒，把包含相同 PID 的多个请求合并为一次 `ps`。新 PID 无需等待无关的慢查询。最近一分钟最多保留 512 个参与者供组批，其他进程的启动时间证据在 750 毫秒后过期。共享文件只保存 PID、时间和协调信息。Linux 使用 `/proc`。
+macOS 按 PID 共享进程启动时间。冷查询预留 12 毫秒，把包含相同 PID 的多个请求合并为一次 `ps`。新 PID 无需等待无关的慢查询。共享缓存写入锁被占用时，读取方逐步延长重试间隔，最多等待 500 毫秒。缓存不可用时改为本地查询。最近一分钟最多保留 512 个参与者供组批，其他进程的启动时间证据在 750 毫秒后过期。共享文件只保存 PID、时间和协调信息。Linux 优先使用 `/proc`。
 
 识别进程内服务端时，每批最多合并 64 个 PID 的无线程日志索引查询。其余 PID 先查最近 2,048 个 ID，再回溯最多 24 小时。数据库提交、进程代次一致且时间范围相容时，最多共享 30 秒的历史结果。追加时同时核对首行和旧尾部附近最多 5 个点。若末行已被裁剪，至少要有两个旧点仍然一致，且最近的点距原末行不超过 2,048 个 ID，才能从该点补读。游标回退、采样点改写或证据不足时重新查找。若同一次提交还改写了未采样的历史行，首次增量查询仍可能漏判。首次增量未命中后满 60 秒，下一次轮询会完整复查。持续追加或停止写入都不会推迟这个期限。
 
