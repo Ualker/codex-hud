@@ -146,7 +146,7 @@ try {
   });
 
   await check('classifies only structured subagent session sources', async () => {
-    const { isSubagentSessionSource } = await agentActivity();
+    const { isSubagentSessionSource } = await import('../../dist/collectors/rollout-discovery.js');
     assert.equal(isSubagentSessionSource({ subagent: 'review' }), true);
     assert.equal(isSubagentSessionSource({ subagent: 'compact' }), true);
     assert.equal(isSubagentSessionSource({ subagent: 'memory_consolidation' }), true);

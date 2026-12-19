@@ -151,7 +151,9 @@ try {
   const latestUsage = tokenCount(25000);
   const quotaWindow = { used_percent: 100, window_minutes: 300, resets_at: start / 1000 + 18000 };
   latestUsage.payload.rate_limits = { limit_id: 'codex', primary: quotaWindow, secondary: null };
-  write(quotaOnly, [sessionMeta('quota-only-tail'), tokenCount(10), filler(0), filler(1), latestUsage,
+  const sparseMeta = sessionMeta('quota-only-tail');
+  delete sparseMeta.payload.timestamp;
+  write(quotaOnly, [sparseMeta, tokenCount(10), filler(0), filler(1), latestUsage,
     at(2, 'event_msg', { type: 'task_started', model_context_window: 100000, turn_id: 'new' })]);
   await attached.parse();
   const quota = { limit_id: 'premium', primary: null, secondary: null, credits: { has_credits: false } };
@@ -165,12 +167,28 @@ try {
   reopened.setRolloutPath(quotaOnly);
   const reopenedUsage = await reopened.parse();
   assert.equal(reopenedUsage.partialHistory, true);
+  assert.deepEqual(reopenedUsage.session.startTime, new Date(sparseMeta.timestamp));
+  assert.deepEqual(reopenedUsage.session.startTime, liveUsage.session.startTime);
   assert.equal(reopenedUsage.tokenUsage?.last_token_usage?.total_tokens, 25000);
   assert.equal(reopenedUsage.tokenUsage?.model_context_window, 100000);
   assert.deepEqual(reopenedUsage.tokenUsage, liveUsage.tokenUsage);
-  assert.deepEqual(reopenedUsage.rateLimits?.primary, quotaWindow);
+  assert.deepEqual(reopenedUsage.rateLimits?.primary, { ...quotaWindow, windowObservedAtMs: Date.parse(latestUsage.timestamp) });
   assert.deepEqual(reopenedUsage.rateLimits, liveUsage.rateLimits);
   assert.deepEqual(reopenedUsage.rateLimitsAt, liveUsage.rateLimitsAt);
+
+  // The tail can supply a complete usage tuple but just one of two windows.
+  const weekly = { used_percent: 62, window_minutes: 10080, resets_at: start / 1000 + 604800 };
+  const partial = tokenCount(28000);
+  partial.timestamp = new Date(start + 3 * 3600_000).toISOString();
+  partial.payload.rate_limits = { limit_id: 'codex', primary: null, secondary: weekly };
+  fs.appendFileSync(quotaOnly, JSON.stringify(partial) + '\n');
+  const livePartial = await attached.parse();
+  const reopenedPartial = await reopened.fullParse();
+  assert.deepEqual(reopenedPartial.rateLimits, livePartial.rateLimits);
+  assert.deepEqual(reopenedPartial.rateLimits.primary, reopenedUsage.rateLimits.primary);
+  assert.deepEqual(reopenedPartial.rateLimits.secondary, weekly);
+  assert.equal(reopenedPartial.rateLimits.windowsRetained, undefined);
+  assert.deepEqual(reopenedPartial.rateLimitsAt, new Date(partial.timestamp));
 
   // Complete usage at EOF does not replace an earlier quota. Exercise both
   // locations the bounded reader recovers: the head and the skipped middle.

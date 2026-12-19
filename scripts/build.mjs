@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { buildInputs, describeBuild, manifestName, matchesBuild, outputFiles, readManifest } from './build-identity.mjs';
+import { buildInputs, describeBuild, manifestName, matchesBuild, outputFiles, readManifest, verifyRuntimeImports } from './build-identity.mjs';
 
 function compile(root) {
   const inputs = buildInputs(root);
@@ -49,10 +49,19 @@ if (process.argv[2] === 'check') {
   const namespace = target === '--namespace';
   if (!matchesBuild(source, namespace ? source : target)) {
     process.exitCode = 1;
-  } else if (namespace && fs.existsSync(path.join(source, 'dist/utils/codex-path.js'))) {
-    // Only load compiled code after the integrity check has succeeded.
-    const { getCodexDataNamespace } = await import('../dist/utils/codex-path.js');
-    process.stdout.write(getCodexDataNamespace());
+  } else if (namespace) {
+    // Share the normal startup probe. A broken transitive module must go
+    // through --ensure-runtime before a new tmux session is allocated.
+    try {
+      await verifyRuntimeImports(source);
+      if (fs.existsSync(path.join(source, 'dist/utils/codex-path.js'))) {
+        const { getCodexDataNamespace } = await import('../dist/utils/codex-path.js');
+        process.stdout.write(getCodexDataNamespace());
+      }
+    } catch (error) {
+      console.error('Cannot load HUD runtime:', error.message);
+      process.exitCode = 1;
+    }
   }
 } else if (process.argv.length === 2) {
   process.exitCode = compile(process.cwd());

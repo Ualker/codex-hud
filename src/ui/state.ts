@@ -7,6 +7,7 @@ import { sessionTitle } from '../utils/privacy.js';
 import { sanitizeTerminalText } from '../render/colors.js';
 import { attentionKind } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { hudBindingRowId, isHudBindingOwnerAlive } from '../collectors/open-huds.js';
 const exec = promisify(execFile);
 export async function saveWorkingDirectory(session: string | undefined, cwd: string): Promise<void> {
@@ -347,9 +348,9 @@ async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promis
 async function readFocusTarget(pane: string, tmuxSession: string, expected?: string) {
   // One tmux observation ties the advertised owner, main pane and outer tab together.
   const format = ['#{session_name}', '#{session_id}', '#{@codex_hud_main_pane}', '#{pane_dead}', '#{window_active}',
-    '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}'].join('\t');
+    '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}', `#{${DIAGNOSTICS_OPTION}}`].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
-  const [name, session, main, dead, active, workspace, surface, encoded = ''] = stdout.trimEnd().split('\t');
+  const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = ''] = stdout.trimEnd().split('\t');
   if (name !== tmuxSession || !/^\$\d+$/.test(session) || main !== pane || dead !== '0') return null;
   let ownerPid: number | undefined, ownerStartedAt: number | undefined;
   if (expected) {
@@ -360,8 +361,20 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
       hudBindingRowId(value) !== expected || !await isHudBindingOwnerAlive(value)) return null;
     ownerPid = value.ownerPid;
     ownerStartedAt = value.ownerStartedAt;
+    // A failed publish can leave a live PID advertising its previous thread.
+    // Legacy HUDs may not publish diagnostics. When present, both records
+    // must agree and belong to the selected pane at the time of activation.
+    if (diagnostics && ownerPid !== undefined) {
+      if (!/^[A-Za-z0-9+/]+=*$/.test(diagnostics)) return null;
+      const runtime = JSON.parse(Buffer.from(diagnostics, 'base64').toString('utf8'));
+      const binding = runtime.binding;
+      if (runtime.pid !== ownerPid || runtime.namespace !== value.namespace || runtime.mainPane !== pane ||
+          binding?.sessionId !== value.sessionId || binding.publicationPending || binding.error ||
+          !recentDiagnostic(binding.lastCheckAt) || !recentDiagnostic(Date.parse(runtime.updatedAt))) return null;
+    }
   }
-  return { session, active, workspace, surface, ownerPid, ownerStartedAt, encoded: expected ? encoded : '' };
+  return { session, active, workspace, surface, ownerPid, ownerStartedAt, encoded: expected ? encoded : '',
+    diagnostics: expected && ownerPid !== undefined ? diagnostics : '' };
 }
 
 /** Validate the advertised binding again at activation time; never jump on a stale row. */
@@ -407,6 +420,7 @@ export async function focusSession(tmuxSession: string | undefined, expectedSess
     // a client or handing its keyboard to this pane.
     const checks = [`#{==:#{session_id},${target.session}}`, `#{==:#{@codex_hud_main_pane},${pane}}`, '#{==:#{pane_dead},0}'];
     if (target.encoded) checks.push(`#{==:#{@codex_hud_bound},${target.encoded}}`);
+    if (target.diagnostics) checks.push(`#{==:#{${DIAGNOSTICS_OPTION}},${target.diagnostics}}`);
     const guard = checks.reduce((a, b) => `#{&&:${a},${b}}`);
     const result = await exec('tmux', ['if-shell', '-F', '-t', pane, guard, commands.join(' ; '),
       'display-message -p unavailable'], { timeout: 1500 });

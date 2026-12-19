@@ -17,7 +17,9 @@ const policy = () =>
   const fit = policy();
   assert.equal(fit.observe(7, 7, t0), null, 'a pane that fits is left alone');
   assert.equal(fit.observe(9, 7, t0 + 1000), 9, 'more content grows the pane at once');
+  fit.resizeCompleted(9, true, t0 + 1010);
   assert.equal(fit.observe(11, 9, t0 + 1100), 11, 'another task is visible without ten seconds of clipping');
+  fit.resizeCompleted(11, true, t0 + 1110);
   assert.equal(fit.observe(11, 11, t0 + 1200), null, 'no repeat resize for the same content');
   assert.equal(fit.observe(9, 11, t0 + 1300), null, 'a brief dip does not shrink the pane');
   assert.equal(fit.observe(11, 11, t0 + 1400), null, 'a rebound needs no extra resize');
@@ -28,14 +30,17 @@ const policy = () =>
 {
   const fit = policy();
   assert.equal(fit.observe(9, 7, t0), 9);
+  fit.resizeCompleted(9, true, t0);
   assert.equal(fit.observe(6, 9, t0 + 20_000), null, 'a smaller frame starts the clock');
   assert.equal(fit.observe(6, 9, t0 + 100_000), null, 'and is not acted on early');
   assert.equal(fit.observe(8, 9, t0 + 110_000), null, 'content coming back resets it');
   assert.equal(fit.observe(6, 9, t0 + 120_000), null);
   assert.equal(fit.observe(6, 9, t0 + 141_000), null, 'the previous, interrupted shrink deadline no longer applies');
   assert.equal(fit.observe(6, 9, t0 + 245_000), 6, 'two quiet minutes later the pane shrinks');
+  fit.resizeCompleted(6, true, t0 + 245_000);
   assert.equal(fit.observe(2, 6, t0 + 400_000), null, 'never below the minimum: 5 wanted, 6 shown');
   assert.equal(fit.observe(2, 6, t0 + 530_000), 5);
+  fit.resizeCompleted(5, true, t0 + 530_000);
   assert.equal(fit.observe(8, 5, t0 + 530_001), 8, 'a fresh task immediately reverses a completed shrink');
 }
 
@@ -43,6 +48,7 @@ const policy = () =>
 {
   const fit = policy();
   assert.equal(fit.observe(9, 7, t0), 9);
+  fit.resizeCompleted(9, true, t0);
   // The pane reads 11, not the 9 requested: the user dragged it.
   assert.equal(fit.observe(9, 11, t0 + 20_000), null, 'a manual height is not fought');
   assert.equal(fit.observe(9, 11, t0 + 200_000), null, 'not even after the shrink delay');
@@ -89,8 +95,10 @@ const policy = () =>
   const fit = new HeightFitPolicy(settings);
   assert.equal(fit.observe(1, 7, t0, 'standard'), null);
   assert.equal(fit.observe(1, 7, t0 + 120_000, 'standard'), 4);
+  fit.resizeCompleted(4, true, t0 + 120_000);
   assert.equal(fit.observe(2, 4, t0 + 130_000, 'coexist'), null);
   assert.equal(fit.observe(2, 4, t0 + 250_000, 'coexist'), 2);
+  fit.resizeCompleted(2, true, t0 + 250_000);
   assert.equal(fit.observe(2, 2, t0 + 260_000, 'overview'), 5);
   assert.equal(policy().observe(1, 2, t0, 'coexist'), 5, 'explicit minimum applies in coexist mode');
   const small = new HeightFitPolicy({ minRows: 1, maxRows: 3 });
@@ -101,6 +109,24 @@ const policy = () =>
   assert.equal(switched.observe(5, 7, t0 + 110_000, 'overview'), null);
   assert.equal(switched.observe(5, 7, t0 + 120_000, 'overview'), null, 'layout switches restart the quiet period');
   assert.equal(switched.observe(5, 7, t0 + 230_000, 'overview'), 5);
+}
+
+// A transient failure must neither impersonate a drag nor restart two minutes
+// of waiting. A real drag between the attempted resize and the retry still wins.
+{
+  const fit = policy();
+  assert.equal(fit.observe(5, 8, t0), null);
+  assert.equal(fit.observe(5, 8, t0 + 120_000), 5);
+  fit.resizeCompleted(5, false, t0 + 120_000);
+  assert.equal(fit.observe(5, 8, t0 + 121_000), null);
+  assert.equal(fit.observe(5, 8, t0 + 122_000), 5);
+  fit.resizeCompleted(5, true, t0 + 122_000);
+  assert.equal(fit.observe(8, 5, t0 + 123_000), 8);
+  fit.resizeCompleted(8, false, t0 + 123_000);
+  assert.equal(fit.observe(8, 5, t0 + 125_000), 8);
+  fit.resizeCompleted(8, false, t0 + 125_000);
+  assert.equal(fit.observe(8, 7, t0 + 128_000), null);
+  assert.equal(fit.observe(9, 7, t0 + 129_000), 9);
 }
 
 // ---- nonsense input is ignored -------------------------------------------------

@@ -10,6 +10,7 @@ import {
   remainingBar,
   getContextColor,
   inlineSeparator,
+  padEnd,
   icons,
   getSpinnerFrame,
   sanitizeTerminalText,
@@ -254,7 +255,7 @@ export function renderAgentSummaryLine(
  * silently renders three rows in a seven-row pane and a first-time user cannot
  * tell "waiting for Codex to start" apart from "the HUD is broken".
  *
- * Two distinct states reach this row. Codex creates a rollout lazily, on the
+ * Codex creates a rollout lazily, on the
  * first turn, so a session can be bound and identified — its id comes from the
  * session store, not the rollout — while nothing has been written for the HUD
  * to read. Observed live on a session sitting at the prompt for 19 hours with
@@ -266,6 +267,16 @@ export function renderBindingHintLine(
 ): string | null {
   if (data.turnActivity) {
     return null;
+  }
+  const binding = data.bindingInfo;
+  if (!data.codexExited && !data.session && (binding?.waitingReason || binding?.error)) {
+    const reason = binding.error ? 'Session lookup failed'
+      : binding.waitingReason === 'Connection logs unavailable' ? 'Connection logs unavailable'
+      : binding.waitingReason?.startsWith('Multiple') ? 'Multiple connections match'
+      : 'Verifying session ownership';
+    const short = `${icons.pending} ${reason}`;
+    const full = short + ' · retrying · i info';
+    return theme.warning(truncate(visualLength(full) <= width ? full : short + ' · i', width));
   }
   // With Codex gone, both texts below become lies: nothing is starting and
   // nothing is waiting. Observed live — Codex quit at the trust prompt and
@@ -411,7 +422,8 @@ export function renderTurnActivityLine(
   width: number = Number.POSITIVE_INFINITY,
   nowMs: number = Date.now(),
   pendingQuestions = 0,
-  tools?: ToolActivity['turn']
+  tools?: ToolActivity['turn'],
+  activeAgents = 0
 ): string | null {
   const pending = pendingQuestions > 0 ? theme.warning(`${pendingQuestions} to answer`) : '';
   if (!activity) return pending || null;
@@ -471,6 +483,12 @@ export function renderTurnActivityLine(
         + Math.max(0, 2 - number.length);
       line += colors.dim(' · ' + ' '.repeat(Math.min(room, pad)) + count);
     }
+  }
+  // Agents may outlive a turn. This count describes what is still active,
+  // since the active tree cannot establish how many agents ran in the past.
+  if (justCompleted && activeAgents > 0) {
+    const agents = ` · ${activeAgents} active ${plural(activeAgents, 'agent')}`;
+    if (visualLength(line) + agents.length <= width) line += colors.dim(agents);
   }
   return truncateAnsi(line, width);
 }
@@ -627,8 +645,22 @@ function formatExhaustionEta(exhaustsAtMs: number, nowMs: number): string {
   })}`;
 }
 
+function exhaustedWindows(limits: HudData['rateLimits'], now: number): RateLimitWindow[] {
+  return [limits?.primary, limits?.secondary].filter((window): window is RateLimitWindow =>
+    window != null && (window.used_percent ?? 0) >= 100 && !isExpiredWindow(window, now));
+}
+
+/** A zero gauge deserves a visible row even without a provider alert. The
+ * notification hook still waits for explicit exhaustion evidence. */
+export function hasQuotaStop(limits: HudData['rateLimits'], now: number): boolean {
+  return Boolean(limits && (exhaustedWindows(limits, now).length || rateLimitAlertKind(limits, now)));
+}
+
 /** A single-row pane needs the action and exhausted quota before optional detail. */
-export function renderCompactAlerts(data: HudData, width: number, now = Date.now()): string | null {
+export function renderCompactAlerts(
+  data: Pick<HudData, 'rateLimits' | 'turnActivity' | 'paneFreshSession' | 'pendingQuestionCount'>,
+  width: number, now = Date.now()
+): string | null {
   const cells: Array<[string, string]> = [];
   const phase = data.paneFreshSession ? undefined : data.turnActivity?.phase;
   if (phase === 'awaiting-approval') cells.push([theme.warning('Approval needed'), theme.warning('Approval')]);
@@ -639,8 +671,7 @@ export function renderCompactAlerts(data: HudData, width: number, now = Date.now
   if (count) cells.push([theme.warning(`${count} to answer`), theme.warning(`Q${count}`)]);
 
   const limits = data.rateLimits;
-  const exhausted = [limits?.primary, limits?.secondary].filter((window): window is RateLimitWindow =>
-    window != null && (window.used_percent ?? 0) >= 100 && !isExpiredWindow(window, now));
+  const exhausted = exhaustedWindows(limits, now);
   for (const window of exhausted) {
     const label = formatRateWindow(window.window_minutes);
     cells.push([theme.error(`${label} 0% left`), theme.error(`${label} 0%`)]);
@@ -765,7 +796,14 @@ export function renderRateLimitLine(
       );
     }
   }
-  return truncateAnsi(parts.join(inlineSeparator()), width);
+  const line = parts.join(inlineSeparator());
+  // A long primary reset must never push an exhausted secondary window
+  // or blocked credit pool out of the visible part of the row.
+  if (visualLength(line) > width && (shownWindows.length > 1 || alertKind)) {
+    const urgent = renderCompactAlerts({ rateLimits: limits }, width, nowMs);
+    if (urgent) return urgent;
+  }
+  return truncateAnsi(line, width);
 }
 
 /**
@@ -782,6 +820,7 @@ const COLLECTOR_LABELS: Record<string, string> = {
   rollout: 'session log',
   agents: 'agent tracking',
   session: 'session binding',
+  publication: 'overview sync',
   environment: 'project scan',
   config: 'Codex config',
   overview: 'session overview',
@@ -811,6 +850,10 @@ export function renderHealthLine(
     }
     const label = COLLECTOR_LABELS[name] ?? name;
     if (health.status === 'error') {
+      if (name === 'publication') {
+        warnings.push('Overview sync pending · retrying');
+        continue;
+      }
       const hint = health.errorKind ? COLLECTOR_ERROR_HINTS[health.errorKind] : undefined;
       const detail = hint ?? (name === 'agents' ? 'see --doctor' : undefined);
       warnings.push(`${label} unavailable${detail ? ` (${detail})` : ''}`);
@@ -969,8 +1012,11 @@ export function visibleToolActivity(data: HudData, nowMs: number): ToolActivity 
   const history = full ? current.filter(call => call.status !== 'running') : [];
   // Older logs without a start marker can only supply the bounded history.
   const failure = turn ? turn.lastFailure : [...current].reverse().find(call => call.status === 'error');
+  // Only a confirmed failure in this turn persists with its failed state.
+  // Older logs and running turns still expire the transient error cue.
   if (failure && phase !== 'idle' &&
-      nowMs - (turn?.lastFailure?.endedAtMs ?? failure.timestamp.getTime() + (failure.duration ?? 0)) < 60_000 &&
+      ((phase === 'failed' && turn?.lastFailure) ||
+        nowMs - (turn?.lastFailure?.endedAtMs ?? failure.timestamp.getTime() + (failure.duration ?? 0)) < 60_000) &&
       !history.some(call => call.id === failure.id)) {
     history.unshift(failure);
   }
@@ -1046,6 +1092,13 @@ function isSessionCwd(
   return normalize(workdir) === normalize(sessionCwd);
 }
 
+function yieldedTarget({ result }: ToolCall): string | undefined {
+  if (result?.kind !== 'yielded') return undefined;
+  if (result.cellId) return `cell ${sanitizeTerminalText(result.cellId)}`;
+  if (result.sessionId) return `session ${sanitizeTerminalText(result.sessionId)}`;
+  return undefined;
+}
+
 function renderToolCallDetail(
   call: ToolCall | ToolCallGroup,
   maxWidth: number,
@@ -1102,9 +1155,7 @@ function renderToolCallDetail(
       : undefined;
   const result = call.result?.kind === 'exited' && call.result.exitCode !== undefined
     ? `exit ${call.result.exitCode}`
-    : call.result?.kind === 'yielded' && call.result.sessionId
-      ? `session ${call.result.sessionId}`
-      : undefined;
+    : yieldedTarget(call);
 
   // Up through 99m59s, a six-cell live clock keeps the next operation
   // aligned across milliseconds, seconds and minutes. Details win on a
@@ -1161,20 +1212,33 @@ function renderToolCallDetail(
   return truncateAnsi(colorFn(plain), maxWidth);
 }
 
+/** A single, turn-scoped call can share the phase row. Keep the two clocks
+ * distinct and leave history, unscoped calls and errors on their own rows. */
+export function renderTurnWithTool(
+  state: string | null, tools: ToolActivity | undefined, width: number, now: number, cwd: string
+): string | null {
+  if (!state || !tools?.turn?.calls || tools.runningCalls?.length !== 1 ||
+      tools.recentCalls.length !== 1 || toolDetailsMode() === 'off' || !Number.isFinite(width)) return null;
+  const column = Math.max(Math.floor(width * 0.45), visualLength(state) + 3);
+  const room = width - column;
+  if (room < 36) return null;
+  return padEnd(state, column) + renderToolCallDetail(tools.runningCalls[0], room, now, false, cwd, true);
+}
+
 /** Share a group only when the visible operation and outcome agree. */
 function groupToolCalls(calls: ToolCall[]): ToolCallGroup[] {
   const groups: ToolCallGroup[] = [];
   const mode = toolDetailsMode();
   for (const call of calls) {
     if (call.status === 'running' || call.name.toLowerCase() === 'update_plan' ||
-        (call.status === 'completed' && call.name.toLowerCase() === 'wait')) continue;
+        (call.name.toLowerCase() === 'wait' && presentationStatus(call) === 'completed')) continue;
     const last = groups[groups.length - 1];
     const detail = toolDisplayDetail(call, mode);
     const duration = call.result?.wallTimeMs ?? call.duration;
     if (last && last.name === call.name && last.workdir === call.workdir &&
         presentationStatus(last) === presentationStatus(call) &&
         last.result?.exitCode === call.result?.exitCode && last.result?.sessionId === call.result?.sessionId &&
-        last.detail === detail) {
+        last.result?.cellId === call.result?.cellId && last.detail === detail) {
       last.count++;
       // Report a sum only when every invocation has a known duration.
       last.combinedDuration = last.combinedDuration !== undefined && duration !== undefined
@@ -1202,9 +1266,10 @@ function renderToolGroup(group: ToolCallGroup): string {
   const count = group.count > 1 ? ` ${icons.multiply}${group.count}` : '';
   const head = isExecutionTool(group.name) ? executionDisplayHead(group) : undefined;
   const detail = head ? ` (${truncate(head, 24)})` : '';
+  const target = yieldedTarget(group);
   const duration = group.count > 1 && group.combinedDuration !== undefined
     ? ` ${formatToolDuration(group.combinedDuration)} total` : '';
-  return colorFn(`${icon} ${group.name}${count}`) + colors.dim(detail + duration);
+  return colorFn(`${icon} ${group.name}${count}`) + colors.dim(detail + (target ? ' ' + target : '') + duration);
 }
 
 function joinToolParts(

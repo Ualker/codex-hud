@@ -20,10 +20,17 @@ const name = `codex-hud-project-a-${createHash('md5').update(a).digest('hex').sl
 function select(cwd) {
   return execFileSync('/bin/bash', ['-c', `source "$HUD_SCOPE_FUNCTIONS"
     HUD_DIR="$HUD_SCOPE_REPO"
+    tmux() {
+      if [[ "$1" == show-option && "$*" == *codex-hud-other-account* ]]; then
+        echo "$*" >> "$HOME/extra-lookup"
+      fi
+      command tmux "$@"
+    }
     if claim_detached_session; then
       printf 'attach=%s\n' "$SESSION_NAME"
       release_session_claim "$CLAIMED_SESSION" "$ATTACH_OWNER"
     fi
+    unset -f tmux
     if selected=$(resolve_control_session 2>/dev/null); then printf 'control=%s\n' "$selected"; fi
     find_all_hud_sessions | while IFS= read -r selected; do printf 'all=%s\n' "$selected"; done
   `], { cwd, env: { ...env, PWD: cwd }, encoding: 'utf8', timeout: 10000 }).trim();
@@ -44,6 +51,8 @@ try {
   assert.equal(select(alias), select(b), 'directory aliases use canonical paths');
   tmux('set-option', '-u', '-t', name, '@codex_hud_cwd');
   assert.match(select(a), new RegExp(`attach=${name}`), 'legacy sessions retain name fallback');
+  assert.ok(!fs.existsSync(path.join(env.HOME, 'extra-lookup')),
+    'the launch scan filters unrelated sessions from a single list-sessions snapshot');
   assert.equal(tmux('display-message', '-p', '-t', main, '#{pane_pid}'), pid);
   assert.equal(tmux('display-message', '-p', '-t', main, '#{pane_dead}'), '0');
   console.log('test-session-current-cwd-scope: PASS');

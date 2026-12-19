@@ -14,8 +14,9 @@ process.env.HOME = root;
 const now = Date.now();
 const record = (type, payload) => JSON.stringify({ timestamp: new Date(now - 20000).toISOString(), type, payload }) + '\n';
 try {
-  const file = path.join(root, 'rollout-2026-10-31T00-00-00-019fffff-0000-7000-8000-000000000001.jsonl');
-  let log = record('session_meta', { id: 'approval-thread', cwd: root })
+  const threadId = '019fffff-0000-7000-8000-000000000001';
+  const file = path.join(root, `rollout-2026-10-31T00-00-00-${threadId}.jsonl`);
+  let log = record('session_meta', { id: threadId, cwd: root })
     + record('event_msg', { type: 'task_started', turn_id: 'approval-turn' })
     + record('response_item', { type: 'function_call', name: 'exec_command', call_id: 'pending', arguments: '{"cmd":"sleep 100"}' });
   for (let i = 0; i < 11; i++) log +=
@@ -41,14 +42,17 @@ try {
   assert.equal(captures, 1, 'automatic approval does not capture or notify');
 
   const finder = new SessionFinder(root);
-  finder.currentThreadId = '019fffff-0000-7000-8000-000000000001';
+  finder.currentThreadId = threadId;
   finder.currentSession = { path: file, sessionId: finder.currentThreadId };
   let checks = 0;
   finder.check = async () => { checks++; return finder.currentSession; };
-  for (let i = 0; i < 20; i++) await finder.noteRolloutAppeared(file);
+  for (let i = 0; i < 20; i++) {
+    fs.appendFileSync(file, record('event_msg', { type: 'agent_message', message: 'working' }));
+    assert.equal(await finder.noteRolloutAppeared(file), false);
+  }
   assert.equal(checks, 0, 'bound appends do not force process/SQLite resolution');
   finder.currentSession = null;
-  await finder.noteRolloutAppeared(file);
+  assert.equal(await finder.noteRolloutAppeared(file), true);
   assert.equal(checks, 1, 'a known thread gaining its first rollout still resolves immediately');
 
   const quiet = Object.fromEntries(['approval-needed', 'turn-interrupted', 'limit-reached', 'turn-completed', 'turn-failed'].map(key => [key, false]));

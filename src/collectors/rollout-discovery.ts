@@ -1,7 +1,7 @@
 /** Filesystem discovery and canonical rollout identity, independent of pane binding. */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { getSessionsDir } from '../utils/codex-path.js';
+import { getCodexHome, getSessionsDir } from '../utils/codex-path.js';
 import { fileWasReplaced, sameFileVersion, readFileVersion, type FileVersion } from '../utils/file-version.js';
 import { MAX_JSONL_RECORD_BYTES, JsonlReadError } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
@@ -16,6 +16,24 @@ export interface SessionFile {
   modifiedAt: Date;
   metadata?: SessionInfo;
   source?: SessionInfo['source'];
+}
+
+export function isSubagentSessionSource(source: SessionInfo['source']): boolean {
+  return typeof source === 'object' && source !== null && 'subagent' in source;
+}
+
+/** A different sessions root must not inherit the default index or archive. */
+export function customSessionsRoot(): string | null {
+  if (!process.env.CODEX_SESSIONS_PATH) return null;
+  const root = getSessionsDir();
+  return root === normalizePath(path.join(getCodexHome(), 'sessions')) ? null : root;
+}
+
+/** Resolve symlinks before testing membership, including directory aliases. */
+export function scopedRolloutPath(file: string, root: string | null): string | null {
+  const resolved = normalizePath(file);
+  if (!resolved || !root) return resolved;
+  return resolved.startsWith(root.endsWith(path.sep) ? root : root + path.sep) ? resolved : null;
 }
 
 export function normalizePath(input?: string | null): string | null {
@@ -180,7 +198,10 @@ export async function addDirectoryFiles(dir: string, paths: Set<string>): Promis
 /**
  * Find all rollout files in a date directory
  */
-function findRolloutsInDir(dirPath: string, strict = false, sinceMs = -Infinity): SessionFile[] {
+function findRolloutsInDir(dirPath: string, options: {
+  strict?: boolean; sinceMs?: number; sessionId?: string;
+} = {}): SessionFile[] {
+  const { strict, sinceMs = -Infinity, sessionId } = options;
   const results: SessionFile[] = [];
 
   if (!strict && !fs.existsSync(dirPath)) {
@@ -189,28 +210,38 @@ function findRolloutsInDir(dirPath: string, strict = false, sinceMs = -Infinity)
 
   try {
     const files = fs.readdirSync(dirPath);
+    const root = customSessionsRoot();
 
     for (const file of files) {
       if (!file.startsWith('rollout-') || !file.endsWith('.jsonl')) {
         continue;
       }
 
+      // A lookup for one pending thread must not open its neighbours' logs.
+      if (sessionId && !file.includes(sessionId)) continue;
       const parsed = parseRolloutFilename(file);
-      if (!parsed) {
+      if (!parsed || (sessionId && parsed.sessionId !== sessionId)) {
         continue;
       }
 
-      const fullPath = path.join(dirPath, file);
+      const candidate = path.join(dirPath, file);
+      const fullPath = root ? scopedRolloutPath(candidate, root) : candidate;
+      if (!fullPath) continue;
       try {
         const stats = fs.statSync(fullPath);
         if (!stats.isFile() || stats.mtimeMs < sinceMs) continue;
-        if (peekRolloutMetadata(fullPath)?.sessionId !== parsed.sessionId) continue;
+        const metadata = peekRolloutMetadata(fullPath);
+        if (metadata?.sessionId !== parsed.sessionId) continue;
+        // Exact lookups return the source so the caller can reject a child
+        // even if SQLite has not committed the corresponding edge yet.
+        if (!sessionId && isSubagentSessionSource(metadata.source)) continue;
         results.push({
           path: fullPath,
           sessionId: parsed.sessionId,
           timestamp: parsed.timestamp,
           size: stats.size,
           modifiedAt: stats.mtime,
+          source: metadata.source,
         });
       } catch (error) {
         if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -328,7 +359,7 @@ export function findActiveRollouts(
     const day = date.getDate().toString().padStart(2, '0');
 
     const dayDir = path.join(sessionsDir, year, month, day);
-    rollouts = rollouts.concat(findRolloutsInDir(dayDir, options.strict, cutoff.getTime()));
+    rollouts = rollouts.concat(findRolloutsInDir(dayDir, { strict: options.strict, sinceMs: cutoff.getTime() }));
   }
 
   // Filter to recently modified and CWD
@@ -365,9 +396,7 @@ export function findRolloutBySessionId(
     const day = date.getDate().toString().padStart(2, '0');
 
     const dayDir = path.join(sessionsDir, year, month, day);
-    const rolloutsInDay = findRolloutsInDir(dayDir);
-
-    const match = rolloutsInDay.filter((r) => r.sessionId === sessionId)
+    const match = findRolloutsInDir(dayDir, { sessionId })
       .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime() ||
         b.modifiedAt.getTime() - a.modifiedAt.getTime())[0];
     if (match) {

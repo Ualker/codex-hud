@@ -8,7 +8,10 @@ import { reconcilePendingQuestions } from './fleet-question-closures.js';
 import * as fs from 'fs';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES, normalizeRolloutRecord } from '../protocol/rollout-record.js';
+import {
+  KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES,
+  isTurnStart, normalizeRolloutRecord, parseRfc3339Ms, turnTimestampMs,
+} from '../protocol/rollout-record.js';
 import { readApprovalPolicy } from '../protocol/approval-policy.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
 import type {
@@ -38,7 +41,7 @@ import {
   analyzeToolCall, isToolCallPayload, isToolCallOutputPayload, parseToolCompletion,
 } from '../protocol/tool-call.js';
 export { normalizeCustomToolName } from '../protocol/tool-call.js';
-import { retainRateLimitWindows, statesRateLimitWindow } from './rate-limit-windows.js';
+import { retainRateLimitWindows } from './rate-limit-windows.js';
 
 /**
  * Result of parsing a rollout file
@@ -214,14 +217,6 @@ function mergeCounters(
   }
 }
 
-function asValidDate(value: unknown, fallback: Date): Date {
-  if (typeof value !== 'string') {
-    return fallback;
-  }
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date : fallback;
-}
-
 function parsePlanSteps(value: unknown): PlanStep[] | undefined {
   if (!isRecord(value) || !Array.isArray(value.plan)) {
     return undefined;
@@ -380,7 +375,8 @@ function getMcpToolStatus(payload: EventMsgPayload): 'completed' | 'error' {
   return (
     Object.hasOwn(result, 'Err') ||
     Object.hasOwn(result, 'error') ||
-    result.isError === true
+    result.isError === true || result.is_error === true ||
+    (isRecord(result.Ok) && (result.Ok.isError === true || result.Ok.is_error === true))
   )
     ? 'error'
     : 'completed';
@@ -415,11 +411,6 @@ const INITIAL_HEAD_BYTES = 64 * 1024;
  * at the end, while the middle is transcript the HUD never displays.
  */
 const INITIAL_TAIL_BYTES = 2 * 1024 * 1024;
-const RECOVERABLE_EVENT_TYPES = new Set([
-  'plan_update',
-  'context_compacted',
-  'thread_settings_applied',
-]);
 const HISTORY_STATE_MARKERS = [
   '"type":"session_meta"',
   '"type":"turn_context"',
@@ -455,7 +446,7 @@ interface RolloutBatch {
 
 function tokenUsageUpdate(payload: EventMsgPayload): TokenUsageInfo | undefined {
   if (payload.type === 'token_count') return payload.info ?? undefined;
-  if ((payload.type === 'turn_started' || payload.type === 'task_started') && payload.model_context_window) {
+  if (isTurnStart(payload.type) && payload.model_context_window) {
     return { model_context_window: payload.model_context_window };
   }
 }
@@ -475,6 +466,19 @@ interface HistoricalReadings {
   quota?: { limits: RateLimitSnapshot | null; timestamp: string };
 }
 
+/** Never retain instructions or other transcript text from historical settings. */
+function historicalSettings(settings: TurnContextPayload): TurnContextPayload {
+  const nested = settings.collaboration_mode?.settings;
+  return {
+    model: settings.model,
+    reasoning_effort: settings.reasoning_effort,
+    approval_policy: settings.approval_policy,
+    sandbox_policy: settings.sandbox_policy && { type: settings.sandbox_policy.type },
+    permission_profile: settings.permission_profile,
+    collaboration_mode: nested && { settings: { model: nested.model, reasoning_effort: nested.reasoning_effort } },
+  };
+}
+
 /**
  * Convert a skipped-history record into state that is safe to replay.
  *
@@ -484,12 +488,20 @@ interface HistoricalReadings {
  */
 function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], readings: HistoricalReadings): RolloutLine | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
-  if (
-    record.type === 'session_meta' ||
-    record.type === 'turn_context' ||
-    record.type === 'compacted'
-  ) {
-    return record;
+  if (record.type === 'session_meta') {
+    // Large instruction blocks and tool definitions have no bearing on identity.
+    const meta = record.payload as SessionMetaPayload;
+    return { ...record, payload: {
+      id: meta.id, timestamp: meta.timestamp, cwd: meta.cwd,
+      originator: meta.originator, cli_version: meta.cli_version, model_provider: meta.model_provider,
+      source: meta.source, forked_from_id: meta.forked_from_id, parent_thread_id: meta.parent_thread_id,
+      agent_path: meta.agent_path, git: meta.git,
+    } };
+  }
+  if (record.type === 'compacted') return { ...record, payload: {} };
+  if (record.type === 'turn_context') {
+    const context = record.payload as TurnContextPayload;
+    return { ...record, payload: { ...historicalSettings(context), cwd: context.cwd, effort: context.effort } };
   }
 
   if (record.type === 'event_msg') {
@@ -500,18 +512,30 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
       readings.usage.timestamp = record.timestamp;
     }
     if (readings.quota && (payload.type === 'token_count' || payload.type === 'rate_limit') && payload.rate_limits) {
-      readings.quota.limits = retainRateLimitWindows(readings.quota.limits, payload.rate_limits, Date.parse(record.timestamp));
+      readings.quota.limits = retainRateLimitWindows(
+        readings.quota.limits, payload.rate_limits, Date.parse(record.timestamp), Date.parse(readings.quota.timestamp)
+      );
       readings.quota.timestamp = record.timestamp;
     }
+    if (isTurnStart(payload.type)) {
+      return { ...record, payload: {
+        type: payload.type,
+        turn_id: payload.turn_id,
+        started_at: payload.started_at,
+        model_context_window: payload.model_context_window,
+      } };
+    }
     switch (payload.type) {
-      case 'turn_started':
-      case 'task_started':
-        return { ...record, payload: {
-          type: payload.type,
-          turn_id: payload.turn_id,
-          started_at: payload.started_at,
-          model_context_window: payload.model_context_window,
-        } };
+      case 'context_compacted':
+        return { ...record, payload: { type: payload.type } };
+      case 'plan_update':
+        return { ...record, payload: { type: payload.type, plan: parsePlanSteps(payload) } };
+      case 'thread_settings_applied': {
+        const settings = payload.thread_settings;
+        return { ...record, payload: { type: payload.type, thread_settings: settings && {
+          ...historicalSettings(settings), sandbox_mode: settings.sandbox_mode, service_tier: settings.service_tier,
+        } } };
+      }
       case 'task_complete': {
         // Keep the verdict and timing, without retaining the final answer in memory.
         const error = parseTurnError(payload.error);
@@ -532,7 +556,7 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
         return;
       }
     }
-    return RECOVERABLE_EVENT_TYPES.has(payload.type) ? record : undefined;
+    return;
   }
 
   if (record.type !== 'response_item') {
@@ -780,18 +804,19 @@ async function readRolloutBatch(
   // rather than render a bound session with no capacity information.
   let hasTokenCount = false;
   let tailHasUsage = false;
-  let tailHasWindow = false;
+  let tailHasBothWindows = false;
   for (const record of tail.records) {
     const event = record.payload as EventMsgPayload;
     if (record.type !== 'event_msg' || (event.type !== 'token_count' && event.type !== 'rate_limit')) continue;
     if (event.rate_limits) {
-      tailHasWindow ||= statesRateLimitWindow(event.rate_limits);
+      tailHasBothWindows ||= event.rate_limits.primary?.used_percent != null &&
+        event.rate_limits.secondary?.used_percent != null;
     }
     if (event.type === 'token_count') {
       hasTokenCount = true;
       tailHasUsage ||= Boolean(event.info?.last_token_usage && event.info.total_token_usage && event.info.model_context_window != null);
     }
-    if (tailHasUsage && tailHasWindow) break;
+    if (tailHasUsage && tailHasBothWindows) break;
   }
   if (!hasTokenCount) {
     return readWholeSpan(0);
@@ -801,7 +826,7 @@ async function readRolloutBatch(
   // the tail cannot supply, including windows preceding a credit-only event.
   const readings: HistoricalReadings = {
     usage: tailHasUsage ? undefined : { info: null, timestamp: '' },
-    quota: tailHasWindow ? undefined : { limits: null, timestamp: '' },
+    quota: tailHasBothWindows ? undefined : { limits: null, timestamp: '' },
   };
   const headState: BatchRecord[] = [];
   for (const record of head.records) {
@@ -854,7 +879,7 @@ export async function parseRolloutFile(
   runningCalls: Map<string, ToolCall> = new Map(),
   existingSession: SessionInfo | null = null,
   existingTurnActivity: TurnActivity | null = null,
-  existingRateLimits: RateLimitSnapshot | null = null,
+  existingQuota: Pick<RolloutParseResult, 'rateLimits' | 'rateLimitsAt'> | null = null,
   executionState: ExecutionState = emptyExecutionState()
 ): Promise<RolloutParseOutput> {
   const toolActivity: ToolActivity = {
@@ -942,6 +967,7 @@ export async function parseRolloutFile(
   if (batch.truncated) {
     runningCalls.clear();
     executionState = emptyExecutionState();
+    existingQuota = null;
     session = null;
     sessionModel = undefined;
     sessionReasoningEffort = undefined;
@@ -1169,7 +1195,7 @@ export async function parseRolloutFile(
       session = {
         id: meta.id,
         rolloutPath,
-        startTime: new Date(meta.timestamp),
+        startTime: new Date(parseRfc3339Ms(meta.timestamp) ?? timestamp.getTime()),
         cwd: meta.cwd,
         cliVersion: meta.cli_version,
         model: sessionModel,
@@ -1345,30 +1371,19 @@ export async function parseRolloutFile(
           recordWebSearch(item);
         }
       }
-    } else if (payload.type === 'token_count') {
-      if (payload.rate_limits) {
-        rateLimits = retainRateLimitWindows(
-          rateLimits ?? existingRateLimits,
-          payload.rate_limits,
-          timestamp.getTime()
-        );
-        rateLimitsAt = timestamp;
-      }
-    } else if (payload.type === 'rate_limit' && payload.rate_limits) {
+    } else if ((payload.type === 'token_count' || payload.type === 'rate_limit') && payload.rate_limits) {
       rateLimits = retainRateLimitWindows(
-        rateLimits ?? existingRateLimits,
+        rateLimits ?? existingQuota?.rateLimits,
         payload.rate_limits,
-        timestamp.getTime()
+        timestamp.getTime(),
+        (rateLimitsAt ?? existingQuota?.rateLimitsAt)?.getTime()
       );
       rateLimitsAt = timestamp;
     } else if (payload.type === 'context_compacted') {
       compactEventCount++;
       lastCompactTime = timestamp;
-    } else if (
-      payload.type === 'turn_started' ||
-      payload.type === 'task_started'
-    ) {
-      const startedAt = asValidDate(payload.started_at, timestamp);
+    } else if (isTurnStart(payload.type)) {
+      const startedAt = new Date(turnTimestampMs(payload.started_at) ?? timestamp.getTime());
       if (!payload.turn_id || payload.turn_id !== turnActivity?.turnId || !executionState.turn) {
         executionState.turn = {
           calls: 0,
@@ -1394,7 +1409,7 @@ export async function parseRolloutFile(
       if (!matchesActiveTurn(turnActivity, payload.turn_id, false)) {
         continue;
       }
-      const completedAt = asValidDate(payload.completed_at, timestamp);
+      const completedAt = new Date(turnTimestampMs(payload.completed_at) ?? timestamp.getTime());
       // A task_complete carrying `error` is the provider ending the turn, not
       // the turn finishing: it must not read (or notify) as a completion.
       const turnError = parseTurnError(payload.error);
@@ -1564,12 +1579,19 @@ export async function parseRolloutFile(
   };
 }
 
-/**
- * Rollout parser with state tracking for incremental updates
- */
+/** Discovery must re-check the binding before this file can be shown. */
+export class RolloutIdentityError extends Error {
+  constructor(message = 'Rollout session does not match its binding.') {
+    super(message);
+    this.name = 'RolloutIdentityError';
+  }
+}
+
+/** Rollout parser with state tracking for incremental updates. */
 export class RolloutParser {
   private generation = 0;
   private rolloutPath: string | null = null;
+  private expectedId?: string;
   private lastOffset: number = 0;
   private cachedResult: RolloutParseResult | null = null;
   private backlogSince: number | undefined;
@@ -1582,13 +1604,19 @@ export class RolloutParser {
   /**
    * Set the rollout file to parse
    */
-  setRolloutPath(path: string | null): void {
-    if (this.rolloutPath === path) {
+  setRolloutPath(path: string | null, expectedId?: string): void {
+    if (this.rolloutPath === path && this.expectedId === expectedId) {
       return;
     }
 
     this.generation++;
     this.rolloutPath = path;
+    this.expectedId = expectedId;
+    this.resetCursor();
+  }
+
+  private resetCursor(): void {
+    this.backlogSince = undefined;
     this.lastOffset = 0;
     this.cachedResult = null;
     this.runningCalls = new Map();
@@ -1610,10 +1638,7 @@ export class RolloutParser {
     const version = readFileVersion(rolloutPath, this.fileVersion);
     if (generation !== this.generation) return this.cachedResult;
     if (this.fileVersion && fileWasReplaced(this.fileVersion, version)) {
-      this.lastOffset = 0;
-      this.cachedResult = null;
-      this.runningCalls = new Map();
-      this.executionState = emptyExecutionState();
+      this.resetCursor();
     } else if (this.cachedResult && this.fileVersion &&
       sameFileVersion(this.fileVersion, version) && !this.cachedResult.hasMore) {
       // Fleet can close a question without appending anything to the rollout.
@@ -1641,7 +1666,7 @@ export class RolloutParser {
       stagedCalls,
       this.cachedResult?.session ?? null,
       this.cachedResult?.turnActivity ?? null,
-      this.cachedResult?.rateLimits ?? null,
+      this.cachedResult,
       { ...this.executionState, failures: new Map(this.executionState.failures),
         turn: this.executionState.turn && { ...this.executionState.turn },
         questions: new PendingQuestions(this.executionState.questions) }
@@ -1653,8 +1678,14 @@ export class RolloutParser {
     if (generation !== this.generation) return this.cachedResult;
     if (fileWasReplaced(version, afterRead)) {
       // A rotation during an asynchronous read must never publish mixed state.
-      this.fileVersion = version;
-      throw new Error('Rollout changed identity while being read; retrying.');
+      this.generation++;
+      this.resetCursor();
+      throw new RolloutIdentityError('Rollout changed identity while being read; retrying.');
+    }
+    if (this.expectedId !== undefined && result.session?.id !== this.expectedId) {
+      this.generation++;
+      this.resetCursor();
+      throw new RolloutIdentityError();
     }
     this.fileVersion = version;
 
@@ -1814,11 +1845,7 @@ export class RolloutParser {
    */
   async fullParse(): Promise<RolloutParseResult | null> {
     this.generation++;
-    this.lastOffset = 0;
-    this.cachedResult = null;
-    this.runningCalls = new Map();
-    this.executionState = emptyExecutionState();
-    this.fileVersion = null;
+    this.resetCursor();
     return this.parse();
   }
 

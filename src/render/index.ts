@@ -126,7 +126,8 @@ export function renderFallbackFrame(summary: string): void {
   }
 }
 
-function applyStatusHint(lines: string[], width: number, height: number, hint: string, notice: string | null): string[] {
+function applyStatusHint(lines: string[], width: number, height: number, hint: string, notice: string | null,
+  summaryRow?: number): string[] {
   headerButtons = undefined;
   if (!hint || lines.length === 0 || width <= 0) {
     return lines;
@@ -148,7 +149,15 @@ function applyStatusHint(lines: string[], width: number, height: number, hint: s
       const free = lines.map((line, index) => width - visualLength(line) - 2 - (index === 0 ? statusLen + 1 : 0));
       const room = Math.max(...free);
       const row = free.indexOf(room);
-      if (room >= 4) nextLines[row] += '  ' + colors.dim(truncateAnsi(notice, room));
+      const short = notice.split(' · ')[0];
+      if (room < visualLength(notice) && summaryRow !== undefined && summaryRow < nextLines.length) {
+        const budget = width - (summaryRow === 0 ? statusLen + 1 : 0);
+        nextLines[summaryRow] = colors.dim(truncateAnsi(visualLength(notice) <= budget ? notice : short, budget));
+      } else if (room < visualLength(notice) && visualLength(short) <= room + 1) {
+        nextLines[row] += ' ' + colors.dim(short);
+      } else if (room >= 4) {
+        nextLines[row] += '  ' + colors.dim(truncateAnsi(notice, room));
+      }
     }
   }
   if (visualLength(nextLines[0]) + 1 + statusLen <= width) {
@@ -296,7 +305,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
   const headerNoticeFits = data.displayMode === 'overview' ? maxLines > 2 : maxLines > 1;
   const notice = headerNoticeFits ? data.uiNotice ?? hudDetailsNotice() : null;
   const lines = truncateLines(
-    applyStatusHint(fitted, width, maxLines, hint, notice),
+    applyStatusHint(fitted, width, maxLines, hint, notice, options.measure?.overviewSummaryRow),
     width
   );
   // Only the layout knows which columns identify a row. A clipped project or

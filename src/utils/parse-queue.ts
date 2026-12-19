@@ -23,6 +23,11 @@ export function createParseQueue<T>(parseFn: () => Promise<T>): () => Promise<T>
     let result: T;
     try {
       result = await parseInFlight;
+    } catch (error) {
+      // Queued callers receive this rejection too. Their request must not
+      // trigger an extra read during the next independent retry.
+      parseQueued = false;
+      throw error;
     } finally {
       // Reset even when parseFn rejects; otherwise every later call would
       // return the same rejected promise and parsing would never recover.

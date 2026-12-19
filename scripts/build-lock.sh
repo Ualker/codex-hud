@@ -90,13 +90,23 @@ adopt_legacy_dependencies() (
         rm -rf "$stamp" && mv "$temp" "$stamp"
 )
 
+has_build_inputs() {
+    [[ -f "$1/tsconfig.json" || -f "$1/src/index.ts" || -f "$1/dist/.codex-hud-build.json" ]]
+}
+
+# Stamps cover package entrypoints. Only loading those entrypoints with the
+# selected Node also catches missing internal modules before respawn-pane -k.
+verify_renderer_imports() {
+    has_build_inputs "$1" || return 0
+    node "$1/scripts/runtime-dependencies.mjs" "$1" imports
+}
+
 runtime_needs_build() {
     local checkout="$1" namespace
     [[ -f "$checkout/dist/index.js" && -f "$checkout/dist/namespace.js" ]] || return 0
     # A legacy runtime-only distribution has no compiler inputs to rebuild.
     # A source checkout without a manifest is rebuilt once under the lock.
-    [[ -f "$checkout/tsconfig.json" || -f "$checkout/src/index.ts" ||
-       -f "$checkout/dist/.codex-hud-build.json" ]] || return 1
+    has_build_inputs "$checkout" || return 1
     if [[ "${2:-}" == namespace ]]; then
         # Reuse the launcher's namespace process for the content check.
         namespace=$(node "$checkout/scripts/build.mjs" check "$checkout" --namespace) || return 0

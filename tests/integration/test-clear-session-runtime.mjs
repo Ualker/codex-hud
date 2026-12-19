@@ -51,6 +51,13 @@ const binding = () => {
   try { return JSON.parse(Buffer.from(tmux(['show-option', '-qv', '-t', 'clear-test', '@codex_hud_bound']), 'base64')); }
   catch { return {}; }
 };
+const diagnostics = () => {
+  const encoded = tmux(['show-option', '-qv', '-t', 'clear-test', '@codex_hud_diagnostics']);
+  return encoded ? JSON.parse(Buffer.from(encoded, 'base64')).binding : {};
+};
+const canFocus = id => execFileSync(process.execPath, ['--input-type=module', '-e',
+  "import { focusSession } from './dist/ui/state.js'; console.log(await focusSession('clear-test',process.argv[1]));", id],
+  { env: { ...env, CODEX_HUD_TMUX_SESSION: 'clear-test' }, encoding: 'utf8', timeout: 8000 }).trim() === 'true';
 async function until(check, label, timeout = 12000) {
   const started = Date.now();
   while (Date.now() - started < timeout) { if (check()) return Date.now() - started; await delay(50); }
@@ -64,7 +71,18 @@ try {
   nativePid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
   const oldPath = rollout(oldId, 'PREVIOUS TASK TITLE', true);
   log(26, oldId);
-  const command = `exec env CODEX_HUD_CWD=${quote(root)} CODEX_HUD_MAIN_PANE=${quote(main)} ` +
+  const tools = path.join(root, 'tools');
+  const blocked = path.join(root, 'blocked');
+  fs.mkdirSync(tools);
+  const realTmux = execFileSync('which', ['tmux'], { env, encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(tools, 'tmux'), `#!/bin/sh
+if [ -e ${quote(blocked)} ]; then
+  if [ "$1" = set-option ] && [ "$5" = @codex_hud_bound ]; then exit 1; fi
+  if [ "$1" = if-shell ]; then case "$6" in *'@codex_hud_bound'*) exit 1;; esac; fi
+fi
+exec ${quote(realTmux)} "$@"
+`, { mode: 0o755 });
+  const command = `exec env PATH=${quote(tools + path.delimiter + env.PATH)} CODEX_HUD_CWD=${quote(root)} CODEX_HUD_MAIN_PANE=${quote(main)} ` +
     `CODEX_HUD_TMUX_SESSION=clear-test CODEX_HUD_HEIGHT_FIT=0 CODEX_HUD_DETAILS=full ` +
     `CODEX_HUD_LOG_FILE=${quote(path.join(root, 'hud.log'))} ${quote(process.execPath)} ${quote(path.join(process.cwd(), 'dist/index.js'))}`;
   hud = tmux(['split-window', '-d', '-v', '-l', '12', '-t', main, '-P', '-F', '#{pane_id}', command]);
@@ -90,6 +108,33 @@ try {
   tmux(['send-keys', '-t', hud, 'C-t']);
   await until(() => /Thinking/.test(capture()) && /CURRENT TASK TITLE/.test(capture()), 'single view must follow the new rollout');
   assert.doesNotMatch(capture(), /PREVIOUS TASK TITLE|Session ready/);
+  // Hold both publication and conditional withdrawal offline. Diagnostics
+  // still travel independently and must disqualify the obsolete click.
+  fs.writeFileSync(blocked, '');
+  log(43, oldId, false, 'thread/resume');
+  await until(() => diagnostics().publicationPending && diagnostics().sessionId === oldId &&
+    capture().includes('PREVIOUS TASK TITLE'), 'failed publication should be visible in diagnostics');
+  assert.equal(binding().sessionId, newId, 'the blocked server retained its previous advertisement');
+  assert.equal(canFocus(newId), false, 'a stale advertisement cannot receive focus');
+
+  // While the retry is pending, switch again. No watcher fires after the
+  // final selection: the runtime must drain all committed batches itself.
+  const finalId = '01a10000-0000-7000-8000-000000000013';
+  const finalPath = rollout(finalId, 'FINAL TASK TITLE', false);
+  const filler = JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item',
+    payload: { type: 'reasoning', summary: [], content: 'x'.repeat(65536) } }) + '\n';
+  for (let i = 0; i < 32; i++) fs.appendFileSync(finalPath, filler.repeat(16));
+  fs.appendFileSync(finalPath, JSON.stringify(taskComplete()) + '\n');
+  log(44, finalId, false, 'thread/resume');
+  await until(() => diagnostics().sessionId === finalId || /FINAL TASK TITLE/.test(capture()), 'superseding resume');
+  const catchUpMs = await until(() => /FINAL TASK TITLE/.test(capture()) && /Idle/.test(capture()),
+    'backlog must drain without one normal poll interval per 4 MiB', 6000);
+  fs.unlinkSync(blocked);
+  await until(() => binding().sessionId === finalId && !diagnostics().publicationPending &&
+    diagnostics().sessionId === finalId, 'latest binding must publish without another event');
+  assert.equal(canFocus(newId), false);
+  assert.equal(canFocus(finalId), true);
+  console.log(`checked stale focus, recovery and 32 MiB catch-up (${catchUpMs}ms after initial selection)`);
   // Keep the PTY alive until the renderer exits. Tearing down the server in
   // the middle of a paint can race log creation against fixture removal.
   tmux(['send-keys', '-t', hud, 'C-c']);

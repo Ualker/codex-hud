@@ -150,10 +150,26 @@ try {
   await waitFor(() => { linked = sessions().find(name => !before.includes(name)); return linked && attached(linked) === 1; },
     'first launch through symlink attaches');
   assert.equal(tmux(['show-option', '-qv', '-t', linked, '@codex_hud_cwd']), linkedProject);
+  const registeredMain = () => tmux(['show-option', '-qv', '-t', linked, '@codex_hud_main_pane']);
+  const main = registeredMain();
+  const otherPane = tmux(['new-window', '-t', linked, '-P', '-F', '#{pane_id}', 'exec sleep 90']);
   await detach(linked);
   launchAlias();
   await waitFor(() => attached(linked) === 1, 'second launch through the same symlink reattaches');
   assert.equal(sessions().length, before.length + 1);
+  assert.equal(tmux(['display-message', '-pt', linked + ':', '#{pane_id}']), main,
+    'reattaching selects the registered Codex window, not the last unrelated window');
+  await detach(linked);
+  for (const pane of [main, otherPane]) {
+    tmux(['kill-pane', '-t', pane]);
+    const oldNames = sessions();
+    launchAlias();
+    await waitFor(() => sessions().some(name => !oldNames.includes(name) && attached(name) === 1),
+      'a vanished registered main is skipped even with another window or only the HUD left');
+    assert.equal(registeredMain(), main, 'never promote another process into the missing Codex slot');
+    assert.equal(attached(linked), 0);
+    assert.equal(tmux(['show-option', '-qv', '-t', linked, '@codex_hud_attach_owner']), '');
+  }
   console.log('test-session-reattach-runtime: PASS (oldest first, no duplicates, directory scope, concurrent launches, retry after failure, process preservation)');
 } finally {
   for (const child of children) child.stdin.destroy();

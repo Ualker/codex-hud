@@ -6,7 +6,7 @@ import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { DaemonLedger, mapReconnectedClients, pidOfProcessUuid, reviveLedgerSnapshot,
   type DaemonClient, type LedgerRow, type LedgerSnapshot } from './codex-daemon.js';
-import { invalidateInProcessTuis } from './in-process-tuis.js';
+import { invalidateInProcessTuis, logHistory, type LogHistory } from './in-process-tuis.js';
 import { ledgerPredicate, ledgerWindow } from './ledger-tail.js';
 import { verifyLegacyDaemonLedger } from './legacy-daemon-ledger.js';
 import { DEFAULT_LOOKBACK_DAYS } from './rollout-discovery.js';
@@ -49,6 +49,12 @@ export class DatabaseLedger extends DaemonLedger {
   readonly databaseSharedName: string;
   readonly realPath: string;
   predecessor?: LedgerSnapshot;
+  history?: LogHistory;
+
+  historyReplaced(latest = logHistory(this.dbPath, this.dbIdentity)): boolean {
+    return !!latest && !!this.history && latest !== this.history &&
+      (latest.generation !== this.history.generation || conflictsWithHistory(latest, this.history.fingerprints));
+  }
 
   constructor(
     daemonPid: string,
@@ -77,9 +83,24 @@ const LEDGER_SHARE_MAX_AGE_MS = DEFAULT_LOOKBACK_DAYS * 86_400_000;
 interface SharedDaemonLedger {
   dbPath: string;
   dbIdentity: string;
+  fingerprints?: LogHistory['fingerprints'];
   ledger: LedgerSnapshot;
   /** Kept across the first write by a reconnected sibling. */
   predecessor?: LedgerSnapshot;
+}
+
+function conflictsWithHistory(history: LogHistory | undefined, saved?: LogHistory['fingerprints']): boolean {
+  if (!history || !saved) return false;
+  return Object.entries(history.fingerprints).some(([id, hash]) => Object.hasOwn(saved, id) && saved[id] !== hash);
+}
+
+/** Retire both names before a restored database can grow past an old cursor. */
+function discardSharedHistory(ledger: DatabaseLedger, nowMs: number): void {
+  for (const name of [ledger.sharedName, ledger.databaseSharedName]) {
+    const sharedPath = readSharedSnapshot(name, LEDGER_SHARE_MAX_AGE_MS,
+      raw => (raw as Partial<SharedDaemonLedger> | null)?.dbPath ?? null, nowMs);
+    if (sharedPath === ledger.dbPath) writeSharedSnapshot(name, null, nowMs);
+  }
 }
 
 async function mergeSharedDaemonLedger(
@@ -101,6 +122,7 @@ async function mergeSharedDaemonLedger(
           if (value.dbPath !== ledger.dbPath) return null;
           const legacy = !Object.hasOwn(value, 'dbIdentity');
           if (!legacy && value.dbIdentity !== ledger.dbIdentity) return null;
+          if (conflictsWithHistory(ledger.history, value.fingerprints)) return null;
           const snapshot = reviveLedgerSnapshot(value.ledger);
           if (!snapshot || snapshot.lastRowId > watermark) return null;
           const current = snapshot.processUuid === ledger.processUuid;
@@ -146,6 +168,7 @@ export function shareDaemonLedger(
       const name = databaseCandidates('logs').length > 1 ? ledger.databaseSharedName : ledger.sharedName;
       writeSharedSnapshot(name,
         { dbPath: ledger.dbPath, dbIdentity: ledger.dbIdentity, ledger: snapshot,
+          fingerprints: ledger.history?.fingerprints,
           ...(ledger.predecessor ? { predecessor: ledger.predecessor } : {}) } satisfies SharedDaemonLedger, nowMs);
     }
   } catch {
@@ -178,10 +201,18 @@ export async function refreshDaemonLedger(
   const pinned = previous?.dbPath === dbPath && previous.scope === scope && previous.daemonPid === daemonPid
     ? previous : undefined;
   let ledger = daemonLedgers.get(key) ?? pinned;
+  const history = logHistory(dbPath, before.identity);
+  // A restore may reuse the inode, process UUID and a *higher* MAX(id).
+  // Apply the TUI scan's proof before accepting an unchanged revision.
+  if (ledger?.dbIdentity === before.identity && ledger.historyReplaced(history)) {
+    discardSharedHistory(ledger, nowMs);
+    ledger = undefined;
+  }
   if (!ledger || ledger.dbIdentity !== before.identity || ledger.ownerStartedAt !== ownerStartedAt) {
     daemonLedgers.delete(key);
     ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);
   }
+  if (history) ledger.history = history;
   if (before.version !== null && before.version === ledger.revision) {
     await mergeSharedDaemonLedger(ledger, ledger.lastRowId, nowMs, clients);
     return ledger;
@@ -197,13 +228,7 @@ export async function refreshDaemonLedger(
   const { watermark } = window;
   if (window.skip) ledger.lastRowId = watermark;
   if (watermark < ledger.lastRowId) {
-    // A restore or row-id reset can reuse this inode and the same process UUID.
-    // Retire its shared evidence before a smaller new watermark can grow past it.
-    for (const name of [ledger.sharedName, ledger.databaseSharedName]) {
-      const sharedPath = readSharedSnapshot(name, LEDGER_SHARE_MAX_AGE_MS,
-        raw => (raw as Partial<SharedDaemonLedger> | null)?.dbPath ?? null, nowMs);
-      if (sharedPath === dbPath) writeSharedSnapshot(name, null, nowMs);
-    }
+    discardSharedHistory(ledger, nowMs);
     invalidateInProcessTuis(dbPath);
     daemonLedgers.delete(key);
     ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);

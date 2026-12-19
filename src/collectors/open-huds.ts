@@ -183,9 +183,9 @@ export async function publishHudBinding(
   freshPrompt: boolean = false,
   label?: string,
   previousSessionId?: string
-): Promise<void> {
+): Promise<boolean> {
   if (!tmuxSession) {
-    return;
+    return true;
   }
 
   const payload: BoundPayload | null = sessionId || freshPrompt
@@ -210,29 +210,42 @@ export async function publishHudBinding(
     if (payload) {
       payload.ownerStartedAt = await getOwnerStart();
       const value = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
-      publishedValues.set(tmuxSession, value);
-      return tmux(['set-option', '-t', tmuxSession, '-q', BOUND_OPTION, value]);
+      if (await tmux(['set-option', '-t', tmuxSession, '-q', BOUND_OPTION, value]) !== null) {
+        publishedValues.set(tmuxSession, value);
+        return true;
+      }
+      // The old thread must not stay clickable while the new write retries.
+      // Never clear an option another renderer installed in the meantime.
+      if (publishedValues.has(tmuxSession)) await clearPublishedBinding(tmuxSession);
+      return false;
     }
-    let expected = publishedValues.get(tmuxSession);
-    publishedValues.delete(tmuxSession);
-    if (!expected) {
-      // A killed predecessor cannot run its shutdown handler. A fresh,
-      // unbound HUD may remove that advertisement, but never a live owner's.
-      expected = (await tmux(['show-option', '-qv', '-t', tmuxSession, BOUND_OPTION]))?.trim();
-      if (!expected) return;
-      const old = decodeBinding(expected);
-      if (!old?.ownerPid || (await liveOwners([old], { keepUnverified: true })).has(old)) return;
-    }
-    // A slow shutdown may overlap a new HUD in the same pane. Compare and
-    // clear in one tmux command, so the old process cannot erase its successor.
-    const target = tmuxSession.replace(/'/g, "'\\''");
-    return tmux(['if-shell', '-F', '-t', tmuxSession,
-      `#{==:#{${BOUND_OPTION}},${expected}}`,
-      `set-option -q -t '${target}' ${BOUND_OPTION} ''`]);
+    return clearPublishedBinding(tmuxSession);
   });
   // Keep the chain alive even if one publish fails.
   publishQueue = next.catch(() => undefined);
-  return next.then(() => undefined);
+  return next;
+}
+
+async function clearPublishedBinding(tmuxSession: string): Promise<boolean> {
+  let expected = publishedValues.get(tmuxSession);
+  if (!expected) {
+    // A killed predecessor cannot run its shutdown handler. A fresh,
+    // unbound HUD may remove that advertisement, but never a live owner's.
+    const stored = await tmux(['show-option', '-qv', '-t', tmuxSession, BOUND_OPTION]);
+    if (stored === null) return false;
+    expected = stored.trim();
+    if (!expected) return true;
+    const old = decodeBinding(expected);
+    if (!old?.ownerPid || (old.ownerPid !== process.pid &&
+        (await liveOwners([old], { keepUnverified: true })).has(old))) return true;
+  }
+  const target = tmuxSession.replace(/'/g, "'\\''");
+  const result = await tmux(['if-shell', '-F', '-t', tmuxSession,
+    `#{==:#{${BOUND_OPTION}},${expected}}`,
+    `set-option -q -t '${target}' ${BOUND_OPTION} ''`]);
+  if (result === null) return false;
+  publishedValues.delete(tmuxSession);
+  return true;
 }
 
 function decodeBinding(encoded: string): DecodedBinding | null {

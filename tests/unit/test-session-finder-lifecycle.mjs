@@ -55,14 +55,14 @@ function turnOutput(threadId, startedAt) {
   executeSql(db, `INSERT INTO logs VALUES (${sequence}, ${Math.floor(ms / 1000)}, ${(ms % 1000) * 1e6},
     'INFO', 'codex_core::session::world_state', ${quote(body)}, ${quote(threadId)}, ${quote(`pid:${process.pid}:fixture`)});`);
 }
-function rollout(id) {
+function rollout(id, source = 'cli') {
   const now = new Date();
   const dir = path.join(home, 'sessions', String(now.getFullYear()),
     String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `rollout-2026-11-18T16-27-21-${id}.jsonl`);
   fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', timestamp: now.toISOString(),
-    payload: { id, cwd, source: 'cli', originator: 'codex-tui' } }) + '\n');
+    payload: { id, cwd, source, originator: 'codex-tui' } }) + '\n');
   return fs.realpathSync(file);
 }
 const changes = [];
@@ -124,6 +124,21 @@ try {
   log(26, oldId);
   assert.equal((await live.check(true))?.sessionId, newId,
     'a successful /clear selects the new log-backed thread over the old persisted rollout');
+  const readDir = fs.readdirSync;
+  let repeatedScans = 0;
+  fs.readdirSync = (dir, ...args) => {
+    if (dir === path.dirname(oldPath)) repeatedScans++;
+    return readDir(dir, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    live.threadFactsCache.get(newId).fetchedAt = Date.now();
+    assert.equal((await live.check(true))?.sessionId, newId);
+    assert.equal(repeatedScans, 0, 'a pending log-only thread reuses a recent negative file lookup');
+  } finally {
+    fs.readdirSync = readDir;
+    syncBuiltinESMExports();
+  }
   assert.equal((await finder().check(true))?.sessionId, newId,
     'a cold HUD must recover the same selection from request order');
 
@@ -288,14 +303,65 @@ try {
   }
   log(4, oldId);
   assert.equal((await recovered.check(true))?.path, oldPath);
+  const source = { subagent: { thread_spawn: { parent_thread_id: oldId, depth: 1 } } };
+  const child = '01a10000-0000-7000-8000-000000000006';
+  rollout(child, source);
+  turnOutput(child, Date.now() + sequence);
+  assert.equal((await recovered.check())?.path, oldPath,
+    'a newer child turn cannot take over its parent on an install without a state database');
+  assert.equal((await finder().check(true))?.path, oldPath, 'cold recovery also excludes the typed child');
+  assert.equal((await recovered.check(true))?.path, oldPath, 'a full verification still follows the parent');
   const movedPath = path.join(path.dirname(oldPath), `rollout-2026-11-18T17-30-00-${oldId}.jsonl`);
   fs.copyFileSync(oldPath, movedPath);
-  executeSql(path.join(home, 'state_5.sqlite'), `
+  const state = path.join(home, 'state_5.sqlite');
+  const stateSchema = `
     CREATE TABLE threads(id TEXT, rollout_path TEXT, thread_source TEXT, archived INTEGER);
-    CREATE TABLE thread_spawn_edges(child_thread_id TEXT);
+    CREATE TABLE thread_spawn_edges(child_thread_id TEXT);`;
+  executeSql(state, `${stateSchema}
     INSERT INTO threads VALUES (${quote(oldId)}, ${quote(movedPath)}, 'cli', 0);`);
   recovered.lastFullResolveAt = 0;
   assert.equal((await recovered.check())?.path, movedPath, 'an unchanged logs DB cannot hide a new authoritative rollout path');
+  const lateEdge = '01a10000-0000-7000-8000-000000000007';
+  const latePath = rollout(lateEdge, source);
+  executeSql(state, `INSERT INTO threads VALUES (${quote(lateEdge)}, ${quote(latePath)}, 'cli', 0);`);
+  turnOutput(lateEdge, Date.now() + sequence);
+  assert.equal((await recovered.check())?.path, movedPath, 'typed metadata excludes a child before its edge is committed');
+  const edgeOnly = '01a10000-0000-7000-8000-000000000008';
+  const edgePath = rollout(edgeOnly);
+  executeSql(state, `INSERT INTO thread_spawn_edges VALUES (${quote(edgeOnly)});`);
+  const newer = path.join(home, 'state_6.sqlite');
+  executeSql(newer, `${stateSchema}
+    INSERT INTO threads VALUES (${quote(edgeOnly)}, ${quote(edgePath)}, 'cli', 0);`);
+  fs.utimesSync(newer, new Date(), new Date(Date.now() + 1000));
+  turnOutput(edgeOnly, Date.now() + sequence);
+  assert.equal((await finder().check(true))?.path, movedPath,
+    'a partial newer schema must not hide an older index path or spawn edge');
+  log(5, newId, { method: 'thread/resume' });
+  assert.equal((await recovered.check())?.path, newPath, 'an actual root can still take over');
+
+  // Restoring a backup in place can leave all filesystem identities and
+  // the highest row number intact. Preserve an old snapshot as a stale peer.
+  log(99, oldId);
+  recovered.daemonLink.ledger.sharedWriteAt = -Infinity;
+  assert.equal((await recovered.check(true))?.path, movedPath);
+  const beforeRestore = fs.readFileSync(shared);
+  const restoredInode = fs.statSync(db).ino;
+  executeSql(db, `UPDATE logs SET thread_id=${quote(newId)} WHERE id=${sequence};`);
+  assert.equal((await recovered.check(true))?.path, newPath, 'changed sampled rows invalidate an equal-watermark cursor');
+  const tip = sequence;
+  executeSql(db, 'DELETE FROM logs');
+  sequence = 0;
+  log(1, oldId);
+  sequence = tip;
+  log(1, newId, { pid: process.pid + 100000 });
+  assert.equal(fs.statSync(db).ino, restoredInode);
+  assert.equal((await recovered.check(true))?.path, movedPath, 'a higher watermark cannot conceal a restored database');
+  fs.writeFileSync(shared, beforeRestore);
+  recovered.daemonLink.ledger.sharedReadAt = -Infinity;
+  log(2, newId);
+  assert.equal((await recovered.check(true))?.path, newPath, 'a stale peer cannot reintroduce a disproved high-order request');
+  executeSql(db, `UPDATE logs SET process_uuid='pid:0:restored' WHERE id=1 OR id=${sequence};`);
+  assert.equal(await recovered.check(true), null, 'a restore that removed all connection evidence must revoke the binding');
 
   // Two generations both contain this live process and connection. Only one
   // is open by the process, while the newer file shows a different thread.
@@ -355,6 +421,40 @@ try {
     writer.stdin.end();
     await exited;
   }
+
+  const waitingHome = path.join(root, 'waiting');
+  fs.mkdirSync(waitingHome);
+  process.env.CODEX_HOME = waitingHome;
+  const pendingLogs = path.join(waitingHome, 'logs_2.sqlite');
+  const pid = quote(`pid:${process.pid}:fixture`);
+  executeSql(pendingLogs, `${schema}
+    INSERT INTO logs VALUES (1, ${Math.floor(Date.now() / 1000)}, 0, 'INFO', 'codex_tui', 'connected app-server', NULL, ${pid});`);
+  const waiting = finder();
+  const probe = waiting.getProcessTree;
+  let pendingProbes = 0;
+  waiting.getProcessTree = async () => { pendingProbes++; return probe(); };
+  assert.equal(await waiting.check(), null);
+  assert.equal(waiting.getDiagnostics().waitingReason, 'Waiting for confirmed connection ownership');
+  for (const expected of [6000, 9000, 12000, 12000]) {
+    waiting.lastFullResolveAt = 0;
+    assert.equal(await waiting.check(), null);
+    assert.equal(waiting.fullResolveIntervalMs, expected);
+  }
+  waiting.lastFullResolveAt = Date.now() - 4001;
+  await waiting.check();
+  assert.equal(pendingProbes, 5, 'an unchanged pending client avoids the four-second full ps scan');
+  await waiting.check(true);
+  assert.equal(pendingProbes, 6, 'a watcher can always request a fresh probe');
+  assert.equal(waiting.fullResolveIntervalMs, 4000);
+  waiting.pendingOwnership.pids.push('2147483647');
+  await waiting.check();
+  assert.equal(pendingProbes, 7, 'a disconnected process bypasses the backoff');
+  const start = 'app_server.request{rpc.method="thread/start" rpc.request_id=1 app_server.connection_id=0 app_server.client_name="codex-tui"}: handled';
+  executeSql(pendingLogs, `INSERT INTO logs VALUES (2, ${Math.floor(Date.now() / 1000)}, 0, 'INFO',
+    'codex_core', ${quote(start)}, ${quote(newId)}, ${pid});`);
+  assert.equal((await waiting.check())?.path, newPath, 'new connection evidence immediately rechecks the pane');
+  assert.equal(pendingProbes, 8);
+  assert.equal(waiting.pendingOwnership, undefined);
 } finally {
   for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
   Object.assign(process.env, saved);

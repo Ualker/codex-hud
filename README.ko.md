@@ -164,7 +164,8 @@ codex-hud --self-check       # 환경 진단 실행
 | `CODEX_HUD_HEIGHT_MAX` | `12` | 자동 모드 최대 높이 |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | Codex 인수가 있어도 같은 디렉토리에서 가장 오래된 연결 해제 세션부터 재사용 (연결 중이거나 예약된 세션 제외) |
 | `CODEX_HUD_ALTERNATE_SCREEN` | `0` | codex 패인의 tmux alternate-screen |
-| `CODEX_HUD_BIND_TOGGLE` | `0` | tmux server 전체에 `Prefix+H` HUD 전환 키 설치 |
+| `CODEX_HUD_BIND_TOGGLE` | `auto` | 기존 tmux `Prefix+H` 키 설정을 유지합니다. `1`은 덮어쓰기를 허용하고 `0`은 설치를 건너뜁니다 |
+| `CODEX_HUD_HIDE_TITLES` | `0` | `1`은 자동 제목을 숨기고 수동 라벨은 표시합니다. 재연결 시 숨김 상태를 확인할 수 없으면 `CODEX_HUD_HIDE_TITLES=1 codex-hud --reload --target SESSION_NAME`으로 해당 HUD를 갱신하세요 |
 | `CODEX_HUD_CLEAR_SCROLLBACK` | `0` | 첫 렌더링 시 스크롤백 초기화 |
 | `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | running agent 표시 timeout; 양의 safe integer 밀리초 값만 허용 |
 | `CODEX_HUD_CWD` | (미설정) | 작업 디렉토리 재정의 |

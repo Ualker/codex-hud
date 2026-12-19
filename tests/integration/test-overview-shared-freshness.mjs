@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { OverviewCollector } from '../../dist/collectors/overview.js';
+import { sessionTitle } from '../../dist/utils/privacy.js';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-overview-fresh-'));
@@ -12,7 +13,7 @@ process.env.CODEX_SESSIONS_PATH = path.join(process.env.CODEX_HOME, 'sessions');
 delete process.env.TMUX;
 fs.mkdirSync(process.env.CODEX_SESSIONS_PATH, { recursive: true });
 fs.mkdirSync(path.join(root, 'bin'));
-const file = path.join(root, 'root.jsonl');
+const file = path.join(process.env.CODEX_SESSIONS_PATH, 'root.jsonl');
 const bindings = path.join(root, 'bindings');
 const record = (type, payload) => JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n';
 fs.writeFileSync(file, record('session_meta', { id: 'root', cwd: root }) + record('event_msg', { type: 'task_complete', turn_id: 'old' }));
@@ -66,14 +67,15 @@ try {
     now += 1600;
     process.env.CODEX_HUD_TMUX_SESSION = 'hud-root';
     const mine = (await a.refresh()).sessions;
-    assert.deepEqual(mine.map(row => [row.tmuxSession, row.tmuxPane, row.label, row.title, row.turnActivity.phase]),
+    assert.deepEqual(mine.map(row => [row.tmuxSession, row.tmuxPane, row.label, sessionTitle(row.title, row.label), row.turnActivity.phase]),
       [['hud-root', '%2', 'My pane', 'My pane', 'awaiting-approval']],
       'both panes contribute detectors, and my label and address stay local regardless of list order');
     for (const viewer of ['hud-peer', 'third-hud']) {
       process.env.CODEX_HUD_TMUX_SESSION = viewer;
       const peer = new OverviewCollector({ now: () => now });
       const [row] = (await peer.refresh()).sessions;
-      assert.deepEqual([row.tmuxSession, row.tmuxPane, row.label, row.title], ['hud-peer', '%4', 'Answer here', 'Answer here']);
+      assert.deepEqual([row.tmuxSession, row.tmuxPane, row.label, sessionTitle(row.title, row.label)],
+        ['hud-peer', '%4', 'Answer here', 'Answer here']);
       assert.equal(peer.getDiagnostics().parsedLastRefresh, 0, 'another HUD resolves its destination from the same shared snapshot');
     }
   }

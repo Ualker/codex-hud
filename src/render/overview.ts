@@ -5,7 +5,8 @@ import { colors, theme, remainingBar, getContextColor, padEnd,
   sanitizeTerminalText, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
-import { compactSessionTitle } from './session-title.js';
+import { compactSessionTitle, fitSessionTitle } from './session-title.js';
+import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderBuildNotice } from './viewport.js';
 
@@ -92,7 +93,7 @@ function indicators(session: SessionOverviewItem): string {
 const OVERVIEW_ADDRESS_WIDTH = 22;
 /** Below this a complete pane number is preferable to a clipped session name. */
 const OVERVIEW_ADDRESS_MIN_WIDTH = 12;
-/** The session's first prompt; narrower than on row 1, it shares a table. */
+/** First pass reserves room for state, model and age. Use spare cells below. */
 const OVERVIEW_TITLE_WIDTH = 48;
 
 /**
@@ -119,18 +120,31 @@ function overviewAddress(
       Math.min(OVERVIEW_ADDRESS_WIDTH, maxWidth)
     );
   }
-  // Not running under a codex-hud pane: the id is all there is.
-  return truncate(sanitizeTerminalText(session.id.slice(0, 8)), maxWidth);
+  const id = sanitizeTerminalText(session.id.slice(0, 8));
+  return maxWidth >= 4 + visualLength(id) ? 'log ' + id : truncate('log', maxWidth);
+}
+
+function rowTitle(row: SessionOverviewItem): string {
+  return compactSessionTitle(sessionTitle(row.title, row.label), row.cwd);
 }
 
 /** A short pane must identify the selected target even when warnings also need the row. */
 function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[], selected = true): string {
-  const title = compactSessionTitle(session.label || session.title, session.cwd) || overviewAddress(session);
+  const title = rowTitle(session) || overviewAddress(session);
   const room = Math.max(0, width - 2);
-  const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(room / 2));
-  const tail = truncateAnsi(details.filter(Boolean).join(' · '), room - minimumTitle - 2);
-  const name = truncateAnsi(title, room - (tail ? visualLength(tail) + 2 : 0));
-  const row = truncateAnsi(`${selected ? '> ' : '  '}${colors.bold(name)}${tail ? '  ' + tail : ''}`, width);
+  const pane = session.tmuxPane && /^%\d+$/.test(session.tmuxPane) ? session.tmuxPane : '';
+  const address = pane && title !== pane && room >= pane.length + 10 ? ' ' + pane : '';
+  const available = room - address.length;
+  const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(available / 2));
+  const budget = available - minimumTitle - 2;
+  let tail = '';
+  for (const detail of details.filter(Boolean)) {
+    const part = tail ? tail + ' · ' + detail : detail;
+    if (visualLength(part) <= budget) tail = part;
+    else if (!tail) tail = truncateAnsi(detail, budget);
+  }
+  const name = fitSessionTitle(title, available - (tail ? visualLength(tail) + 2 : 0));
+  const row = truncateAnsi(`${selected ? '> ' : '  '}${colors.bold(name)}${tail ? '  ' + tail : ''}${colors.dim(address)}`, width);
   return selected ? theme.selection(row) : row;
 }
 
@@ -165,8 +179,9 @@ export function renderOverviewLayout(
   const healthLine = renderHealthLine({
     ...data,
     protocolHealth: undefined,
-    collectorHealth: { overview: data.collectorHealth?.overview },
-  }, width);
+    collectorHealth: { overview: data.collectorHealth?.overview, publication: data.collectorHealth?.publication },
+  }, width) ?? (data.bindingInfo?.waitingReason && !data.codexExited
+    ? theme.warning(truncate('? This HUD · confirming session ownership · i info', width)) : null);
   if (!allSessions.length) {
     const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns).line : null;
     const message = !scanned ? 'Looking for sessions…'
@@ -180,6 +195,7 @@ export function renderOverviewLayout(
       : 'No matching sessions · 0 show all';
     const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(healthLine));
     const room = maxLines - warnings - Number(Boolean(message));
+    if (measure && !searching && room > 0 && summary) measure.overviewSummaryRow = Number(Boolean(quotaAlert));
     const rows = [searching && summary, quotaAlert, !searching && room > 0 && summary, healthLine,
       message && colors.dim(message), buildNotice].filter((row): row is string => Boolean(row));
     return finish(rows.slice(0, maxLines).map(row => truncateAnsi(row, width)), rows.length);
@@ -200,7 +216,7 @@ export function renderOverviewLayout(
     ? theme.warning(`${unavailableCount} session log${unavailableCount === 1 ? '' : 's'} unavailable · retrying`)
     : null);
   const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(overviewWarning));
-  const wantsSummary = showFilters || allSessions.length + warnings > maxLines;
+  const wantsSummary = showFilters || allSessions.length + warnings > maxLines || Boolean(data.uiNotice);
   const showSummary = wantsSummary && (searching || maxLines > warnings + 1);
   const remaining = maxLines - warnings - Number(showSummary) - 1;
   const showScanning = scanning && remaining > 0;
@@ -290,6 +306,7 @@ export function renderOverviewLayout(
   // need to parse ANSI, ellipses, or the whitespace of a shared project.
   const top = [searching && heading?.line, quotaAlert, !searching && showSummary && heading?.line, overviewWarning]
     .filter((line): line is string => Boolean(line)).map(line => truncateAnsi(line, width));
+  if (measure && !searching && showSummary) measure.overviewSummaryRow = Number(Boolean(quotaAlert));
   if (!visible.length) return finish(top, wanted);
   const tableWidth = top.length ? width : headingWidth;
   const prefixes = visible.map(session => [
@@ -348,14 +365,9 @@ export function renderOverviewLayout(
   // The first prompt of each session, which is how a user tells two rows of
   // the same project apart. It competes with the address for the columns the
   // fixed cells leave over: shown only while the address keeps its minimum.
-  const titleDisplays = visible.map(session => {
-    const title = compactSessionTitle(session.label || session.title, session.cwd);
-    return title ? colors.bold(truncate(title, OVERVIEW_TITLE_WIDTH)) : '';
-  });
-  const desiredTitleWidth = Math.max(
-    0,
-    ...titleDisplays.map((display) => visualLength(display))
-  );
+  const titles = visible.map(rowTitle);
+  const longestTitle = Math.max(0, ...titles.map(visualLength));
+  const desiredTitleWidth = Math.min(OVERVIEW_TITLE_WIDTH, longestTitle);
   const columnSeparator = compactColumns ? ' ' : '  ';
   const separatorWidth = visualLength(columnSeparator);
   // Reserve identity, phase, context number and the distinguishing end of
@@ -375,7 +387,7 @@ export function renderOverviewLayout(
     projectColumnWidth = desiredTitleWidth ? prefixWidth : Math.min(nameRoom, desiredProjectWidth);
   }
   const titleRoom = nameRoom - projectColumnWidth - (projectColumnWidth ? separatorWidth : 0);
-  const titleColumnWidth = titleRoom >= Math.min(3, desiredTitleWidth) ? Math.min(desiredTitleWidth, titleRoom) : 0;
+  let titleColumnWidth = titleRoom >= Math.min(3, desiredTitleWidth) ? Math.min(desiredTitleWidth, titleRoom) : 0;
   let spare = nameRoom - projectColumnWidth - titleColumnWidth - (projectColumnWidth && titleColumnWidth ? separatorWidth : 0);
   const growAddress = Math.max(0, Math.min(spare, addressWidth - addressBudget));
   addressBudget += growAddress;
@@ -406,7 +418,9 @@ export function renderOverviewLayout(
       return padEnd(ctxDisplays[index], ctxColumnWidth) + ' ' + bar;
     });
     ctxColumnWidth += barWidth + 1;
+    spare -= barWidth + 1;
   }
+  if (titleColumnWidth) titleColumnWidth += Math.max(0, Math.min(spare, longestTitle - titleColumnWidth));
 
   const rows = visible.map((session, index) => {
     const isSelected = session === selected;
@@ -415,12 +429,16 @@ export function renderOverviewLayout(
       measure?.overviewRows?.push({ session, line, selected: isSelected });
     }
     if (addressBudget < Math.min(addressWidth, 3) || nameRoom < nameMinimum) {
-      return compactSelectedRow(session, tableWidth, [prefixes[index], phaseLabels[index], contextText(session)], isSelected);
+      const address = !session.tmuxSession && !scanning ? 'log' : '';
+      const phase = tableWidth <= 32 && !session.freshPrompt && session.pendingQuestionCount &&
+        session.turnActivity?.phase === 'awaiting-approval'
+        ? theme.warning('Appr Q' + session.pendingQuestionCount) : phaseLabels[index];
+      return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, contextText(session)], isSelected);
     }
     const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);
     const parts = [
       ...(projectColumnWidth ? [padEnd((desiredTitleWidth > 0 ? colors.dim : theme.projectName)(project), projectColumnWidth)] : []),
-      ...(titleColumnWidth ? [padEnd(truncateAnsi(titleDisplays[index], titleColumnWidth), titleColumnWidth)] : []),
+      ...(titleColumnWidth ? [padEnd(colors.bold(fitSessionTitle(titles[index], titleColumnWidth)), titleColumnWidth)] : []),
       ...(showModel ? [padEnd(modelDisplays[index], modelColumnWidth)] : []),
       padEnd(phaseLabels[index], phaseColumnWidth),
       padEnd(ctxDisplays[index], ctxColumnWidth),
@@ -458,7 +476,8 @@ function boundSessionAsOverviewItem(
     id: session.id,
     cwd: session.cwd ?? data.project.cwd,
     projectName: data.project.projectName,
-    title: data.sessionLabel || session.title,
+    title: sessionTitle(session.title),
+    label: data.sessionLabel,
     model: session.model,
     turnActivity: data.turnActivity,
     pendingQuestionCount: data.pendingQuestionCount,

@@ -27,7 +27,8 @@ import {
   AGENT_INACTIVITY_TIMEOUT_ENV,
   parseAgentInactivityTimeoutMs,
 } from './collectors/agent-activity.js';
-import { RolloutParser } from './collectors/rollout.js';
+import { RolloutIdentityError, RolloutParser } from './collectors/rollout.js';
+import { latestWindowObservedAt } from './collectors/rate-limit-windows.js';
 import {
   collectSlowProjectSnapshot,
   type SlowProjectSnapshot,
@@ -313,18 +314,7 @@ const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
   // Let other HUDs' overviews see this binding. A session bound before its
   // first turn has no rollout yet, which is exactly the case file timestamps
   // cannot represent.
-  void publishHudBinding(
-    HUD_TMUX_SESSION,
-    session?.sessionId ?? null,
-    rolloutSession?.path ?? null,
-    HUD_CWD,
-    false,
-    false,
-    false,
-    freshSession,
-    uiPreferences.label,
-    sessionFinder.getPreviousSessionId()
-  ).then(async () => {
+  void publishCurrentHudBinding().then(async () => {
     if (displayMode === 'overview') {
       await overviewCache.refresh(true);
       renderNow();
@@ -351,13 +341,13 @@ const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
     ...(!rolloutSession && (session || freshSession) ? [{
       id: hudBindingRowId({ sessionId: session?.sessionId ?? null, tmuxSession: HUD_TMUX_SESSION ?? '' }),
       cwd: HUD_CWD, projectName: path.basename(HUD_CWD), tmuxSession: HUD_TMUX_SESSION,
-      title: uiPreferences.label, label: uiPreferences.label, neverStarted: true,
+      label: uiPreferences.label, neverStarted: true,
     }] : []),
   ] });
 
   // When session changes, update rollout path
   if (rolloutSession) {
-    rolloutParser.setRolloutPath(rolloutSession.path);
+    rolloutParser.setRolloutPath(rolloutSession.path, rolloutSession.sessionId);
     hudFileWatcher.setRolloutPath(rolloutSession.path);
     void refreshRolloutAndAgents();
     return;
@@ -370,7 +360,21 @@ const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
 
 const rolloutParser = new RolloutParser(10);
 const hudFileWatcher = new HudFileWatcher();
-const parseRolloutSafely = createParseQueue(() => rolloutParser.parse());
+const parseRolloutSafely = createParseQueue(async () => {
+  const generation = bindingGeneration;
+  let offset = rolloutParser.getDiagnostics().offset;
+  while (!isShuttingDown && generation === bindingGeneration) {
+    const batch = await rolloutParser.parse();
+    if (!batch?.hasMore || generation !== bindingGeneration) break;
+    const next = rolloutParser.getDiagnostics().offset;
+    // A partial record needs another file write. A bounded batch with
+    // committed progress can continue without waiting for the polling clock.
+    if (next <= offset) break;
+    offset = next;
+    requestRender();
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+});
 
 const initialProject: ProjectInfo = {
   cwd: HUD_CWD,
@@ -513,12 +517,35 @@ const overviewCache = new AsyncSnapshotCache<SessionOverview>(
   }
 );
 
-async function publishCurrentHudBinding(): Promise<void> {
-  if (isShuttingDown) return;
+// Coalesce peer appends without running the current pane's binding probes.
+function scheduleOverviewRefresh(): void {
+  if (displayMode !== 'overview' || isShuttingDown || overviewWakeTimer) return;
+  overviewWakeTimer = setTimeout(async () => {
+    overviewWakeTimer = null;
+    if (displayMode !== 'overview' || isShuttingDown) return;
+    lastOverviewRefreshMs = Date.now();
+    try {
+      await overviewCache.refresh(true);
+      requestRender();
+      if (overviewCollector.hasPendingChanges()) scheduleOverviewRefresh();
+    } catch { /* The regular refresh retries and retains the last snapshot. */ }
+  }, Math.max(100, lastOverviewRefreshMs + 1000 - Date.now()));
+}
+
+let publicationRevision = 0;
+let publicationRetry: NodeJS.Timeout | undefined;
+
+// A delayed attempt reads the latest state. A newer selection, label edit,
+// exit or detector update supersedes both the timer and any in-flight result.
+async function publishCurrentHudBinding(retryMs = 300): Promise<void> {
+  if (isShuttingDown || !HUD_TMUX_SESSION) return;
+  const revision = ++publicationRevision;
+  if (publicationRetry) clearTimeout(publicationRetry);
+  publicationRetry = undefined;
   const session = sessionFinder.getCurrentSession();
   const rolloutSession =
     session && fs.existsSync(session.path) ? session : null;
-  await publishHudBinding(
+  const published = await publishHudBinding(
     HUD_TMUX_SESSION,
     session?.sessionId ?? null,
     rolloutSession?.path ?? null,
@@ -529,7 +556,23 @@ async function publishCurrentHudBinding(): Promise<void> {
     sessionFinder.isAwaitingSessionId() || freshPromptDetector.isPaneOnFreshSession(),
     uiPreferences.label,
     sessionFinder.getPreviousSessionId()
-  );
+  ).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
+  if (isShuttingDown || revision !== publicationRevision) return;
+  if (published === true) {
+    if (collectorHealth.publication) {
+      delete collectorHealth.publication;
+      overviewCollector.noteBindingChanged();
+      if (displayMode === 'overview') scheduleOverviewRefresh();
+      scheduleMainLoop(0);
+    }
+    return;
+  }
+  recordCollectorAttempt('publication');
+  recordCollectorError('publication', published || new Error('tmux binding update failed, retrying'));
+  scheduleMainLoop(0);
+  publicationRetry = setTimeout(() => {
+    void publishCurrentHudBinding(Math.min(8000, retryMs * 2));
+  }, retryMs);
 }
 
 /**
@@ -577,11 +620,7 @@ async function refreshPaneDetectors(): Promise<void> {
   // Publish first so this HUD and every other overview read the same state.
   // A failed publish only delays overview propagation; the owning single view
   // already renders from the local detector cache.
-  try {
-    await publishCurrentHudBinding();
-  } catch {
-    // The overview falls back to rollout-only state.
-  }
+  await publishCurrentHudBinding();
   if (displayMode === 'overview') {
     try {
       await overviewCache.refresh(true);
@@ -644,6 +683,12 @@ async function refreshRolloutOnly(watcherSample?: () => void): Promise<boolean> 
   } catch (error) {
     if (generation !== bindingGeneration) return false;
     recordCollectorError('rollout', error);
+    if (error instanceof RolloutIdentityError) {
+      cachedAgentActivity = undefined;
+      notificationBaselineReady = false;
+      requestRender();
+      void sessionFinder.check(true);
+    }
     return false;
   }
   if (rolloutParser.getCached() !== before) {
@@ -768,7 +813,7 @@ function collectData(): HudData {
   const rateLimits = quotaReading?.limits;
   const boundSession = rolloutData?.session ?? session?.metadata ?? undefined;
   const freshness = { rateLimitsSource: quotaReading?.source ?? 'unavailable',
-    rateLimitsObservedAt: quotaReading?.observedAt,
+    rateLimitsObservedAt: latestWindowObservedAt(rateLimits, quotaReading?.observedAt) ?? quotaReading?.observedAt,
     pendingBytes: rolloutData?.pendingBytes };
   const codexExited = codexLiveness.isCodexGone() && isLivenessProbeCandidate({
     turnActivity: rolloutData?.turnActivity, lastEventAt: rolloutData?.lastEventTime,
@@ -921,38 +966,39 @@ let heightFit: HeightFitPolicy | null = null;
 let heightFitInFlight = false;
 const HUD_PANE_ID = process.env.TMUX_PANE || undefined;
 
-async function setupHeightFit(): Promise<void> {
+async function setupHeightFit(retryMs = 100): Promise<void> {
   if (
-    process.env.CODEX_HUD_HEIGHT_FIT === '0' ||
+    isShuttingDown || process.env.CODEX_HUD_HEIGHT_FIT === '0' ||
     !HUD_TMUX_SESSION ||
     !HUD_PANE_ID
   ) {
     return;
   }
   const settings = await readPaneHeightSettings(HUD_TMUX_SESSION);
-  if (!settings || !settings.adaptive) {
+  // The wrapper starts this process before registering the split. Its
+  // @codex_hud_height is written after the min/max and adaptive options.
+  if (!settings || (settings.adaptive && !settings.initialRows)) {
+    setTimeout(setupHeightFit, retryMs, Math.min(retryMs * 2, 30_000)).unref();
     return;
   }
-  heightFit = new HeightFitPolicy({
-    minRows: settings.minRows,
-    maxRows: settings.maxRows,
-    initialRows: settings.initialRows,
-    manualRows: settings.manualRows,
-  });
+  if (!settings.adaptive) return;
+  heightFit = new HeightFitPolicy(settings);
+  requestRender();
 }
 
 function fitPaneHeight(wantedRows: number, height: number, data: HudData): void {
   if (!heightFit || heightFitInFlight || !HUD_TMUX_SESSION || !HUD_PANE_ID) {
     return;
   }
-  const rows = heightFit.observe(wantedRows, height, Date.now(),
+  const policy = heightFit;
+  const rows = policy.observe(wantedRows, height, Date.now(),
     data.displayMode === 'overview' ? 'overview' : data.layoutPreset);
   if (rows === null) {
     return;
   }
   heightFitInFlight = true;
   void applyPaneHeight(HUD_TMUX_SESSION, HUD_PANE_ID, rows, height)
-    .catch(() => false)
+    .then(applied => policy.resizeCompleted(rows, applied, Date.now()))
     .finally(() => {
       heightFitInFlight = false;
     });
@@ -1027,7 +1073,8 @@ async function mainLoop(): Promise<void> {
     setSqliteDeepIdle(plan.deepIdle);
     const binding = sessionFinder.getDiagnostics();
     publishDiagnostics(HUD_TMUX_SESSION, {
-      namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START, binding: { ...binding, lastChange: lastBindingChange },
+      namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START,
+      binding: { ...binding, lastChange: lastBindingChange, publicationPending: collectorHealth.publication?.status === 'error' },
       attention: binding.sessionId && !binding.error && !sessionFinder.isAwaitingSessionId() &&
         !freshPromptDetector.isPaneOnFreshSession() ? attentionFor(data) : undefined,
       sample: () => sampleRuntime(data, plan),
@@ -1063,6 +1110,7 @@ async function shutdown(): Promise<void> {
     mainLoopTimer = null;
   }
   if (collectorTimer) clearInterval(collectorTimer);
+  if (publicationRetry) clearTimeout(publicationRetry);
   if (overviewWakeTimer) clearTimeout(overviewWakeTimer);
   sessionFinder.stop();
   await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush()]);
@@ -1181,7 +1229,7 @@ function editLine(action: ReturnType<LineEditor['input']>): void {
     if (action === 'save') {
       uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor.value });
       persistUi();
-      void publishCurrentHudBinding().catch(() => undefined);
+      void publishCurrentHudBinding();
     }
     labelEditor = undefined;
     showUiNotice(action === 'save' ? 'Label saved' : 'Rename cancelled');
@@ -1391,7 +1439,7 @@ async function main(): Promise<void> {
     process.env[AGENT_INACTIVITY_TIMEOUT_ENV]
   );
   agentActivityCollector = new AgentActivityCollector({ inactivityTimeoutMs, idleCheckIntervalMs: 5000 });
-  await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
+  await publishCurrentHudBinding();
 
   // Set up signal handlers
   process.on('SIGINT', () => void shutdown());
@@ -1431,20 +1479,6 @@ async function main(): Promise<void> {
     void refreshSlowProject(true);
   });
 
-  // Coalesce peer appends without running the current pane's binding probes.
-  const scheduleOverviewRefresh = (): void => {
-    if (displayMode !== 'overview' || isShuttingDown || overviewWakeTimer) return;
-    overviewWakeTimer = setTimeout(async () => {
-      overviewWakeTimer = null;
-      if (displayMode !== 'overview' || isShuttingDown) return;
-      lastOverviewRefreshMs = Date.now();
-      try {
-        await overviewCache.refresh(true);
-        requestRender();
-        if (overviewCollector.hasPendingChanges()) scheduleOverviewRefresh();
-      } catch { /* The regular refresh retries and retains the last snapshot. */ }
-    }, Math.max(100, lastOverviewRefreshMs + 1000 - Date.now()));
-  };
   hudFileWatcher.onOverviewChange(rolloutPath => {
     if (displayMode !== 'overview') return;
     overviewCollector.noteRolloutChanged(rolloutPath);
@@ -1464,8 +1498,8 @@ async function main(): Promise<void> {
     // Parsing the bound file must not wait for unrelated process/SQLite
     // probes. Add/unlink and other identity evidence still recheck binding.
     if (!trackedAgent && (rolloutPath !== currentPath || event !== 'change')) {
-      await sessionFinder.noteRolloutAppeared(rolloutPath);
-      await sessionFinder.check(candidate || event === 'unlink');
+      const refreshed = await sessionFinder.noteRolloutAppeared(rolloutPath);
+      if (!refreshed) await sessionFinder.check(candidate || event === 'unlink');
     }
     const relevant = generation !== bindingGeneration ||
       rolloutPath === sessionFinder.getCurrentSession()?.path ||

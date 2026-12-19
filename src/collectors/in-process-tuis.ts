@@ -57,14 +57,26 @@ export function getInProcessTuiDiagnostics() {
 
 interface Tail { id: number; anchors: Map<number, string> }
 interface TailCheck extends Tail { interruption?: Interruption; resumeFrom?: number }
+export interface LogHistory {
+  generation: number;
+  fingerprints: Record<string, string>;
+}
 interface Scan extends Tail {
   identity: string;
+  history: LogHistory;
   version: string | null;
   since: number;
   processes: Map<string, { start: number | undefined; inProcess: boolean; uncheckedSince?: number }>;
 }
 
 const scans = new Map<string, Scan>();
+let nextGeneration = 0;
+
+/** Reuse the bounded primary-key checks for the connection ledger too. */
+export function logHistory(dbPath: string, identity: string): LogHistory | undefined {
+  const scan = scans.get(dbPath);
+  return scan?.identity === identity ? scan.history : undefined;
+}
 
 export function invalidateInProcessTuis(dbPath: string): void {
   scans.delete(dbPath);
@@ -229,8 +241,15 @@ export async function findInProcessTuis(
   }
   if (scans.get(dbPath) === prior) {
     if (!prior && scans.size >= 4) scans.delete(scans.keys().next().value!);
+    // Missing samples can be ordinary pruning. Reusing a surviving ID
+    // with different metadata proves that an append-only cursor is stale.
+    const restored = tail.interruption === 'anchorChanged' || tail.interruption === 'rewind';
+    const history = unchanged ? sameFile.history : {
+      generation: restored ? ++nextGeneration : sameFile?.history.generation ?? 0,
+      fingerprints: Object.fromEntries([...tail.anchors].map(([id, row]) => [id, digest(row)])),
+    };
     scans.set(dbPath, {
-      identity: before.identity, version,
+      identity: before.identity, version, history,
       id: tail.id, anchors: tail.anchors, since, processes,
     });
   }

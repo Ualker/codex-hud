@@ -1,11 +1,10 @@
 import { basename } from 'node:path';
 import { parseRolloutFilename } from './rollout-discovery.js';
-import { asRecord, AGENT_ACTIVITY_KINDS, type JsonRecord } from '../protocol/rollout-record.js';
+import { asRecord, AGENT_ACTIVITY_KINDS, isTurnStart, parseRfc3339Ms, turnTimestampMs, type JsonRecord } from '../protocol/rollout-record.js';
 import type {
   AgentActivity,
   AgentActivityRow,
   AgentDisplayStatus,
-  SessionSource,
 } from '../types.js';
 import {
   findRolloutByThreadId,
@@ -120,54 +119,13 @@ export function createAgentState(
 }
 
 function requireRecordTimestampMs(record: JsonRecord): number {
-  if (typeof record.timestamp !== 'string') {
+  const ms = parseRfc3339Ms(record.timestamp);
+  if (ms === undefined) {
     throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
     );
   }
-
-  const match =
-    /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
-      record.timestamp
-    );
-  if (!match) {
-    throw new JsonlRecordValidationError(
-      'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
-    );
-  }
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const isLeapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const daysInMonth = [
-    31,
-    isLeapYear ? 29 : 28,
-    31,
-    30,
-    31,
-    30,
-    31,
-    31,
-    30,
-    31,
-    30,
-    31,
-  ];
-  if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1]) {
-    throw new JsonlRecordValidationError(
-      'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
-    );
-  }
-
-  const timestampMs = Date.parse(record.timestamp);
-  if (!Number.isFinite(timestampMs)) {
-    throw new JsonlRecordValidationError(
-      'Invalid agent lifecycle record: timestamp must be a valid RFC3339 date-time string.'
-    );
-  }
-
-  return timestampMs;
+  return ms;
 }
 
 function requireTurnId(value: unknown, eventType: string): string {
@@ -185,17 +143,13 @@ function startedAtMs(payload: JsonRecord, recordTimestampMs: number): number {
     return recordTimestampMs;
   }
 
-  if (
-    typeof payload.started_at !== 'number' ||
-    !Number.isSafeInteger(payload.started_at) ||
-    !Number.isSafeInteger(payload.started_at * 1000)
-  ) {
+  const ms = turnTimestampMs(payload.started_at);
+  if (ms === undefined) {
     throw new JsonlRecordValidationError(
-      'Invalid agent lifecycle record: task_started.started_at must be integer Unix seconds or null.'
+      'Invalid agent lifecycle record: started_at must be integer Unix seconds, a date-time string, or null.'
     );
   }
-
-  return payload.started_at * 1000;
+  return ms;
 }
 
 function clearActiveTurn(state: AgentState): AgentState {
@@ -234,11 +188,11 @@ export function reduceAgentLifecycleRecord(
     );
   }
 
-  if (payload.type === 'task_started') {
+  if (isTurnStart(payload.type)) {
     next = {
       ...next,
       lifecycle: 'running',
-      activeTurnId: requireTurnId(payload.turn_id, 'task_started'),
+      activeTurnId: requireTurnId(payload.turn_id, payload.type),
       startedAtMs: startedAtMs(payload, recordTimestampMs),
       lastCompleteLocalRecordAtMs: recordTimestampMs,
     };
@@ -467,10 +421,6 @@ export function normalizeAgentSpawnSeed(record: unknown): AgentSpawnSeed | null 
   );
 }
 
-export function isSubagentSessionSource(source: SessionSource | undefined): boolean {
-  return typeof source === 'object' && source !== null && 'subagent' in source;
-}
-
 export type RolloutResolver = (
   threadId: string,
   sinceMs?: number
@@ -488,6 +438,12 @@ export interface AgentActivityCollectorOptions {
   idleCheckIntervalMs?: number;
 }
 
+interface PendingFork {
+  path: string;
+  version: FileVersion;
+  turnIds: Set<string>;
+}
+
 interface RootTracker {
   session: SessionFile;
   offset: number;
@@ -495,6 +451,7 @@ interface RootTracker {
   physicalTurnIds: Set<string>;
   canonicalValidated: boolean;
   forkedFromId: string | null;
+  pendingFork?: PendingFork;
   trackingError: string | null;
   needsReplay: boolean;
   invalidRecord?: { error: InvalidJsonlRecord; version?: FileVersion };
@@ -511,7 +468,15 @@ interface TrackedAgentNode extends AgentState {
   /** Tracking-error retry backoff so failing nodes do not rescan every cycle. */
   nextRetryAtMs: number;
   retryBackoffMs: number;
-  invalidRecord?: { error: InvalidJsonlRecord; file: string; version: FileVersion; parentTurns: Set<string> };
+  invalidRecord?: {
+    error: InvalidJsonlRecord;
+    file: string;
+    version: FileVersion;
+    // Append mutates the same set. A new turn or a replacement can change
+    // whether the offending record belongs to this child.
+    parentTurns: Set<string>;
+    parentTurnCount: number;
+  };
 }
 
 // Tracking-error retries start at 1s and cap at 10s between attempts.
@@ -569,60 +534,27 @@ function optionalNonEmptyString(
   return value;
 }
 
-function physicalLifecycleTurnId(record: unknown): string | null {
+// A fork may copy any prefix of the source, including its very first turn.
+// Stage just the new identities so appends do not clone a long session's set.
+function collectPhysicalTurnId(record: unknown, turnIds: Set<string>): string | undefined {
   const entry = asRecord(record);
-  if (entry?.type !== 'event_msg') {
-    return null;
-  }
-
+  if (entry?.type !== 'event_msg') return;
   const payload = asRecord(entry.payload);
-  if (
-    payload?.type !== 'task_started' &&
-    payload?.type !== 'task_complete' &&
-    payload?.type !== 'turn_aborted'
-  ) {
-    return null;
+  if (!payload || typeof payload.turn_id !== 'string' || !payload.turn_id.trim()) return;
+  const start = isTurnStart(payload.type);
+  if (start || payload.type === 'task_complete' || payload.type === 'turn_aborted') {
+    turnIds.add(payload.turn_id);
   }
-
-  return typeof payload.turn_id === 'string' && payload.turn_id.trim().length > 0
-    ? payload.turn_id
-    : null;
+  if (start) return payload.turn_id;
 }
 
-function taskStartedTurnId(record: unknown): string | null {
-  const entry = asRecord(record);
-  if (entry?.type !== 'event_msg') {
-    return null;
+function pendingSourceChanged(source: PendingFork): boolean {
+  try {
+    return !sameFileVersion(source.version, readFileVersion(source.path, source.version));
+  } catch (error) {
+    if (isMissingFileError(error)) return true; // Re-resolve, including the archive.
+    throw error;
   }
-
-  const payload = asRecord(entry.payload);
-  if (payload?.type !== 'task_started') {
-    return null;
-  }
-
-  return typeof payload.turn_id === 'string' && payload.turn_id.trim().length > 0
-    ? payload.turn_id
-    : null;
-}
-
-// Boundary matching only ever needs recent turns; a hard cap keeps very long
-// sessions from growing (and re-copying) this set without bound.
-const MAX_TRACKED_TURN_IDS = 1024;
-
-function collectPhysicalTurnId(record: unknown, turnIds: Set<string>): void {
-  const turnId = physicalLifecycleTurnId(record);
-  if (turnId !== null) turnIds.add(turnId);
-  if (turnIds.size > MAX_TRACKED_TURN_IDS) {
-    turnIds.delete(turnIds.values().next().value!);
-  }
-}
-
-function isLocalBoundary(
-  record: unknown,
-  inheritedTurnIds: ReadonlySet<string>
-): boolean {
-  const turnId = taskStartedTurnId(record);
-  return turnId !== null && !inheritedTurnIds.has(turnId);
 }
 
 function validateChildCanonicalMeta(
@@ -671,13 +603,6 @@ function validateChildCanonicalMeta(
       `${context} duplicate agent_path mismatch: expected ${node.agentPath}, received ${String(payload.agent_path)}.`
     );
   }
-}
-
-function cloneNode(node: TrackedAgentNode): TrackedAgentNode {
-  return {
-    ...node,
-    physicalTurnIds: new Set(node.physicalTurnIds),
-  };
 }
 
 function resetNode(node: TrackedAgentNode): TrackedAgentNode {
@@ -834,6 +759,7 @@ export class AgentActivityCollector {
     // Replay into a private candidate. No offsets, seeds or lifecycle state
     // become visible until every complete record in this snapshot validates.
     const replaced = root.needsReplay || root.trackingError !== null ||
+      (root.pendingFork !== undefined && pendingSourceChanged(root.pendingFork)) ||
       (root.lastObservedVersion !== null && fileWasReplaced(root.lastObservedVersion, observedVersion));
     // A failed transaction leaves the old tree visible, but its file may
     // have been rewritten again before the retry. Revalidate from the start.
@@ -842,11 +768,12 @@ export class AgentActivityCollector {
       ...root,
       needsReplay: false,
       invalidRecord: undefined,
-      ...(replaced ? { offset: 0, canonicalValidated: false, forkedFromId: null } : {}),
-      physicalTurnIds: new Set(replaced ? [] : root.physicalTurnIds),
+      ...(replaced ? {
+        offset: 0, canonicalValidated: false, forkedFromId: null, pendingFork: undefined,
+        physicalTurnIds: new Set<string>(),
+      } : {}),
     };
-    let inheritedTurnIds: Set<string> | null = null;
-    let eligible = candidate.canonicalValidated;
+    const addedTurns = new Set<string>();
     let forkError: string | undefined;
     const stagedNodes = new Map<string, TrackedAgentNode>();
     const touchedThreadIds = new Set<string>();
@@ -862,25 +789,24 @@ export class AgentActivityCollector {
           );
           if (candidate.forkedFromId !== null) {
             try {
-              inheritedTurnIds = await this.readRootForkTurnIds(candidate.forkedFromId);
+              candidate.pendingFork = await this.readRootForkTurnIds(candidate.forkedFromId);
             } catch (error) {
               forkError = `Root fork source ${candidate.forkedFromId}: ${errorMessage(error)}`;
               throw error;
             }
-          } else {
-            eligible = true;
           }
         }
-        collectPhysicalTurnId(record, candidate.physicalTurnIds);
-        if (!eligible && inheritedTurnIds !== null) {
-          eligible = isLocalBoundary(record, inheritedTurnIds);
+        const started = collectPhysicalTurnId(record, addedTurns);
+        if (candidate.pendingFork) {
+          // A new fork with only copied history is valid. Commit its cursor
+          // and wait for a local turn instead of replaying both files.
+          if (!started || candidate.pendingFork.turnIds.has(started)) return;
+          candidate.pendingFork = undefined;
         }
-        if (eligible) {
-          const seed = normalizeAgentSpawnSeed(record);
-          if (seed !== null) {
-            touchedThreadIds.add(seed.childThreadId);
-            this.stageSeed(stagedNodes, seed, candidate.session.sessionId, replaced);
-          }
+        const seed = normalizeAgentSpawnSeed(record);
+        if (seed !== null) {
+          touchedThreadIds.add(seed.childThreadId);
+          this.stageSeed(stagedNodes, seed, candidate.session.sessionId, replaced);
         }
       });
     } catch (error) {
@@ -902,13 +828,6 @@ export class AgentActivityCollector {
     if (!candidate.canonicalValidated) {
       requireCanonicalSessionMeta([], root.session.sessionId, `Root ${root.session.sessionId}`);
     }
-    if (!eligible) {
-      this.setRootTrackingError(
-        `Root fork source ${candidate.forkedFromId}: root-local task_started boundary is not yet available.`
-      );
-      return false;
-    }
-
     if (fileWasReplaced(observedVersion, readFileVersion(root.session.path, observedVersion))) {
       if (generation !== this.generation) return false;
       throw new Error('Root rollout changed while reading; retrying.');
@@ -924,6 +843,7 @@ export class AgentActivityCollector {
         });
       }
     }
+    for (const id of addedTurns) candidate.physicalTurnIds.add(id);
     candidate.lastObservedVersion = observedVersion;
     candidate.trackingError = null;
     this.root = candidate;
@@ -932,7 +852,7 @@ export class AgentActivityCollector {
     return true;
   }
 
-  private async readRootForkTurnIds(sourceThreadId: string): Promise<Set<string>> {
+  private async readRootForkTurnIds(sourceThreadId: string): Promise<PendingFork> {
     const source = this.resolveRollout(sourceThreadId);
     if (source === null) {
       throw new Error('exact active/archive rollout is unavailable.');
@@ -942,6 +862,7 @@ export class AgentActivityCollector {
         `resolved rollout session mismatch: expected ${sourceThreadId}, received ${source.sessionId}.`
       );
     }
+    const version = readFileVersion(source.path);
     let canonicalValidated = false;
     const turnIds = new Set<string>();
     await scanCompleteJsonl(source.path, 0, (record) => {
@@ -954,7 +875,10 @@ export class AgentActivityCollector {
     if (!canonicalValidated) {
       requireCanonicalSessionMeta([], sourceThreadId, `Root fork source ${sourceThreadId}`);
     }
-    return turnIds;
+    if (fileWasReplaced(version, readFileVersion(source.path, version))) {
+      throw new Error('source changed while reading; retrying.');
+    }
+    return { path: source.path, version, turnIds };
   }
 
   private async collectNode(threadId: string, nowMs: number): Promise<void> {
@@ -1032,7 +956,8 @@ export class AgentActivityCollector {
 
       let replaced = current.trackingError !== null || (current.lastObservedVersion !== null && observedVersion !== null &&
         fileWasReplaced(current.lastObservedVersion, observedVersion));
-      let candidate = replaced ? resetNode(current) : cloneNode(current);
+      let candidate = replaced ? resetNode(current) : { ...current };
+      const addedTurns = new Set<string>();
       if (replaced) {
         readOffset = 0;
         resolvedSessionId = current.threadId;
@@ -1043,6 +968,7 @@ export class AgentActivityCollector {
           readSource = { file: rolloutPath!, version: observedVersion };
           const invalid = current.invalidRecord;
           if (invalid?.file === rolloutPath && invalid.parentTurns === parent.physicalTurnIds &&
+            invalid.parentTurnCount === parent.physicalTurnIds.size &&
             !fileWasReplaced(invalid.version, observedVersion) && await invalid.error.stillPresent()) throw invalid.error;
         }
         const nextOffset = await scanCompleteJsonl(rolloutPath!, readOffset, (record) => {
@@ -1054,10 +980,8 @@ export class AgentActivityCollector {
             candidate.canonicalValidated = true;
             candidate.rolloutPath = rolloutPath;
           }
-          collectPhysicalTurnId(record, candidate.physicalTurnIds);
-          if (!candidate.localBoundaryFound) {
-            candidate.localBoundaryFound = isLocalBoundary(record, parent.physicalTurnIds);
-          }
+          const started = collectPhysicalTurnId(record, addedTurns);
+          if (started && !parent.physicalTurnIds.has(started)) candidate.localBoundaryFound = true;
           if (candidate.localBoundaryFound) {
             candidate = { ...candidate, ...reduceAgentLifecycleRecord(candidate, record) };
             const seed = normalizeAgentSpawnSeed(record);
@@ -1092,11 +1016,12 @@ export class AgentActivityCollector {
         readOffset = 0;
         candidate = { ...resetNode(current), rolloutPath };
         stagedNodes.clear();
+        addedTurns.clear();
         await replay();
       }
       const finalVersion = readFileVersion(rolloutPath, observedVersion);
       if (replaced && current.localBoundaryFound && !candidate.localBoundaryFound) {
-        throw new Error('Agent rollout replacement has no local task_started boundary yet.');
+        throw new Error('Agent rollout replacement has no local turn boundary yet.');
       }
       if (observedVersion && fileWasReplaced(observedVersion, finalVersion)) {
         throw new Error('Agent rollout changed while reading; retrying.');
@@ -1109,6 +1034,7 @@ export class AgentActivityCollector {
         : this.idleCheckIntervalMs;
       candidate.nextCheckAtMs = nowMs + checkInterval;
       if (generation !== this.generation) return;
+      for (const id of addedTurns) candidate.physicalTurnIds.add(id);
       if (replaced) this.removeDescendants(candidate.threadId);
       candidate.trackingError = null;
       candidate.invalidRecord = undefined;
@@ -1116,7 +1042,7 @@ export class AgentActivityCollector {
     } catch (error) {
       if (generation !== this.generation) return;
       const invalid = error instanceof InvalidJsonlRecord && readSource
-        ? { error, ...readSource, parentTurns: parent.physicalTurnIds } : undefined;
+        ? { error, ...readSource, parentTurns: parent.physicalTurnIds, parentTurnCount: parent.physicalTurnIds.size } : undefined;
       this.setNodeTrackingError(current, errorMessage(error), nowMs, invalid);
     }
   }

@@ -50,10 +50,13 @@ try {
   fs.writeFileSync(path.join(tools,'codex'), '#!/bin/sh\nexec sleep 90\n', { mode:0o755 });
   useControlClient(tools);
   tmux('-f','/dev/null','new-session','-d','-s','bootstrap','exec sleep 120');
+  const toggle = () => tmux('list-keys', '-T', 'prefix').split('\n')
+    .find(row => /^bind-key\s+(?:-r\s+)?-T\s+prefix\s+H\s/.test(row));
   launch(a,'--new-session');
   await waitFor(() => list().length === 1 && attached(list()[0])===1, 'original HUD attaches');
   const name=list()[0], hud=option(name,'pane'), main=option(name,'main_pane');
   const mainPid=tmux('display','-pt',main,'#{pane_pid}');
+  assert.match(toggle(), /codex_hud_pane/);
   const firstCommand=tmux('display','-pt',hud,'#{pane_start_command}');
   assert.match(firstCommand, /^bash -c "cd /, 'the quoted command must run with Bash even when the server uses /bin/sh');
   assert.equal(tmux('display','-pt',hud,'#{pane_dead}'), '0');
@@ -82,17 +85,24 @@ try {
   assert.equal(tmux('display','-pt',hud,'#{pane_start_command}'),firstCommand);
   control(b,'codex-hud-uninstall');
   assert.equal(option(name,'pane'),hud);
+  assert.match(toggle(), /codex_hud_pane/, 'a remaining HUD still uses the toggle');
   control(a,'codex-hud-uninstall');
   assert.equal(option(name,'pane'),'');
+  assert.equal(toggle(), undefined, 'removing the last HUD removes its own key');
   assert.equal(hooks(name,'client-resized').length,0);
   assert.equal(hooks(name,'after-resize-pane').length,0);
   assert.match(tmux('show-hooks','-t',name,'client-resized'),/user-hook/);
   assert.equal(tmux('display','-pt',main,'#{pane_pid}'),mainPid);
 
   // A reused pane keeps its original %ID, checkout and session metadata.
+  tmux('bind-key', '-T', 'prefix', 'H', 'display-message', 'my key #{@codex_hud_pane}');
+  const userKey = toggle();
+  assert.match(userKey, /my key/);
   launch(a,'--new-session');
   await waitFor(() => list().length === 2 && list().some(s => s !== name && attached(s) === 1), 'new attached session');
   const reused = list().find(s => s !== name), pane = option(reused, 'pane');
+  assert.equal(toggle(), userKey, 'auto install must not replace a custom binding that mentions the HUD');
+  assert.equal(option(reused, 'toggle_key'), '', 'no misleading keyboard hint');
   tmux('respawn-pane', '-k', '-t', pane, 'exec sleep 90');
   const userPid = tmux('display', '-pt', pane, '#{pane_pid}');
   for (const checkout of [a, b]) {
@@ -101,6 +111,9 @@ try {
     assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), userPid);
     assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
   }
+  tmux('kill-session', '-t', reused);
+  control(a, 'codex-hud-uninstall');
+  assert.equal(toggle(), userKey, 'uninstall must leave the custom binding intact');
   console.log('test-hud-checkout-ownership: PASS');
 } finally {
   try { tmux('kill-server'); } catch {}

@@ -23,8 +23,9 @@ cp "$ROOT_DIR/install.sh" "$TEMP_ROOT/"
 touch "$TEMP_ROOT/node_modules/.package-lock.json"
 cp "$ROOT_DIR/package.json" "$TEMP_ROOT/package.json"
 cp "$ROOT_DIR/package-lock.json" "$TEMP_ROOT/package-lock.json"
-ln -s "$ROOT_DIR/node_modules/typescript" "$TEMP_ROOT/node_modules/typescript"
-ln -s "$ROOT_DIR/node_modules/@types" "$TEMP_ROOT/node_modules/@types"
+for dep in typescript @types chokidar @iarna; do
+  ln -s "$ROOT_DIR/node_modules/$dep" "$TEMP_ROOT/node_modules/$dep"
+done
 cp "$ROOT_DIR/tsconfig.json" "$TEMP_ROOT/tsconfig.json"
 : > "$TEMP_ROOT/src/index.ts"
 echo "console.log('0123456789abcdef')" > "$TEMP_ROOT/src/namespace.ts"

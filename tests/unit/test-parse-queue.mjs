@@ -59,6 +59,6 @@ const queuedTransient = transient();
 await assert.rejects(firstTransient, /transient/);
 await assert.rejects(queuedTransient, /transient/);
 const afterTransient = await transient();
-assert.ok(afterTransient >= 2, 'queue keeps parsing after a shared rejection');
+assert.equal(afterTransient, 2, 'one fresh parse after a shared rejection, without a duplicate read');
 
 console.log('test-parse-queue: PASS');

@@ -31,6 +31,25 @@ try {
   snapshot = await new OverviewCollector({ shared: false }).refresh();
   assert.equal(snapshot.sessions.length, 1);
   assert.equal(snapshot.sessions[0].turnActivity.phase, 'thinking', 'live binding wins over another rollout');
+  const custom = path.join(root, 'custom');
+  fs.mkdirSync(custom);
+  process.env.CODEX_SESSIONS_PATH = custom;
+  binding.namespace = getCodexDataNamespace();
+  const alias = path.join(custom, path.basename(older));
+  fs.symlinkSync(older, alias);
+  for (const outside of [older, alias]) {
+    binding.rolloutPath = outside;
+    publish();
+    const isolated = new OverviewCollector({ shared: false });
+    const [row] = (await isolated.refresh()).sessions;
+    assert.equal(row.unavailable, true, 'even a matching binding cannot read outside a custom sessions root');
+    assert.equal(row.rolloutPath, undefined);
+    assert.equal(isolated.getDiagnostics().parsedLastRefresh, 0);
+  }
+  process.env.CODEX_SESSIONS_PATH = '';
+  binding.namespace = getCodexDataNamespace();
+  binding.rolloutPath = older;
+  publish();
   fs.unlinkSync(older);
   snapshot = await new OverviewCollector({ shared: false }).refresh();
   assert.equal(snapshot.sessions.length, 1);

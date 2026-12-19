@@ -141,6 +141,14 @@ try {
   assert.equal(await focusSession(target, 'target-thread'), false);
   bind();
   assert.equal(await focusSession(target, 'old-thread'), false);
+  bind({ ownerPid: process.pid });
+  for (const overrides of [{ lastCheckAt: Date.now() - 60_000 }, { publicationPending: true }, { error: 'busy' }]) {
+    const value = { pid: process.pid, mainPane: main, updatedAt: new Date(), namespace,
+      binding: { sessionId: 'target-thread', lastCheckAt: Date.now(), ...overrides } };
+    tmux('set-option', '-t', target, '@codex_hud_diagnostics', Buffer.from(JSON.stringify(value)).toString('base64'));
+    assert.equal(await focusSession(target, 'target-thread'), false, 'a fresh heartbeat cannot prove a stale binding');
+  }
+  tmux('set-option', '-qu', '-t', target, '@codex_hud_diagnostics');
   assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
   assert.deepEqual(clients(), originalClients);
 

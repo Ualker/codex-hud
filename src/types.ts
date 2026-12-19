@@ -325,8 +325,8 @@ export interface EventMsgPayload {
   info?: TokenUsageInfo | null;
   rate_limits?: RateLimitSnapshot;
   turn_id?: string;
-  started_at?: string;
-  completed_at?: string;
+  started_at?: string | number;
+  completed_at?: string | number;
   duration_ms?: number;
   time_to_first_token_ms?: number;
   /** task_complete: present when the provider ended the turn on an error. */
@@ -453,6 +453,8 @@ export interface RateLimitSnapshot {
 }
 
 export interface RateLimitWindow {
+  /** HUD-side observation time when this slot came from an earlier snapshot. */
+  windowObservedAtMs?: number;
   used_percent?: number;
   window_minutes?: number;
   resets_at?: number;
@@ -539,7 +541,7 @@ export interface CollectorHealth {
 }
 
 export type CollectorHealthMap = Partial<
-  Record<'environment' | 'config' | 'git' | 'project' | 'session' | 'rollout' | 'agents' | 'overview' | 'renderer', CollectorHealth>
+  Record<'environment' | 'config' | 'git' | 'project' | 'session' | 'publication' | 'rollout' | 'agents' | 'overview' | 'renderer', CollectorHealth>
 >;
 
 // ============================================================================
@@ -554,6 +556,7 @@ export interface ToolResult {
   kind: ToolResultKind;
   exitCode?: number;
   sessionId?: string;
+  cellId?: string;
   wallTimeMs?: number;
 }
 
@@ -679,7 +682,15 @@ export interface HudData {
   /** Page of the active-agent list while its overlay is open. */
   agentPage?: number;
   hudSession?: string;
-  bindingInfo?: { source: string; error: string | null; waitingReason?: string };
+  bindingInfo?: {
+    source: string;
+    error: string | null;
+    waitingReason?: string;
+    lastCheckAt?: number | null;
+    paneId?: string | null;
+    tuiPid?: number;
+    daemonConnectionId?: number;
+  };
   uiNotice?: string;
   overviewFilter?: OverviewFilter;
   /** A temporary single-view shortcut. Never saved as the user's default. */
@@ -804,6 +815,8 @@ export interface RenderOptions {
     peerSummaryRow?: number;
     peerSummaryColumn?: number;
     peerSummaryWidth?: number;
+    /** Lower-priority heading that can temporarily carry keyboard feedback. */
+    overviewSummaryRow?: number;
     overviewRows?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession'>; line: number; selected: boolean }[];
   };
   width: number;

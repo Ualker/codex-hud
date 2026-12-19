@@ -32,6 +32,7 @@
 
 import { readPrivateState, writePrivateState } from '../utils/state-dir.js';
 
+import { windowObservedAtMs } from './rate-limit-windows.js';
 import type { RateLimitSnapshot, RateLimitWindow } from '../types.js';
 
 export interface QuotaProjection {
@@ -177,14 +178,12 @@ export class QuotaTrendTracker {
     limits: RateLimitSnapshot | null | undefined,
     observedAt: Date | null | undefined
   ): void {
-    const atMs = observedAt?.getTime();
-    if (atMs === undefined || !Number.isFinite(atMs)) {
-      return;
-    }
+    if (!limits) return;
     this.ensureLoaded();
     let changed = false;
     for (const window of [limits?.primary, limits?.secondary]) {
-      if (this.observeWindow(window, atMs)) {
+      const atMs = windowObservedAtMs(window, observedAt);
+      if (atMs !== undefined && this.observeWindow(window, atMs)) {
         changed = true;
       }
     }

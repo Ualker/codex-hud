@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
+import { verifyRuntimeImports } from './build-identity.mjs';
 
 const [root, mode] = process.argv.slice(2);
 const read = file => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
@@ -58,9 +59,11 @@ function requiredFiles() {
 }
 
 try {
-  const paths = requiredFiles();
+  const paths = mode === 'imports' ? [] : requiredFiles();
+  if (mode === 'imports' || mode === 'verify') await verifyRuntimeImports(root);
   if (paths.length) process.stdout.write(paths.join('\0') + '\0');
 } catch (error) {
-  if (mode !== 'verify') process.stderr.write('Cannot record installed dependencies: ' + error.message + '\n');
+  if (mode === 'imports') process.stderr.write('Cannot load HUD dependencies. Run codex-hud-sync to repair the installation. ' + error.message + '\n');
+  else if (mode !== 'verify') process.stderr.write('Cannot record installed dependencies: ' + error.message + '\n');
   process.exitCode = 1;
 }

@@ -61,9 +61,13 @@ codex
 
 新会话在分屏和连接成功后才启动 Codex。`--cloud exec`、`--env NAME exec` 等命令直接交给 CLI，保留输出和退出码。`--reload` 先确认当前 pane 的启动命令确实属于 HUD，重启后再核对新进程、主 pane、原会话绑定和采集状态。验证失败时请看 `codex-hud --doctor --json` 的 `diagnosticsStatus`、`diagnosticsAgeMs` 和 `runtime.binding`。
 
-跨目录操作会沿用各 pane 原有的启动参数、工作目录、通知命令、标签和布局。用 `codex-hud --reload --all-dirs --dry-run` 预览，预览只比较磁盘上的现有产物。真实重载会先构建有变化的源码。旧版只记录构建时间，首次升级请用 `codex-hud --reload --all-dirs`。之后可加 `--outdated`，只重载确认构建内容已变的 HUD。指纹相同、已退出或版本未知的实例都会跳过。相同内容重新编译不会再触发过期提示。
+跨目录操作会沿用各 pane 原有的启动参数、工作目录、通知命令、标签和布局。用 `codex-hud --reload --all-dirs --dry-run` 预览，预览只比较磁盘上的现有产物。真实重载会先构建有变化的源码。渲染器启动脚本也计入构建指纹。加 `--outdated` 可只重载确认内容有变化的 HUD。指纹相同、已退出或版本未知的实例都会跳过。相同内容重新编译不会触发过期提示。
 
-标题和工具摘要会遮盖 Cookie、Authorization 等常见凭据。若需要共享终端，`CODEX_HUD_HIDE_TITLES=1` 可隐藏自动标题，`CODEX_HUD_TOOL_DETAILS=off` 可隐藏工具目标。手动标签仍会显示。
+重载前会用当前 Node 加载运行依赖。缺少内部模块时，旧进程继续运行，可用 `codex-hud-sync` 修复。旧版直接启动 Node 的命令不能跨目录原样重放。若目录和启动信息完整，可用 `codex-hud --reload --target SESSION_NAME` 单独更新。
+
+标题和工具摘要会遮盖 Cookie、Authorization 等常见凭据。若需要共享终端，`CODEX_HUD_HIDE_TITLES=1` 可隐藏自动标题，`CODEX_HUD_TOOL_DETAILS=off` 可隐藏工具目标。手动标签仍会显示。显式要求隐藏标题时，若无法确认现有 HUD 已隐藏标题，连接会在展示画面前停止。先运行 `CODEX_HUD_HIDE_TITLES=1 codex-hud --reload --target SESSION_NAME`，再重新连接。
+
+使用 `--remote-auth-token-env NAME` 时，请提供已导出、非空、单行的专用变量。新建会话通过 tmux 隐藏环境变量一次性交给主窗格中的 Codex。令牌不会写进窗格启动命令。此功能要求 tmux 支持隐藏环境变量。
 
 Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根据每个前台进程的 PID、启动时间和原会话，核对新服务首次恢复的会话，再跟踪该终端后续的 `/new` 或 `/resume`。遇到两个连接同时恢复同一会话时，HUD 等待进一步的归属证据。
 
@@ -115,6 +119,8 @@ npm run bench
 
 HUD 参数放在 Codex 参数或控制命令前。`standard` 保留常规布局；`coexist` 适合与 Codex 原生底栏共存，优先显示任务、子代理与告警，平静时的 Context 放进完整详情，高占用时仍显示。常驻权限标识改用信息强调色，与黄色即时告警区分。深色终端可用 `--tmux-style blue-purple`，浅色终端可用 `--tmux-style blue-purple-light`。两者同时调整 HUD 和当前 tmux 会话的强调色，黄色仍表示告警，红色仍表示错误。`--tmux-style default` 恢复默认配色和局部 tmux 样式。`CODEX_HUD_THEME=blue-purple` 可单独设置 HUD 配色，优先于 tmux 样式；未设置样式变量的 shell 重载时，沿用该 session 的 tmux 配色。对应环境变量为 `CODEX_HUD_LABEL`、`CODEX_HUD_LAYOUT`、`CODEX_HUD_TMUX_STYLE`。
 
+空间有限时优先显示审批、待答问题和耗尽的额度。任务结束后约 8 秒内保留本轮工具次数和仍在运行的子代理数。正在等待的脚本会标明 cell，和终端 session 分开。绑定未完成时按 `i` 可查看原因、主窗格、进程、连接编号和最近检查时间。
+
 日常权限行使用 `Approval: ask · [workspace-write]` 等短标识，`d` 保留完整权限与环境清单。切换模式、详情、工具或布局后会短暂显示变更内容。重新聚焦 HUD 时，任务标题保留在首行，空间足够时显示快捷键。帮助使用实际安装的切换快捷键。固定为一行时，总览把选中项和简短告警放在同一行，帮助和诊断可逐条翻页。宽度达到 25 列时，标题栏为可点击的 `[view]` 和 `[?]` 预留空间。
 
 任务标题使用加粗文字，项目与地址作为辅助信息；5／8／12 行布局都优先保留审批、失败和额度耗尽，环境清单与历史随后显示。`t` 只调整工具文本，`d` 展开历史与环境信息，`c` 切换常规／原生底栏共存布局，偏好只作用于当前 HUD。按 `r` 可直接修改当前 HUD 的标签：`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空；空标签恢复任务标题。也可以使用上面的 `--label NAME --reload --target SESSION_NAME`，单独 `--label` 是启动参数。
@@ -155,10 +161,8 @@ session。方向键和滚轮按连续会话顺序移动。自身会话滚出窗�
 确认到的状态——等待审批、被 stream error 打断的回合、Codex 已退出——会随其发布的绑定
 一起传播，所以任何一块面板上都显示 `Approval`/`Interrupted`/`Exited`，而不是陈旧的
 `Thinking` 或 `Idle`；已退出的 session 排在空闲的之后。确认到的 `/clear` 或 `/new` 新会话
-也同样传播：该行显示 `Ready`，并撤下上一任务的标题、Context 和活动状态。同一线程在多个 HUD 打开时，审批和中断状态会合并。在自己的 HUD 上进入这一行会回到自己的 pane，从其他 HUD 进入时优先打开需要处理的 pane。在线会话行的末尾是承载它的 tmux
-session 名——即 `tmux ls` 和 session 选择器里显示的那个名字，所以看到需要处理的行就
-能直接定位；仅由 rollout 扫描发现、没有 HUD pane 的 session 回退显示 Session ID。
-概览只在模型不同时显示模型列。标题取第一条实质请求，跳过单独的“你好”等问候，手动设置的标签优先。单视图使用相同的标题。同一目录的多个会话在窄窗中共用一个项目名，给任务标题留出更多空间。
+也同样传播：该行显示 `Ready`，并撤下上一任务的标题、Context 和活动状态。同一线程在多个 HUD 打开时，审批和中断状态会合并。在自己的 HUD 上进入这一行会回到自己的 pane，从其他 HUD 进入时优先打开需要处理的 pane。在线行默认显示可用于 `--target` 的窗格编号，如 `%11`。按 `d` 可展开 tmux 会话名。只有日志的行标为 `log`，可用 `i` 查看详情，按回车会提示没有在线目标。
+概览只在模型不同时显示模型列。标题取第一条实质请求，跳过单独的“你好”等问候。手动标签优先显示，搜索同时匹配标签和允许显示的原标题。长标题尽量保留首尾，方便区分同一项目的任务。单视图使用相同的标题。同一目录的多个会话在窄窗中共用一个项目名，给任务标题留出更多空间。
 异步提问送达后，活动状态旁会出现 `1 to answer`（窄概览显示 `Q1`），也能用 `f` 筛出。在提问卡片上作答，或完整引用原题并在下方回复，都会扣掉对应的一项。引用的题目必须只匹配一条已送达的待答提问。安装了 Agent Fleet 时，HUD 也会读取它为当前会话记录核实的已回答、已取消或已被替代的提问，空闲时也会更新。取消发起提问的回合会清掉该回合的待答项。任务继续运行或完成时，仍可看到待回答的问题。帮助和诊断页中，Enter 不会打开背后选中的会话。
 
 账号支出达到上限后，即使普通额度窗口已重置，HUD 仍会显示支出告警。最近一次读数已超过或等于五分钟时，告警旁会显示 `awaiting refresh`。
@@ -221,7 +225,7 @@ Codex CLI 0.147 把所有工具收敛到单个 `exec` 工具，其参数是一�
 非 JSON，命令的退出状态也只写在另一条独立记录里。HUD 同时读取这两处，因此命令、
 工作目录、被改文件名、计划步骤和非零退出在新旧两种形态下都能还原。
 
-HUD 会按终端单元格宽度处理中文、emoji、组合字符和 ANSI。首次打开时按终端高度的六分之一分配 5–12 行，窄窗可额外增加最多 3 行。持续两分钟内容较少时，自动高度可收缩到标准布局 4 行、共存布局 2 行、总览 5 行。总览把 `+N hidden` 放在标题行，给会话行留出目标地址和剩余百分比。
+HUD 会按终端单元格宽度处理中文、emoji、组合字符和 ANSI。首次打开时按终端高度的六分之一分配 5–12 行，窄窗可额外增加最多 3 行。自动调高时焦点可以留在主窗格。配置还没写完或调整失败时会重试。持续两分钟内容较少时，自动高度可收缩到标准布局 4 行、共存布局 2 行、总览 5 行。总览把 `+N hidden` 放在标题行，给会话行留出目标地址和剩余百分比。
 
 显式设置 `CODEX_HUD_HEIGHT` 会覆盖手调和已存高度，默认固定，`CODEX_HUD_HEIGHT_AUTO=1` 可启用窄窗加高。未重新指定高度时，重连或 `--reload` 会优先保留手调高度，其次沿用已保存的固定高度。旧会话存过数字下限的，可用 `CODEX_HUD_HEIGHT_MIN=auto codex-hud --reload` 改回按布局收缩。
 
@@ -321,7 +325,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | `CODEX_HUD_HEIGHT_FIT` | `1` | 自适应高度模式下，让 HUD 把 pane 增长到内容需要的行数，并在安静两分钟后收缩；显式 `CODEX_HUD_HEIGHT` 会关闭它 |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | 即使传入 Codex CLI 参数也自动复用会话 |
 | `CODEX_HUD_ALTERNATE_SCREEN` | `0` | codex pane 的 tmux alternate-screen |
-| `CODEX_HUD_BIND_TOGGLE` | `auto` | 作用于整个 tmux server 的 `Prefix+H` HUD 切换键：未设置时只要该键未被占用就安装，`1` 总是安装，`0` 从不安装 |
+| `CODEX_HUD_BIND_TOGGLE` | `auto` | 检查整个 tmux prefix 按键表，默认保留用户的 `Prefix+H` 绑定。`1` 允许覆盖，`0` 跳过安装 |
 | `CODEX_HUD_CLEAR_SCROLLBACK` | `0` | 首次渲染时清理 scrollback |
 | `CODEX_HUD_HISTORY_LIMIT` | `10000` | 仅 HUD pane 使用的 scrollback 行数；主 pane 保留继承值 |
 | `CODEX_HUD_TOOL_DETAILS` | `targets` | 执行类默认显示命令头部（如 `npm test`）；`full` 显示脱敏摘要，`off` 隐藏目标细节，仍保留运行数量与失败结果（运行时可用 `t` 键或 `codex-hud --cycle-details` 循环切换）。shell 内建命令不算命令：`ffmpeg … ; echo ; exit` 显示为 `ffmpeg` |

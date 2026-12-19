@@ -80,6 +80,15 @@ try {
   assert.equal(text.status, 0, text.stdout + text.stderr);
   assert.match(text.stdout, /passed.*2 HUDs/);
 
+  // A live renderer can publish a fresh status while the binder has stalled
+  // or its reported TUI no longer exists in the process table.
+  publish(a, {}, { lastCheckAt: Date.now() - 86_400_000, publicationPending: true });
+  publish(b, {}, { tuiPid: 2_147_483_647 });
+  strict(['binding-stale', 'binding-publication', 'client-unverified']);
+  publish(a, {}, { tuiPid: pid(a.main) });
+  publish(b);
+  assert.equal(strict().checked, 2, 'a live, correctly mapped client remains valid');
+
   // A live PID or valid pane ID alone must never certify a renderer.
   const ps = path.join(bin, 'ps');
   fs.writeFileSync(ps, '#!/bin/sh\nexit 1\n', { mode: 0o755 });

@@ -3,6 +3,14 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 export const manifestName = '.codex-hud-build.json';
+
+// This module lives in the checkout (or staged candidate) being verified.
+// Load public entries once without starting the HUD, watchers or tmux probes.
+export async function verifyRuntimeImports(root) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  for (const name of Object.keys(manifest.dependencies ?? {})) await import(name);
+}
+
 const executable = /\.(?:[cm]?js|json)$/;
 const output = /\.(?:[cm]?js|json|d\.[cm]?ts|map)$/;
 const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -56,7 +64,10 @@ export function outputFiles(root) {
 // --watch can change it without updating the manifest or the entry mtime.
 function runtimeId(root, dependencies, files = filesUnder(root, 'dist', executable)) {
   if (!files.includes('dist/index.js')) return null;
-  return fingerprint(root, ['scripts/build-identity.mjs', ...files], dependencies);
+  const launcher = 'bin/codex-hud-renderer';
+  const runtime = ['scripts/build-identity.mjs', ...files];
+  if (fs.existsSync(path.join(root, launcher))) runtime.push(launcher);
+  return fingerprint(root, runtime, dependencies);
 }
 
 export function currentBuildId(root) {

@@ -24,14 +24,15 @@ import { recentIndexedRolloutPaths } from './state-databases.js';
 import { listOpenHudBindings } from './open-huds.js';
 import { getSessionsDir } from '../utils/codex-path.js';
 import { validRateLimits } from '../protocol/rollout-record.js';
-import { retainRateLimitWindows, statesRateLimitWindow } from './rate-limit-windows.js';
+import {
+  differentQuotaPools, hasRateLimitSignal, retainRateLimitWindows, windowObservedAtMs,
+} from './rate-limit-windows.js';
 import { readCompleteJsonl } from '../utils/jsonl-tail.js';
 import { sameFileVersion, type FileVersion } from '../utils/file-version.js';
 
 /**
- * How far back to look for a snapshot. The primary window Codex reports is
- * weekly, so a snapshot older than that describes a window that has already
- * reset and is worthless; scanning further back only costs I/O.
+ * The longest reported window is weekly. Include a day of slack for the
+ * date directories on either side of the reset.
  */
 const LOOKBACK_DAYS = 8;
 const LOOKBACK_MS = LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
@@ -78,28 +79,35 @@ interface RolloutRecord {
 }
 
 function parseTimestamp(raw: string | undefined): Date | null {
-  if (!raw) {
+  if (typeof raw !== 'string' || !raw) {
     return null;
   }
   const parsed = new Date(raw);
   return Number.isFinite(parsed.getTime()) ? parsed : null;
 }
 
-/**
- * Whether a snapshot states anything the quota row could render.
- *
- * Codex 0.147 can write a degenerate snapshot: observed live, the first turn
- * after the weekly window was exhausted recorded `limit_id:"premium"` with
- * both windows null and zero credits. It was the newest snapshot on the
- * machine, so "newest wins" put it in front of every informative reading and
- * the quota row went dark at 100% used — the one moment it matters most.
- * A snapshot with no window percentages and no reached flag must never shadow
- * one that has them.
- */
-export function hasRateLimitSignal(limits: RateLimitSnapshot): boolean {
-  return statesRateLimitWindow(limits) ||
-    Boolean(limits.rate_limit_reached_type) ||
-    limits.spend_control_reached === true;
+/** Merge independent window updates without changing the latest event time. */
+function mergeReadings(
+  a: AccountRateLimits | null, b: AccountRateLimits
+): AccountRateLimits {
+  if (!a) return b;
+  const [older, newer] = a.observedAt > b.observedAt ? [b, a] : [a, b];
+  const limits = retainRateLimitWindows(
+    older.limits, newer.limits, newer.observedAt.getTime(), older.observedAt.getTime()
+  );
+  return { limits, observedAt: newer.observedAt };
+}
+
+/** A newer credit event must not end the scan before a fresher window is found. */
+function scanCutoff(reading: AccountRateLimits, pool?: string): number {
+  const { limits, observedAt } = reading;
+  const primary = windowObservedAtMs(limits.primary, observedAt);
+  const secondary = windowObservedAtMs(limits.secondary, observedAt);
+  if (primary == null) return -Infinity;
+  if (secondary != null) return Math.min(primary, secondary);
+  // In an unscoped, budgeted scan a one-slot record is sufficient. Once
+  // bound to a pool, a complementary slot can be in any earlier file.
+  return pool === undefined && !Object.hasOwn(limits, 'secondary') ? primary : -Infinity;
 }
 
 /** Latest compatible reading, including a credit-only event after its windows. */
@@ -120,44 +128,17 @@ async function readTailSnapshot(
     return undefined;
   }
 
-  // Walk backwards: the last snapshot in the file is the newest one it has.
-  // Degenerate snapshots keep the walk going — behind the windowless record a
-  // turn writes once a limit is spent sits the reading that said so — and the
-  // newest of them is kept: it is the exhaustion itself, and the informative
-  // reading behind it supplies the windows (and the reset time) it lacks.
-  let newestWindowless: AccountRateLimits | null = null;
-  for (let index = records.length - 1; index >= 0; index--) {
-    const record = records[index];
+  let newest: AccountRateLimits | null = null;
+  for (const record of records) {
     const payload = record?.payload;
-    if (!payload?.rate_limits || !validRateLimits(payload.rate_limits)) {
-      continue;
-    }
-    if (payload.type !== 'token_count' && payload.type !== 'rate_limit') {
-      continue;
-    }
+    if (record?.type !== 'event_msg' || (payload?.type !== 'token_count' && payload?.type !== 'rate_limit')) continue;
+    const limits = payload.rate_limits;
+    if (!limits || !validRateLimits(limits)) continue;
+    if (pool !== undefined && limits.limit_id != null && limits.limit_id !== pool && hasRateLimitSignal(limits)) continue;
     const observedAt = parseTimestamp(record.timestamp);
-    if (!observedAt) {
-      continue;
-    }
-    if (!hasRateLimitSignal(payload.rate_limits)) {
-      newestWindowless ??= { limits: payload.rate_limits, observedAt };
-      continue;
-    }
-    const id = payload.rate_limits.limit_id;
-    if (pool !== undefined && id != null && id !== pool) continue;
-    if (newestWindowless) {
-      return {
-        limits: retainRateLimitWindows(
-          payload.rate_limits,
-          newestWindowless.limits,
-          newestWindowless.observedAt.getTime()
-        ),
-        observedAt: newestWindowless.observedAt,
-      };
-    }
-    return { limits: payload.rate_limits, observedAt };
+    if (observedAt) newest = mergeReadings(newest, { limits, observedAt });
   }
-  return newestWindowless;
+  return newest;
 }
 
 interface QuotaCandidate {
@@ -242,7 +223,6 @@ export async function findLatestAccountRateLimits(
   }
 
   let newest: AccountRateLimits | null = null;
-  let newestWindowless: AccountRateLimits | null = null;
   const budget = pool === undefined ? MAX_FILES_SEARCHED : candidates.length;
   let opened = 0;
   for (let start = 0; start < candidates.length && opened < budget;) {
@@ -252,7 +232,7 @@ export async function findLatestAccountRateLimits(
     // file holds the newest reading and the scan still stops after one batch.
     if (
       newest &&
-      candidates[start].mtimeMs <= newest.observedAt.getTime()
+      candidates[start].mtimeMs <= scanCutoff(newest, pool)
     ) {
       break;
     }
@@ -274,44 +254,15 @@ export async function findLatestAccountRateLimits(
       if (!snapshot) {
         continue;
       }
-      if (!hasRateLimitSignal(snapshot.limits)) {
-        if (!newestWindowless || snapshot.observedAt > newestWindowless.observedAt) {
-          newestWindowless = snapshot;
-        }
-        continue;
-      }
-      if (
-        !newest ||
-        snapshot.observedAt.getTime() > newest.observedAt.getTime()
-      ) {
-        newest = snapshot;
-      }
+      newest = mergeReadings(newest, snapshot);
     }
     // Even a fully cached batch samples small synchronous version guards.
     if (start < candidates.length) await yieldToEventLoop();
   }
-  if (newestWindowless && (!newest || newestWindowless.observedAt > newest.observedAt)) {
-    return {
-      limits: retainRateLimitWindows(newest?.limits, newestWindowless.limits, newestWindowless.observedAt.getTime()),
-      observedAt: newestWindowless.observedAt,
-    };
-  }
   return newest ?? (complete ? null : undefined);
 }
 
-/**
- * Choose between the bound session's snapshot and the account-wide one.
- *
- * Newest wins, with two guards. A snapshot from a different `limit_id` never
- * substitutes for the bound session's — but only when both actually carry a
- * reading: one account writes several limit_ids (observed live: "codex" for
- * the weekly window, "premium" for the credit pool), so the id separates
- * pools, not accounts, and a windowless snapshot has nothing the informative
- * one could contradict. And when both name the same window, the account-wide
- * reading is used even if it is only marginally newer, because `used_percent`
- * within one window only ever grows: the newer reading is never the more
- * optimistic mistake.
- */
+/** Keep the bound pool, taking the latest event and latest compatible slots independently. */
 export function selectRateLimits(
   sessionLimits: RateLimitSnapshot | null | undefined,
   sessionObservedAt: Date | null | undefined,
@@ -324,15 +275,16 @@ export function selectRateLimits(
   const accountReading = { ...account, source: 'account logs' as const };
   if (!session) return accountReading;
 
+  if (differentQuotaPools(session.limits, account.limits)) return session;
   const newerAccount = account.observedAt.getTime() >= (session.observedAt?.getTime() ?? 0);
-  if (hasRateLimitSignal(session.limits) !== hasRateLimitSignal(account.limits)) {
-    const newest = newerAccount ? accountReading : session;
-    const older = newerAccount ? session : accountReading;
-    return { ...newest, limits: retainRateLimitWindows(older.limits, newest.limits, newest.observedAt?.getTime() ?? 0) };
-  }
-  if (session.limits.limit_id != null && account.limits.limit_id != null &&
-      session.limits.limit_id !== account.limits.limit_id) return session;
-  return newerAccount ? accountReading : session;
+  const newest = newerAccount ? accountReading : session;
+  const older = newerAccount ? session : accountReading;
+  return {
+    ...newest,
+    limits: retainRateLimitWindows(
+      older.limits, newest.limits, newest.observedAt?.getTime() ?? 0, older.observedAt?.getTime()
+    ),
+  };
 }
 
 export function preferFreshestRateLimits(

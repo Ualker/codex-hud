@@ -5,6 +5,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { OverviewCollector } from '../../dist/collectors/overview.js';
+import { filteredSessions } from '../../dist/ui/state.js';
+import { sessionTitle } from '../../dist/utils/privacy.js';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
 import { resolveHudStateFile } from '../../dist/utils/state-dir.js';
 
@@ -19,7 +21,7 @@ try {
   const record = (type, payload) => JSON.stringify({ type, payload, timestamp: new Date().toISOString() }) + '\n';
   const turn = type => record('event_msg', { type, turn_id: 'current' });
   const files = ['one', 'two', 'three'].map(id => {
-    const rolloutPath = path.join(root, id + '.jsonl');
+    const rolloutPath = path.join(process.env.CODEX_SESSIONS_PATH, id + '.jsonl');
     fs.writeFileSync(rolloutPath, record('session_meta', { id, cwd: root }) +
       record('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'PROMPT_MARKER' }] }) +
       record('response_item', { type: 'reasoning', content: 'RAW_ROLLOUT_MARKER' }) + turn('task_complete'));
@@ -70,7 +72,16 @@ try {
   files[1].approvalNeeded = true;
   now += 50;
   huds[0].noteBindingChanged();
-  assert.equal((await huds[0].refresh()).sessions.find(row => row.id === 'two').title, 'Review');
+  const displayTitle = snapshot => {
+    const row = snapshot.sessions.find(row => row.id === 'two');
+    return sessionTitle(row.title, row.label);
+  };
+  const renamed = await huds[0].refresh();
+  assert.equal(displayTitle(renamed), 'Review');
+  const labeled = renamed.sessions.filter(row => row.id === 'two');
+  assert.equal(labeled[0].title, 'PROMPT_MARKER', 'labels never replace the original search field');
+  assert.equal(filteredSessions(labeled, 'all', 'prompt_marker').length, 1);
+  assert.equal(filteredSessions(labeled, 'all', 'review').length, 1);
   assert.equal(huds[0].getDiagnostics().parsedLastRefresh, 0, 'binding changes recheck tmux and reuse verified log rows');
   now += 2000;
   await huds[0].refresh();
@@ -78,23 +89,26 @@ try {
 
   process.env.TMUX = `${root}/socket,123,2`;
   const sameServer = new OverviewCollector({ now: () => now });
-  assert.equal((await sameServer.refresh()).sessions.find(row => row.id === 'two').title, 'Review');
+  assert.equal(displayTitle(await sameServer.refresh()), 'Review');
   assert.equal(sameServer.getDiagnostics().parsedLastRefresh, 0, 'another session on this server can share rows');
   process.env.TMUX = `${root}/socket,456,2`;
   files[1].label = 'New server';
-  assert.equal((await sameServer.refresh()).sessions.find(row => row.id === 'two').title, 'New server',
+  assert.equal(displayTitle(await sameServer.refresh()), 'New server',
     'a different server on the same socket cannot inherit old navigation targets');
   process.env.CODEX_HUD_HIDE_TITLES = '1';
   now++;
   const hidden = await sameServer.refresh();
   assert.equal(hidden.sessions.find(row => row.id === 'one').title, undefined);
-  assert.equal(hidden.sessions.find(row => row.id === 'two').title, 'New server');
+  assert.equal(displayTitle(hidden), 'New server');
+  assert.equal(hidden.sessions.find(row => row.id === 'two').title, undefined);
+  assert.equal(filteredSessions(hidden.sessions, 'all', 'prompt_marker').length, 0);
+  assert.equal(filteredSessions(hidden.sessions, 'all', 'New server').length, 1);
   // A burst larger than the eight-parser budget leaves some rows queued.
   // Followers can display these explicitly as Updating without starting N
   // identical full scans. Each queued row must still get its eventual turn.
   for (let i = 3; i < 13; i++) {
     const id = 'busy-' + i;
-    const rolloutPath = path.join(root, id + '.jsonl');
+    const rolloutPath = path.join(process.env.CODEX_SESSIONS_PATH, id + '.jsonl');
     fs.writeFileSync(rolloutPath, record('session_meta', { id, cwd: root }) + turn('task_started'));
     files.push({ namespace, sessionId: id, tmuxSession: 'hud-' + id, rolloutPath });
   }

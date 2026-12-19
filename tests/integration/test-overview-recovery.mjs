@@ -36,6 +36,7 @@ case "$1" in
     test ! -f "$HUD_TEST_FAILURE" || exit 1
     cat "$HUD_TEST_BINDINGS"
     ;;
+  show-option) test "$5" = '@codex_hud_bound' ;; # No earlier owner on this session.
   set-option) printf '%s\\n' "$*" >> "$HUD_TEST_LOG" ;;
   *) exit 1 ;;
 esac

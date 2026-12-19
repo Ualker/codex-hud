@@ -14,9 +14,9 @@
  * - every daemon request span logs `app_server.connection_id=N` and the
  *   client name; some rows of thread/start, thread/resume and thread/fork
  *   spans also carry the thread_id that connection is on;
- * - the TUI logs `connected app-server platform ...` when it connects, within
- *   0.44s (before or after) of that connection's first request on the daemon
- *   side;
+ * - the TUI's `connected app-server platform ...` line usually falls near
+ *   the first daemon request. Initialisation may start earlier, in which
+ *   case the explicit startup-thread request supplies a second time anchor;
  * - just before, each TUI opens a probe connection (`experimentalFeature/list`
  *   only, 45ms ahead of the connect line on Train_52) that never carries a
  *   thread;
@@ -45,8 +45,8 @@ const NON_INTERACTIVE_SUBCOMMANDS = new Set([
 const THREAD_METHODS = new Set(['thread/start', 'thread/resume', 'thread/fork', 'turn/start']);
 
 /**
- * TUI-side connect line vs the daemon's first request on that connection
- * (measured within 0.44s, either side). Panes launched together connect 2-5s
+ * TUI-side connect line vs a connection's startup evidence, either side.
+ * Panes launched together connect 2-5s
  * apart, so a wider window already sees the neighbour's connection and pairs
  * nobody.
  */
@@ -85,6 +85,17 @@ export interface DaemonConnection {
 export interface DaemonClient {
   pid: string;
   startMs: number;
+}
+
+// Never use turn traffic or a later /new as startup evidence. If the two
+// timestamps point to different TUIs, both claims take part in the same
+// uniqueness check. Widening the interval would also capture neighbours.
+function matchesConnectLine(connection: DaemonConnection, connectedAt: number): boolean {
+  if (Math.abs(connection.firstMs - connectedAt) <= CONNECT_TOLERANCE_MS) return true;
+  const first = connection.initial;
+  return first?.method === 'thread/start' && first.requestId?.startsWith('startup-thread-start-') === true &&
+    first.atMs >= connection.firstMs && first.atMs - connection.firstMs <= STARTUP_WINDOW_MS &&
+    Math.abs(first.atMs - connectedAt) <= CONNECT_TOLERANCE_MS;
 }
 
 function mergeOwner(a: DaemonConnection['owner'], b: DaemonConnection['owner']): DaemonConnection['owner'] {
@@ -162,6 +173,17 @@ export function parseConnectionSpan(
     client: client ? client[1] : null,
     ...(request ? { requestId: request[1] ?? request[2] } : {}),
   };
+}
+
+// Loaded-thread resumes can carry the ID only in the response. Keep its
+// request order, since an older resume may finish after a successful /clear.
+function parseResumeResponse(row: LedgerRow) {
+  if (!row.threadId || !row.target?.startsWith('codex_app_server::')) return null;
+  const match = /^composing running thread resume response thread_id=([0-9a-f-]{36}) request_id=ConnectionRequestId \{ connection_id: ConnectionId\((\d+)\),/.exec(row.body);
+  if (!match || match[1] !== row.threadId) return null;
+  const id = /^\s*request_id: (?:(?:Number|Integer)\((\d+)\)|String\("([\w-]{1,128})"\))\s*\}/.exec(row.body.slice(match[0].length));
+  return { connectionId: Number(match[2]), method: 'thread/resume', client: null,
+    requestId: id?.[1] ?? id?.[2] };
 }
 
 type Selections = Pick<DaemonConnection, 'events' | 'initial' | 'temporaryThreadIds'>;
@@ -343,12 +365,7 @@ export class DaemonLedger {
           }
         }
       }
-      // Loaded-thread resumes can publish the ID in the response instead
-      // of in the surrounding request span (Codex 0.17x).
-      const response = row.threadId && row.target?.startsWith('codex_app_server::') &&
-        /^composing running thread resume response thread_id=([0-9a-f-]{36}) request_id=ConnectionRequestId \{ connection_id: ConnectionId\((\d+)\),/.exec(row.body);
-      const span = response && response[1] === row.threadId ?
-        { connectionId: Number(response[2]), method: 'thread/resume', client: null } : parseConnectionSpan(row.body);
+      const span = parseConnectionSpan(row.body) ?? parseResumeResponse(row);
       if (!span) {
         continue;
       }
@@ -447,11 +464,11 @@ export class DaemonLedger {
         this.connections.delete(id);
       }
     }
-    const firsts = [...this.connections.values()].map((connection) => connection.firstMs);
+    const retained = [...this.connections.values()];
     for (const [pid, atMs] of this.connectedAtMs) {
       if (
         atMs < nowMs - LEDGER_KEEP_MS &&
-        !firsts.some((firstMs) => Math.abs(firstMs - atMs) <= CONNECT_TOLERANCE_MS)
+        !retained.some(connection => matchesConnectLine(connection, atMs))
       ) {
         this.connectedAtMs.delete(pid);
       }
@@ -516,9 +533,7 @@ export function mapConnectionsToClients(
   const nearCount = new Map<string, number>();
   const live = new Map(clients.map(client => [client.pid, client]));
   for (const [pid, connectedAt] of connectedAtMs) {
-    const near = candidates.filter(
-      (id) => Math.abs((connections.get(id)?.firstMs ?? 0) - connectedAt) <= CONNECT_TOLERANCE_MS
-    );
+    const near = candidates.filter(id => matchesConnectLine(connections.get(id)!, connectedAt));
     // A departed TUI can still own a historical connection. Its line must
     // prevent another live client claiming it, including through startup order.
     const client = live.get(pid);
@@ -529,6 +544,11 @@ export function mapConnectionsToClients(
   }
   for (const [id, owner] of connectClaimant) {
     if (owner === null || nearCount.get(owner) !== 1) continue;
+    const connection = connections.get(id)!;
+    const client = live.get(owner)!;
+    const recorded = connection.owner;
+    if (recorded === null || (recorded && (recorded.pid !== owner || recorded.startMs !== client.startMs)) ||
+        connection.firstMs < client.startMs - START_SLACK_MS) continue;
     for (const [pid, pairedId] of pairs) {
       if (pairedId === id && pid !== owner) pairs.delete(pid);
     }
@@ -612,7 +632,7 @@ export function mapReconnectedClients(
       const thread = connectionThreads(conn).current;
       if (thread && tuiTranscripts.get(client.pid)?.has(thread) &&
         oldClients.filter(c => nearBirth(c, conn)).length === 1 && ![...exact.values()].includes(cid) &&
-        ![...ledger.connectedAtMs.values()].some(at => Math.abs(conn.firstMs - at) <= CONNECT_TOLERANCE_MS)) {
+        ![...ledger.connectedAtMs.values()].some(at => matchesConnectLine(conn, at))) {
         exact.set(client.pid, cid);
       }
     }

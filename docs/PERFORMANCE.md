@@ -320,3 +320,35 @@ npm run bench:runtime -- --instances 8 --mode single --daemon --active 1 --backg
 新版本观察到 92 次到期复核。这组日志不足 2,048 个 ID，无需访问更早的历史。按时复核和唤醒已回收的 Worker 都会增加开销。Worker 驻留时间缩短，累计启动数增加。同期 SQL、ps 次数和 RSS 均上升，不能由驻留数推断节省了内存。RSS 包含共享页，CPU 不含子进程，唤醒的 1 毫秒差异小于采样间隔。
 
 另用同一条 8 会话命令，把空闲期改为 78 秒，同时运行新旧两组以减少不同时段的负载差异。两组都写入 39 批活动和 85 条无关记录，SQL 失败为 0。空闲期原生 SQL 由 195 增至 220，ps 调用由 13 增至 22，单 HUD 平均单核 CPU 由 0.474% 变为 0.483%，阶段末 RSS 合计由 458.83 变为 463.53 MiB。两组都未进入深度空闲，新版执行了 8 次到期复核。重叠 PID 请求的专项测试有收益，在持续写库的完整场景中仍有额外检查成本。
+
+## 2026-12-19 其他终端退出时的历史回查
+
+在 macOS、Node v26.15.0、tmux 3.7c 上对照 `b432e46` 和修复版。5 个 HUD 中有 4 个单会话和 1 个总览。额外的模拟 TUI 在第 9 秒退出，只在这次基准的进程表里识别为 Codex。直接运行 Node，保持模拟进程的标记与基准 PID 对应。
+
+```bash
+node scripts/benchmark-runtime.mjs --instances 5 --seconds 12 --history-mib 8 \
+  --mode mixed --active 1 --background-logs --history-rows 120000 \
+  --reconnect --idle-seconds 20 --wake-seconds 8 &
+runner=$!
+node "--title=hud-sim-$runner-5-tui" -e 'setTimeout(() => {}, 9000)'
+wait "$runner"
+```
+
+两组各写入 59 批活动和 40 条无关记录，均通过替换 daemon 后的原线程与新连接核验，SQLite 失败数均为 0。
+
+| 指标 | 原版 | 修复版 |
+| --- | ---: | ---: |
+| 活跃阶段额外历史扫描 | 5 | 0 |
+| 活跃阶段原生 SQL 语句 | 46 | 39 |
+| 活跃阶段 ps 调用 | 17 | 12 |
+| 单个 HUD 活跃期平均单核 CPU | 2.519% | 2.132% |
+| 单个 HUD 重连期平均单核 CPU | 2.795% | 3.355% |
+| 单个 HUD 空闲期平均单核 CPU | 0.947% | 0.994% |
+| 各 HUD 峰值 RSS 之和 | 380.40 MiB | 381.21 MiB |
+| 全部 HUD 显示新活动 | 52 ms | 52 ms |
+
+原版缓存的其他终端退出后，5 个 HUD 各发生一次 `unknownBirth` 回查。修复版在复用进程树时剔除已退出的 TUI，连接记录仍能排除冲突归属。`tests/unit/test-session-finder-scan-cache.mjs` 验证这一操作无需重扫进程表。
+
+这是一次短测。CPU 不含子进程，RSS 包含共享页，唤醒按 50 毫秒间隔观察。重连和空闲阶段的 CPU 以及峰值 RSS 略高，不能据此推断整体资源占用下降。
+
+另外，在同一数据范围有 15 个其他项目时，重连候选扫描从 31 次 tmux 调用降至 1 次，三次测量的中位耗时从约 165 毫秒降至 9 毫秒。尚未开始本地回合的 fork 首次读取约 16 MiB 父子历史后，连续四次轮询未回读日志正文，仍执行有界的文件版本检查。
