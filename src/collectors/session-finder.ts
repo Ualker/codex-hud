@@ -16,9 +16,11 @@ import { refreshDaemonLedger, shareDaemonLedger, recoverDaemonConnections, type 
 import { findInProcessTuis, findThreadlessLogs, logHistory, needsInProcessTuiRecheck } from './in-process-tuis.js';
 import { ledgerWindow } from './ledger-tail.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
+import { readTuiConnectTimes } from './tui-connect-logs.js';
 import {
   extractCodexRuntimeHookState,
   isCodexProcessCommand,
+  readCodexInvocation,
 } from './runtime-hooks.js';
 import { isProcessAlive } from './codex-liveness.js';
 import {
@@ -340,6 +342,7 @@ interface ProcessTreeSnapshot {
   multipleTmuxServers: boolean;
   /** Innermost interactive Codex processes anywhere in the process table. */
   tuiPids: string[];
+  resumeIds?: Map<string, string>;
 }
 
 /**
@@ -400,6 +403,11 @@ async function getProcessTreeSnapshot(
   const tuiPids = [...interactive].filter(
     (pid) => !(childrenByParent.get(pid) ?? []).some((child) => interactive.has(child))
   );
+  const resumeIds = new Map<string, string>();
+  for (const pid of tuiPids) {
+    const id = readCodexInvocation(commandsByPid.get(pid)!)?.resumeId;
+    if (id) resumeIds.set(pid, id);
+  }
 
   const result: string[] = [];
   const seen = new Set<string>();
@@ -428,6 +436,7 @@ async function getProcessTreeSnapshot(
     daemonPids,
     multipleTmuxServers: !!currentServerPid && tmuxServers.has(currentServerPid) && tmuxServers.size > 1,
     tuiPids,
+    resumeIds,
   };
 }
 
@@ -765,7 +774,6 @@ interface DaemonLink {
   retainedConnections: ReadonlySet<number>;
   tuiPid: string;
   tuiStartedAt?: number;
-  reconnected?: boolean;
   inferred?: boolean;
   connectionId: number;
   threadId: string | null;
@@ -1537,7 +1545,8 @@ export class SessionFinder {
         // probe. A snapshot is already unsafe, even without a visible daemon.
         const connected = await findThreadlessLogs(file, [tui], starts, 'connect');
         if (connected === null) unavailable = true;
-        else if (connected.has(tui)) unpaired = true;
+        else if (connected.has(tui) ||
+          (await readTuiConnectTimes([{ pid: tui, startMs: starts.get(tui) ?? NaN }])).has(tui)) unpaired = true;
         continue;
       }
       const result = inProcess.has(tui)
@@ -1586,7 +1595,8 @@ export class SessionFinder {
   ): Promise<DaemonLink | 'ambiguous' | 'unpaired' | 'unavailable' | 'catching-up'> {
     const clients: DaemonClient[] = tree.tuiPids
       .filter((pid) => !inProcess.has(pid))
-      .map((pid) => ({ pid, startMs: starts.get(pid) ?? Number.NaN }));
+      .map((pid) => ({ pid, startMs: starts.get(pid) ?? Number.NaN, resumeId: tree.resumeIds?.get(pid) }));
+    const fileConnects = await readTuiConnectTimes(clients);
     let match: DaemonLink | null = null;
     let incomplete = false;
     for (const daemonPid of tree.daemonPids) {
@@ -1601,13 +1611,18 @@ export class SessionFinder {
       if (ledger.catchingUp) return 'catching-up';
       // ps is machine-wide. A daemon in another home has no request spans here.
       if (!ledger.processUuid) continue;
+      // A surviving TUI's startup belongs to the previous daemon. It
+      // cannot authorize a new connection with a reused connection ID.
+      for (const [pid, at] of fileConnects) {
+        if (at >= sinceMs) ledger.recordConnect(pid, at);
+      }
       const tuiStartedAt = starts.get(tuiPid);
       const previous = this.daemonLink?.ledger === ledger && this.daemonLink.tuiPid === tuiPid &&
         this.daemonLink.tuiStartedAt === tuiStartedAt &&
         this.daemonLink.processUuid === ledger.processUuid ? this.daemonLink : null;
       const fixed = previous && !previous.inferred ? new Map([[tuiPid, previous.connectionId]]) :
         daemonStartedAtMs !== undefined
-          ? await recoverDaemonConnections(daemonPid, daemonStartedAtMs, clients, ledger, now)
+          ? await recoverDaemonConnections(daemonPid, daemonStartedAtMs, clients, ledger, now, fileConnects)
           : undefined;
       // Connection messages from a TUI that hosts its own app-server are
       // in this same database, but can never own a managed daemon's span.
@@ -1622,7 +1637,6 @@ export class SessionFinder {
       match = {
         tuiPid, tuiStartedAt, connectionId, inferred: inferred.has(tuiPid),
         threadId: previous?.connectionId === connectionId ? previous.threadId : null,
-        reconnected: tuiStartedAt !== undefined && daemonStartedAtMs !== undefined && tuiStartedAt < daemonStartedAtMs - 2000,
         sinceMs, processUuid: ledger.processUuid, ledger, tree, ownershipRevision: ledger.revision,
         retainedConnections: new Set(pairs.values()),
       };
@@ -1714,10 +1728,10 @@ export class SessionFinder {
     // Rows of a long-idle connection may have rotated out of the logs.
     let threadId = selection?.threadId ?? (events.length === 0 ? link.threadId : null);
     if (threadId && (isTemporaryThread(link, threadId) || this.threadFactsCache.get(threadId)?.isSubagent)) threadId = null;
-    // A long turn can prune its thread/start while the initial resume of an
-    // older thread survives in that thread's own log bucket. On installations
-    // with native writer locks, an unloaded root cannot still own this pane.
-    if (process.platform === 'darwin' && link.reconnected && threadId && isThreadId(threadId)) {
+    // A long turn can prune its thread/start while an older resume survives
+    // in a different log bucket, even on the same daemon. A missing native
+    // writer lock can rule out a retired root, never select its replacement.
+    if (ledger.scope === 'daemon' && threadId && isThreadId(threadId)) {
       const locks = path.join(getCodexHome(), 'thread-writer-locks');
       if (fs.existsSync(path.join(locks, '.coordination.lock')) && !fs.existsSync(path.join(locks, threadId + '.lock'))) {
         threadId = null;

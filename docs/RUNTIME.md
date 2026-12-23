@@ -8,7 +8,11 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 ### Binding, privacy and recovery
 
-The TUI connect line can match the first daemon request or an explicit initial `startup-thread-start-*` selection within one second. Both directions must be unique. A regular `/new` cannot supply startup evidence. Stable unresolved lookups back off from 4 to 12 seconds in normal operation. Relevant PID or connection changes can wake them sooner. A partial cold scan waits until the log cursor has caught up before publishing a selection. An inferred startup match cannot permanently claim the connection. Explicit evidence may reassign it later.
+Codex 0.180 can write the TUI connect line to `$CODEX_HOME/log/tui/<uuid>.1.log` while daemon requests remain in SQLite. The HUD checks each TUI’s writable descriptor with `lsof` on macOS or `/proc` on Linux, verifies the file identity and reads at most 64 KiB from the first segment. It caches only the startup timestamp for that home, PID and process birth. Older SQLite connect lines still work. After a daemon replacement, the original timestamp helps identify the previous connection before matching its thread to a new resume.
+
+The TUI connect line must match within one second of the first daemon request, an explicit initial `startup-thread-start-*` selection, or the first `thread/resume` for the UUID in the launch command. Both directions must be unique. The command alone cannot claim a connection or override a later selection. A regular `/new` cannot supply startup evidence. Stable unresolved lookups back off from 4 to 12 seconds in normal operation. Relevant PID or connection changes can wake them sooner. A partial cold scan waits until the log cursor has caught up before publishing a selection. An inferred startup match cannot permanently claim the connection. Explicit evidence may reassign it later.
+
+When native thread writer locks are enabled, a missing lock rules out a retired thread even if SQLite still has its original resume. If both SQLite and the shared ledger have lost the newer selection, the HUD waits for fresh evidence. A lock alone cannot identify a pane.
 
 Press `i` to inspect the binding, last check, pane, TUI and connection. In `runtime.binding.reliability`, `verified` means direct evidence, `inferred` means indirect evidence and `pending` means unresolved, catching up or a failed query. See `waitingReason` and `error` for context. On macOS and Linux, strict diagnostics compare available process start times and check the reported daemon. A stale ready flag cannot override an explicit wait for ownership. A renderer catching up on connection history may keep showing the last known thread. Strict diagnostics report `binding-pending` until it is verified again.
 
@@ -116,7 +120,11 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 ### 绑定、隐私与恢复
 
-TUI 的连接时间与 daemon 的首条请求或首次明确的 `startup-thread-start-*` 选择相差不超过 1 秒时，仍须双向唯一匹配。普通 `/new` 不提供启动证据。进程和日志稳定但归属未明时，正常模式的完整检查间隔从 4 秒逐步延长到 12 秒。相关进程或连接的新证据可以提前唤醒检查。冷启动分批读取连接历史，追平后才发布选择。按启动时间推断的结果不会固化为永久归属，后到的明确证据可纠正它。
+Codex 0.180 可将 TUI 的连接记录写到 `$CODEX_HOME/log/tui/<uuid>.1.log`，daemon 的请求仍留在 SQLite。HUD 在 macOS 上通过 `lsof`、Linux 上通过 `/proc` 核对每个 TUI 正在写入的文件，确认文件身份后最多读取第一段日志开头的 64 KiB。缓存按数据目录、PID 和进程启动时间区分，只保留连接时间。旧版 SQLite 连接记录仍可用。daemon 重启时，先用原始连接时间找到上代连接，再根据会话匹配新的恢复请求。
+
+TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-start-*` 选择，或与启动命令中 UUID 一致的首次 `thread/resume` 请求相差不超过 1 秒时，仍须双向唯一匹配。启动命令不能单独决定归属，也不会覆盖后续切换。普通 `/new` 不提供启动证据。进程和日志稳定但归属未明时，正常模式的完整检查间隔从 4 秒逐步延长到 12 秒。相关进程或连接的新证据可以提前唤醒检查。冷启动分批读取连接历史，追平后才发布选择。按启动时间推断的结果不会固化为永久归属，后到的明确证据可纠正它。
+
+启用原生线程写锁时，即使 SQLite 还保留旧的恢复请求，HUD 也会排除已释放写锁的会话。如果 SQLite 和共享记录都丢失了后续切换信息，HUD 会等待新的证据。写锁本身不能确定会话属于哪个窗格。
 
 用 `i` 查看绑定、上次检查、窗格、TUI 和连接。诊断中的 `runtime.binding.reliability` 分为直接证据 `verified`、间接证据 `inferred` 和待确认 `pending`。追赶历史或查询失败时，可结合 `waitingReason` 和 `error` 定位原因。macOS 和 Linux 的严格诊断会核对可用的进程启动时间和已上报的 daemon。明确等待归属时，旧的就绪标记无法通过验收。追赶连接历史时可以继续显示上次确认的线程，严格诊断会报告 `binding-pending`，直到再次核实。
 

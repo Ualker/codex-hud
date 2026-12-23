@@ -232,7 +232,9 @@ export function isCodexProcessCommand(command: string): boolean {
 }
 
 /** Parse option positions before looking for a subcommand. ps also contains prompt text. */
-export function readCodexInvocation(command: string): { subcommand: string | null; managedDaemon: boolean } | null {
+export function readCodexInvocation(command: string): {
+  subcommand: string | null; managedDaemon: boolean; resumeId?: string
+} | null {
   const start = codexArgumentsStart(command);
   if (start === null) return null;
   let position = start;
@@ -244,6 +246,12 @@ export function readCodexInvocation(command: string): { subcommand: string | nul
     if (!arg.value.startsWith('-')) {
       if (subcommand !== null) break;
       subcommand = arg.value;
+      if (subcommand === 'resume') {
+        const id = readProcessArgument(command, position)?.value;
+        if (id && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id)) {
+          return { subcommand, managedDaemon, resumeId: id };
+        }
+      }
       if (subcommand !== 'app-server') break;
     } else if (globalValueOptions.has(arg.value) || (subcommand === 'app-server' && appServerValueOptions.has(arg.value))) {
       const value = readProcessArgument(command, position);

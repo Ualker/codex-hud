@@ -14,15 +14,14 @@
  * - every daemon request span logs `app_server.connection_id=N` and the
  *   client name; some rows of thread/start, thread/resume and thread/fork
  *   spans also carry the thread_id that connection is on;
- * - the TUI's `connected app-server platform ...` line usually falls near
- *   the first daemon request. Initialisation may start earlier, in which
- *   case the explicit startup-thread request supplies a second time anchor;
+ * - the TUI's `connected app-server platform ...` line (SQLite or its own
+ *   log/tui writer) usually falls near the first daemon request. A slow
+ *   startup can also use an explicit start or matching initial resume;
  * - just before, each TUI opens a probe connection (`experimentalFeature/list`
  *   only, 45ms ahead of the connect line on Train_52) that never carries a
  *   thread;
- * - connection ids grow in connection order and each TUI connects right after
- *   it starts, so when that log line is missing (1 of 7 panes) the live
- *   connections sorted by id line up with the TUIs sorted by start time.
+ * - when a line is missing, only a mutually unique startup candidate can
+ *   supply an inferred pairing. Reconnect order is never startup evidence.
  *
  * Codex keeps only the newest 1000 thread-less rows per process (and 1000 per
  * thread), so a daemon's request rows cover minutes to hours: the ledger has
@@ -86,17 +85,20 @@ export interface DaemonConnection {
 export interface DaemonClient {
   pid: string;
   startMs: number;
+  /** Only corroborates the first resume near a live connect line. */
+  resumeId?: string;
 }
 
 // Never use turn traffic or a later /new as startup evidence. If the two
 // timestamps point to different TUIs, both claims take part in the same
 // uniqueness check. Widening the interval would also capture neighbours.
-function matchesConnectLine(connection: DaemonConnection, connectedAt: number): boolean {
+function matchesConnectLine(connection: DaemonConnection, connectedAt: number, resumeId?: string): boolean {
   if (Math.abs(connection.firstMs - connectedAt) <= CONNECT_TOLERANCE_MS) return true;
   const first = connection.initial;
-  return first?.method === 'thread/start' && first.requestId?.startsWith('startup-thread-start-') === true &&
-    first.atMs >= connection.firstMs && first.atMs - connection.firstMs <= STARTUP_WINDOW_MS &&
-    Math.abs(first.atMs - connectedAt) <= CONNECT_TOLERANCE_MS;
+  if (!first || first.atMs < connection.firstMs || first.atMs - connection.firstMs > STARTUP_WINDOW_MS ||
+    Math.abs(first.atMs - connectedAt) > CONNECT_TOLERANCE_MS) return false;
+  if (first.method === 'thread/start') return first.requestId?.startsWith('startup-thread-start-') === true;
+  return first.method === 'thread/resume' && !!resumeId && first.threadId === resumeId;
 }
 
 function mergeOwner(a: DaemonConnection['owner'], b: DaemonConnection['owner']): DaemonConnection['owner'] {
@@ -345,6 +347,10 @@ export class DaemonLedger {
 
   constructor(readonly daemonPid: string) {}
 
+  recordConnect(pid: string, atMs: number): void {
+    this.connectedAtMs.set(pid, Math.max(this.connectedAtMs.get(pid) ?? atMs, atMs));
+  }
+
   ingest(rows: readonly LedgerRow[]): void {
     // Sort and compact once per connection per page, not once per row.
     const pending = new Map<DaemonConnection, ThreadEvent[]>();
@@ -357,7 +363,7 @@ export class DaemonLedger {
         continue;
       }
       if (row.body.startsWith('connected app-server')) {
-        this.connectedAtMs.set(pid, Math.max(this.connectedAtMs.get(pid) ?? row.tsMs, row.tsMs));
+        this.recordConnect(pid, row.tsMs);
         continue;
       }
       if (pid !== this.daemonPid) {
@@ -462,7 +468,7 @@ export class DaemonLedger {
       this.connections.set(id, connection);
     }
     for (const [pid, atMs] of snapshot.connectedAtMs) {
-      this.connectedAtMs.set(pid, Math.max(this.connectedAtMs.get(pid) ?? atMs, atMs));
+      this.recordConnect(pid, atMs);
     }
     for (const [threadId, startedAt] of snapshot.turns ?? []) {
       this.turns.set(threadId, Math.max(this.turns.get(threadId) ?? 0, startedAt));
@@ -478,7 +484,9 @@ export class DaemonLedger {
       if (inferred.has(client.pid)) continue;
       const id = pairs.get(client.pid);
       const connection = id === undefined ? undefined : this.connections.get(id);
-      if (connection && Number.isFinite(client.startMs)) connection.owner = mergeOwner(connection.owner, client);
+      if (connection && Number.isFinite(client.startMs)) {
+        connection.owner = mergeOwner(connection.owner, { pid: client.pid, startMs: client.startMs });
+      }
     }
   }
 
@@ -563,10 +571,12 @@ export function mapConnectionsToClients(
   const nearCount = new Map<string, number>();
   const live = new Map(clients.map(client => [client.pid, client]));
   for (const [pid, connectedAt] of connectedAtMs) {
-    const near = candidates.filter(id => matchesConnectLine(connections.get(id)!, connectedAt));
+    const client = live.get(pid);
+    const resumeId = client && connectedAt >= client.startMs && connectedAt <= client.startMs + STARTUP_WINDOW_MS
+      ? client.resumeId : undefined;
+    const near = candidates.filter(id => matchesConnectLine(connections.get(id)!, connectedAt, resumeId));
     // A departed TUI can still own a historical connection. Its line must
     // prevent another live client claiming it, including through startup order.
-    const client = live.get(pid);
     if (near.length && client && (!Number.isFinite(client.startMs) || connectedAt >= client.startMs - START_SLACK_MS)) {
       nearCount.set(pid, near.length);
     }

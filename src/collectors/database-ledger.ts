@@ -286,12 +286,14 @@ export async function recoverDaemonConnections(
   daemonStartedAtMs: number,
   clients: DaemonClient[],
   ledger: DatabaseLedger,
-  now: number
+  now: number,
+  fileConnects: ReadonlyMap<string, number>
 ): Promise<Map<string, number>> {
   const dbPath = ledger.dbPath;
   const oldClients = clients.filter(c => c.startMs < daemonStartedAtMs - 2000);
   if (oldClients.length === 0) return new Map();
-  const key = `${ledger.processUuid}\n${ledger.predecessor?.lastRowId ?? ''}\n${oldClients.map(c => `${c.pid}:${c.startMs}`).join(',')}`;
+  const key = JSON.stringify([ledger.processUuid, ledger.predecessor?.lastRowId,
+    oldClients.map(c => [c.pid, c.startMs, c.resumeId, fileConnects.get(c.pid)])]);
   const cached = reconnectCache.get(ledger);
   if (cached?.key === key && now - cached.atMs < 60_000) return cached.pairs;
   const since = Math.floor(Math.min(daemonStartedAtMs,
@@ -339,6 +341,9 @@ export async function recoverDaemonConnections(
     }
     for (const [uuid, book] of previous) {
       book.ingest(rows.filter(row => row.processUuid === uuid || row.body.startsWith('connected app-server')));
+      for (const [pid, at] of fileConnects) {
+        if (at < daemonStartedAtMs && starts.has(pid)) book.recordConnect(pid, at);
+      }
     }
   }
   const pairs = mapReconnectedClients(clients, ledger.connections, [...previous.values()], daemonStartedAtMs, transcripts);
