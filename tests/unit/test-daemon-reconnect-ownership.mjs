@@ -84,7 +84,7 @@ assert.equal(finder.getDiagnostics().daemonLogRowId, rowId);
 finder.currentSession = { sessionId: 'newer' };
 assert.equal(finder.getDiagnostics().daemonLogRowId, undefined, 'a new display cannot borrow the previous cursor');
 
-if (process.platform === 'darwin') {
+{
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-unloaded-resume-'));
   const saved = process.env.CODEX_HOME;
   try {
@@ -96,11 +96,16 @@ if (process.platform === 'darwin') {
     const book = new DaemonLedger('56');
     book.scope = 'daemon';
     selection(book, 4, next, 'thread/resume', thread, 5);
-    const owner = { ledger: book, processUuid: book.processUuid, connectionId: 4, reconnected: true };
+    const owner = { ledger: book, processUuid: book.processUuid, connectionId: 4 };
     finder.annotateCandidates = async () => [{ isSubagent: false, rank: 2 }];
-    assert.equal((await finder.connectionBinding(owner)).threadId, null, 'a pruned /new cannot restore an unloaded old resume');
+    assert.equal((await finder.connectionBinding(owner)).threadId, null,
+      'a pruned /new cannot restore an unloaded old resume, even without a daemon restart');
     fs.writeFileSync(path.join(locks, thread + '.lock'), '');
     assert.equal((await finder.connectionBinding(owner)).threadId, thread, 'a sibling with its own loaded root still resolves');
+    fs.unlinkSync(path.join(locks, thread + '.lock'));
+    assert.equal((await finder.connectionBinding(owner)).threadId, null, 'the last loaded thread can be retired');
+    fs.unlinkSync(path.join(locks, '.coordination.lock'));
+    assert.equal((await finder.connectionBinding(owner)).threadId, thread, 'older installations have no native lock evidence');
   } finally {
     if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved;
     fs.rmSync(temp, {recursive: true, force: true});
