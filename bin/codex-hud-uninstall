@@ -2,7 +2,18 @@
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"
+if [[ -L "$_src" ]]; then
+    while [[ -L "$_src" ]]; do
+        _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+        _tgt="$(readlink "$_src")"
+        case "$_tgt" in /*) _src="$_tgt" ;; *) _src="$_dir/$_tgt" ;; esac
+    done
+    SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+else
+    SCRIPT_DIR="$(cd "$(dirname "$_src")" && pwd)"
+fi
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
+unset _src _dir _tgt
 
 exec "$ROOT_DIR/uninstall.sh" "$@"

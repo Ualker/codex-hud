@@ -4,19 +4,42 @@ set -u
 # Batch respawns can replay an older pane command without the current env -u
 # flags. Enforce the same boundary on every launch, including crash recovery.
 unset CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN
-HUD_RUNTIME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+_src="${BASH_SOURCE[0]}"
+if [[ -L "$_src" ]]; then
+    while [[ -L "$_src" ]]; do
+        _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+        _tgt="$(readlink "$_src")"
+        case "$_tgt" in /*) _src="$_tgt" ;; *) _src="$_dir/$_tgt" ;; esac
+    done
+    HUD_RUNTIME_DIR="$(cd -P "$(dirname "$_src")/.." && pwd)"
+else
+    HUD_RUNTIME_DIR="$(cd "$(dirname "$_src")/.." && pwd)"
+fi
+unset _src _dir _tgt
 node_bin=node
 # A batch reload replays this pane's own command. Its original working
 # directory may have changed since launch via /resume or a worktree switch.
 if [[ -n "${CODEX_HUD_TMUX_SESSION:-}" ]]; then
+    session_target="$CODEX_HUD_TMUX_SESSION"
+    if [[ "$session_target" != \$* && "$session_target" != =*: ]]; then
+        if [[ "$session_target" == =* ]]; then
+            session_target="${session_target}:"
+        else
+            session_target="=${session_target}:"
+        fi
+    fi
     # Keep the executable that passed preflight, even when replaying an old
     # command on a long-lived tmux server with a different PATH.
-    selected=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$CODEX_HUD_TMUX_SESSION" @codex_hud_node) || exit 1
+    selected=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session_target" @codex_hud_node) || exit 1
     if [[ -n "$selected" ]]; then node_bin="$selected"; fi
     if [[ -n "${TMUX_PANE:-}" ]]; then
-        tmux set-option -pq -t "$TMUX_PANE" @codex_hud_supervisor "$$" || exit 1
+        # Pane user options require tmux 3.0+. Ignore failure only if unsupported.
+        tmux set-option -pq -t "$TMUX_PANE" @codex_hud_supervisor "$$" || {
+            ver=$(tmux -V 2>/dev/null | sed -n 's/^tmux[^0-9]*\([0-9]*\)\..*/\1/p')
+            [[ -n "$ver" && "$ver" -lt 3 ]] || exit 1
+        }
     fi
-    saved_cwd=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$CODEX_HUD_TMUX_SESSION" @codex_hud_cwd) || exit 1
+    saved_cwd=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session_target" @codex_hud_cwd) || exit 1
     if [[ "$saved_cwd" == /* && ! "$saved_cwd" -ef "$PWD" ]]; then
         cd -- "$saved_cwd" || exit 1
         export CODEX_HUD_CWD="$saved_cwd"

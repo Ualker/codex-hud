@@ -102,7 +102,7 @@ function validSettings(value: unknown): boolean {
 /** Validate fields we consume; unknown kinds/fields survive for drift diagnostics. */
 function validPayload(type: string, payload: JsonRecord): boolean {
   if (type === 'session_meta') {
-    return typeof payload.id === 'string' && typeof payload.cwd === 'string' &&
+    return typeof payload.id === 'string' && payload.id.length > 0 && typeof payload.cwd === 'string' &&
       stringFields(payload, ['timestamp', 'cli_version', 'model_provider', 'forked_from_id', 'parent_thread_id', 'agent_path']) &&
       (payload.git == null || (asRecord(payload.git) !== null &&
         stringFields(payload.git as JsonRecord, ['branch', 'commit_hash'])));
@@ -115,11 +115,12 @@ function validPayload(type: string, payload: JsonRecord): boolean {
       const reasoning = asRecord(payload.reasoning);
       if (!reasoning || !stringFields(reasoning, ['effort'])) return false;
     }
-    if (['message', 'agent_message'].includes(String(payload.type)) && payload.content != null && !textBlocks(payload.content)) return false;
+    if (['message', 'agent_message'].includes(String(payload.type)) && payload.content != null &&
+      typeof payload.content !== 'string' && !textBlocks(payload.content)) return false;
     if (payload.output != null && typeof payload.output !== 'string') {
       if (Array.isArray(payload.output)) return textBlocks(payload.output);
       const output = asRecord(payload.output);
-      if (!output || !stringFields(output, ['content']) ||
+      if (!output ||
         (output.content_items != null && !textBlocks(output.content_items))) return false;
     }
   }
@@ -143,7 +144,9 @@ function validPayload(type: string, payload: JsonRecord): boolean {
 export function normalizeRolloutRecord(value: unknown): RolloutLine | null {
   const entry = asRecord(value);
   if (!entry || typeof entry.type !== 'string' || !entry.type ||
-    typeof entry.timestamp !== 'string' || !Number.isFinite(Date.parse(entry.timestamp)))
+    typeof entry.timestamp !== 'string' ||
+    (parseRfc3339Ms(entry.timestamp) === undefined &&
+      (!Number.isFinite(Date.parse(entry.timestamp)) || /^\d{4}-\d{2}-\d{2}T/.test(entry.timestamp))))
     return null;
   if (['session_meta', 'turn_context', 'event_msg', 'response_item'].includes(entry.type)) {
     const payload = asRecord(entry.payload);

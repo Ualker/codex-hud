@@ -35,6 +35,7 @@ export class HeightFitPolicy {
   private manual = false;
   private manualTarget?: number;
   private shrink?: { rows: number; layout: Layout; since: number };
+  private pendingResize?: { fromRows: number; toRows: number; untilMs: number };
 
   constructor(options: HeightFitOptions) {
     if (options.minRows !== undefined) this.minRows = Math.max(1, Math.floor(options.minRows));
@@ -71,6 +72,18 @@ export class HeightFitPolicy {
       this.maxRows,
       Math.max(this.minRows ?? DEFAULT_MIN_ROWS[layout], Math.ceil(wantedRows))
     );
+    // A tmux resize-pane call can finish before PTY SIGWINCH updates
+    // process.stdout.rows. Ignore the stale pre-resize height briefly so our
+    // own resize is never misclassified as a manual user drag.
+    if (this.pendingResize) {
+      if (currentRows === this.pendingResize.toRows || nowMs >= this.pendingResize.untilMs || nowMs < this.pendingResize.untilMs - 5000) {
+        this.pendingResize = undefined;
+      } else if (currentRows === this.pendingResize.fromRows) {
+        return null;
+      } else {
+        this.pendingResize = undefined;
+      }
+    }
     // A drag becomes the baseline for the next drag, even when the second
     // one happens to restore a previously requested program height.
     if (this.expectedRows !== undefined && currentRows !== this.expectedRows) {
@@ -85,12 +98,15 @@ export class HeightFitPolicy {
       this.manual = false;
     }
     if (target < currentRows) {
-      if (this.shrink?.rows !== target || this.shrink.layout !== layout) {
+      if (this.shrink?.rows !== target || this.shrink.layout !== layout || nowMs < this.shrink.since) {
         this.shrink = { rows: target, layout, since: nowMs };
       }
       if (nowMs - this.shrink.since < this.shrinkAfterMs) return null;
     } else {
       this.shrink = undefined;
+    }
+    if (this.retryAfterMs > 0 && nowMs < this.retryAfterMs - 10_000) {
+      this.retryAfterMs = 0;
     }
     return target === currentRows || nowMs < this.retryAfterMs ? null : target;
   }
@@ -98,11 +114,18 @@ export class HeightFitPolicy {
   /** An unsuccessful guard or command didn't move the pane. Keep the
    * observed height and the elapsed quiet period, then retry at most every
    * two seconds. A real drag still changes the observed height. */
-  resizeCompleted(rows: number, applied: boolean, nowMs: number): void {
+  resizeCompleted(rows: number, applied: boolean, nowMs: number, actualRows?: number): void {
     this.retryAfterMs = applied ? 0 : nowMs + 2000;
     if (applied) {
+      const fromRows = this.expectedRows;
+      const effectiveRows = actualRows !== undefined && Number.isInteger(actualRows) && actualRows > 0
+        ? actualRows
+        : rows;
       this.shrink = undefined;
-      this.expectedRows = rows;
+      this.expectedRows = effectiveRows;
+      this.pendingResize = fromRows !== undefined && fromRows !== effectiveRows
+        ? { fromRows, toRows: effectiveRows, untilMs: nowMs + 500 }
+        : undefined;
     }
   }
 }

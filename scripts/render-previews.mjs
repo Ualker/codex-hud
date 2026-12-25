@@ -68,8 +68,15 @@ function preview(name, title, value, columns = 140, rows = 6, light = false) {
   const border = light ? '#d0d7de' : '#30363d';
   const activePalette = light ? lightPalette : palette;
   let body = '';
+  const xterm256 = (n) => {
+    if (n >= 232 && n <= 255) {
+      const v = 8 + (n - 232) * 10;
+      return `rgb(${v},${v},${v})`;
+    }
+    return undefined;
+  };
   for (const [row, line] of raw.split('\n').entries()) {
-    let x = 20, color = foreground, opacity = 1, weight = 400, underline = false, inverse = false;
+    let x = 20, color = foreground, bgColor = '', opacity = 1, weight = 400, underline = false, inverse = false;
     for (const segment of line.split(/(\x1b\[[\d;]*m)/)) {
       if (segment.startsWith('\x1b[')) {
         const codes = segment.slice(2, -1).split(';').map(Number);
@@ -80,7 +87,17 @@ function preview(name, title, value, columns = 140, rows = 6, light = false) {
             i += 4;
             continue;
           }
-          if (code === 0) { color = foreground; opacity = 1; weight = 400; underline = false; inverse = false; }
+          if (code === 48 && codes[i + 1] === 2 && i + 4 < codes.length) {
+            bgColor = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
+            i += 4;
+            continue;
+          }
+          if (code === 48 && codes[i + 1] === 5 && i + 2 < codes.length) {
+            bgColor = xterm256(codes[i + 2]) ?? '';
+            i += 2;
+            continue;
+          }
+          if (code === 0) { color = foreground; bgColor = ''; opacity = 1; weight = 400; underline = false; inverse = false; }
           else if (code === 1) weight = 700;
           else if (code === 2) opacity = 0.64;
           else if (code === 4) underline = true;
@@ -93,6 +110,7 @@ function preview(name, title, value, columns = 140, rows = 6, light = false) {
         // NBSP keeps terminal cells intact in SVG readers that collapse
         // spaces despite xml:space. Honor bold so the fixture matches the HUD.
         if (inverse) body += `<rect x="${x}" y="${61 + row * 23}" width="${length}" height="23" fill="${color}"/>`;
+        else if (bgColor) body += `<rect x="${x}" y="${61 + row * 23}" width="${length}" height="23" fill="${bgColor}"/>`;
         body += `<text x="${x}" y="${78 + row * 23}" fill="${inverse ? background : color}" opacity="${opacity}" font-weight="${weight}" text-decoration="${underline ? 'underline' : 'none'}" textLength="${length}" lengthAdjust="spacingAndGlyphs">${escape(segment).replaceAll(' ', '&#160;')}</text>`;
         x += length;
       }

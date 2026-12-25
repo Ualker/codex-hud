@@ -42,11 +42,14 @@ async function printPathChecks(): Promise<void> {
     console.error(message);
     errors.push(message);
   }
-  // The wrapper reports unavailable tmux and path errors separately.
   const live = await inspectRuntime(getCodexDataNamespace());
-  if (live.error) console.error(live.error);
-  else for (const line of formatRuntime(live.summary)) console.log(line);
-  process.exitCode = errors.length;
+  if (live.error) {
+    console.error(live.error);
+    if (!errors.includes(live.error)) errors.push(live.error);
+  } else {
+    for (const line of formatRuntime(live.summary)) console.log(line);
+  }
+  process.exitCode = Math.min(errors.length, 125);
 }
 
 async function printReport(strict: boolean, json: boolean): Promise<void> {

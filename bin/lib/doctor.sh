@@ -15,7 +15,7 @@ self_check() {
     codex_path=$(command -v codex 2>/dev/null || true)
     if [[ -n "$codex_path" ]]; then
         info "codex: $codex_path"
-        if [[ "$codex_path" == "$SCRIPT_DIR/codex-hud" ]]; then
+        if [[ "$codex_path" -ef "$SCRIPT_DIR/codex-hud" ]]; then
             warn "codex resolves to codex-hud wrapper; fix alias to the real codex CLI."
             failures=$((failures + 1))
         fi
@@ -103,7 +103,15 @@ self_check() {
     if command_exists node; then
         if [[ -f "$HUD_DIR/dist/doctor.js" ]]; then
             # The path checker returns the number of distinct errors it printed.
-            node "$HUD_DIR/dist/doctor.js" --text-paths || failures=$((failures + $?))
+            # Guard against signal/crash exit codes (>= 126) inflating the count.
+            local doc_status=0
+            node "$HUD_DIR/dist/doctor.js" --text-paths || doc_status=$?
+            if (( doc_status >= 126 )); then
+                warn "HUD path/runtime check terminated abnormally (exit $doc_status)."
+                failures=$((failures + 1))
+            elif (( doc_status > 0 )); then
+                failures=$((failures + doc_status))
+            fi
         else
             warn "Cannot check Codex data directories and HUD log until built: npm run build"
             failures=$((failures + 1))

@@ -30,7 +30,8 @@ const overview = { ...data, inspectionVisible: false, displayMode: 'overview', o
 overview.overview.sessions[0].tmuxPane = '%42';
 const selected = renderHud(overview, { width: 100, maxLines: 5, showDetails: true }).find(row => stripAnsi(row).includes('> '));
 assert.ok(stripAnsi(selected).includes('%42'), 'compact address is a complete actionable pane ID');
-assert.ok(selected.includes('\x1b[4m'), 'selection is underlined');
+assert.ok(/\x1b\[(?:36|48;|1m)/.test(selected), 'selection is visually emphasized without crude row-wide underline');
+assert.ok(!selected.includes('\x1b[4m'), 'selection avoids row-wide underline that collides with progress tracks');
 assert.ok(/\x1b\[(?:31|91|38;2;[^m]+)m/.test(selected), 'failure retains its semantic color');
 assert.ok(!selected.includes('\x1b[7m'), 'selection does not erase semantic colors');
 const remote = { id: 'remote', tmuxSession: 'hud-remote', cwd: '/remote', projectName: 'remote',

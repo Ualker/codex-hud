@@ -1,7 +1,7 @@
 # Serialize checkout builds or shell configuration writes on their named lock.
 # Retain its inode so queued processes and new arrivals synchronize together.
 with_file_lock() (
-    local lock="$1"
+    local lock="$1" child="" status=0
     shift
     (umask 077; : >> "$lock") || exit 1
     exec 9>>"$lock" || exit 1
@@ -12,9 +12,25 @@ with_file_lock() (
         # file description stays locked in this shell after Perl exits.
         perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX) or die "build lock: $!\n"' <&9 || exit 1
     fi
-    # The parent holds the lock until the transaction's EXIT cleanup finishes.
-    # Close it in the subshell so npm and any long-lived children cannot keep it.
-    ( "$@" ) 9>&-
+    # Forward termination signals to the transaction subshell and wait for its
+    # cleanup to complete before releasing fd 9, so a queued writer can never
+    # enter mid-rollback. Close fd 9 in the subshell so children cannot retain it.
+    forward_lock_signal() {
+        local sig="$1" code="$2"
+        trap '' INT TERM HUP
+        if [[ -n "$child" ]]; then
+            kill "-$sig" "$child" 2>/dev/null || true
+            wait "$child" 2>/dev/null || true
+        fi
+        exit "$code"
+    }
+    trap 'forward_lock_signal INT 130' INT
+    trap 'forward_lock_signal TERM 143' TERM
+    trap 'forward_lock_signal HUP 129' HUP
+    ( "$@" ) 9>&- <&0 &
+    child=$!
+    wait "$child" || status=$?
+    exit "$status"
 )
 
 with_build_lock() {

@@ -43,8 +43,15 @@ export function sameFileVersion(left: FileVersion, right: FileVersion): boolean 
     (!left.tail || !right.tail || left.tail.equals(right.tail));
 }
 
+function sameFileContent(left: FileVersion, right: FileVersion): boolean {
+  return sameFile(left, right) && left.size === right.size &&
+    left.mtimeMs === right.mtimeMs &&
+    (!left.head || !right.head || left.head.equals(right.head)) &&
+    (!left.tail || !right.tail || left.tail.equals(right.tail));
+}
+
 export function fileWasReplaced(previous: FileVersion, current: FileVersion): boolean {
   return !sameFile(previous, current) || current.size < previous.size ||
     current.previousContentMatches === false ||
-    (current.size === previous.size && !sameFileVersion(previous, current));
+    (current.size === previous.size && !sameFileContent(previous, current));
 }

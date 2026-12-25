@@ -8,6 +8,9 @@ import type { HudData, PeerSummary } from '../types.js';
 const exec = promisify(execFile);
 const ATTENTION_OPTION = '@codex_hud_attention';
 const PERIOD_MS = 10_000;
+const DEEP_IDLE_PERIOD_MS = 25_000;
+const TMUX_TIMEOUT_MS = 8_000;
+const MAX_FAILURE_BACKOFF_MS = 30_000;
 type Attention = keyof PeerSummary;
 type DiagnosticData = {
   startedAt: Date;
@@ -76,25 +79,43 @@ export function peerSummary(self?: string, signals = peers, now = Date.now()): P
 let inFlight = false;
 let lastWrite = 0;
 let publishedFirstCheck = false;
+let previousSession: string | undefined;
 let previousSignal = '';
 let previousSingle = false;
 let previousBinding = '';
+let retryAfterMs = 0;
+let failureBackoffMs = 0;
 
 /** Publish an atomic diagnostic snapshot. Piggyback a tiny attention feed on
  * the same tmux client so single view never scans peer logs or spawns a poller. */
 export function publishDiagnostics(
-  session: string | undefined, data: DiagnosticData, single: boolean, onChange: () => void
+  session: string | undefined, data: DiagnosticData, single: boolean, onChange: () => void,
+  deepIdle: boolean = false
 ): void {
   if (!session || inFlight) return;
+  if (previousSession !== session) {
+    previousSession = session;
+    lastWrite = 0;
+    publishedFirstCheck = false;
+    previousSignal = '';
+    previousSingle = false;
+    previousBinding = '';
+    retryAfterMs = 0;
+    failureBackoffMs = 0;
+  }
   const firstCheck = !publishedFirstCheck && data.binding.lastCheckAt !== null;
   const now = Date.now();
+  if (retryAfterMs > 0 && now >= retryAfterMs - MAX_FAILURE_BACKOFF_MS && now < retryAfterMs) {
+    return;
+  }
   const id = data.binding.sessionId;
   const kind = data.attention;
   const signal = kind && id ? kind + ':' + id : '';
   const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending,
     data.binding.reliability, data.binding.waitingReason]);
+  const period = deepIdle ? DEEP_IDLE_PERIOD_MS : PERIOD_MS;
   if (!firstCheck && bindingKey === previousBinding && single === previousSingle && signal === previousSignal &&
-      now >= lastWrite && now - lastWrite < PERIOD_MS) return;
+      now >= lastWrite && now - lastWrite < period) return;
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64');
   const { sample, ...status } = data;
   const payload = encode({
@@ -110,9 +131,11 @@ export function publishDiagnostics(
   }
   if (single) args.push(';', 'list-panes', '-a', '-F', peerFormat);
   inFlight = true;
-  void exec('tmux', args, { timeout: 3000, maxBuffer: 1024 * 1024 })
+  void exec('tmux', args, { timeout: TMUX_TIMEOUT_MS, maxBuffer: 1024 * 1024 })
     .then(({ stdout }) => {
       lastWrite = now;
+      retryAfterMs = 0;
+      failureBackoffMs = 0;
       previousSignal = signal;
       previousBinding = bindingKey;
       previousSingle = single;
@@ -122,6 +145,10 @@ export function publishDiagnostics(
       peers = readPeerSignals(stdout, data.namespace, Date.now());
       if (JSON.stringify(before) !== JSON.stringify(peerSummary(id ?? undefined))) onChange();
     })
-    .catch(() => { lastWrite = 0; })
+    .catch(() => {
+      // Exponential backoff prevents a 500ms tmux/IPC storm under load.
+      failureBackoffMs = failureBackoffMs ? Math.min(MAX_FAILURE_BACKOFF_MS, failureBackoffMs * 2) : 2_000;
+      retryAfterMs = Date.now() + failureBackoffMs;
+    })
     .finally(() => { inFlight = false; });
 }

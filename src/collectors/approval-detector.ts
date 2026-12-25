@@ -215,7 +215,7 @@ export class ApprovalDetector {
     if (
       !this.mainPane ||
       this.probeInFlight ||
-      nowMs - this.lastProbeAtMs < this.probeIntervalMs
+      (nowMs >= this.lastProbeAtMs && nowMs - this.lastProbeAtMs < this.probeIntervalMs)
     ) {
       return false;
     }

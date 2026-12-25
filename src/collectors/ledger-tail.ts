@@ -28,7 +28,7 @@ UNION ALL
 SELECT MAX(id), CASE WHEN ${connect} THEN 'connect'
   ELSE 'p' || CAST(substr(process_uuid, 5) AS INTEGER) END AS owner
 FROM logs WHERE id > (SELECT watermark FROM tip) - ${WIDTH}
-  AND (${request} OR ${turn} OR ${connect})
+  AND ((${connect}) OR (process_uuid LIKE 'pid:%' AND (${request} OR ${turn})))
 GROUP BY 2`;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 20);
 const counts = { scans: 0, sharedHits: 0, skipped: 0 };

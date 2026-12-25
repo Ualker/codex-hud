@@ -247,11 +247,15 @@ export function renderRateLimitLine(
     }
   }
   const line = parts.join(inlineSeparator());
-  // A long primary reset must never push an exhausted secondary window
-  // or blocked credit pool out of the visible part of the row.
+  // A long primary reset must never push a secondary window or blocked credit
+  // pool out of the visible part of the row. Try compact form before truncating.
   if (visualLength(line) > width && (shownWindows.length > 1 || alertKind)) {
     const urgent = renderCompactAlerts({ rateLimits: limits }, width, nowMs);
     if (urgent) return urgent;
+    if (!options.compact) {
+      const compact = renderRateLimitLine(data, width, nowMs, { ...options, compact: true });
+      if (compact) return compact;
+    }
   }
   return truncateAnsi(line, width);
 }

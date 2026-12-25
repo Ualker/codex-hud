@@ -10,6 +10,7 @@
 import { execFile } from 'child_process';
 
 import { startProbe } from '../utils/probe-latency.js';
+import { exactSession } from '../utils/tmux-server.js';
 
 const TMUX_TIMEOUT_MS = 8000;
 export const FIT_HEIGHT_OPTION = '@codex_hud_fit_height';
@@ -77,24 +78,29 @@ export function parsePaneHeightSettings(
 export async function readPaneHeightSettings(
   tmuxSession: string
 ): Promise<PaneHeightSettings | null> {
-  const output = await tmux(['show-options', '-t', tmuxSession]);
+  const output = await tmux(['show-options', '-t', exactSession(tmuxSession)]);
   return output === null ? null : parsePaneHeightSettings(output);
+}
+
+export interface PaneHeightApplyResult {
+  applied: boolean;
+  actualRows?: number;
 }
 
 /**
  * Changed content resumes fitting. Publish its target and clear the manual
  * override before resizing, so the hook recognizes this as a program resize.
  */
-export async function applyPaneHeight(
+export async function applyPaneHeightMeasured(
   tmuxSession: string,
   paneId: string,
   rows: number,
   observedRows: number
-): Promise<boolean> {
+): Promise<PaneHeightApplyResult> {
   // tmux parses the branch as a command list. Only interpolate pane IDs
   // and positive integers; the session name stays in an argv value.
   if (!/^%\d+$/.test(paneId) || !Number.isSafeInteger(rows) || rows < 1 ||
-      !Number.isSafeInteger(observedRows) || observedRows < 1) return false;
+      !Number.isSafeInteger(observedRows) || observedRows < 1) return { applied: false };
   const owned = `#{&&:#{==:#{pane_id},${paneId}},#{==:#{@codex_hud_pane},${paneId}}}`;
   const adaptive = '#{==:#{@codex_hud_height_adaptive},1}';
   const unchanged = `#{==:#{pane_height},${observedRows}}`;
@@ -106,10 +112,26 @@ export async function applyPaneHeight(
     `set-option -q -t ${paneId} @codex_hud_height ${rows}`,
     `set-option -qu -t ${paneId} @codex_hud_manual_height`,
     `resize-pane -t ${paneId} -y ${rows}`,
-    'display-message -p resized',
+    `display-message -p -t ${paneId} "resized #{pane_height}"`,
   ].join(' ; ');
   // The colon introduces a window, the dot a pane. With "session:%id"
   // tmux 3.7c tested the focused Codex pane instead of the HUD.
-  const output = await tmux(['if-shell', '-F', '-t', `${tmuxSession}:.${paneId}`, guard, command]);
-  return output?.trim() === 'resized';
+  const output = await tmux(['if-shell', '-F', '-t', `${exactSession(tmuxSession)}.${paneId}`, guard, command]);
+  const match = /^resized(?:\s+(\d+))?$/.exec(output?.trim() ?? '');
+  if (!match) return { applied: false };
+  const actualRows = match[1] ? Number(match[1]) : undefined;
+  return {
+    applied: true,
+    ...(actualRows !== undefined && Number.isInteger(actualRows) && actualRows > 0 ? { actualRows } : {}),
+  };
+}
+
+export async function applyPaneHeight(
+  tmuxSession: string,
+  paneId: string,
+  rows: number,
+  observedRows: number
+): Promise<boolean> {
+  const result = await applyPaneHeightMeasured(tmuxSession, paneId, rows, observedRows);
+  return result.applied;
 }

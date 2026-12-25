@@ -104,6 +104,10 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
     const session = inOverview ? selected : data.session;
     add(`Session: ${session?.id ?? 'not bound yet'}`);
     if (selected?.tmuxPane && !showPaneFirst) add(`Pane: ${selected.tmuxPane}`, theme.value, true);
+    if (inOverview && selected?.targets && selected.targets.length > 1) {
+      const targetList = selected.targets.map(t => `${t.tmuxPane ?? t.tmuxSession}${t.codexExited ? ' (exited)' : ''}`).join(', ');
+      add(`Panes: ${targetList}`, theme.dim);
+    }
     if (!inOverview) {
       const reliability = binding?.reliability;
       add(`Binding: ${binding?.source ?? 'unknown'}${reliability ? ' · ' + reliability : ''}`,
@@ -111,6 +115,38 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
       if (binding?.paneId) add(`Main pane: ${binding.paneId}`, theme.value, true);
       if (binding?.tuiPid) add(`Codex PID: ${binding.tuiPid}`, theme.value, true);
       if (binding?.daemonConnectionId !== undefined) add(`Connection: ${binding.daemonConnectionId}`, theme.value, true);
+      if (data.session?.forkedFromId) add(`Forked from: ${data.session.forkedFromId}`, theme.dim);
+      if (data.contextUsage?.compactCount) {
+        const lastCompact = data.contextUsage.lastCompactTime
+          ? ` · last ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())} ago` : '';
+        add(`Compacts: ${data.contextUsage.compactCount}${lastCompact}`, theme.dim);
+      }
+      const lastTurnMs = data.turnActivity?.lastTurnDurationMs;
+      const ttftMs = data.turnActivity?.lastTimeToFirstTokenMs;
+      const lastUsage = data.tokenUsage?.last_token_usage;
+      const cacheHitPct = lastUsage?.cached_input_tokens && lastUsage.input_tokens && lastUsage.input_tokens > 0
+        ? Math.min(100, Math.round((lastUsage.cached_input_tokens / lastUsage.input_tokens) * 100))
+        : undefined;
+      if ((lastTurnMs !== undefined && Number.isFinite(lastTurnMs)) || (ttftMs !== undefined && Number.isFinite(ttftMs)) || cacheHitPct !== undefined) {
+        const perfParts = [
+          lastTurnMs !== undefined && Number.isFinite(lastTurnMs) ? `Last turn: ${formatCompactAge(lastTurnMs)}` : '',
+          ttftMs !== undefined && Number.isFinite(ttftMs) ? `TTFT: ${ttftMs < 1000 ? Math.round(ttftMs) + 'ms' : (ttftMs / 1000).toFixed(1) + 's'}` : '',
+          cacheHitPct !== undefined ? `Cache hit: ${cacheHitPct}%` : '',
+        ].filter(Boolean);
+        if (perfParts.length) add(perfParts.join(' · '), theme.dim);
+      }
+      const byType = data.toolActivity?.callsByType;
+      if (byType) {
+        const topTools = Object.entries(byType)
+          .filter(([, count]) => count > 0)
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, 5)
+          .map(([name, count]) => `${sanitizeTerminalText(name)} ×${count}`);
+        if (topTools.length) add(`Top tools: ${topTools.join(' · ')}`, theme.dim);
+      }
+      if (data.planProgress && data.planProgress.totalSteps > 0) {
+        add(`Plan: ${data.planProgress.completedSteps}/${data.planProgress.totalSteps} steps (P to browse)`, theme.dim);
+      }
     }
     add(`Directory: ${inOverview ? selected?.cwd ?? 'unknown' : data.project.cwd}`);
     if (session?.rolloutPath) add(`Rollout: ${session.rolloutPath}`);
@@ -124,7 +160,11 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   }
   if (!collectors.length) add('Collectors on this HUD: unavailable', theme.dim);
   if (!data.pendingBytes) add(backlog);
-  add(quotaFreshness(data, now));
+  const quotaMeta = [
+    data.rateLimits?.plan_type ? `plan ${data.rateLimits.plan_type}` : '',
+    data.rateLimits?.credits?.balance ? `credits ${data.rateLimits.credits.balance}` : '',
+  ].filter(Boolean).join(' · ');
+  add(quotaMeta ? `${quotaFreshness(data, now)} · ${quotaMeta}` : quotaFreshness(data, now));
   if (!needsDoctor) add(doctor, theme.info);
   add('r: rename this HUD for an easier-to-recognize title', theme.dim);
   return renderPagedRows('HUD info', 'i', lines, data.inspectionPage ?? 0, width, maxLines,

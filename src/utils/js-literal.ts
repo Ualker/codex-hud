@@ -74,6 +74,11 @@ const SINGLE_CHAR_ESCAPES: Record<string, string> = {
  * is kept verbatim (`ssh ${host} ls`) because the value is only ever displayed,
  * and the surrounding command is worth more than the hole in the middle.
  */
+const IDENTIFIER_PATTERN = /[A-Za-z_$][A-Za-z0-9_$]*/y;
+const KEYWORD_PATTERN = /(true|false|null|undefined)\b/y;
+const NUMERIC_PATTERN = /-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_$])/y;
+const HEX_PATTERN = /^[0-9a-fA-F]+$/;
+
 function readString(cursor: Cursor): string | undefined {
   const { source } = cursor;
   const quote = source[cursor.index];
@@ -89,12 +94,26 @@ function readString(cursor: Cursor): string | undefined {
       if (escaped === undefined) {
         return undefined;
       }
+      if (escaped === 'u' && source[index + 2] === '{') {
+        const close = source.indexOf('}', index + 3);
+        const hex = close > index + 3 ? source.slice(index + 3, close) : '';
+        if (hex && hex.length <= 6 && HEX_PATTERN.test(hex)) {
+          const code = Number.parseInt(hex, 16);
+          if (code >= 0 && code <= 0x10ffff) {
+            out += String.fromCodePoint(code);
+            index = close + 1;
+            continue;
+          }
+        }
+        out += escaped;
+        index += 2;
+        continue;
+      }
       if (escaped === 'u' || escaped === 'x') {
         const width = escaped === 'u' ? 4 : 2;
         const digits = source.slice(index + 2, index + 2 + width);
-        const code = Number.parseInt(digits, 16);
-        if (digits.length === width && Number.isFinite(code)) {
-          out += String.fromCharCode(code);
+        if (digits.length === width && HEX_PATTERN.test(digits)) {
+          out += String.fromCharCode(Number.parseInt(digits, 16));
           index += 2 + width;
           continue;
         }
@@ -123,11 +142,12 @@ function readKey(cursor: Cursor): string | undefined {
   if (char === '"' || char === "'" || char === '`') {
     return readString(cursor);
   }
-  const match = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(source.slice(cursor.index));
+  IDENTIFIER_PATTERN.lastIndex = cursor.index;
+  const match = IDENTIFIER_PATTERN.exec(source);
   if (!match) {
     return undefined;
   }
-  cursor.index += match[0].length;
+  cursor.index = IDENTIFIER_PATTERN.lastIndex;
   return match[0];
 }
 
@@ -139,6 +159,11 @@ function skipValue(cursor: Cursor): void {
   const { source } = cursor;
   let depth = 0;
   while (cursor.index < source.length) {
+    const beforeTrivia = cursor.index;
+    skipTrivia(cursor);
+    if (cursor.index !== beforeTrivia) {
+      continue;
+    }
     const char = source[cursor.index];
     if (char === '"' || char === "'" || char === '`') {
       if (readString(cursor) === undefined) {
@@ -194,24 +219,26 @@ function readValue(cursor: Cursor, depth: number): unknown {
     return readArray(cursor, depth + 1);
   }
 
-  const literal = /^(true|false|null|undefined)\b/.exec(source.slice(cursor.index));
+  KEYWORD_PATTERN.lastIndex = cursor.index;
+  const literal = KEYWORD_PATTERN.exec(source);
   if (literal) {
-    cursor.index += literal[0].length;
+    cursor.index = KEYWORD_PATTERN.lastIndex;
     switch (literal[0]) {
       case 'true':
         return true;
       case 'false':
         return false;
-      default:
+      case 'null':
         return null;
+      default:
+        return undefined;
     }
   }
 
-  const numeric = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(
-    source.slice(cursor.index)
-  );
+  NUMERIC_PATTERN.lastIndex = cursor.index;
+  const numeric = NUMERIC_PATTERN.exec(source);
   if (numeric) {
-    cursor.index += numeric[0].length;
+    cursor.index = NUMERIC_PATTERN.lastIndex;
     return Number(numeric[0]);
   }
 
@@ -301,6 +328,11 @@ export function findJsStringContaining(
   }
   const cursor: Cursor = { source, index: 0 };
   while (cursor.index < source.length) {
+    const beforeTrivia = cursor.index;
+    skipTrivia(cursor);
+    if (cursor.index !== beforeTrivia) {
+      continue;
+    }
     const char = source[cursor.index];
     if (char === '"' || char === "'" || char === '`') {
       const start = cursor.index;

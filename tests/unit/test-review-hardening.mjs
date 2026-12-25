@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { analyzeToolCall, parseToolCompletion } from '../../dist/protocol/tool-call.js';
+import { readApprovalPolicy } from '../../dist/protocol/approval-policy.js';
+import { normalizeRolloutRecord } from '../../dist/protocol/rollout-record.js';
+import { sanitizeDisplayText } from '../../dist/utils/display-text.js';
+import { extractCommandHead } from '../../dist/utils/command-head.js';
+import { findJsStringContaining, parseJsLiteral } from '../../dist/utils/js-literal.js';
+import { fileWasReplaced } from '../../dist/utils/file-version.js';
+import { HeightFitPolicy } from '../../dist/utils/height-fit.js';
+import { createPasteReader, LineEditor } from '../../dist/ui/line-editor.js';
+import { interpretMouseInput } from '../../dist/utils/mouse-input.js';
+import { remainingBar, stripAnsi } from '../../dist/render/colors.js';
+import { renderHud } from '../../dist/render/header.js';
+import { renderInspection } from '../../dist/render/inspection.js';
+import { renderOverviewLayout } from '../../dist/render/overview.js';
+
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+
+// 1. Protocol: ReDoS safety, multi-file patch Move to, null approval policy, rollout record shapes
+{
+  const start = performance.now();
+  const evil = `tools.web__run({ q: "${'a'.repeat(50_000)}`;
+  analyzeToolCall({ type: 'custom_tool_call', name: 'exec', input: evil });
+  assert.ok(performance.now() - start < 200, 'adversarial web_search literal must not cause ReDoS');
+
+  const multiPatch = [
+    '*** Begin Patch',
+    '*** Update File: src/old-a.ts',
+    '*** Move to: src/new-a.ts',
+    '@@',
+    '-old',
+    '+new',
+    '*** Update File: src/b.ts',
+    '@@',
+    '-x',
+    '+y',
+    '*** End Patch',
+  ].join('\n');
+  const analyzed = analyzeToolCall({ type: 'custom_tool_call', name: 'apply_patch', input: multiPatch });
+  assert.match(analyzed.details.summary ?? '', /new-a\.ts/, 'Move to updates the preceding Update File entry');
+  assert.match(analyzed.details.summary ?? '', /b\.ts/, 'Move to does not clobber subsequent Update File entries');
+  assert.doesNotMatch(analyzed.details.summary ?? '', /old-a\.ts/);
+
+  assert.equal(readApprovalPolicy(null), undefined, 'serialized null approval_policy must not overwrite policy with unknown');
+  assert.equal(readApprovalPolicy('unknown-future-policy'), 'unknown');
+
+  assert.equal(normalizeRolloutRecord({ type: 'session_meta', timestamp: '2026-09-09T10:00:00Z', payload: { id: '   ' } }), null, 'empty session_meta.id is rejected');
+  const msgRec = normalizeRolloutRecord({
+    type: 'response_item',
+    timestamp: '2026-09-09T10:00:00Z',
+    payload: { type: 'message', role: 'user', content: 'plain string prompt' },
+  });
+  assert.ok(msgRec, 'message with plain string content is accepted');
+  const objOut = normalizeRolloutRecord({
+    type: 'response_item',
+    timestamp: '2026-09-09T10:00:01Z',
+    payload: { type: 'function_call_output', call_id: 'c1', output: { content: 'ok', exit_code: 0 } },
+  });
+  assert.ok(objOut, 'function_call_output with object output is accepted');
+
+  const planFail = parseToolCompletion('UPDATE_PLAN', 'error: invalid plan');
+  assert.equal(planFail.failed, true, 'UPDATE_PLAN error detection is case-insensitive');
+  const planOk = parseToolCompletion('UPDATE_PLAN', 'Plan updated');
+  assert.equal(planOk.failed, false);
+}
+
+// 2. Redaction & terminal control stripping
+{
+  const ctrl = '\x1b]8;;https://a\x1b\\ok\x1b]8;;\x1b\\\x9b31mred\x1bP1$r\x1b\\';
+  const clean = sanitizeDisplayText(ctrl, 200);
+  assert.equal(clean, 'okred', 'OSC/DCS/C1 control sequences are stripped without swallowing text between OSCs');
+
+  const urlAt = sanitizeDisplayText('curl https://user:p@ssw0rd@api.example.com/v1/items', 200);
+  assert.doesNotMatch(urlAt, /p@ssw0rd/, 'URL passwords containing @ must be redacted');
+  assert.match(urlAt, /api\.example\.com\/v1\/items/);
+
+  const ansiC = sanitizeDisplayText("API_KEY=$'sk-secret-value-12345' npm test", 200);
+  assert.doesNotMatch(ansiC, /sk-secret-value-12345/, 'ANSI-C quoted secrets must be redacted');
+
+  const unquotedHeader = sanitizeDisplayText('curl -H Authorization: Bearer secret_tok_999 https://example.com/health', 200);
+  assert.doesNotMatch(unquotedHeader, /secret_tok_999/);
+  assert.match(unquotedHeader, /https:\/\/example\.com\/health/, 'unquoted header redaction stops before the URL');
+
+  const standalone = sanitizeDisplayText('echo sk-proj-abcdefghijklmnopqrstuvwxyz1234 ghp_1234567890abcdef1234567890abcdef1234', 200);
+  assert.doesNotMatch(standalone, /sk-proj-abc|ghp_1234/);
+}
+
+// 3. Command head privacy & shell syntax edge cases
+{
+  const envLeak = extractCommandHead('env -u SECRET_API_TOKEN node server.js');
+  assert.doesNotMatch(envLeak ?? '', /SECRET_API_TOKEN/, 'unknown/value wrapper flags must never leak their argument');
+
+  const timeoutCmd = extractCommandHead('timeout -k 5 30 npm test');
+  assert.equal(timeoutCmd, 'npm test', 'timeout -k <dur> <dur> advances to the real command');
+
+  const fnWithHash = extractCommandHead('f() { echo ${#arr[@]}; }; pytest tests/');
+  assert.equal(fnWithHash, 'pytest', '${#arr[@]} inside a function body does not truncate at #');
+
+  const nestedSub = extractCommandHead('x=$( (echo hi; date) | wc -l ); git status');
+  assert.match(nestedSub ?? '', /git status/, 'nested subshell inside $() does not break top-level splitting');
+}
+
+// 4. JS literal parsing: invalid hex, \u{...}, comments containing apostrophes
+{
+  const parsedJs = parseJsLiteral("{ a: '\\uZZZZ', b: '\\xGG', c: '\\u{1F600}', d: undefined }");
+  assert.equal(parsedJs?.a, 'uZZZZ', 'invalid \\u hex escape must not be parsed as NaN/NUL');
+  assert.equal(parsedJs?.b, 'xGG', 'invalid \\x hex escape must not be parsed as NaN/NUL');
+  assert.equal(parsedJs?.c, '😀', '\\u{...} codepoint escape is decoded');
+  assert.equal(parsedJs?.d, undefined, 'undefined literal parses to undefined');
+  const codeWithComment = "// don't break here\napply_patch(`*** Begin Patch\n*** Update File: foo.ts\n*** End Patch`)";
+  const found = findJsStringContaining(codeWithComment, '*** Begin Patch');
+  assert.match(found ?? '', /foo\.ts/, 'apostrophe inside line comment must not break JS string scan');
+}
+
+// 5. FileVersion ctimeMs resilience & HeightFitter SIGWINCH grace/clamp
+{
+  const v1 = { dev: 1, ino: 2, size: 100, mtimeMs: 1000, ctimeMs: 1000 };
+  const v2 = { dev: 1, ino: 2, size: 100, mtimeMs: 1000, ctimeMs: 2000 };
+  assert.equal(fileWasReplaced(v1, v2), false, 'pure ctimeMs change must not look like file replacement');
+
+  const fitter = new HeightFitPolicy({ maxRows: 12 });
+  assert.equal(fitter.observe(8, 5, 1000, 'standard'), 8);
+  fitter.resizeCompleted(8, true, 1050, 7); // tmux clamped to 7 rows
+  // Stale SIGWINCH observing previous height (5) within 500ms grace must not trigger manual mode
+  assert.equal(fitter.observe(8, 5, 1200, 'standard'), null);
+  // Requesting 10 later should still auto-fit (not stuck in manual mode)
+  assert.equal(fitter.observe(10, 7, 2000, 'standard'), 10);
+}
+
+// 6. LineEditor cursor navigation, Alt/SS3 safety, verticalNav opt-in, paste Ctrl+C escape
+{
+  const ed = new LineEditor('hello world');
+  ed.input('\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D'); // left 5 -> before "world"
+  ed.input('my ');
+  assert.equal(ed.value, 'hello my world');
+  ed.input('\x01'); // Ctrl+A
+  assert.equal(ed.cursor, 0);
+  ed.input('\x1b[3~'); // Delete 'h'
+  assert.equal(ed.value, 'ello my world');
+  ed.input('\x05'); // Ctrl+E
+  assert.equal(ed.input('\x1b\x7f'), undefined, 'Option+Backspace deletes word without cancelling');
+  assert.equal(ed.value, 'ello my ');
+  assert.equal(ed.input('\x1bb'), undefined, 'Alt+b must not cancel draft');
+  assert.equal(ed.input('\x1bOA'), undefined, 'default LineEditor ignores Up arrow');
+  assert.equal(ed.input('\x1bOD'), undefined, 'SS3 Left moves cursor without cancelling');
+
+  const searchEd = new LineEditor('abc', { verticalNav: true });
+  assert.equal(searchEd.input('\x1b[B'), 'down');
+  assert.equal(searchEd.input('\x1bOA'), 'up');
+
+  const keys = [];
+  const pastes = [];
+  const pr = createPasteReader(k => keys.push(k), p => pastes.push(p));
+  pr.write('\x1b[200~unterminated paste\x03');
+  assert.deepEqual(keys, ['\x03'], 'Ctrl+C must escape an unterminated bracketed paste');
+  assert.deepEqual(pastes, []);
+}
+
+// 7. Mouse SGR modified wheel & remainingBar sliver & plan/inspection/overview rendering
+{
+  assert.equal(interpretMouseInput('\x1b[<68;10;2M', () => null).wheel, -1, 'Shift+WheelUp maps to wheel up');
+  assert.equal(interpretMouseInput('\x1b[<69;10;2M', () => null).wheel, 1, 'Shift+WheelDown maps to wheel down');
+
+  const sliver = stripAnsi(remainingBar(99, 10));
+  assert.ok(sliver.startsWith('▄') || sliver.startsWith('=') || sliver.startsWith('▌'), `1% remaining shows non-empty sliver, got: ${sliver}`);
+  assert.equal(stripAnsi(remainingBar(100, 10)), '▁'.repeat(10));
+
+  const planRows = renderHud({
+    config: {}, git: { isGitRepo: false }, project: { cwd: '/tmp/prj', projectName: 'prj' },
+    sessionStart: new Date(), planPage: 0,
+    planProgress: {
+      totalSteps: 3, completedSteps: 1,
+      steps: [
+        { step: 'Step one', status: 'completed' },
+        { step: 'Step two', status: 'in_progress' },
+        { step: 'Step three', status: 'pending' },
+      ],
+    },
+  }, { width: 80, maxLines: 5, showDetails: false }).map(stripAnsi).join('\n');
+  assert.match(planRows, /Plan steps 1\/1/);
+  assert.match(planRows, /✓ 1\. Step one/);
+  assert.match(planRows, /● 2\. Step two/);
+  assert.match(planRows, /○ 3\. Step three/);
+
+  const inspectInput = {
+    config: {}, git: { isGitRepo: false }, project: { cwd: '/tmp/prj', projectName: 'prj' },
+    sessionStart: new Date(), hudSession: 'hud-1',
+    session: { id: 'sess-1', cwd: '/tmp/prj', forkedFromId: 'parent-1234' },
+    contextUsage: { used: 50000, total: 100000, percent: 50, compactCount: 2, lastCompactTime: new Date(Date.now() - 60_000) },
+    tokenUsage: { last_token_usage: { total_tokens: 1000, input_tokens: 1000, cached_input_tokens: 800, output_tokens: 200 } },
+    turnActivity: { phase: 'idle', lastTurnDurationMs: 4200, lastTimeToFirstTokenMs: 320 },
+    toolActivity: { recentCalls: [], totalCalls: 5, callsByType: { exec: 4, apply_patch: 1 } },
+    planProgress: { totalSteps: 3, completedSteps: 1, steps: [] },
+    rateLimits: { plan_type: 'pro', credits: { has_credits: true, unlimited: false, balance: '$12.50' } },
+  };
+  const inspectText = [0, 1].flatMap(inspectionPage => renderInspection({ ...inspectInput, inspectionPage }, 100, 12)).map(stripAnsi).join('\n');
+  assert.match(inspectText, /Forked from: parent-1234/);
+  assert.match(inspectText, /Compacts: 2/);
+  assert.match(inspectText, /TTFT: 320ms/);
+  assert.match(inspectText, /Cache hit: 80%/);
+  assert.match(inspectText, /Top tools: exec ×4 · apply_patch ×1/);
+  assert.match(inspectText, /Plan: 1\/3 steps \(P to browse\)/);
+  assert.match(inspectText, /plan pro · credits \$12\.50/);
+
+  const overviewWithAgents = renderOverviewLayout({
+    config: {}, git: { isGitRepo: false }, project: { cwd: '/tmp/prj', projectName: 'prj' },
+    sessionStart: new Date(), displayMode: 'overview',
+    overview: {
+      updatedAt: new Date(),
+      sessions: [{
+        id: 's1', projectName: 'prj', cwd: '/tmp/prj', title: 'Main task',
+        tmuxSession: 'hud-1', tmuxPane: '%1',
+        turnActivity: { phase: 'thinking' }, activeAgentCount: 2,
+        contextUsage: { used: 20, total: 100, percent: 20 }, lastActivityAt: new Date(),
+      }],
+    },
+  }, { barWidth: 8 }, 120, 5).map(stripAnsi).join('\n');
+  assert.match(overviewWithAgents, /Thinking · 2 agents/);
+}
+
+// 8. Shell wrapper security: resize_hook_command #/dash safety, hud_checkout_from_command with " bash ",
+//    hud_process_from_table with spaces in Node path, and CLI option conflict / equals syntax
+{
+  const shTest = spawnSync('bash', ['-c', `
+    set -euo pipefail
+    source "${repoRoot}/bin/lib/tmux-session.sh"
+    hook=$(resize_hook_command "/tmp/中文 #P 'dir'/bin/codex-hud-resize" "sess-#1" "pane-resized")
+    printf 'HOOK=%s\n' "$hook"
+    cmd="cd /tmp && exec env CODEX_HUD_MAIN_PANE=%1 CODEX_HUD_TMUX_SESSION=s1 bash '/tmp/my bash 中文/bin/codex-hud-renderer'"
+    printf 'CHECKOUT=%s\n' "$(hud_checkout_from_command "$cmd" "%1" "s1")"
+  `], { encoding: 'utf8' });
+  assert.equal(shTest.status, 0, shTest.stderr);
+  assert.match(shTest.stdout, /HOOK=run-shell ".*##P.*sess-##1/, 'resize_hook_command escapes # as ##');
+  assert.doesNotMatch(shTest.stdout, /\$'/, 'resize_hook_command avoids Bash-only ANSI-C quoting for /bin/sh (dash) safety');
+  assert.match(shTest.stdout, /CHECKOUT=\/tmp\/my bash 中文/, 'hud_checkout_from_command handles paths containing " bash " and UTF-8');
+
+  const wrapperSrc = fs.readFileSync(path.join(repoRoot, 'bin/codex-hud'), 'utf8');
+  const fnStart = wrapperSrc.indexOf('hud_process_from_table() {');
+  const fnEnd = wrapperSrc.indexOf('\n}\n', fnStart) + 3;
+  const procTest = spawnSync('bash', ['-c', `${wrapperSrc.slice(fnStart, fnEnd)}
+    printf '100 1 00:10 bash\\n101 100 00:09 /Users/me/Library/Application Support/fnm/node-versions/v22/installation/bin/node /work/codex-hud/dist/index.js\\n' | hud_process_from_table 100
+  `], { encoding: 'utf8' });
+  assert.equal(procTest.status, 0, procTest.stderr);
+  assert.equal(procTest.stdout.trim(), '101 00:09', 'hud_process_from_table matches Node paths containing spaces');
+
+  const conflict = spawnSync(path.join(repoRoot, 'bin/codex-hud'), ['--attach', '--new-session'], { encoding: 'utf8' });
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /cannot be combined/);
+
+  const badLayoutEq = spawnSync(path.join(repoRoot, 'bin/codex-hud'), ['--layout=bogus'], { encoding: 'utf8' });
+  assert.notEqual(badLayoutEq.status, 0);
+  assert.match(badLayoutEq.stderr, /standard or coexist/);
+}
+
+console.log('test-review-hardening: PASS');

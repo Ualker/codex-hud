@@ -54,23 +54,22 @@ export function stringValue(value: unknown): string | undefined {
 
 function summarizePatch(patch: string): string | undefined {
   const files: Array<{ action: string; path: string }> = [];
-  const filePattern = /^\*\*\* (Add|Update|Delete) File: (.+)$/gm;
-  for (const match of patch.matchAll(filePattern)) {
-    const path = sanitizeDisplayText(match[2] ?? '', MAX_TOOL_SUMMARY_LENGTH);
-    if (path) {
-      files.push({ action: (match[1] ?? '').toLowerCase(), path });
-    }
-  }
-
-  const movePattern = /^\*\*\* Move to: (.+)$/gm;
-  for (const match of patch.matchAll(movePattern)) {
-    const path = sanitizeDisplayText(match[1] ?? '', MAX_TOOL_SUMMARY_LENGTH);
-    if (path) {
-      const previous = files[files.length - 1];
-      if (previous?.action === 'update') {
-        files[files.length - 1] = { action: 'move', path };
-      } else {
-        files.push({ action: 'move', path });
+  const linePattern = /^\*\*\* (Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm;
+  for (const match of patch.matchAll(linePattern)) {
+    if (match[1] !== undefined) {
+      const path = sanitizeDisplayText(match[2] ?? '', MAX_TOOL_SUMMARY_LENGTH);
+      if (path) {
+        files.push({ action: match[1].toLowerCase(), path });
+      }
+    } else if (match[3] !== undefined) {
+      const path = sanitizeDisplayText(match[3], MAX_TOOL_SUMMARY_LENGTH);
+      if (path) {
+        const previous = files[files.length - 1];
+        if (previous?.action === 'update') {
+          files[files.length - 1] = { action: 'move', path };
+        } else {
+          files.push({ action: 'move', path });
+        }
       }
     }
   }
@@ -118,7 +117,8 @@ function extractWebQueryLiteral(source: string | undefined): string | undefined 
   const querySource = source.slice(searchIndex);
   // Some 0.147 calls contain `q":"..."`: the property key is malformed,
   // but the quoted query itself is still unambiguous and safe to decode.
-  const match = /(?:^|[,{])\s*["']?q["']?\s*:\s*((['"`])(?:\\.|(?!\2)[\s\S])*?\2)/
+  // Keep escape and unescaped branches disjoint to avoid exponential backtracking.
+  const match = /(?:^|[,{])\s*["']?q["']?\s*:\s*((['"`])(?:\\[\s\S]|(?!\2)[^\\])*?\2)/
     .exec(querySource);
   const decoded = match ? parseJsLiteral(`[${match[1]}]`) : undefined;
   return Array.isArray(decoded) && typeof decoded[0] === 'string'
@@ -313,8 +313,10 @@ function maskJavaScriptLiterals(source: string): string {
   return masked.join('');
 }
 
-function findCustomToolInvocations(source: string): CustomToolInvocation[] {
-  const maskedSource = maskJavaScriptLiterals(source);
+function findCustomToolInvocations(
+  source: string,
+  maskedSource: string = maskJavaScriptLiterals(source)
+): CustomToolInvocation[] {
   const invocationPattern = /\btools\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g;
   return [...maskedSource.matchAll(invocationPattern)].map((match) => ({
     name: match[1],
@@ -325,9 +327,9 @@ function findCustomToolInvocations(source: string): CustomToolInvocation[] {
 
 function extractCustomInvocationArgument(
   source: string,
-  invocation: CustomToolInvocation
+  invocation: CustomToolInvocation,
+  maskedSource: string = maskJavaScriptLiterals(source)
 ): string | undefined {
-  const maskedSource = maskJavaScriptLiterals(source);
   let depth = 1;
 
   for (let index = invocation.openParenIndex + 1; index < maskedSource.length; index++) {
@@ -348,9 +350,9 @@ function extractCustomInvocationArgument(
 /** Read a local `const name = { ... }` or `const name = [ ... ]` literal. */
 function extractAssignedJsLiteral(
   source: string,
-  name: string
+  name: string,
+  maskedSource: string = maskJavaScriptLiterals(source)
 ): unknown {
-  const maskedSource = maskJavaScriptLiterals(source);
   const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const assignment = new RegExp(
     `\\b(?:const|let|var)\\s+${escapedName}\\s*=\\s*([\\[{])`
@@ -479,7 +481,8 @@ export function analyzeToolCall(payload: ResponseItemPayload): {
   }
 
   const source = payload.input ?? '';
-  const invocations = findCustomToolInvocations(source);
+  const maskedSource = maskJavaScriptLiterals(source);
+  const invocations = findCustomToolInvocations(source, maskedSource);
   if (invocations.length !== 1) {
     const summary = summarizeCustomInvocations(invocations);
     return {
@@ -489,7 +492,7 @@ export function analyzeToolCall(payload: ResponseItemPayload): {
   }
 
   const invocation = invocations[0];
-  const argumentSource = extractCustomInvocationArgument(source, invocation);
+  const argumentSource = extractCustomInvocationArgument(source, invocation, maskedSource);
   // The argument is JavaScript source, not JSON: `{cmd: "…", workdir: "…"}`
   // has unquoted keys, so strict parsing failed on every call ever made by
   // codex-cli 0.147 and the tool row lost its commands. JSON is still tried
@@ -502,7 +505,7 @@ export function analyzeToolCall(payload: ResponseItemPayload): {
     !Array.isArray(parsedArgument.plan) &&
     /\bplan\b/.test(argumentSource ?? '')
   ) {
-    const assignedPlan = extractAssignedJsLiteral(source, 'plan');
+    const assignedPlan = extractAssignedJsLiteral(source, 'plan', maskedSource);
     if (Array.isArray(assignedPlan)) {
       parsedArgument = { ...parsedArgument, plan: assignedPlan };
     }
@@ -680,7 +683,7 @@ export function parseToolCompletion(
     (isRecord(output) && output.success === false);
   let result: ToolResult | undefined;
   const outputTexts = extractToolOutputTexts(output);
-  if (toolName === 'update_plan') {
+  if (toolName.toLowerCase() === 'update_plan') {
     // Direct calls can serialize the receipt as JSON. Never inspect script
     // stdout for a failure: only the outer response can confirm the request.
     const text = outputTexts.length === 1 ? outputTexts[0].trim() : undefined;

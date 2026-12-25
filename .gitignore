@@ -10,6 +10,7 @@ dist/
 .idea/
 .kiro/
 .serena/
+.claude/
 *.swp
 *.swo
 *~
@@ -31,7 +32,6 @@ temp/
 .task_memory/
 task_memory/
 
-
 # Test artifacts
 .git-test/
 coverage/
@@ -40,6 +40,3 @@ coverage/
 .env
 .env.local
 .env.*.local
-
-.serena/
-.kiro/

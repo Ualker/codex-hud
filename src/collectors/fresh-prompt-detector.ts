@@ -153,7 +153,8 @@ export class FreshPromptDetector {
   /** Refresh the cached state; returns true only when the answer changed. */
   async refresh(
     input: FreshPromptProbeInput,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    intervalMultiplier: number = 1
   ): Promise<boolean> {
     if (!isFreshPromptProbeCandidate(input, nowMs, this.silenceMs)) {
       // A working phase or fresh event proves the pane still runs the bound
@@ -168,10 +169,11 @@ export class FreshPromptDetector {
       return true;
     }
 
+    const effectiveInterval = this.probeIntervalMs * Math.max(1, intervalMultiplier);
     if (
       !this.mainPane ||
       this.probeInFlight ||
-      nowMs - this.lastProbeAtMs < this.probeIntervalMs
+      (nowMs >= this.lastProbeAtMs && nowMs - this.lastProbeAtMs < effectiveInterval)
     ) {
       return false;
     }

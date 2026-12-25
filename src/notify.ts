@@ -94,6 +94,9 @@ export function isCompletedTurnNotifiable(
 /** A state that clears and trips again within this window fires once. */
 const REFIRE_COOLDOWN_MS = 5 * 60_000;
 
+/** Bucket resets_at to 1-minute anchors so 1-2s upstream jitter shares one scope. */
+const RESET_BUCKET_SECONDS = 60;
+
 export function rateLimitNotificationScope(account: string, limits?: RateLimitSnapshot, observedAtMs?: number): string {
   const window = alertWindow(limits);
   const reason = limits?.spend_control_reached ? 'spend-control' : limits?.rate_limit_reached_type ?? 'quota';
@@ -101,13 +104,16 @@ export function rateLimitNotificationScope(account: string, limits?: RateLimitSn
   // A new day's reading can re-arm a windowless alert. Repainting yesterday's
   // snapshot after midnight must not send another notification.
   const readingDay = observedAtMs === undefined ? 'undated' : `day-${Math.floor(observedAtMs / 86_400_000)}`;
-  return JSON.stringify([account, limits?.limit_id, scope, window?.resets_at ?? readingDay]);
+  const resetAnchor = window?.resets_at !== undefined && Number.isFinite(window.resets_at)
+    ? Math.round(window.resets_at / RESET_BUCKET_SECONDS) * RESET_BUCKET_SECONDS
+    : readingDay;
+  return JSON.stringify([account, limits?.limit_id, scope, resetAnchor]);
 }
 
 function eventScope(event: HudNotifyEvent, context: NotifyContext): string {
   if (event === 'limit-reached') return context.quotaScope ?? 'account';
   let turnToken: string | undefined = context.turnId;
-  if (turnToken === undefined && event === 'turn-completed') {
+  if (turnToken === undefined && (event === 'turn-completed' || event === 'turn-failed' || event === 'turn-interrupted')) {
     if (context.turnCompletedAtMs !== undefined || context.turnStartedAtMs !== undefined) {
       turnToken = JSON.stringify([context.turnStartedAtMs, context.turnCompletedAtMs]);
     } else if (context.lastTurnDurationMs !== undefined && Number.isFinite(context.lastTurnDurationMs)) {
@@ -184,7 +190,7 @@ export class HudNotifier {
         }
         const firedAt = this.lastFiredMs[event];
         const sameFiredScope = scope === this.lastFiredScopes[event];
-        if (sameFiredScope && firedAt !== undefined && nowMs - firedAt < REFIRE_COOLDOWN_MS) {
+        if (sameFiredScope && firedAt !== undefined && nowMs >= firedAt && nowMs - firedAt < REFIRE_COOLDOWN_MS) {
           continue;
         }
         this.lastFiredScopes[event] = scope;

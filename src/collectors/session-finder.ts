@@ -410,17 +410,26 @@ async function getProcessTreeSnapshot(
   }
 
   const result: string[] = [];
+  const codexPids: string[] = [];
   const seen = new Set<string>();
   const queue = [rootPid];
 
-  while (queue.length > 0 && result.length < 32) {
+  // Traverse generously so build jobs / parallel test workers under the shell
+  // cannot crowd out the Codex process before BFS reaches it.
+  while (queue.length > 0 && seen.size < 256) {
     const pid = queue.shift();
     if (!pid || seen.has(pid) || excluded.has(pid)) {
       continue;
     }
 
     seen.add(pid);
-    result.push(pid);
+    const cmd = commandsByPid.get(pid) ?? '';
+    if (isCodexProcessCommand(cmd)) {
+      codexPids.push(pid);
+      if (!result.includes(pid)) result.push(pid);
+    } else if (result.length < 32) {
+      result.push(pid);
+    }
     queue.push(...(childrenByParent.get(pid) ?? []));
   }
 
@@ -430,9 +439,7 @@ async function getProcessTreeSnapshot(
     commands: result
       .map((pid) => commandsByPid.get(pid))
       .filter((command): command is string => Boolean(command)),
-    codexPids: result.filter((pid) =>
-      isCodexProcessCommand(commandsByPid.get(pid) ?? '')
-    ),
+    codexPids,
     daemonPids,
     multipleTmuxServers: !!currentServerPid && tmuxServers.has(currentServerPid) && tmuxServers.size > 1,
     tuiPids,
@@ -1954,13 +1961,6 @@ export class SessionFinder {
     const active = findActiveRollouts(60, this.targetCwd || undefined, DEFAULT_LOOKBACK_DAYS);
     if (active.length > 0) {
       return active[0] ?? null;
-    }
-
-    if (this.targetStartTime) {
-      const recent = this.findBestRecentSession();
-      if (recent) {
-        return recent;
-      }
     }
 
     return this.findBestRecentSession();

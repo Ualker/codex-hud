@@ -303,9 +303,9 @@ function describeTurnError(
   }
   const clause = error.message?.split(/[.:(]/)[0]?.trim();
   if (clause) {
-    return truncate(clause, MAX_TURN_ERROR_REASON_LENGTH);
+    return truncate(sanitizeTerminalText(clause), MAX_TURN_ERROR_REASON_LENGTH);
   }
-  return error.code ?? null;
+  return error.code ? sanitizeTerminalText(error.code) : null;
 }
 
 function turnPhasePresentation(
@@ -413,9 +413,19 @@ export function renderTurnActivityLine(
   // the first to go when the row is too narrow.
   // A failed turn's wall time is how much work was lost, not how long a turn
   // here usually takes — stated, but never as "last turn".
+  const ttftMs = activity.lastTimeToFirstTokenMs;
+  const ttftPart =
+    hudDetailsExpanded() &&
+    activity.phase === 'idle' &&
+    !justCompleted &&
+    ttftMs !== undefined &&
+    Number.isFinite(ttftMs) &&
+    ttftMs >= 0
+      ? ` · ttft ${formatToolDuration(ttftMs)}`
+      : '';
   const lastTurn =
     hasDuration && activity.phase === 'idle' && !justCompleted
-      ? colors.dim(` · last turn ${formatToolDuration(durationMs)}`)
+      ? colors.dim(` · last turn ${formatToolDuration(durationMs)}${ttftPart}`)
       : hasDuration && activity.phase === 'failed'
         ? colors.dim(` · after ${formatToolDuration(durationMs)}`)
         : '';
@@ -601,6 +611,10 @@ function describeUnknownRecords(
  * user to ignore the one row that reports real faults, while the row budget
  * ladder can drop this note first when live state needs the row.
  */
+function noteIcon(): string {
+  return process.env.CODEX_HUD_ASCII === '1' ? 'i' : icons.pending;
+}
+
 export function renderProtocolNoteLine(
   data: HudData,
   width: number = Number.POSITIVE_INFINITY
@@ -613,7 +627,7 @@ export function renderProtocolNoteLine(
   if (!note) {
     return null;
   }
-  return truncateAnsi(colors.dim(`${healthIcon()} ${note}`), width);
+  return truncateAnsi(colors.dim(`${noteIcon()} ${note}`), width);
 }
 
 /**
@@ -648,7 +662,8 @@ export function renderNoteLine(
   if (notes.length === 0) {
     return null;
   }
-  return truncateAnsi(colors.dim(`${healthIcon()} ${notes.join(' · ')}`), width);
+  const prefix = slowest ? healthIcon() : noteIcon();
+  return truncateAnsi(colors.dim(`${prefix} ${notes.join(' · ')}`), width);
 }
 
 /** Compact layouts share one failure window, even if later calls fill the history. */
@@ -776,7 +791,8 @@ function renderToolCallDetail(
 
   // A group already has one live marker next to its running/paused count.
   const repeated = 'count' in call && call.count > 1;
-  const name = repeated ? `${call.name} ${icons.multiply}${call.count}` : call.name;
+  const safeName = sanitizeTerminalText(call.name) || 'tool';
+  const name = repeated ? `${safeName} ${icons.multiply}${call.count}` : safeName;
   const prefix = grouped && status === 'running' ? name : `${icon} ${name}`;
   // The active marker/name is accented; the command itself uses the normal
   // foreground. Completed history recedes and failed calls keep their alert.
@@ -788,7 +804,8 @@ function renderToolCallDetail(
   // `sed && rg`); the full summary stays exclusive to `full` mode. The head
   // is re-derived here as defense in depth: even if a raw command ends up in
   // `target`, only program names and known subcommands reach the screen.
-  const detail = toolDisplayDetail(call, detailsMode);
+  const rawDetail = toolDisplayDetail(call, detailsMode);
+  const detail = rawDetail ? sanitizeTerminalText(rawDetail) : undefined;
   // The workdir tag earns its slot only when it says something: codex sends
   // a workdir on every exec, and nearly every one is the session's own cwd,
   // so an unconditional `@prj` stood in the row's most detailed slot as a
@@ -808,10 +825,9 @@ function renderToolCallDetail(
     ? `exit ${call.result.exitCode}`
     : yieldedTarget(call);
 
-  // Up through 99m59s, a six-cell live clock keeps the next operation
-  // aligned across milliseconds, seconds and minutes. Details win on a
-  // narrow pane, so retry without padding before shortening anything.
-  const timer = status === 'running' && Number.isFinite(maxWidth) ? duration?.padStart(6) : duration;
+  // Up through 99m59s, right-padding the live clock keeps the next tool cell
+  // aligned without opening a wide gap between the command and its duration.
+  const timer = status === 'running' && Number.isFinite(maxWidth) ? duration?.padEnd(6) : duration;
   let suffixParts = [workdir, timer, result].filter(
     (part): part is string => Boolean(part)
   );
@@ -1001,9 +1017,11 @@ export function renderToolsLine(
     reversedFinished.find((call) => toolCallHasDetail(call));
   const hideDetails = toolDetailsMode() === 'off';
   if (hideDetails || running.length > 1) {
-    const count = String(running.length).padStart(running.length > 1 && width >= 60 ? 2 : 1);
+    // Reserve one cell on 2-9 tools so 9 -> 10 never shifts following tool cells,
+    // while keeping a single space between `running` and `·`.
+    const countPad = running.length > 1 && running.length < 10 && width >= 60 ? ' ' : '';
     const summary = running.length
-      ? runningColor(`${paused ? icons.pause : getSpinnerFrame()} ${count} ${plural(running.length, 'tool')} ${paused ? 'paused' : 'running'}`)
+      ? runningColor(`${paused ? icons.pause : getSpinnerFrame()} ${countPad}${running.length} ${plural(running.length, 'tool')} ${paused ? 'paused' : 'running'}`)
       : '';
     const failure = reversedFinished.find((call) => call.status === 'error');
     if (hideDetails) return joinToolParts([
@@ -1128,14 +1146,14 @@ export function renderTodosLine(
   const inProgressSteps = planProgress.steps.filter(s => s.status === 'in_progress');
   if (inProgressSteps.length > 0) {
     const current = inProgressSteps[0];
-    const stepText = truncate(current.step, currentStepCap);
+    const stepText = truncate(sanitizeTerminalText(current.step), currentStepCap);
     parts.push(theme.planStepInProgress(stepText));
   }
 
   // Recent completed steps (last 2)
   const completedSteps = planProgress.steps.filter(s => s.status === 'completed').slice(-2);
   for (const step of completedSteps) {
-    const stepText = truncate(step.step, completedStepCap);
+    const stepText = truncate(sanitizeTerminalText(step.step), completedStepCap);
     parts.push(theme.planStepCompleted(`${icons.check} ${stepText}`));
   }
 
@@ -1144,6 +1162,27 @@ export function renderTodosLine(
   }
 
   return truncateAnsi(parts.join(inlineSeparator()), width);
+}
+
+/** Render every plan step for the paginated Plan overlay (`P`). */
+export function renderPlanLines(
+  planProgress: PlanProgress | undefined,
+  width: number = Number.POSITIVE_INFINITY
+): string[] {
+  if (!planProgress || planProgress.steps.length === 0) {
+    return [];
+  }
+  return planProgress.steps.map((step, index) => {
+    const num = `${index + 1}.`;
+    const safeText = sanitizeTerminalText(step.step);
+    if (step.status === 'completed') {
+      return truncateAnsi(theme.planStepCompleted(`${icons.check} ${num} ${safeText}`), width);
+    }
+    if (step.status === 'in_progress') {
+      return truncateAnsi(`${theme.planProgress(getSpinnerFrame())} ${colors.bold(`${num} ${safeText}`)}`, width);
+    }
+    return truncateAnsi(theme.planStepPending(`${icons.pending} ${num} ${safeText}`), width);
+  });
 }
 
 /**
@@ -1242,6 +1281,9 @@ export function renderTokenLine(
     }
     if (usage.output_tokens && usage.output_tokens > 0) {
       breakdown.push(`out: ${formatTokenCount(usage.output_tokens)}`);
+    }
+    if (usage.reasoning_output_tokens && usage.reasoning_output_tokens > 0) {
+      breakdown.push(`reason: ${formatTokenCount(usage.reasoning_output_tokens)}`);
     }
 
     if (breakdown.length > 0) {

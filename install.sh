@@ -14,8 +14,19 @@ CYAN=$'\033[0;36m'
 BOLD=$'\033[1m'
 NC=$'\033[0m'
 
-# Get the directory where this script is located
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Get the directory where this script is located (follows symlinks when invoked via symlink)
+_src="${BASH_SOURCE[0]}"
+if [[ -L "$_src" ]]; then
+    while [[ -L "$_src" ]]; do
+        _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+        _tgt="$(readlink "$_src")"
+        case "$_tgt" in /*) _src="$_tgt" ;; *) _src="$_dir/$_tgt" ;; esac
+    done
+    SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+else
+    SCRIPT_DIR="$(cd "$(dirname "$_src")" && pwd)"
+fi
+unset _src _dir _tgt
 source "$SCRIPT_DIR/scripts/shell-rc.sh"
 source "$SCRIPT_DIR/scripts/build-lock.sh"
 WRAPPER_PATH="$SCRIPT_DIR/bin/codex-hud"
@@ -36,12 +47,12 @@ BUILD_NEW_DIST="0"
 BUILD_HAD_NODE_MODULES="0"
 BUILD_HAD_DIST="0"
 
-# Print functions
-error() { echo -e "${RED}Error:${NC} $1" >&2; exit 1; }
-warn() { echo -e "${YELLOW}Warning:${NC} $1" >&2; }
-info() { echo -e "${GREEN}[OK]${NC} $1"; }
-step() { echo -e "${BLUE}==>${NC} $1"; }
-header() { echo -e "\n${BOLD}${CYAN}$1${NC}\n"; }
+# Print functions (use printf so backslashes or leading dashes are never interpreted)
+error() { printf '%bError:%b %s\n' "$RED" "$NC" "$1" >&2; exit 1; }
+warn() { printf '%bWarning:%b %s\n' "$YELLOW" "$NC" "$1" >&2; }
+info() { printf '%b[OK]%b %s\n' "$GREEN" "$NC" "$1"; }
+step() { printf '%b==>%b %s\n' "$BLUE" "$NC" "$1"; }
+header() { printf '\n%b%b%s%b\n\n' "$BOLD" "$CYAN" "$1" "$NC"; }
 
 # Check if a command exists
 command_exists() {
@@ -178,9 +189,12 @@ process.exit(major > 20 || (major === 20 && minor >= 19) ? 0 : 1);
     if ! command_exists tmux; then
         warn "tmux is not installed."
         echo ""
-        read -p "Would you like to install tmux automatically? [Y/n] " -n 1 -r
-        echo ""
-        if [[ $REPLY =~ ^[Yy]$ ]] || [[ -z $REPLY ]]; then
+        local REPLY="n"
+        if [[ -t 0 ]]; then
+            read -p "Would you like to install tmux automatically? [Y/n] " -n 1 -r || REPLY="n"
+            echo ""
+        fi
+        if [[ $REPLY =~ ^[Yy]$ ]] || [[ -t 0 && -z $REPLY ]]; then
             install_tmux
         else
             warn "tmux is required for the HUD display. You can install it later."
@@ -257,10 +271,14 @@ build_project_at() {
 }
 
 begin_build_transaction() {
+    mkdir -p "$1" || error "Unable to create the build staging parent directory."
     BUILD_TRANSACTION_ROOT=$(mktemp -d "$1/.codex-hud-update-XXXXXX") || error "Unable to create the build staging directory."
     BUILD_CANDIDATE="$BUILD_TRANSACTION_ROOT/candidate"
     BUILD_BACKUP_ROOT="$BUILD_TRANSACTION_ROOT/backup"
     trap cleanup_build_transaction EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 }
 
 build_local_checkout() {
@@ -286,7 +304,7 @@ build_local_checkout() {
     fi
     BUILD_ARTIFACTS_ACTIVATED=1
     cleanup_build_transaction
-    trap - EXIT
+    trap - EXIT INT TERM HUP
 }
 
 restore_build_artifact() {
@@ -421,6 +439,15 @@ upgrade_checkout_transactionally() {
         error "Upgrade requires a clean tracked worktree in $SCRIPT_DIR. Commit or stash tracked changes first."
     fi
 
+    # Untracked files under build input paths (src/, .npmrc) are not present in
+    # the detached upgrade worktree, which would mismatch the manifest check
+    # right after fast-forward and leave HEAD advanced with old artifacts.
+    local untracked_inputs
+    untracked_inputs=$(git -C "$SCRIPT_DIR" ls-files --others --exclude-standard -- src .npmrc)
+    if [[ -n "$untracked_inputs" ]]; then
+        error "Upgrade requires no untracked files under src/ or .npmrc. Remove or commit them first."
+    fi
+
     local branch
     branch=$(git -C "$SCRIPT_DIR" symbolic-ref --quiet --short HEAD) \
         || error "Upgrade requires a normal branch; detached HEAD is not supported."
@@ -435,15 +462,16 @@ upgrade_checkout_transactionally() {
 
     UPGRADE_ORIGINAL_HEAD=$(git -C "$SCRIPT_DIR" rev-parse HEAD)
     step "Fetching the latest $upstream target..."
-    git -C "$SCRIPT_DIR" fetch --tags "$tracking_remote" "$tracking_branch" \
+    git -C "$SCRIPT_DIR" fetch --tags "$tracking_remote" \
+        "+refs/heads/${tracking_branch}:refs/remotes/${tracking_remote}/${tracking_branch}" \
         || error "Failed to fetch $upstream"
     local target_commit
-    target_commit=$(git -C "$SCRIPT_DIR" rev-parse FETCH_HEAD) \
+    target_commit=$(git -C "$SCRIPT_DIR" rev-parse "refs/remotes/${tracking_remote}/${tracking_branch}") \
         || error "Unable to resolve the fetched $upstream target"
     git -C "$SCRIPT_DIR" merge-base --is-ancestor "$UPGRADE_ORIGINAL_HEAD" "$target_commit" \
         || error "The fetched target is not a fast-forward of the active checkout."
 
-    begin_build_transaction "$(dirname "$SCRIPT_DIR")"
+    begin_build_transaction "$SCRIPT_DIR/.cache"
 
     step "Creating an isolated upgrade worktree..."
     git -C "$SCRIPT_DIR" worktree add --detach "$BUILD_CANDIDATE" "$target_commit" >/dev/null \
@@ -489,7 +517,7 @@ upgrade_checkout_transactionally() {
     BUILD_ARTIFACTS_ACTIVATED="1"
     info "Repository updated"
     cleanup_build_transaction
-    trap - EXIT
+    trap - EXIT INT TERM HUP
 }
 
 # Make wrapper executable
@@ -504,14 +532,17 @@ setup_wrapper() {
 }
 
 configure_shells() {
-    local login zsh_rc
+    local login zsh_rc fish_rc
     zsh_rc=$(get_zsh_rc_file)
+    fish_rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
     migrate_bash_login
     login=$(bash_login_file)
     add_alias "$HOME/.bashrc" bash
     add_alias "$login" bash-login
     add_alias "$zsh_rc" zsh
-    add_alias "$HOME/.config/fish/config.fish" fish
+    if [[ -f "$fish_rc" ]] || command_exists fish; then
+        add_alias "$fish_rc" fish
+    fi
 }
 
 # Main installation

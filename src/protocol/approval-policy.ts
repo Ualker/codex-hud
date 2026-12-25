@@ -12,7 +12,7 @@ export type ApprovalPolicy = 'untrusted' | 'on-failure' | 'on-request' | 'never'
 
 /** An explicitly unknown variant supersedes older permission evidence. */
 export function readApprovalPolicy(value: unknown): ApprovalPolicy | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null) return undefined;
   if (value === 'untrusted' || value === 'on-failure' || value === 'on-request' || value === 'never') return value;
   const granular = asRecord(asRecord(value)?.granular);
   if (!granular ||

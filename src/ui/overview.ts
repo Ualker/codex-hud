@@ -17,6 +17,7 @@ interface LocalActivity {
   lastActivityAt: Date;
   contextUsage?: ContextUsage;
   pendingQuestionCount?: number;
+  activeAgentCount?: number;
 }
 
 /** The bound parser receives appends before the fleet scan. Project only a
@@ -37,6 +38,7 @@ export class OverviewView {
   selectedId?: string;
   search = '';
   editor?: LineEditor;
+  searchPickedId?: string;
   private rows: SessionOverviewItem[] = [];
   private order?: { scope: string; anchor?: string; localAt?: number };
   private observed?: SessionOverview;
@@ -66,6 +68,7 @@ export class OverviewView {
     this.selectedId = this.peers.selectedId;
     this.peers = undefined;
     this.editor = undefined;
+    this.searchPickedId = undefined;
   }
 
   restore(session: string | undefined, receipts: unknown): void {
@@ -195,6 +198,14 @@ export class OverviewView {
   }
 
   move(filter: OverviewFilter, self: string | undefined, delta: number): void {
+    if (this.editor) {
+      const rows = filteredSessions(this.rows, filter, this.query);
+      const current = this.searchPickedId && rows.some(r => r.id === this.searchPickedId)
+        ? this.searchPickedId
+        : (this.query.trim() ? rows[0]?.id : selectedSession(rows, undefined, self)?.id);
+      this.searchPickedId = moveSelection(rows, current, delta);
+      return;
+    }
     const rows = filteredSessions(this.rows, filter, this.query, this.selectedId);
     this.selectedId = moveSelection(rows, selectedSession(rows, this.selectedId, self)?.id, delta);
   }
@@ -210,8 +221,16 @@ export class OverviewView {
   finishSearch(save: boolean, filter: OverviewFilter): void {
     if (save && this.editor) {
       this.search = this.editor.value.trim();
-      this.selectedId = this.search ? filteredSessions(this.rows, filter, this.search)[0]?.id : undefined;
+      const matches = this.search ? filteredSessions(this.rows, filter, this.search) : [];
+      if (!this.search) {
+        this.selectedId = undefined;
+      } else if (this.searchPickedId && matches.some(row => row.id === this.searchPickedId)) {
+        this.selectedId = this.searchPickedId;
+      } else {
+        this.selectedId = matches[0]?.id;
+      }
     }
+    this.searchPickedId = undefined;
     this.editor = undefined;
   }
 

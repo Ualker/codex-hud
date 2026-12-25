@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
 import type { RateLimitSnapshot } from '../types.js';
 import { validRateLimits } from '../protocol/rollout-record.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
-import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
+import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { resolveHudStateFile } from '../utils/state-dir.js';
 import {
   findLatestAccountRateLimits, selectRateLimits, type AccountRateLimits,
@@ -45,25 +46,45 @@ export class AccountQuota {
 
   private async load(pool: string | undefined): Promise<AccountRateLimits | null> {
     const key = `account-limits-${this.namespace}-${poolKey(pool)}`;
-    const shared = readSharedSnapshot(key, ACCOUNT_LIMITS_INTERVAL_MS, reviveReading);
+    const readShared = () => readSharedSnapshot(key, ACCOUNT_LIMITS_INTERVAL_MS, reviveReading);
+    const shared = readShared();
     if (shared === confirmedMiss) return null;
     if (shared) return shared;
-    const path = this.boundPath();
-    const reading = await findLatestAccountRateLimits(path ? [path] : [], pool);
-    if (reading === undefined) throw new Error('Unable to finish reading account quota from rollouts.');
-    writeSharedSnapshot(key, reading);
-    return reading;
+    const release = claimSharedRefresh(key);
+    try {
+      if (release === 'busy') {
+        for (const delay of [20, 40, 80, 160]) {
+          await pause(delay);
+          const fresh = readShared();
+          if (fresh === confirmedMiss) return null;
+          if (fresh) return fresh;
+        }
+      }
+      const path = this.boundPath();
+      const reading = await findLatestAccountRateLimits(path ? [path] : [], pool);
+      if (reading === undefined) throw new Error('Unable to finish reading account quota from rollouts.');
+      writeSharedSnapshot(key, reading);
+      return reading;
+    } finally {
+      if (typeof release === 'function') release();
+    }
   }
 
   refresh(force = false): Promise<AccountRateLimits | null> {
     return this.cache.refresh(force);
   }
 
+  hasAttempted(): boolean {
+    return this.cache.getHealth().status !== 'pending';
+  }
+
   read(limits?: RateLimitSnapshot | null, observedAt?: Date | null) {
     // A bare credit event can belong to a different pool from its windows.
-    const pool = limits && hasRateLimitSignal(limits) ? limits.limit_id ?? undefined : undefined;
-    if (pool !== this.pool) {
-      this.pool = pool;
+    // During /new or rebind transitions where rollout limits are briefly absent,
+    // keep the last known pool instead of resetting the account quota cache twice.
+    const nextPool = limits && hasRateLimitSignal(limits) ? limits.limit_id ?? undefined : undefined;
+    if (nextPool !== undefined && nextPool !== this.pool) {
+      this.pool = nextPool;
       this.cache.reset(null);
       void this.refresh(true).catch(() => { /* The bound reading remains available. */ });
     }
@@ -76,6 +97,7 @@ export class AccountQuota {
       this.trendPool = displayedPool;
       this.trend = new QuotaTrendTracker({
         stateFilePath: resolveHudStateFile(`quota-trend-${this.namespace}-${poolKey(displayedPool)}.json`),
+        asyncPersist: true,
       });
     }
     if (limits && (limits.limit_id ?? undefined) === displayedPool) this.trend.observe(limits, observedAt);

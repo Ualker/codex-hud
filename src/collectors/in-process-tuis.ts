@@ -294,20 +294,29 @@ async function search(
   ctx: Lookup, pids: string[], kind: 'recent' | 'history' | 'delta', lower: number, upper: number,
   oldPoints?: ReadonlyMap<number, string>
 ): Promise<string[] | null> {
-  const filter = pids.map(pid => `(${logProcessWhere(pid, ctx.starts.get(pid))})`).join(' OR ');
-  const range = kind === 'delta'
-    ? `(thread_id IS NULL OR ts >= ${ctx.since})`
-    : `thread_id IS NOT NULL AND ts >= ${historySince(ctx, pids)}`;
+  const cold = kind === 'history';
   const marker = kind === 'recent' ? '/* processRecent */ ' : '';
   const points = oldPoints ? [...oldPoints.keys()].filter(id => id <= lower) : [];
   const ids = `(id > ${lower} AND id <= ${upper})` + (points.length ? ` OR id IN (${points.join(',')})` : '');
-  const sql = (index: string) => `SELECT ${marker}DISTINCT substr(process_uuid, 5, instr(substr(process_uuid, 5), ':') - 1)
-    FROM logs ${index} WHERE (${ids}) AND ${range} AND (${filter}) AND ${SERVER_EVIDENCE}`;
-  const cold = kind === 'history';
-  // The historical answer has its own generation-checked snapshot below.
-  let output = await querySqlite(ctx.dbPath, [sql(cold ? 'INDEXED BY idx_logs_ts' : 'NOT INDEXED')], cold ? 'local' : 'metadata');
-  if (output === null && cold) output = await querySqlite(ctx.dbPath, [sql('')]);
-  return output === null ? null : output.split('\n').filter(pid => pids.includes(pid));
+  const matched = new Set<string>();
+  const batchSize = 64;
+  for (let start = 0; start < pids.length; start += batchSize) {
+    const chunk = pids.slice(start, start + batchSize);
+    const filter = chunk.map(pid => `(${logProcessWhere(pid, ctx.starts.get(pid))})`).join(' OR ');
+    const range = kind === 'delta'
+      ? `(thread_id IS NULL OR ts >= ${ctx.since})`
+      : `thread_id IS NOT NULL AND ts >= ${historySince(ctx, chunk)}`;
+    const sql = (index: string) => `SELECT ${marker}DISTINCT substr(process_uuid, 5, instr(substr(process_uuid, 5), ':') - 1)
+      FROM logs ${index} WHERE (${ids}) AND ${range} AND (${filter}) AND ${SERVER_EVIDENCE}`;
+    // The historical answer has its own generation-checked snapshot below.
+    let output = await querySqlite(ctx.dbPath, [sql(cold ? 'INDEXED BY idx_logs_ts' : 'NOT INDEXED')], cold ? 'local' : 'metadata');
+    if (output === null && cold) output = await querySqlite(ctx.dbPath, [sql('')]);
+    if (output === null) return null;
+    for (const pid of output.split('\n')) {
+      if (chunk.includes(pid)) matched.add(pid);
+    }
+  }
+  return [...matched];
 }
 
 // The private snapshot describes only the exact sorted PID/birth set that

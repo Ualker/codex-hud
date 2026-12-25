@@ -38,8 +38,16 @@ function helpRows(groups: KeyGroup[], width: number): string[] {
     }
     return rows;
   }
-  return entries.flatMap(entry => visualLength(entry) <= width ? [entry]
-    : entry.split(' · ').flatMap(part => wrapOverlayText(part, width))).map(keyText);
+  const tagged = groups.flatMap(([label, ...keys]) =>
+    keys.flatMap(entry => {
+      const parts = visualLength(entry) <= width ? [entry] : entry.split(' · ');
+      return parts.map(part => {
+        const prefixed = `[${label}] ${part}`;
+        return visualLength(prefixed) <= width ? prefixed : part;
+      });
+    })
+  );
+  return tagged.flatMap(entry => wrapOverlayText(entry, width)).map(keyText);
 }
 
 export function renderHelp(data: HudData, width: number, maxLines = 5): string[] {
@@ -49,13 +57,13 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   const issues = data.overviewPeersOnly ? 'f: return to single view'
     : overview ? 'f: all issues / show all' : 'f: issues in live peers';
   const jump = 'n/N: next/previous issue';
-  const hud: KeyGroup = ['HUD', `${toggle}: switch view`, overview ? jump : issues, 'i: inspect · a: agents (single)'];
+  const hud: KeyGroup = ['HUD', `${toggle}: switch view`, overview ? jump : issues, 'i: inspect · a: agents · P: plan'];
   const display: KeyGroup = ['Display', `t: tool text (${toolDetailsMode()})`, `d: history/info (${details})`,
     `c: layout (${data.layoutPreset ?? 'standard'})`];
   const browse: KeyGroup = ['Overview', 'j/k: select · / search', 'Enter: open live HUD', overview ? issues : jump];
-  const sessions: KeyGroup = ['Sessions', 'Arrows, click or wheel', 'p: pin (*) · [me] current', 'u unread (+) · m toggle read'];
+  const sessions: KeyGroup = ['Sessions', 'Arrows, 2x click, wheel', 'p: pin (*) · [me] current', 'u unread (+) · m toggle read'];
   const filters: KeyGroup = ['Filters', '1 running · 2 waiting', '3 completed · 4 live · 5 active', '0 all · g project/status'];
-  const edit: KeyGroup = ['Edit', 'r: rename this HUD', 'Enter: save/apply · Ctrl+U: clear', 'Esc: close, cancel or back'];
+  const edit: KeyGroup = ['Edit', 'r: rename this HUD', 'Enter: save · Ctrl+U: clear', 'Esc: close · q: overlay'];
   const groups = overview ? [browse, sessions, filters, hud, display, edit] : [hud, display, browse, sessions, filters, edit];
   return renderPagedRows('HUD help', '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
     inlineNavigation: true, context: data.overviewPeersOnly ? 'Live peers' : overview ? 'Overview' : 'Single view',

@@ -13,6 +13,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^
 Object.assign(env, { HOME: path.join(root, 'home'), SHELL: '/bin/sh', TERM: 'xterm-256color', TMUX_TMPDIR: path.join(root, 'tmux'), HUD_SCOPE_REPO: repo });
 const tmux = (...args) => execFileSync('tmux', args, { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 }).trim();
 const source = fs.readFileSync(path.join(repo, 'bin/codex-hud'), 'utf8').split('# HUD options precede Codex arguments, whose own parsing remains untouched.')[0];
+fs.cpSync(path.join(repo, 'bin/lib'), path.join(root, 'lib'), { recursive: true });
 const functions = path.join(root, 'functions.sh');
 fs.writeFileSync(functions, source);
 env.HUD_SCOPE_FUNCTIONS = functions;

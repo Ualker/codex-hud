@@ -147,6 +147,13 @@ function parsePersisted(raw: string): Map<number, WindowSeries> | null {
   }
 }
 
+// Upstream resets_at for the same quota block can jitter by a few seconds.
+// Treat anchors within this tolerance as the same block so forecasts are not wiped.
+const RESETS_AT_JITTER_SECONDS = 60;
+function sameResetBlock(a: number, b: number): boolean {
+  return Math.abs(a - b) <= RESETS_AT_JITTER_SECONDS;
+}
+
 export interface QuotaTrendOptions {
   /**
    * Where the shared baseline lives. Omit (or pass null) for in-memory-only
@@ -155,16 +162,22 @@ export interface QuotaTrendOptions {
    * path explicitly.
    */
   stateFilePath?: string | null;
+  /** Defer disk persistence/reloads off the synchronous render path. */
+  asyncPersist?: boolean;
 }
 
 export class QuotaTrendTracker {
   private readonly stateFilePath: string | null;
+  private readonly asyncPersist: boolean;
   private readonly series = new Map<number, WindowSeries>();
   private loaded = false;
   private lastReloadMs = 0;
+  private syncScheduled = false;
+  private reloadScheduled = false;
 
   constructor(options: QuotaTrendOptions = {}) {
     this.stateFilePath = options.stateFilePath ?? null;
+    this.asyncPersist = options.asyncPersist ?? false;
   }
 
   /**
@@ -188,7 +201,17 @@ export class QuotaTrendTracker {
       }
     }
     if (changed) {
-      this.syncToDisk();
+      if (this.asyncPersist) {
+        if (!this.syncScheduled) {
+          this.syncScheduled = true;
+          setImmediate(() => {
+            this.syncScheduled = false;
+            this.syncToDisk();
+          }).unref();
+        }
+      } else {
+        this.syncToDisk();
+      }
     }
   }
 
@@ -213,7 +236,7 @@ export class QuotaTrendTracker {
 
     const existing = this.series.get(windowMinutes);
     const point: TrendPoint = { usedPercent, atMs };
-    if (!existing || existing.resetsAt !== resetsAt) {
+    if (!existing || !sameResetBlock(existing.resetsAt, resetsAt)) {
       // A window this class has not seen may still be older than the one it
       // has (a stale rollout replayed late); points from a finished block
       // must never displace the live one. The comparison stays inside the
@@ -266,7 +289,7 @@ export class QuotaTrendTracker {
       return null;
     }
     const series = this.series.get(windowMinutes);
-    if (!series || series.resetsAt !== resetsAt) {
+    if (!series || Math.abs(series.resetsAt - resetsAt) > 60) {
       return null;
     }
     const spanMs = series.latest.atMs - series.first.atMs;
@@ -316,18 +339,35 @@ export class QuotaTrendTracker {
       return;
     }
     this.loaded = true;
-    this.mergeFromDisk();
+    if (this.asyncPersist) {
+      this.scheduleReload();
+    } else {
+      this.mergeFromDisk();
+    }
+  }
+
+  private scheduleReload(): void {
+    if (this.reloadScheduled || !this.stateFilePath) return;
+    this.reloadScheduled = true;
+    setImmediate(() => {
+      this.reloadScheduled = false;
+      this.mergeFromDisk();
+    }).unref();
   }
 
   private maybeReload(nowMs: number): void {
     if (
       !this.stateFilePath ||
-      nowMs - this.lastReloadMs < RELOAD_INTERVAL_MS
+      (nowMs >= this.lastReloadMs && nowMs - this.lastReloadMs < RELOAD_INTERVAL_MS)
     ) {
       return;
     }
     this.lastReloadMs = nowMs;
-    this.mergeFromDisk();
+    if (this.asyncPersist) {
+      this.scheduleReload();
+    } else {
+      this.mergeFromDisk();
+    }
   }
 
   /**
@@ -352,11 +392,11 @@ export class QuotaTrendTracker {
     }
     for (const [windowMinutes, incoming] of persisted) {
       const existing = this.series.get(windowMinutes);
-      if (!existing || incoming.resetsAt > existing.resetsAt) {
+      if (!existing || (incoming.resetsAt > existing.resetsAt && Math.abs(incoming.resetsAt - existing.resetsAt) > 60)) {
         this.series.set(windowMinutes, { ...incoming });
         continue;
       }
-      if (incoming.resetsAt !== existing.resetsAt) {
+      if (Math.abs(incoming.resetsAt - existing.resetsAt) > 60) {
         continue;
       }
       if (incoming.first.atMs < existing.first.atMs) {

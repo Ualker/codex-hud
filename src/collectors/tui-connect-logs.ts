@@ -3,11 +3,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { getCodexHome } from '../utils/codex-path.js';
-import { STARTUP_WINDOW_MS, type DaemonClient } from './codex-daemon.js';
+import { START_SLACK_MS, STARTUP_WINDOW_MS, type DaemonClient } from './codex-daemon.js';
 
 const execute = promisify(execFile);
 const logName = /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.[1-9]\d*\.log$/;
-const connectLine = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{3,9})Z +DEBUG connected app-server platform has_platform_family=(?:true|false) has_platform_os=(?:true|false)\r?$/m;
+const connectLine = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{3,9})Z +DEBUG connected app-server platform has_platform_family=(?:true|false) has_platform_os=(?:true|false)(?:\s.*)?\r?$/m;
 const HEADER_BYTES = 64 * 1024;
 
 interface Writer { file: string; dev: bigint; ino: bigint }
@@ -107,8 +107,9 @@ export async function readTuiConnectTimes(clients: readonly DaemonClient[]): Pro
   });
   if (!missing.length) return result;
   const open = await writers(dir, missing.map(c => c.pid)).catch(() => null);
+  if (open === null) return result;
   for (const { pid, startMs } of missing) {
-    const writer = open?.get(pid);
+    const writer = open.get(pid);
     let at: number | undefined;
     if (writer) {
       try { at = startupTime(writer, startMs); }

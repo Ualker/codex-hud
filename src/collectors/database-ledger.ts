@@ -216,7 +216,11 @@ export async function refreshDaemonLedger(
   }
   if (!ledger || ledger.dbIdentity !== before.identity || ledger.ownerStartedAt !== ownerStartedAt) {
     daemonLedgers.delete(key);
-    ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);
+    try {
+      ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);
+    } catch {
+      return null;
+    }
   }
   if (history) ledger.history = history;
   if (before.version !== null && before.version === ledger.revision) {
@@ -232,16 +236,23 @@ export async function refreshDaemonLedger(
   const window = await ledgerWindow(dbPath, before.version, ledger.lastRowId, daemonPid, scope === 'daemon');
   if (!window) return null;
   const { watermark } = window;
-  if (window.skip) ledger.lastRowId = watermark;
   if (watermark < ledger.lastRowId) {
     discardSharedHistory(ledger, nowMs);
     invalidateInProcessTuis(dbPath);
     daemonLedgers.delete(key);
-    ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);
+    try {
+      ledger = new DatabaseLedger(daemonPid, dbPath, before.identity, scope, ownerStartedAt);
+    } catch {
+      return null;
+    }
+    if (history) ledger.history = history;
   }
-  for (let batch = 0; batch < DAEMON_LEDGER_MAX_BATCHES && ledger.lastRowId < watermark; batch++) {
+  const stagedPages: LedgerRow[][] = [];
+  let cursor = window.skip ? Math.max(ledger.lastRowId, watermark) : ledger.lastRowId;
+  let lastEvidenceRowId = ledger.lastEvidenceRowId;
+  for (let batch = 0; batch < DAEMON_LEDGER_MAX_BATCHES && cursor < watermark; batch++) {
     const sql = `${LEDGER_SELECT}
-WHERE id > ${ledger.lastRowId}
+WHERE id > ${cursor}
   AND id <= ${watermark}
   AND ts >= ${sinceSeconds}
   AND ${ledgerPredicate(daemonPid, scope === 'daemon')}
@@ -255,17 +266,27 @@ LIMIT ${DAEMON_LEDGER_BATCH}
 
     const rows = parseLedgerRows(output);
     if (!rows) return null;
-    ledger.ingest(rows);
-    if (rows.length) ledger.lastEvidenceRowId = rows[rows.length - 1].id;
+    stagedPages.push(rows);
+    if (rows.length) {
+      const batchTip = rows[rows.length - 1].id;
+      lastEvidenceRowId = Math.max(lastEvidenceRowId, batchTip);
+      cursor = Math.max(cursor, batchTip);
+    }
     if (rows.length < DAEMON_LEDGER_BATCH) {
-      ledger.lastRowId = Math.max(ledger.lastRowId, watermark);
+      cursor = Math.max(cursor, watermark);
       break;
     }
   }
   // Recover shared identity before pairing; prune only after identifying
   // the connections of surviving clients, including long-idle ones.
   const after = readSqliteRevision(dbPath);
-  if (!after || after.identity !== before.identity) return null;
+  if (!after || after.identity !== before.identity) {
+    daemonLedgers.delete(key);
+    return null;
+  }
+  for (const rows of stagedPages) ledger.ingest(rows);
+  ledger.lastRowId = Math.max(ledger.lastRowId, cursor);
+  ledger.lastEvidenceRowId = Math.max(ledger.lastEvidenceRowId, lastEvidenceRowId);
   // A machine-wide process table can contain many daemons belonging to
   // other accounts. Only a proven daemon or an unfinished scan uses a slot.
   if (!daemonLedgers.has(key) && (ledger.processUuid || ledger.lastRowId < watermark)) {

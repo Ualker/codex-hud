@@ -675,12 +675,15 @@ export interface HudData {
   layoutPreset?: 'standard' | 'coexist';
   sessionLabel?: string;
   labelDraft?: string;
+  labelCursor?: number;
   helpVisible?: boolean;
   helpPage?: number;
   inspectionVisible?: boolean;
   inspectionPage?: number;
   /** Page of the active-agent list while its overlay is open. */
   agentPage?: number;
+  /** Page of the full plan step list while its overlay is open. */
+  planPage?: number;
   hudSession?: string;
   bindingInfo?: {
     source: string;
@@ -699,8 +702,10 @@ export interface HudData {
   overviewGroup?: 'status' | 'project';
   peerSummary?: PeerSummary;
   overviewSearch?: string;
+  overviewSearchCursor?: number;
   overviewSearching?: boolean;
   overviewSelectionId?: string;
+  overviewSearchSelectionId?: string;
   pendingBytes?: number;
   rateLimitsSource?: string;
   rateLimitsObservedAt?: Date;
