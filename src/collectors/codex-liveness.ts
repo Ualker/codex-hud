@@ -216,7 +216,8 @@ export class CodexLivenessProbe {
    */
   async refresh(
     input: LivenessProbeInput,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    intervalMultiplier: number = 1
   ): Promise<boolean> {
     if (!this.mainPane) {
       return false;
@@ -232,7 +233,8 @@ export class CodexLivenessProbe {
       }
       return false;
     }
-    if (this.inFlight || nowMs - this.lastProbeMs < this.probeIntervalMs) {
+    const effectiveInterval = this.probeIntervalMs * Math.max(1, intervalMultiplier);
+    if (this.inFlight || (nowMs >= this.lastProbeMs && nowMs - this.lastProbeMs < effectiveInterval)) {
       return false;
     }
     // The Codex pid the last walk found answers with one syscall while it

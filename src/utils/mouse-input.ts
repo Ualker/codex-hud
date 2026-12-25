@@ -35,9 +35,10 @@ export function interpretMouseInput(
     if (button & 32) {
       continue; // motion while a button is held
     }
-    if (button === 64) {
+    // SGR wheel reports set bit 64; bits 4/8/16 carry Shift/Alt/Ctrl modifiers.
+    if ((button & 64) !== 0 && (button & 3) === 0) {
       wheel = -1;
-    } else if (button === 65) {
+    } else if ((button & 64) !== 0 && (button & 3) === 1) {
       wheel = 1;
     } else if (pressed && button < 64 && (button & 3) === 0) {
       click ||= hitTest(Number(match[2]), Number(match[3]));

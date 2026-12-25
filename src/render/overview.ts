@@ -1,7 +1,7 @@
 /** Overview rows, column budgets and selection visibility. */
 import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
 import { filteredSessions, needsAttention, selectedSession } from '../ui/state.js';
-import { colors, theme, remainingBar, getContextColor, padEnd,
+import { colors, theme, remainingBar, getContextColor, padEnd, HAS_SELECTION_BACKGROUND,
   sanitizeTerminalText, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
@@ -10,18 +10,38 @@ import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderBuildNotice } from './viewport.js';
 
+// Keep a stable scroll offset across upward/downward navigation so pressing `k`
+// moves the highlight smoothly instead of shifting the whole list every keypress.
+let lastViewportScrollTop = 0;
+let lastViewportScope = '';
+const searchSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
 /** Scroll a contiguous slice of the same ordered sessions used by j/k. If
  * the current HUD is outside it, show it separately as a pinned footer. */
 function overviewViewport(
   sessions: readonly SessionOverviewItem[],
   focusId: string | undefined,
   selfSessionId: string | undefined,
-  capacity: number
+  capacity: number,
+  scopeKey: string = ''
 ): readonly SessionOverviewItem[] {
-  if (sessions.length <= capacity) return sessions;
+  if (sessions.length <= capacity) {
+    lastViewportScrollTop = 0;
+    lastViewportScope = scopeKey;
+    return sessions;
+  }
   const focus = Math.max(0, sessions.findIndex(row => row.id === focusId));
+  if (scopeKey !== lastViewportScope) {
+    lastViewportScope = scopeKey;
+    lastViewportScrollTop = Math.max(0, focus - capacity + 1);
+  }
   const window = (size: number) => {
-    const start = Math.max(0, focus - size + 1);
+    const maxStart = Math.max(0, sessions.length - size);
+    let start = Math.max(0, Math.min(lastViewportScrollTop, maxStart));
+    if (focus < start) start = focus;
+    else if (focus >= start + size) start = focus - size + 1;
+    start = Math.max(0, Math.min(start, maxStart));
+    lastViewportScrollTop = start;
     return sessions.slice(start, start + size);
   };
   const visible = window(capacity);
@@ -48,10 +68,29 @@ function overviewHeading(
   const projectMode = data.overviewGroup === 'project';
   let heading = group + ' ' + count;
   if (query || data.overviewSearching) {
-    const cursor = data.overviewSearching ? '|' : '';
     const suffix = [` · ${group} ${matches}${overflow}`, ` · ${matches}${overflow}`, overflow, '']
       .find(tail => visualLength(tail) + Math.min(8, visualLength(query)) + 2 <= width) ?? '';
-    heading = '/' + truncateStart(query, width - visualLength(suffix) - 1 - cursor.length) + cursor + suffix;
+    const queryBudget = Math.max(0, width - visualLength(suffix) - 1 - (data.overviewSearching ? 1 : 0));
+    if (data.overviewSearching) {
+      let queryText: string;
+      if (data.overviewSearchCursor === undefined) {
+        queryText = truncateStart(query, queryBudget) + '|';
+      } else {
+        const parts = [...searchSegmenter.segment(query)].map(p => p.segment);
+        const pos = Math.max(0, Math.min(data.overviewSearchCursor, parts.length));
+        const before = parts.slice(0, pos).join('');
+        const after = parts.slice(pos).join('');
+        const leftBudget = after ? Math.min(visualLength(before), Math.max(1, Math.floor(queryBudget * 0.7))) : queryBudget;
+        const shownBefore = truncateStart(before, leftBudget);
+        const rightBudget = Math.max(0, queryBudget - visualLength(shownBefore));
+        queryText = shownBefore + '|' + (rightBudget > 0 ? truncate(after, rightBudget) : '');
+      }
+      return {
+        line: truncateAnsi(theme.info('/' + queryText) + colors.dim(suffix), width),
+        sharedProject: false,
+      };
+    }
+    heading = '/' + truncateStart(query, queryBudget) + suffix;
     return { line: colors.dim(truncateAnsi(heading, width)), sharedProject: false };
   }
   if (overflow) {
@@ -252,12 +291,17 @@ export function renderOverviewLayout(
   const showBuild = Boolean(buildNotice) && remaining > Number(showScanning);
   const reserved = warnings + Number(showScanning) + Number(showSummary) + Number(showBuild);
   const capacity = maxLines <= 2 ? 1 : Math.max(0, maxLines - reserved);
-  // Enter in the search editor applies the first match. Preview that exact
-  // target even if the user's previous selection or own session also matches.
-  const selectionId = searching ? (data.overviewSearch?.trim() ? allSessions[0].id : undefined) : data.overviewSelectionId;
+  // Enter in the search editor applies the first match unless the user moved
+  // through results with Up/Down while typing.
+  const selectionId = searching
+    ? (data.overviewSearchSelectionId && allSessions.some(row => row.id === data.overviewSearchSelectionId)
+      ? data.overviewSearchSelectionId
+      : (data.overviewSearch?.trim() ? allSessions[0].id : undefined))
+    : data.overviewSelectionId;
   const selected = selectedSession(allSessions, selectionId, data.overviewSelfSessionId);
   const focus = selectionId ?? (capacity === 1 || selected?.id !== data.overviewSelfSessionId ? selected?.id : undefined);
-  const visible = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity);
+  const viewportScope = `${filter}|${data.overviewGroup ?? 'status'}|${data.overviewSearch ?? ''}|${Boolean(data.overviewPeersOnly)}`;
+  const visible = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity, viewportScope);
   const hidden = allSessions.length - visible.length;
   const heading = wantsSummary ? overviewHeading(data, allSessions, hidden, summaryWidth, compactColumns) : null;
   const wanted = allSessions.length + warnings + Number(wantsSummary) + Number(scanning) + Number(Boolean(buildNotice));
@@ -355,8 +399,11 @@ export function renderOverviewLayout(
   const phaseLabels = visible.map(session => {
     const phase = phaseLabel(session);
     const count = session.pendingQuestionCount ?? 0;
-    if (!count || session.freshPrompt) return phase;
-    return phase + theme.warning(compactColumns ? ` Q${count}` : ` · ${count} to answer`);
+    const agents = !session.freshPrompt && (session.activeAgentCount ?? 0) > 0
+      ? colors.dim(compactColumns ? ` · ${session.activeAgentCount}a` : ` · ${session.activeAgentCount} ${session.activeAgentCount === 1 ? 'agent' : 'agents'}`)
+      : '';
+    if (!count || session.freshPrompt) return phase + agents;
+    return phase + theme.warning(compactColumns ? ` Q${count}` : ` · ${count} to answer`) + agents;
   });
   let phaseColumnWidth = Math.max(
     ...phaseLabels.map((label) => visualLength(label))
@@ -373,13 +420,13 @@ export function renderOverviewLayout(
   };
   let ctxDisplays = visible.map(contextText);
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
-  const ageDisplays = visible.map((session) =>
-    colors.dim(
-      session.lastActivityAt ? `${formatAge(session.lastActivityAt).padStart(3)} ago` : '--'
-    )
+  const ageTexts = visible.map((session) =>
+    session.lastActivityAt ? `${formatAge(session.lastActivityAt)} ago` : '--'
   );
-  const ageColumnWidth = Math.max(
-    ...ageDisplays.map((display) => visualLength(display))
+  // Reserve 7 cells (` 5m ago` / `12m ago`) so 1-digit vs 2-digit ages never shift neighbouring columns.
+  const ageColumnWidth = Math.max(7, ...ageTexts.map(visualLength));
+  const ageDisplays = ageTexts.map((text) =>
+    colors.dim(' '.repeat(Math.max(0, ageColumnWidth - visualLength(text))) + text)
   );
 
   // Only worth a column when it separates rows; with one model in play it is
@@ -448,14 +495,24 @@ export function renderOverviewLayout(
     ctxDisplays = visible.map((session, index) => {
       const bar = session.contextUsage && !session.freshPrompt && !session.unavailable
         ? remainingBar(session.contextUsage.percent, barWidth) : ' '.repeat(barWidth);
-      return padEnd(ctxDisplays[index], ctxColumnWidth) + ' ' + bar;
+      // Match single-session gauge orientation: bar on the left, `% left` on the right.
+      return bar + ' ' + padEnd(ctxDisplays[index], ctxColumnWidth);
     });
     ctxColumnWidth += barWidth + 1;
     spare -= barWidth + 1;
   }
-  // Keep the phase, numbers and pane at the same right edge when the
-  // selected title changes. Avoid padding away the only space for a notice.
-  if (titleColumnWidth) titleColumnWidth += Math.max(0, data.uiNotice ? Math.min(spare, longestTitle - titleColumnWidth) : spare);
+  // Keep the phase, numbers and pane at the same right edge when values
+  // change, while capping extreme expansion on ultra-wide (>160 col) terminals.
+  if (titleColumnWidth) {
+    const titleCap = top.length === 0
+      ? Math.max(longestTitle, 68)
+      : Math.max(longestTitle, 80);
+    const maxTitleGrowth = Math.max(0, titleCap - titleColumnWidth);
+    const growth = data.uiNotice
+      ? Math.min(spare, Math.max(0, longestTitle - titleColumnWidth))
+      : Math.min(spare, maxTitleGrowth);
+    titleColumnWidth += Math.max(0, growth);
+  }
 
   const rows = visible.map((session, index) => {
     const isSelected = session === selected;
@@ -472,16 +529,24 @@ export function renderOverviewLayout(
     }
     const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);
     const destination = address(session, addressBudget);
+    const titleStyle = isSelected && !HAS_SELECTION_BACKGROUND
+      ? (text: string) => theme.info(colors.bold(text))
+      : colors.bold;
+    const projectStyle = desiredTitleWidth > 0
+      ? colors.dim
+      : isSelected && !HAS_SELECTION_BACKGROUND
+        ? (text: string) => theme.info(colors.bold(text))
+        : theme.projectName;
     const parts = [
-      ...(projectColumnWidth ? [padEnd((desiredTitleWidth > 0 ? colors.dim : theme.projectName)(project), projectColumnWidth)] : []),
-      ...(titleColumnWidth ? [padEnd(colors.bold(fitSessionTitle(titles[index], titleColumnWidth)), titleColumnWidth)] : []),
+      ...(projectColumnWidth ? [padEnd(projectStyle(project), projectColumnWidth)] : []),
+      ...(titleColumnWidth ? [padEnd(titleStyle(fitSessionTitle(titles[index], titleColumnWidth)), titleColumnWidth)] : []),
       ...(showModel ? [padEnd(modelDisplays[index], modelColumnWidth)] : []),
       padEnd(phaseLabels[index], phaseColumnWidth),
       padEnd(ctxDisplays[index], ctxColumnWidth),
       ...(showAge ? [padEnd(ageDisplays[index], ageColumnWidth)] : []),
       colors.dim(' '.repeat(Math.max(0, addressBudget - visualLength(destination))) + destination),
     ];
-    const marker = isSelected ? theme.info('> ') : '  ';
+    const marker = isSelected ? theme.info(colors.bold('> ')) : '  ';
     const row = marker + parts.join(columnSeparator);
     return isSelected ? theme.selection(row) : row;
   });
@@ -517,6 +582,7 @@ function boundSessionAsOverviewItem(
     model: session.model,
     turnActivity: data.turnActivity,
     pendingQuestionCount: data.pendingQuestionCount,
+    activeAgentCount: data.agentActivity?.visibleAgentCount,
     lastActivityAt: data.turnActivity?.lastActivityAt,
     contextUsage: data.contextUsage,
   };

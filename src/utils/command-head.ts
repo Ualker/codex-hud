@@ -121,6 +121,89 @@ const GLOBAL_OPTIONS: Record<string, { flag: RegExp; value: RegExp }> = {
   },
 };
 
+const WRAPPER_OPTIONS: Record<string, { flag: RegExp; value: RegExp }> = {
+  sudo: {
+    flag: /^(?:-[A-Za-z]*[AbEHiKknPSsv]|--(?:background|bell|non-interactive|preserve-env|reset-timestamp|stdin|set-home|login|shell|validate))$/,
+    value: /^(?:-u|-g|-p|-C|-D|-h|-r|-t|-T|-U|--user|--group|--prompt|--chdir|--host|--role|--type|--other-user)$/,
+  },
+  doas: {
+    flag: /^(?:-[Lns]+)$/,
+    value: /^(?:-C|-u)$/,
+  },
+  env: {
+    flag: /^(?:-i|-0|--ignore-environment|--null|-v|--debug)$/,
+    value: /^(?:-u|-C|-S|-P|--unset|--chdir|--split-string)$/,
+  },
+  time: {
+    flag: /^(?:-p|-v|-l|--portability|--verbose)$/,
+    value: /^(?:-f|-o|--format|--output)$/,
+  },
+  nohup: { flag: /^$/, value: /^$/ },
+  nice: {
+    flag: /^-\d+$/,
+    value: /^(?:-n|--adjustment)$/,
+  },
+  stdbuf: {
+    flag: /^$/,
+    value: /^(?:-i|-o|-e|--input|--output|--error)$/,
+  },
+  command: {
+    flag: /^(?:-[pvV]+)$/,
+    value: /^$/,
+  },
+};
+
+const TIMEOUT_OPTIONS = {
+  flag: /^(?:--preserve-status|--foreground|-v|--verbose)$/,
+  value: /^(?:-k|-s|--kill-after|--signal)$/,
+};
+
+const SHELL_OPTIONS = {
+  flag: /^(?:-[abefhiklmnpuvxBCH]+|--(?:login|noprofile|norc|posix|restricted|verbose|interactive|noediting))$/,
+  value: /^(?:-o|-O|--rcfile|--init-file)$/,
+};
+
+const PYTHON_OPTIONS = {
+  flag: /^(?:-[BEIOPSUbdhiqsuv]+|--check-hash-based-pycs)$/,
+  value: /^(?:-W|-X|-Q)$/,
+};
+
+const NODE_OPTIONS = {
+  flag: /^(?:--(?:experimental-[\w-]+|no-[\w-]+|enable-source-maps|watch|test|trace-[\w-]+|preserve-symlinks|preserve-symlinks-main|warnings|throw-deprecation|pending-deprecation|expose-gc|frozen-intrinsics|check|-c)|-[c]+)$/,
+  value: /^(?:-r|-C|--require|--import|--loader|--conditions|--env-file|--env-file-if-exists|--input-type|--max-old-space-size|--title|--redirect-warnings|--test-name-pattern)$/,
+};
+
+const RUBY_PERL_OPTIONS = {
+  flag: /^(?:-[SWTcdlnsuvw]+)$/,
+  value: /^(?:-I|-r|-M|-m|-F|-E|-C)$/,
+};
+
+function skipKnownOptions(
+  tokens: string[],
+  startIndex: number,
+  options: { flag: RegExp; value: RegExp }
+): { index: number; unknown: boolean } {
+  let index = startIndex;
+  while (index < tokens.length && tokens[index].startsWith('-')) {
+    const option = tokens[index];
+    if (option === '--') {
+      index++;
+      break;
+    }
+    if (options.flag.test(option)) {
+      index++;
+      continue;
+    }
+    const name = option.split('=', 1)[0];
+    if (options.value.test(name)) {
+      index += option.includes('=') ? 1 : 2;
+      continue;
+    }
+    return { index, unknown: true };
+  }
+  return { index, unknown: false };
+}
+
 function subcommandIndex(name: string, tokens: string[], index: number): number {
   const options = GLOBAL_OPTIONS[name];
   while (options && tokens[index]?.startsWith('-')) {
@@ -216,8 +299,11 @@ function shellFunctionEnd(command: string, start: number): number | undefined {
       continue;
     }
     if (char === '#') {
-      inComment = true;
-      continue;
+      const prev = index > 0 ? command[index - 1] : '';
+      if (!prev || /[\s;&|(\n]/.test(prev)) {
+        inComment = true;
+        continue;
+      }
     }
     if (char === '\\' && index + 1 < command.length) {
       index++;
@@ -251,6 +337,7 @@ function splitTopLevel(command: string): TopLevelSplit {
   // `x=$(shasum … | awk …)` into segments whose "programs" were the flags
   // after the assignment prefix, and the pane showed `-a | awk ; -f`.
   let substitutionDepth = 0;
+  let substitutionParenDepth = 0;
   // Heredocs announced on the current line; their bodies start at the next
   // top-level newline. Body lines are data, not commands — splitting them on
   // newlines minted fake heads (`cat <<EOF …` showed `cat ; hello ; EOF`)
@@ -317,10 +404,24 @@ function splitTopLevel(command: string): TopLevelSplit {
       current += char + command[++index];
       continue;
     }
+    if (char === '#' && substitutionDepth === 0) {
+      const prev = index > 0 ? command[index - 1] : '';
+      if (!prev || /[\s;&|(\n]/.test(prev)) {
+        while (index + 1 < command.length && command[index + 1] !== '\n') {
+          index++;
+        }
+        continue;
+      }
+    }
     if (char === '$' && next === '(') {
       substitutionDepth++;
       current += char + next;
       index++;
+      continue;
+    }
+    if (char === '(' && substitutionDepth > 0) {
+      substitutionParenDepth++;
+      current += char;
       continue;
     }
     // `<<WORD` announces a heredoc whose body runs until a line reading WORD.
@@ -366,7 +467,11 @@ function splitTopLevel(command: string): TopLevelSplit {
       }
     }
     if (char === ')' && substitutionDepth > 0) {
-      substitutionDepth--;
+      if (substitutionParenDepth > 0) {
+        substitutionParenDepth--;
+      } else {
+        substitutionDepth--;
+      }
       current += char;
       continue;
     }
@@ -494,26 +599,24 @@ function segmentHead(segment: string, depth: number): string | undefined {
     }
 
     if (WRAPPER_COMMANDS.has(lowerName)) {
-      index++;
-      while (index < tokens.length && tokens[index].startsWith('-')) {
-        const option = tokens[index];
-        index++;
-        if (
-          lowerName === 'sudo' &&
-          (option === '-u' || option === '-g') &&
-          index < tokens.length
-        ) {
-          index++;
-        }
+      const { index: nextIndex, unknown } = skipKnownOptions(
+        tokens,
+        index + 1,
+        WRAPPER_OPTIONS[lowerName] ?? { flag: /^$/, value: /^$/ }
+      );
+      if (unknown) {
+        return name;
       }
+      index = nextIndex;
       continue;
     }
 
     if (lowerName === 'timeout') {
-      index++;
-      while (index < tokens.length && tokens[index].startsWith('-')) {
-        index++;
+      const { index: nextIndex, unknown } = skipKnownOptions(tokens, index + 1, TIMEOUT_OPTIONS);
+      if (unknown) {
+        return name;
       }
+      index = nextIndex;
       if (
         index < tokens.length &&
         /^\d+(?:\.\d+)?[smhd]?$/.test(tokens[index])
@@ -526,14 +629,30 @@ function segmentHead(segment: string, depth: number): string | undefined {
     if (SHELL_NAMES.has(lowerName)) {
       let optionEnd = index + 1;
       let hasCommandFlag = false;
+      let unknownOption = false;
       while (optionEnd < tokens.length) {
         const option = tokens[optionEnd];
+        if (option === '--') {
+          optionEnd++;
+          break;
+        }
         if (option.startsWith('-')) {
           if (/^-[A-Za-z]*c[A-Za-z]*$/.test(option)) {
             hasCommandFlag = true;
+            optionEnd++;
+            continue;
           }
-          optionEnd++;
-          continue;
+          if (SHELL_OPTIONS.flag.test(option)) {
+            optionEnd++;
+            continue;
+          }
+          const optName = option.split('=', 1)[0];
+          if (SHELL_OPTIONS.value.test(optName)) {
+            optionEnd += option.includes('=') ? 1 : 2;
+            continue;
+          }
+          unknownOption = true;
+          break;
         }
         const span = redirectionSpan(tokens, optionEnd);
         if (span > 0) {
@@ -541,6 +660,9 @@ function segmentHead(segment: string, depth: number): string | undefined {
           continue;
         }
         break;
+      }
+      if (unknownOption) {
+        return name;
       }
       const nextToken = tokens[optionEnd];
       if (nextToken === undefined) {
@@ -582,17 +704,41 @@ function segmentHead(segment: string, depth: number): string | undefined {
     }
 
     if (SCRIPT_INTERPRETERS.has(lowerName)) {
+      const interpreterOptions = lowerName.startsWith('python')
+        ? PYTHON_OPTIONS
+        : lowerName === 'node'
+          ? NODE_OPTIONS
+          : RUBY_PERL_OPTIONS;
       let scriptIndex = index + 1;
+      let unknownOption = false;
       while (scriptIndex < tokens.length) {
         const candidate = tokens[scriptIndex];
+        if (candidate === '--') {
+          scriptIndex++;
+          break;
+        }
         if (candidate.startsWith('-')) {
           // Inline source and stdin arguments are never a script basename.
           if (candidate === '-' || /^--(?:eval|print)(?:=|$)/.test(candidate) ||
               (lowerName.startsWith('python') ? /^-[A-Za-z]*c/.test(candidate) : /^-[A-Za-z]*[epE]/.test(candidate))) {
             return name;
           }
-          scriptIndex++;
-          continue;
+          // `python3 -m pytest` names the module directly as the script target.
+          if (lowerName.startsWith('python') && candidate === '-m') {
+            scriptIndex++;
+            break;
+          }
+          if (interpreterOptions.flag.test(candidate)) {
+            scriptIndex++;
+            continue;
+          }
+          const optName = candidate.split('=', 1)[0];
+          if (interpreterOptions.value.test(optName)) {
+            scriptIndex += candidate.includes('=') ? 1 : 2;
+            continue;
+          }
+          unknownOption = true;
+          break;
         }
         const span = redirectionSpan(tokens, scriptIndex);
         if (span > 0) {
@@ -600,6 +746,9 @@ function segmentHead(segment: string, depth: number): string | undefined {
           continue;
         }
         break;
+      }
+      if (unknownOption) {
+        return name;
       }
       const script = tokens[scriptIndex];
       return script ? `${name} ${baseName(script)}` : name;

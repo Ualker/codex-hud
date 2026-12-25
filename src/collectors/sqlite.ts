@@ -148,8 +148,8 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
       if (pending.size === 0) {
         lastRead = performance.now();
         created.unref();
-        if (message.supported) scheduleIdleRelease();
-        else void releaseIdleSqliteWorker();
+        if (!message.supported) void releaseIdleSqliteWorker();
+        else scheduleIdleRelease();
       }
     });
     created.on('error', error => failWorker(created, 'worker', sqliteErrorCode(error)));
@@ -157,7 +157,9 @@ async function queryWorker(file: string, statements: string[]): Promise<Reply> {
       // terminate() is asynchronous. Only the exit event proves that the
       // thread can no longer be inside SQLite, including timeout recovery.
       if (headerFiles === files) headerFiles = undefined;
-      for (const fd of files.values()) fs.closeSync(fd);
+      for (const fd of files.values()) {
+        try { fs.closeSync(fd); } catch { /* Already closed or invalid fd. */ }
+      }
       failWorker(created, 'worker', 'EXIT_' + code);
     });
   }
@@ -199,7 +201,9 @@ function readHeader(file: string, size: number) {
     if (fd === undefined) {
       // During repeated file rotation, bypass caching rather than closing
       // a descriptor early or retaining unbounded generations of the WAL.
-      if (files && files.size >= MAX_HEADER_FILES) return { identity, version, bytes: undefined };
+      if (files && files.size >= MAX_HEADER_FILES) {
+        return { identity, version, bytes: undefined };
+      }
       fd = fs.openSync(file, 'r');
       // A rename can race open(). Keep an unverified descriptor until
       // worker exit too, but never reuse it as the original inode.
@@ -324,13 +328,13 @@ export async function querySqlite(file: string, statements: string[], scope: Que
     const key = digest(JSON.stringify([version, statements, scope]));
     const cache = cacheFor(file);
     let cached = cache.entries.get(key);
-    if (scope === 'metadata' && (!cached || now - cached.at > CACHE_MS)) {
+    if (scope === 'metadata' && (!cached || now < cached.at || now - cached.at > CACHE_MS)) {
       // A burst of related queries should read the shared file once, not once
       // per statement. Hot local results avoid disk reads altogether.
-      if (now - cache.readAt >= 100) readShared(cache, now);
+      if (now < cache.readAt || now - cache.readAt >= 100) readShared(cache, now);
       cached = cache.entries.get(key);
     }
-    if (cached && now - cached.at <= CACHE_MS && cached.at <= now) {
+    if (cached && now >= cached.at && now - cached.at <= CACHE_MS) {
       recordSqliteReuse('cacheHits');
       return cached.value;
     }
@@ -346,7 +350,7 @@ export async function querySqlite(file: string, statements: string[], scope: Que
         cache.entries.delete(key);
         cache.entries.set(key, { key, at, value, scope });
         trimCache(cache, at);
-        if (scope === 'metadata' && at - cache.writtenAt >= 100) {
+        if (scope === 'metadata' && (at < cache.writtenAt || at - cache.writtenAt >= 100)) {
           readShared(cache, at);
           writeSharedSnapshot(cache.name, [...cache.entries.values()].filter(entry => entry.scope === 'metadata'), at);
           cache.writtenAt = at;

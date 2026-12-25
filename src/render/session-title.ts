@@ -11,7 +11,16 @@ export function fitSessionTitle(title: string, width: number): string {
     const rest = title.slice(head.length).match(/^[\w.-]+/)?.[0];
     if (rest && visualLength(head) + rest.length <= width - 4) head += rest;
   }
-  return head + truncateStart(title, width - visualLength(head));
+  const tailBudget = width - visualLength(head);
+  let tail = truncateStart(title, tailBudget);
+  // Avoid awkward mid-word tails like `…ontrols` when starting on a word boundary fits.
+  const body = tail.startsWith('…') ? tail.slice(1) : tail;
+  const wordStart = body.search(/(?<=\s)\S/);
+  if (wordStart > 0 && wordStart <= Math.floor(body.length * 0.45)) {
+    const aligned = '…' + body.slice(wordStart);
+    if (visualLength(aligned) >= 4) tail = aligned;
+  }
+  return head + tail;
 }
 
 /** Keep task/file identity instead of spending the heading on parent paths. */

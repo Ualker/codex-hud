@@ -634,6 +634,7 @@ async function readSkippedHistoryState(
     rejected = false;
   };
 
+  const HISTORY_PROBE_LIMIT_BYTES = 64 * 1024;
   const appendFragment = (fragment: Buffer): void => {
     if (fragment.length === 0 || rejected) {
       return;
@@ -642,12 +643,10 @@ async function readSkippedHistoryState(
     lineBytes += fragment.length;
     if (lineBytes > MAX_JSONL_RECORD_BYTES) {
       if (candidate) {
-        throw new Error(
-          `Rollout state record exceeds the ${MAX_JSONL_RECORD_BYTES}-byte limit: ${rolloutPath}`
-        );
+        malformedLines++;
       }
       // State markers occur in the JSON envelope or at the start of an
-      // update_plan source cell. Do not retain an unbounded non-state line.
+      // update_plan source cell. Do not retain an unbounded line or crash.
       rejected = true;
       lineFragments = [];
       markerTail = Buffer.alloc(0);
@@ -662,6 +661,14 @@ async function readSkippedHistoryState(
           fragment.subarray(0, HISTORY_MARKER_OVERLAP),
         ]);
         candidate = matchesMarker(boundaryProbe);
+      }
+      if (!candidate && lineBytes > HISTORY_PROBE_LIMIT_BYTES) {
+        // Envelope/header markers appear near the start of the record; stop
+        // buffering large non-state tool outputs instead of holding up to 64 MiB.
+        rejected = true;
+        lineFragments = [];
+        markerTail = Buffer.alloc(0);
+        return;
       }
     }
 
@@ -773,14 +780,19 @@ async function readRolloutBatch(
     readCompleteJsonl<RolloutLine>(rolloutPath, 0, {
       skipMalformed: true,
       validateRecord: (record) => normalizeRolloutRecord(record) !== null,
+      maxBytes: MAX_JSONL_RECORD_BYTES,
       toOffset: INITIAL_HEAD_BYTES,
     }),
     readCompleteJsonl<RolloutLine>(rolloutPath, size - INITIAL_TAIL_BYTES, {
       skipMalformed: true,
       validateRecord: (record) => normalizeRolloutRecord(record) !== null,
+      maxBytes: MAX_JSONL_RECORD_BYTES,
       alignToLineStart: true,
     }),
   ]);
+  if (head.truncated || tail.truncated) {
+    return readWholeSpan(0);
+  }
 
   // A tail this size normally spans many turns, but a single turn with an
   // enormous tool output can fill it alone and leave no token_count behind.
@@ -977,8 +989,36 @@ export async function parseRolloutFile(
   const execFailures = executionState.failures;
   if (executionState.turn && batch.malformedLines) executionState.turn.partial = true;
 
+  const resolveActiveCallId = (
+    item: Record<string, unknown>,
+    predicate?: (call: ToolCall) => boolean
+  ): string | null => {
+    const explicitId = stringValue(item.call_id) ?? stringValue(item.id);
+    if (explicitId && runningCalls.has(explicitId)) {
+      return explicitId;
+    }
+    if (runningCalls.size === 1) {
+      return runningCalls.keys().next().value ?? null;
+    }
+    if (predicate) {
+      const matching = [...runningCalls.entries()].filter(([, call]) => predicate(call));
+      if (matching.length === 1) {
+        return matching[0][0];
+      }
+      if (matching.length > 1) {
+        // Multiple parallel calls of the same kind without an explicit correlation ID:
+        // do not cross-attribute one call's failure or summary to a sibling call.
+        return null;
+      }
+    }
+    if (executionState.openCallId && runningCalls.has(executionState.openCallId) && runningCalls.size <= 1) {
+      return executionState.openCallId;
+    }
+    return null;
+  };
+
   const recordCommandExecution = (item: Record<string, unknown>): void => {
-    const callId = executionState.openCallId;
+    const callId = resolveActiveCallId(item, (call) => runsShellCommand(call.name));
     if (!callId) {
       return;
     }
@@ -1036,12 +1076,14 @@ export async function parseRolloutFile(
   };
 
   const recordWebSearch = (item: Record<string, unknown>): void => {
-    const callId = executionState.openCallId;
     if (
-      !callId ||
       item.type !== 'Extension' ||
       item.kind !== 'web.search'
     ) {
+      return;
+    }
+    const callId = resolveActiveCallId(item, (call) => call.name.toLowerCase() === 'web__run');
+    if (!callId) {
       return;
     }
     const call = runningCalls.get(callId);
@@ -1299,10 +1341,12 @@ export async function parseRolloutFile(
         addToolCall(toolName, callId, timestamp, details);
         executionState.openCallId = callId;
         executionState.sawCommand = false;
+        const itemTurnId = responseTurnId(payload);
         turnActivity = transitionTurn(
           turnActivity,
           'running-tool',
-          timestamp
+          timestamp,
+          itemTurnId ? { turnId: itemTurnId } : undefined
         );
 
         const request = planRequest(callId, toolName, parsedArguments);
@@ -1313,6 +1357,7 @@ export async function parseRolloutFile(
           executionState.openCallId = null;
         }
         completeToolCall(payload.call_id, timestamp, payload);
+        const itemTurnId = responseTurnId(payload);
         if (
           turnActivity?.phase === 'running-tool' &&
           runningCalls.size === 0
@@ -1320,7 +1365,8 @@ export async function parseRolloutFile(
           turnActivity = transitionTurn(
             turnActivity,
             'thinking',
-            timestamp
+            timestamp,
+            itemTurnId ? { turnId: itemTurnId } : undefined
           );
         }
       } else if (
@@ -1328,10 +1374,12 @@ export async function parseRolloutFile(
         payload.role === 'assistant'
       ) {
         lastAssistantMessageTime = timestamp;
+        const itemTurnId = responseTurnId(payload);
         turnActivity = transitionTurn(
           turnActivity,
           'responding',
-          timestamp
+          timestamp,
+          itemTurnId ? { turnId: itemTurnId } : undefined
         );
       } else if (session && !session.title) {
         const title = sessionTitleFromMessage(payload);
@@ -1516,7 +1564,8 @@ export async function parseRolloutFile(
         turnActivity = transitionTurn(
           turnActivity,
           'running-tool',
-          timestamp
+          timestamp,
+          payload.turn_id ? { turnId: payload.turn_id } : undefined
         );
         continue;
       }
@@ -1560,7 +1609,8 @@ export async function parseRolloutFile(
         turnActivity = transitionTurn(
           turnActivity,
           'thinking',
-          timestamp
+          timestamp,
+          payload.turn_id ? { turnId: payload.turn_id } : undefined
         );
       }
     }
@@ -1594,6 +1644,7 @@ export class RolloutParser {
   private runningCalls: Map<string, ToolCall> = new Map();
   private executionState = emptyExecutionState();
   private fileVersion: FileVersion | null = null;
+  private parseInFlight: Promise<RolloutParseResult | null> | null = null;
 
   constructor(private maxRecentCalls: number = 10) {}
 
@@ -1624,6 +1675,24 @@ export class RolloutParser {
    * Parse the rollout file, reading only new content since last parse
    */
   async parse(): Promise<RolloutParseResult | null> {
+    if (!this.rolloutPath) {
+      return null;
+    }
+    if (this.parseInFlight) {
+      await this.parseInFlight.catch(() => undefined);
+    }
+    const task = this.parseOnce();
+    this.parseInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.parseInFlight === task) {
+        this.parseInFlight = null;
+      }
+    }
+  }
+
+  private async parseOnce(): Promise<RolloutParseResult | null> {
     if (!this.rolloutPath) {
       return null;
     }

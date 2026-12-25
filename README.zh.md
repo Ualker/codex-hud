@@ -73,23 +73,24 @@ codex
 
 Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根据每个前台进程的 PID、启动时间和原会话，核对新服务首次恢复的会话，再跟踪该终端后续的 `/new` 或 `/resume`。遇到两个连接同时恢复同一会话时，HUD 等待进一步的归属证据。启动时间推断可由后到的连接记录纠正。临时 `/side` 任务不会因交错执行而接管主会话。
 
-启动参数可以按任意顺序放在 Codex 参数之前，例如 `codex-hud --new-session --label "接口调试"`。
+启动参数可以按任意顺序放在 Codex 参数之前（支持 `--flag value` 与 `--flag=value` 两种写法，如 `codex-hud --new-session --label="接口调试"`；`--attach` 与 `--new-session` 不可同时使用）。
 
 以下按键在 HUD pane 获得焦点时使用；主 pane 中仍可通过 `Prefix+H` 切换视图。快捷键会核对目标窗格和管理进程，旧窗格缺少登记信息时请先重载 HUD。
 
 | 按键 | 操作 |
 | --- | --- |
-| `?` | 优先显示当前视图的常用快捷键。用 `j/k` 翻页，`Esc` 关闭 |
-| `i` | 查看目标与异常。单会话显示绑定来源、确认程度和上次检查时间。用 `j/k` 或滚轮查看完整路径和各额度窗口的数据年龄 |
-| `r` | 修改当前 HUD 短标签；`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空 |
-| `a` | 在单会话视图打开活跃子代理列表，用 `j/k`、方向键或滚轮翻页 |
-| `Esc` | 逐层退出编辑、面板、搜索、临时列表和筛选，最后返回 Codex 主 pane |
+| `?` | 优先显示当前视图的常用快捷键。用 `j/k`、方向键、`Space`、`PgUp`/`PgDn` 翻页，`Esc`/`q` 关闭 |
+| `i` | 查看目标与异常。单会话显示绑定来源、确认程度、上次检查时间、多窗格列表、compact 次数、TTFT、缓存命中率、Top 工具统计、计划进度及套餐/余额信息；用 `j/k`、方向键、`Space`、`PgUp`/`PgDn` 或滚轮翻页 |
+| `r` | 修改当前 HUD 短标签；支持光标移动（`←`/`→`、`Home`/`End`、`Ctrl+A`/`E`）与删词（`Ctrl+W`/`Ctrl+K`/Option+Backspace），`Enter` 保存，`Esc` 取消，`Ctrl+U` 清空 |
+| `a` | 在单会话视图打开活跃子代理列表，用 `j/k`、方向键、`Space`、`PgUp`/`PgDn` 或滚轮翻页，`Esc`/`q` 关闭 |
+| `P` | 在单会话视图打开完整计划清单浮层，用 `j/k`、方向键、`Space`、`PgUp`/`PgDn` 或滚轮翻页，`Esc`/`q` 关闭 |
+| `Esc` | 逐层退出编辑、面板、搜索、临时列表和筛选，最后返回 Codex 主 pane（`q` 也可直接关闭帮助/详情/子代理/计划浮层） |
 | `Ctrl+T` | 切换单会话／overview |
 | `t` / `d` | 循环工具详情／切换 HUD 完整详情 |
 | `c` | 切换 `standard`／`coexist` 布局 |
-| 单击、`j` / `k`、方向键或滚轮 | 选择任意总览行，包括仅从日志发现的会话。有告警时，选中项也保持可见 |
+| 单击、双击、`j` / `k`、方向键或滚轮 | 选择任意总览行（双击直接打开在线目标），包括仅从日志发现的会话；状态旁同步显示活跃子代理数，有告警时选中项也保持可见 |
 | `Enter` | 打开选中会话的 Codex 主 pane 或 cmux 标签。目标已变或没有在线 HUD 时，停在原终端并提示原因。按 `i` 可查看会话 ID 和日志路径 |
-| `/` | 搜索当前筛选范围内的标题、标签、项目名、会话 ID 或 tmux 地址。`Enter` 应用并选中首项，再按一次才跳转。`Ctrl+U` 清空输入 |
+| `/` | 搜索当前筛选范围内的标题、标签、项目名、会话 ID 或 tmux 地址。支持光标编辑与 `↑`/`↓`（`Ctrl+P`/`N`）切换预览结果；`Enter` 应用并选中高亮项，再按一次才跳转，`Ctrl+U` 清空输入 |
 | `f` | 单会话打开其他在线会话的待处理列表。普通总览中筛选待审批、待回答、失败、中断或日志不可用的会话，包含只有日志的会话 |
 | `u` / `m` | 只看未读 / 切换选中行的已读状态。未读列表中读完一项后自动选中下一项 |
 | `n` / `N` | 在当前搜索和筛选范围内循环选择下一项 / 上一项待处理会话。按 `Enter` 才跳转 |
@@ -341,6 +342,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | `CODEX_HUD_SHOW_OTHER_AGENT_SKILLS` | `0` | 保留兼容；`.agents` 已计入 Codex skill 清单，不再单列 |
 | `CODEX_HUD_NOTIFY_CMD` | （未设置） | 会话进入需要人来处理的状态——等待审批、回合被打断、撞上限额（`approval-needed` / `turn-interrupted` / `limit-reached`）——或跑完一个三分钟以上的回合（`turn-completed`，payload 带 `turnDurationMs`；更短的回合结束时你多半正看着屏幕）时执行的 shell 命令；被 Codex 以错误结束的回合不论长短都改发 `turn-failed`，payload 带 `turnDurationMs` 与提供方的 `error`（`code`、`message`）。事件 JSON 通过 stdin 与 `CODEX_HUD_EVENT_JSON` 传入，事件名单独放在 `CODEX_HUD_EVENT`。只在状态跃迁时触发——启动或换绑后的首次观察只记基线不通知，同一次审批的重复检测每五分钟至多通知一次；同一回合内不同待批调用或审批提示分别通知。示例：`CODEX_HUD_NOTIFY_CMD='osascript -e "display notification \"$CODEX_HUD_EVENT\" with title \"codex-hud\""'` |
 | `CODEX_HUD_ASCII` | `0` | 使用 ASCII 进度条和状态符号 |
+| `CODEX_HUD_HYPERLINKS` | `1` | 设为 `0` 禁用 OSC 8 终端超链接（基础终端与 `TERM=dumb` 下也会自动禁用） |
 | `NO_COLOR` | （未设置） | 设置非空值后禁用 ANSI 颜色 |
 | `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | running agent 的界面 timeout；只接受正 safe integer 毫秒值 |
 | `CODEX_HUD_CWD` | （未设置） | 覆盖工作目录 |

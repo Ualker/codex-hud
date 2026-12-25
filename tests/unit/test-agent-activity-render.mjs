@@ -200,7 +200,7 @@ assert.equal(
   advanceSpinnerFrame();
   assert.equal(frameAt(134000), first, 'the frames cycle');
   for (const frame of [first, second]) {
-    assert.ok(['●', '·'].includes(frame), `spinner frames stay inside the verified glyph set: ${frame}`);
+    assert.ok(['●', '○'].includes(frame), `spinner frames stay inside the verified glyph set: ${frame}`);
   }
 }
 

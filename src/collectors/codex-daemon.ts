@@ -222,19 +222,52 @@ function mergeSelections(connection: DaemonConnection, incoming: Selections): vo
 function compactEvents(events: readonly ThreadEvent[]): ThreadEvent[] {
   const resolvedStarts = new Set(events.filter(event => event.threadId &&
     event.method === 'thread/start' && event.requestId).map(event => event.requestId));
-  const ordered = events.filter(event => event.threadId || !resolvedStarts.has(event.requestId));
-  ordered.sort((left, right) => {
-    // Request order is selection order. An old request's teardown/snapshot
-    // can finish after /clear; wall-clock arrival must not select it again.
-    const a = left.requestId;
-    const b = right.requestId;
-    if (a && b && a !== b) {
-      if (/^\d+$/.test(a) && /^\d+$/.test(b)) return BigInt(a) < BigInt(b) ? -1 : 1;
-      if (a.startsWith('startup-thread-') && /^\d+$/.test(b)) return -1;
-      if (b.startsWith('startup-thread-') && /^\d+$/.test(a)) return 1;
+  const filtered = events.filter(event => event.threadId || !resolvedStarts.has(event.requestId));
+
+  // Build a strict total order that preserves numeric requestId order even when
+  // old requests finish late, without creating cycles against string requestIds.
+  const isNumericId = (id: string | undefined): id is string => Boolean(id && /^\d+$/.test(id));
+  const tierOf = (event: ThreadEvent): number =>
+    event.requestId?.startsWith('startup-thread-') ? 0 : 1;
+
+  interface SortEntry {
+    event: ThreadEvent;
+    tier: number;
+    numericId: bigint | null;
+    effectiveAtMs: number;
+    originalIndex: number;
+  }
+
+  const entries: SortEntry[] = filtered.map((event, originalIndex) => ({
+    event,
+    tier: tierOf(event),
+    numericId: isNumericId(event.requestId) ? BigInt(event.requestId) : null,
+    effectiveAtMs: event.atMs,
+    originalIndex,
+  }));
+
+  // Assign monotonically non-decreasing effective timestamps to numeric
+  // requests ordered by requestId so an earlier request arriving late never
+  // sorts after a later request or forms a cycle with string-ID events.
+  const numericEntries = entries
+    .filter((entry): entry is SortEntry & { numericId: bigint } => entry.tier === 1 && entry.numericId !== null)
+    .sort((left, right) => (left.numericId < right.numericId ? -1 : left.numericId > right.numericId ? 1 : left.event.atMs - right.event.atMs));
+  for (let i = numericEntries.length - 2; i >= 0; i--) {
+    if (numericEntries[i].effectiveAtMs > numericEntries[i + 1].effectiveAtMs) {
+      numericEntries[i].effectiveAtMs = numericEntries[i + 1].effectiveAtMs;
     }
-    return left.atMs - right.atMs;
+  }
+
+  entries.sort((left, right) => {
+    if (left.tier !== right.tier) return left.tier - right.tier;
+    if (left.effectiveAtMs !== right.effectiveAtMs) return left.effectiveAtMs - right.effectiveAtMs;
+    if (left.numericId !== null && right.numericId !== null && left.numericId !== right.numericId) {
+      return left.numericId < right.numericId ? -1 : 1;
+    }
+    if (left.event.atMs !== right.event.atMs) return left.event.atMs - right.event.atMs;
+    return left.originalIndex - right.originalIndex;
   });
+  const ordered = entries.map(entry => entry.event);
   const compacted: ThreadEvent[] = [];
   const forks = new Set<string>();
   for (const event of ordered) {
@@ -371,9 +404,15 @@ export class DaemonLedger {
       }
       if (this.processUuid && this.processUuid !== row.processUuid) {
         // PID reuse is a new server, even if its connection numbers repeat.
+        // Preserve connect timestamps near or after this new daemon's timestamp
+        // in case a new TUI's connect line arrived earlier in the same batch.
         pending.clear();
         this.connections.clear();
-        this.connectedAtMs.clear();
+        for (const [connectPid, atMs] of this.connectedAtMs) {
+          if (atMs < row.tsMs - CONNECT_TOLERANCE_MS) {
+            this.connectedAtMs.delete(connectPid);
+          }
+        }
         this.turns.clear();
       }
       this.processUuid = row.processUuid;
@@ -546,12 +585,16 @@ export function mapConnectionsToClients(
     .map(([id]) => id);
   candidates.sort((left, right) => left - right);
 
+  const ownerMatchesClient = (owner: DaemonClient, client: DaemonClient): boolean =>
+    owner.pid === client.pid &&
+    (!Number.isFinite(client.startMs) || owner.startMs === client.startMs);
+
   const pairs = new Map<string, number>();
   const taken = (id: number) => [...pairs.values()].includes(id);
   for (const client of clients) {
     const recorded = candidates.filter(id => {
       const owner = connections.get(id)?.owner;
-      return owner && owner.pid === client.pid && owner.startMs === client.startMs;
+      return owner && ownerMatchesClient(owner, client);
     });
     const pinned = fixed?.get(client.pid);
     if (recorded.length > 1 || (recorded.length && pinned !== undefined && pinned !== recorded[0])) continue;
@@ -560,7 +603,7 @@ export function mapConnectionsToClients(
     const firstMs = rememberedConnection?.firstMs;
     const owner = rememberedConnection?.owner;
     if (remembered !== undefined && candidates.includes(remembered) && !taken(remembered) &&
-      owner !== null && (!owner || (owner.pid === client.pid && owner.startMs === client.startMs)) &&
+      owner !== null && (!owner || ownerMatchesClient(owner, client)) &&
       [...(fixed?.values() ?? [])].filter(id => id === remembered).length <= 1 &&
       (!Number.isFinite(client.startMs) || (firstMs ?? 0) >= client.startMs - START_SLACK_MS)) {
       pairs.set(client.pid, remembered);
@@ -572,7 +615,8 @@ export function mapConnectionsToClients(
   const live = new Map(clients.map(client => [client.pid, client]));
   for (const [pid, connectedAt] of connectedAtMs) {
     const client = live.get(pid);
-    const resumeId = client && connectedAt >= client.startMs && connectedAt <= client.startMs + STARTUP_WINDOW_MS
+    const resumeId = client && (!Number.isFinite(client.startMs) ||
+      (connectedAt >= client.startMs - START_SLACK_MS && connectedAt <= client.startMs + STARTUP_WINDOW_MS))
       ? client.resumeId : undefined;
     const near = candidates.filter(id => matchesConnectLine(connections.get(id)!, connectedAt, resumeId));
     // A departed TUI can still own a historical connection. Its line must
@@ -587,8 +631,8 @@ export function mapConnectionsToClients(
     const connection = connections.get(id)!;
     const client = live.get(owner)!;
     const recorded = connection.owner;
-    if (recorded === null || (recorded && (recorded.pid !== owner || recorded.startMs !== client.startMs)) ||
-        connection.firstMs < client.startMs - START_SLACK_MS) continue;
+    if (recorded === null || (recorded && !ownerMatchesClient(recorded, client)) ||
+        (Number.isFinite(client.startMs) && connection.firstMs < client.startMs - START_SLACK_MS)) continue;
     for (const [pid, pairedId] of pairs) {
       if (pairedId === id && pid !== owner) pairs.delete(pid);
     }

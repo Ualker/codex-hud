@@ -12,9 +12,19 @@ if [[ -z "$session_name" ]]; then
     exit 0
 fi
 
-pane=$(tmux show-option -t "$session_name" -qv @codex_hud_pane)
-base_height=$(tmux show-option -t "$session_name" -qv @codex_hud_base_height)
-height=$(tmux show-option -t "$session_name" -qv @codex_hud_height)
+# Exact target (`=NAME:`) prevents prefix fallback if the session vanishes mid-hook.
+session_target="$session_name"
+if [[ "$session_target" != \$* && "$session_target" != =*: ]]; then
+    if [[ "$session_target" == =* ]]; then
+        session_target="${session_target}:"
+    else
+        session_target="=${session_target}:"
+    fi
+fi
+
+pane=$(tmux show-option -t "$session_target" -qv @codex_hud_pane 2>/dev/null) || exit 0
+base_height=$(tmux show-option -t "$session_target" -qv @codex_hud_base_height 2>/dev/null) || exit 0
+height=$(tmux show-option -t "$session_target" -qv @codex_hud_height 2>/dev/null) || exit 0
 
 is_positive_int() {
     [[ "$1" =~ ^[0-9]+$ ]] && [[ "$1" -gt 0 ]]
@@ -54,7 +64,7 @@ pane_exists_in_session() {
         return 1
     fi
 
-    tmux list-panes -t "$session_name" -F "#{pane_id}" 2>/dev/null | grep -Fx "$pane_id" >/dev/null
+    tmux list-panes -s -t "$session_target" -F "#{pane_id}" 2>/dev/null | grep -Fx "$pane_id" >/dev/null
 }
 
 if [[ -z "$pane" ]]; then
@@ -71,11 +81,11 @@ if [[ "$reason" == "pane-resized" ]]; then
         # does not create a manual override when more rows become available.
         window_height=$(tmux display -p -t "$pane" "#{window_height}" 2>/dev/null || true)
         if is_positive_int "$window_height" && (( current + 2 == window_height && height > current )); then
-            tmux set-option -t "$session_name" -q @codex_hud_height "$current"
+            tmux set-option -t "$session_target" -q @codex_hud_height "$current" 2>/dev/null || true
             exit 0
         fi
-        tmux set-option -t "$session_name" -q @codex_hud_manual_height "$current" \
-            \; set-option -t "$session_name" -q @codex_hud_height "$current"
+        tmux set-option -t "$session_target" -q @codex_hud_manual_height "$current" \
+            \; set-option -t "$session_target" -q @codex_hud_height "$current" 2>/dev/null || true
     fi
     exit 0
 fi
@@ -88,11 +98,11 @@ if [[ -z "$base_height" ]]; then
     exit 0
 fi
 
-auto=$(tmux show-option -t "$session_name" -qv @codex_hud_auto)
-adaptive=$(tmux show-option -t "$session_name" -qv @codex_hud_height_adaptive)
-max_height=$(tmux show-option -t "$session_name" -qv @codex_hud_height_max)
-min_height=$(tmux show-option -t "$session_name" -qv @codex_hud_height_min)
-stored_main_pane=$(tmux show-option -t "$session_name" -qv @codex_hud_main_pane)
+auto=$(tmux show-option -t "$session_target" -qv @codex_hud_auto 2>/dev/null) || exit 0
+adaptive=$(tmux show-option -t "$session_target" -qv @codex_hud_height_adaptive 2>/dev/null) || exit 0
+max_height=$(tmux show-option -t "$session_target" -qv @codex_hud_height_max 2>/dev/null) || exit 0
+min_height=$(tmux show-option -t "$session_target" -qv @codex_hud_height_min 2>/dev/null) || exit 0
+stored_main_pane=$(tmux show-option -t "$session_target" -qv @codex_hud_main_pane 2>/dev/null) || exit 0
 
 if [[ -z "$auto" ]]; then
     auto="${CODEX_HUD_HEIGHT_AUTO:-}"
@@ -148,7 +158,7 @@ fi
 # The HUD publishes the rows its content needs (src/utils/height-fit.ts);
 # in adaptive mode that is the target, clamped like every other, and the
 # width extras above no longer apply because the rows were measured.
-fit_height=$(tmux show-option -t "$session_name" -qv @codex_hud_fit_height)
+fit_height=$(tmux show-option -t "$session_target" -qv @codex_hud_fit_height 2>/dev/null) || exit 0
 if [[ "$adaptive" == "1" ]] && is_positive_int "$fit_height"; then
     target="$fit_height"
 fi
@@ -164,7 +174,7 @@ fi
 
 # Keep a manual size across terminal resizes. The HUD clears this only when
 # changed content resumes automatic fitting; physical window bounds still win.
-manual_height=$(tmux show-option -t "$session_name" -qv @codex_hud_manual_height)
+manual_height=$(tmux show-option -t "$session_target" -qv @codex_hud_manual_height 2>/dev/null) || exit 0
 if is_positive_int "$manual_height"; then
     target="$manual_height"
 fi
@@ -181,7 +191,7 @@ if pane_exists_in_session "$stored_main_pane"; then
     main_pane="$stored_main_pane"
 fi
 if [[ -z "$main_pane" ]]; then
-    main_pane=$(tmux list-panes -t "$session_name" -F "#{pane_id}" 2>/dev/null | grep -v "^${pane}$" | head -n1 || true)
+    main_pane=$(tmux list-panes -s -t "$session_target" -F "#{pane_id}" 2>/dev/null | grep -v "^${pane}$" | head -n1 || true)
 fi
 
 if [[ -n "$main_pane" ]]; then
@@ -192,9 +202,9 @@ if [[ -n "$main_pane" ]]; then
 fi
 
 if [[ "$adaptive" == "1" ]]; then
-    tmux set-option -t "$session_name" -q @codex_hud_base_height "$base_height"
+    tmux set-option -t "$session_target" -q @codex_hud_base_height "$base_height" 2>/dev/null || exit 0
 fi
-tmux set-option -t "$session_name" -q @codex_hud_height "$target"
+tmux set-option -t "$session_target" -q @codex_hud_height "$target" 2>/dev/null || exit 0
 
 if [[ -n "$current" && "$current" != "$target" ]]; then
     tmux resize-pane -t "$pane" -y "$target" 2>/dev/null || true

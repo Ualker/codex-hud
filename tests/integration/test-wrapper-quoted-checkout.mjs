@@ -16,9 +16,10 @@ try {
   // An isolated synthetic environment ensures a broken env invocation cannot
   // print any credential belonging to the developer or the agent runtime.
   const env = { PATH: process.env.PATH, HUD_DIR: checkout, SYNTHETIC_SECRET: 'DO_NOT_PRINT' };
-  const booleanStart = wrapper.indexOf('parse_boolean_setting() {');
-  const booleanEnd = wrapper.indexOf('\n}\n', booleanStart) + 3;
-  const script = `${wrapper.slice(booleanStart, booleanEnd)}\nHUD_PASSTHROUGH_ENV_VARS=()\ntmux() { return 0; }\n${wrapper.slice(start, end)}\nbuild_hud_pane_command "$HUD_DIR" '%1' 'codex-hud-fixture' '123' 'Prefix+H' '5' '120'`;
+  const common = fs.readFileSync(fileURLToPath(new URL('../../bin/lib/common.sh', import.meta.url)), 'utf8');
+  const booleanStart = common.indexOf('parse_boolean_setting() {');
+  const booleanEnd = common.indexOf('\n}\n', booleanStart) + 3;
+  const script = `${common.slice(booleanStart, booleanEnd)}\nHUD_PASSTHROUGH_ENV_VARS=()\ntmux() { return 0; }\n${wrapper.slice(start, end)}\nbuild_hud_pane_command "$HUD_DIR" '%1' 'codex-hud-fixture' '123' 'Prefix+H' '5' '120'`;
   const built = spawnSync('bash', ['-c', script], { env, encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   const ran = spawnSync('bash', ['-c', built.stdout], { env, encoding: 'utf8' });

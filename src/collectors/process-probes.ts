@@ -6,6 +6,10 @@ import { startProbe } from '../utils/probe-latency.js';
 const execute = promisify(execFile);
 const inFlight = new Map<string, Promise<string | null>>();
 const includeStarts = process.platform === 'darwin';
+// Older macOS versions (< 15) lack C.UTF-8; check /usr/share/locale once without spawning.
+const darwinUtf8Locale = includeStarts
+  ? (fs.existsSync('/usr/share/locale/C.UTF-8') ? 'C.UTF-8' : 'en_US.UTF-8')
+  : 'C.UTF-8';
 let startingTable: Promise<string | null> | undefined;
 let tableStarts: { births: ReadonlyMap<string, number>; startedAt: number; checkedAt: number } | undefined;
 
@@ -71,9 +75,9 @@ function probe(key: string, command: 'ps' | 'tmux', args: string[]): Promise<str
   if (withStarts) tableStarts = undefined;
   const request = execute(command, args, {
     encoding: 'utf8', timeout: 8000, maxBuffer: 10 * 1024 * 1024,
-    // Plain C escapes non-ASCII checkout paths on BSD ps. C.UTF-8 also
-    // keeps lstart in English for the timestamp parser.
-    ...(withStarts ? { env: { ...process.env, LC_ALL: 'C.UTF-8', LANG: 'C.UTF-8' } } : {}),
+    // Plain C escapes non-ASCII checkout paths on BSD ps. A UTF-8 locale
+    // also keeps lstart in English for the timestamp parser.
+    ...(withStarts ? { env: { ...process.env, LC_ALL: darwinUtf8Locale, LANG: darwinUtf8Locale } } : {}),
   }).then(({ stdout }) => withStarts ? extractStarts(stdout, startedAt) : stdout, () => null).finally(() => {
     inFlight.delete(key);
     finish();

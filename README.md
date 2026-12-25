@@ -77,17 +77,18 @@ HUD keys work while the HUD pane has focus. `Prefix+H` switches views from the m
 
 | Key | Action |
 | --- | --- |
-| `?` | Show the shortcuts for the current view first. Use `j/k` to page and `Esc` to close |
-| `i` | Inspect the target and faults. Single view includes binding source, confidence and check time. Page with `j/k` or the wheel for paths and per-window quota ages |
-| `r` | Rename this HUD; `Enter` saves, `Esc` cancels, `Ctrl+U` clears |
-| `a` | Open the active agents in the current single-session view. Page with `j/k`, arrow keys or the wheel |
-| `Esc` | Dismiss one layer at a time, from editing or a panel through search, peer list and filters, then return to Codex |
+| `?` | Show the shortcuts for the current view first. Use `j/k`, arrows, `Space`, or `PgUp`/`PgDn` to page and `Esc`/`q` to close |
+| `i` | Inspect the target and faults. Single view includes binding source, confidence, check time, multi-pane list, compacts, TTFT, cache hit rate, top tools, plan progress, and quota plan/credits. Page with `j/k`, arrows, `Space`, `PgUp`/`PgDn`, or the wheel |
+| `r` | Rename this HUD; supports cursor movement (`←`/`→`, `Home`/`End`, `Ctrl+A`/`E`), word edit (`Ctrl+W`/`Ctrl+K`/Option+Backspace), `Enter` saves, `Esc` cancels, `Ctrl+U` clears |
+| `a` | Open the active agents in the current single-session view. Page with `j/k`, arrows, `Space`, `PgUp`/`PgDn`, or the wheel; `Esc`/`q` closes |
+| `P` | Open the full plan checklist in single-session view. Page with `j/k`, arrows, `Space`, `PgUp`/`PgDn`, or the wheel; `Esc`/`q` closes |
+| `Esc` | Dismiss one layer at a time, from editing or a panel through search, peer list and filters, then return to Codex (`q` also closes help/info/agents/plan overlays) |
 | `Ctrl+T` | Switch single/overview |
 | `t` / `d` | Cycle tool detail / toggle full HUD detail |
 | `c` | Switch `standard` / `coexist` layout |
-| Click, `j` / `k`, arrows, wheel | Select any overview row, including sessions found only in logs. The selected row stays visible alongside alerts |
+| Click, double-click, `j` / `k`, arrows, wheel | Select any overview row (double-click opens live targets), including sessions found only in logs. Active subagent counts appear beside the phase; the selected row stays visible alongside alerts |
 | `Enter` | Open the selected session's live Codex pane or cmux tab. If the target changed or has no live HUD, the current terminal shows the reason. Use `i` for the session ID and rollout path |
-| `/` | Search visible titles, labels, projects, session IDs or tmux targets within the filter. `Enter` applies the search and selects the first match. Press it again to open. `Ctrl+U` clears the input |
+| `/` | Search visible titles, labels, projects, session IDs or tmux targets within the filter. Supports cursor editing and `↑`/`↓` (`Ctrl+P`/`N`) result preview; `Enter` applies the search and selects the highlighted match. Press `Enter` again to open. `Ctrl+U` clears the input |
 | `f` | From single view, show other live HUDs needing attention. In the regular overview, filter approvals, unanswered questions, failures, interruptions and unavailable logs, including log-only rows |
 | `u` / `m` | Show unread rows / toggle the selected row’s read state. Reading an item in the unread list advances to the next one |
 | `n` / `N` | Select the next / previous actionable row within the current search and filter. Press `Enter` to switch panes |
@@ -115,7 +116,7 @@ codex-hud --doctor --watch 60
 npm run bench
 ```
 
-HUD launch flags can appear in any order before Codex arguments, for example `codex-hud --new-session --label "API debugging"`.
+HUD launch flags can appear in any order before Codex arguments (both `--flag value` and `--flag=value` forms are accepted), for example `codex-hud --new-session --label="API debugging"`. `--attach` and `--new-session` cannot be combined.
 
 Short panes prioritize approvals, unanswered questions and exhausted quota windows. For eight seconds after a turn, the HUD summarizes tool calls and agents still running. A pending script shows its cell ID separately from terminal session IDs. While binding is pending, press `i` to see the reason, main pane, TUI process, connection and last check. Automatic height adjustments work while the main pane has focus and retry after delayed configuration or a failed resize.
 
@@ -383,6 +384,7 @@ shell's, so the wrapper bakes every consumed variable into the pane command.
 | `CODEX_HUD_SHOW_OTHER_AGENT_SKILLS` | `0` | Legacy compatibility; `.agents` is included in Codex inventory, not counted separately |
 | `CODEX_HUD_NOTIFY_CMD` | (unset) | Shell command run when a session starts needing a human — an approval wait, an interrupted turn, or a hit limit (`approval-needed` / `turn-interrupted` / `limit-reached`) — or finishes a turn of three minutes or longer (`turn-completed`, whose payload carries `turnDurationMs`; shorter turns end with you already watching); a turn Codex ends on an error fires `turn-failed` instead, whatever its length, with `turnDurationMs` and the provider's `error` (`code`, `message`) in the payload. The event JSON arrives on stdin and in `CODEX_HUD_EVENT_JSON`, the bare name in `CODEX_HUD_EVENT`. Fires on transitions only — the first observation after start or rebind seeds silently, and repeated observations of the same approval are limited to one notification per five minutes. Different pending calls/prompts in the same turn have independent approval identities. Example: `CODEX_HUD_NOTIFY_CMD='osascript -e "display notification \"$CODEX_HUD_EVENT\" with title \"codex-hud\""'` |
 | `CODEX_HUD_ASCII` | `0` | Use ASCII progress and status glyphs |
+| `CODEX_HUD_HYPERLINKS` | `1` | Set `0` to disable OSC 8 clickable terminal hyperlinks (also disabled automatically on basic terminals or `TERM=dumb`) |
 | `NO_COLOR` | (unset) | Disable ANSI colors when nonempty |
 | `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | Running-agent presentation timeout; positive safe integer milliseconds only |
 | `CODEX_HUD_CWD` | (unset) | Override working directory |

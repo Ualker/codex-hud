@@ -170,12 +170,17 @@ function dualSnapshot(fiveHourUsed, weeklyUsed, options = {}) {
 }
 
 {
-  // The projection describes the tracked block only.
+  // The projection describes the tracked block only, while tolerating
+  // small upstream resets_at jitter (seconds) within the same block.
   const tracker = new QuotaTrendTracker();
   tracker.observe(snapshot(50), at(-2 * HOUR));
-  tracker.observe(snapshot(60), at(0));
-  assert.equal(
+  tracker.observe(snapshot(60, RESETS_AT + 2), at(0));
+  assert.ok(
     tracker.projectWindow(weeklyWindow(60, RESETS_AT + 1), now),
+    'small resets_at jitter within the same block preserves the forecast'
+  );
+  assert.equal(
+    tracker.projectWindow(weeklyWindow(60, RESETS_AT + 3600), now),
     null,
     'a snapshot naming a different block gets no forecast'
   );

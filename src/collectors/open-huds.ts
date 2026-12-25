@@ -64,6 +64,7 @@ interface BoundPayload {
   likelyInterrupted?: boolean;
   codexExited?: boolean;
   freshPrompt?: boolean;
+  activeAgentCount?: number;
 }
 
 export interface OpenHudBinding {
@@ -98,6 +99,8 @@ export interface OpenHudBinding {
    * task's data must not remain visible while the new ID/rollout is pending.
    */
   freshPrompt?: boolean;
+  /** Visible active subagents owned by this HUD's root session. */
+  activeAgentCount?: number;
 }
 
 /** A pending row has pane identity, never a fabricated Codex session ID. */
@@ -133,7 +136,21 @@ const publishedValues = new Map<string, string>();
 let ownerStart: Promise<number | undefined> | undefined;
 
 function getOwnerStart(): Promise<number | undefined> {
-  return ownerStart ??= getProcessStartTimesMs([String(process.pid)]).then(starts => starts.get(String(process.pid)));
+  if (!ownerStart) {
+    const attempt = getProcessStartTimesMs([String(process.pid)])
+      .then((starts) => {
+        const value = starts.get(String(process.pid));
+        // Transient ps timeouts must not permanently strip ownerStartedAt.
+        if (value === undefined && ownerStart === attempt) ownerStart = undefined;
+        return value;
+      })
+      .catch(() => {
+        if (ownerStart === attempt) ownerStart = undefined;
+        return undefined;
+      });
+    ownerStart = attempt;
+  }
+  return ownerStart;
 }
 
 interface OwnerIdentity {
@@ -183,7 +200,8 @@ export async function publishHudBinding(
   codexExited: boolean = false,
   freshPrompt: boolean = false,
   label?: string,
-  previousSessionId?: string
+  previousSessionId?: string,
+  activeAgentCount?: number
 ): Promise<boolean> {
   if (!tmuxSession) {
     return true;
@@ -203,6 +221,7 @@ export async function publishHudBinding(
         ...(likelyInterrupted ? { likelyInterrupted: true } : {}),
         ...(codexExited ? { codexExited: true } : {}),
         ...(freshPrompt ? { freshPrompt: true } : {}),
+        ...(activeAgentCount && activeAgentCount > 0 ? { activeAgentCount } : {}),
       }
     : null;
   // Enqueue before awaiting the owner. The startup clear usually finds no
@@ -267,6 +286,7 @@ function decodeBinding(encoded: string): DecodedBinding | null {
       likelyInterrupted,
       codexExited,
       freshPrompt,
+      activeAgentCount,
       label,
       namespace,
       ownerPid,
@@ -295,6 +315,9 @@ function decodeBinding(encoded: string): DecodedBinding | null {
       ...(likelyInterrupted === true ? { likelyInterrupted: true } : {}),
       ...(codexExited === true ? { codexExited: true } : {}),
       ...(freshPrompt === true ? { freshPrompt: true } : {}),
+      ...(typeof activeAgentCount === 'number' && Number.isInteger(activeAgentCount) && activeAgentCount > 0
+        ? { activeAgentCount }
+        : {}),
     };
   } catch {
     // A HUD from a different build, or a hand-edited option.
@@ -310,7 +333,8 @@ function decodeBinding(encoded: string): DecodedBinding | null {
 export async function listOpenHudBindings(options: { strict?: boolean; namespace?: string } = {}): Promise<OpenHudBinding[]> {
   // A retained session option is not evidence that the owning HUD still
   // runs. Query identity and pane liveness in the same tmux snapshot.
-  const stdout = await tmux(['list-panes', '-a', '-F', `#{session_name} #{pane_id} #{pane_dead} #{@codex_hud_pane} #{${BOUND_OPTION}}`]);
+  // Use tab delimiters so tmux session names containing spaces survive parsing.
+  const stdout = await tmux(['list-panes', '-a', '-F', `#{session_name}\t#{pane_id}\t#{pane_dead}\t#{@codex_hud_pane}\t#{${BOUND_OPTION}}`]);
   if (stdout === null) {
     if (options.strict) throw new Error('Unable to refresh open HUD panes');
     return [];
@@ -319,10 +343,25 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
   const bindings: OpenHudBinding[] = [];
   const candidates: DecodedBinding[] = [];
   const expectedNamespace = options.namespace ?? getCodexDataNamespace();
-  for (const line of stdout.split('\n')) {
-    const match = /^(\S+) (%\d+) ([01]) (%\d+) (\S+)$/.exec(line.trim());
-    if (!match || match[2] !== match[4] || match[3] !== '0') continue;
-    const encoded = match[5];
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let sessionName: string;
+    let paneId: string;
+    let paneDead: string;
+    let hudPane: string;
+    let encoded: string;
+    if (line.includes('\t')) {
+      const parts = line.split('\t');
+      if (parts.length !== 5) continue;
+      [sessionName, paneId, paneDead, hudPane, encoded] = parts;
+      if (!/^%\d+$/.test(paneId) || !/^[01]$/.test(paneDead) || !/^%\d+$/.test(hudPane) || !/^\S+$/.test(encoded)) continue;
+    } else {
+      const match = /^(.+?) (%\d+) ([01]) (%\d+) (\S+)$/.exec(line);
+      if (!match) continue;
+      [, sessionName, paneId, paneDead, hudPane, encoded] = match;
+    }
+    if (paneId !== hudPane || paneDead !== '0') continue;
     // A tmux session with no HUD, or a HUD that is not bound, renders empty.
     if (!encoded) {
       continue;
@@ -331,8 +370,8 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
     if (!decoded || decoded.namespace !== expectedNamespace) {
       continue;
     }
-    if (decoded.tmuxSession !== match[1]) continue;
-    candidates.push({ ...decoded, tmuxPane: match[2] });
+    if (decoded.tmuxSession !== sessionName) continue;
+    candidates.push({ ...decoded, tmuxPane: paneId });
   }
   const owners = await liveOwners(candidates);
   for (const decoded of candidates) {

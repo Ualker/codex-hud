@@ -99,6 +99,7 @@ export class FileWatcher extends FileChanges {
     private paths: string[],
     private options: {
       usePolling?: boolean;
+      depth?: number;
       /** Only notify callbacks for paths accepted by this predicate. */
       filter?: (filePath: string) => boolean;
       /**
@@ -129,10 +130,17 @@ export class FileWatcher extends FileChanges {
     // parent directories were absent at startup. Rearm only those paths once
     // their parent exists; never watch the whole HOME as a workaround.
     const missingParents = new Set(this.paths.filter(file => !fs.existsSync(path.dirname(file))));
+    const initiallyPresent = new Set<string>();
+    if (missingParents.size > 0) {
+      for (const file of this.paths) {
+        if (!missingParents.has(file) && fs.existsSync(file)) initiallyPresent.add(file);
+      }
+    }
     const watcher = watch(this.paths, {
       persistent: true,
       ignoreInitial: missingParents.size === 0,
       usePolling: this.options.usePolling ?? false,
+      ...(this.options.depth !== undefined ? { depth: this.options.depth } : {}),
       interval: 1000,
       ...(this.options.awaitWriteFinish
         ? {
@@ -150,6 +158,9 @@ export class FileWatcher extends FileChanges {
     });
     for (const event of ['add', 'change', 'unlink'] as const) {
       watcher.on(event, file => {
+        // Avoid replaying initial 'add' events for already-existing sibling
+        // files when ignoreInitial was relaxed only for a missing parent.
+        if (event === 'add' && initiallyPresent.delete(file)) return;
         if (!this.options.filter || this.options.filter(file)) this.notify(file, event);
       });
     }
@@ -374,6 +385,7 @@ export function createSessionWatcher(): SessionDirectoryWatcher {
 export function createShellSnapshotWatcher(): FileWatcher {
   const snapshotsDir = path.join(getCodexHome(), 'shell_snapshots');
   return new FileWatcher([snapshotsDir], {
+    depth: 0,
     filter: (filePath) => filePath.endsWith('.sh'),
   });
 }

@@ -23,9 +23,23 @@
 
 set -e
 
-# Configuration
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Configuration (resolve symlinks so npm link / /usr/local/bin wrappers work)
+_hud_src="${BASH_SOURCE[0]}"
+if [[ -L "$_hud_src" ]]; then
+    while [[ -L "$_hud_src" ]]; do
+        _hud_dir="$(cd -P "$(dirname "$_hud_src")" && pwd)"
+        _hud_tgt="$(readlink "$_hud_src")"
+        case "$_hud_tgt" in /*) _hud_src="$_hud_tgt" ;; *) _hud_src="$_hud_dir/$_hud_tgt" ;; esac
+    done
+    SCRIPT_DIR="$(cd -P "$(dirname "$_hud_src")" && pwd)"
+else
+    SCRIPT_DIR="$(cd "$(dirname "$_hud_src")" && pwd)"
+fi
 HUD_DIR="$(dirname "$SCRIPT_DIR")"
+unset _hud_src _hud_dir _hud_tgt
+source "$SCRIPT_DIR/lib/common.sh"
+source "$SCRIPT_DIR/lib/cmux.sh"
+HUD_UTF8_LOCALE="$(detect_utf8_locale)"
 HUD_HEIGHT="${CODEX_HUD_HEIGHT:-}"
 HUD_HEIGHT_EXPLICIT="0"
 if [[ -n "$HUD_HEIGHT" ]]; then
@@ -50,73 +64,6 @@ CLAIMED_MAIN_PANE=""
 SESSION_CREATED=false
 DATA_NAMESPACE=""
 REMOTE_AUTH_ENV=""
-
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
-
-# Print error message and exit
-error() {
-    echo -e "${RED}Error:${NC} $1" >&2
-    exit 1
-}
-
-# Print warning message
-warn() {
-    echo -e "${YELLOW}Warning:${NC} $1" >&2
-}
-
-# Print info message
-info() {
-    echo -e "${GREEN}Info:${NC} $1"
-}
-
-# Print step message
-step() {
-    echo -e "${BLUE}==>${NC} $1"
-}
-
-# Check if a command exists
-command_exists() {
-    command -v "$1" >/dev/null 2>&1
-}
-
-parse_boolean_setting() {
-    local name="$1"
-    local raw="$2"
-    local default_value="$3"
-
-    if [[ -z "$raw" ]]; then
-        echo "$default_value"
-        return 0
-    fi
-
-    local lowered
-    lowered=$(printf "%s" "$raw" | tr '[:upper:]' '[:lower:]')
-
-    case "$lowered" in
-        1|true|on|yes)
-            echo "1"
-            ;;
-        0|false|off|no)
-            echo "0"
-            ;;
-        *)
-            echo "Error: $name must be one of: 1, 0, true, false, on, off, yes, no (got: $raw)" >&2
-            return 1
-            ;;
-    esac
-}
-
-node_version_supported() {
-    node -e '
-const [major, minor] = process.versions.node.split(".").map(Number);
-process.exit(major > 20 || (major === 20 && minor >= 19) ? 0 : 1);
-' >/dev/null 2>&1
-}
 
 resolve_attach_policy() {
     local has_codex_args="${1:-0}"
@@ -224,36 +171,12 @@ LEGACY_SESSION_PREFIX="codex-hud-${SESSION_HASH}"
 SESSION_PREFIX="codex-hud-${PROJECT_SLUG}-${SESSION_HASH}"
 SESSION_NAME="${SESSION_PREFIX}-$(date +%Y%m%d%H%M%S)-$$"
 
-prepare_cmux_codex_hook_router() {
-    [[ -n "${CMUX_SURFACE_ID:-}" && "${CMUX_CODEX_HOOKS_DISABLED:-}" != "1" ]] || return 0
-
-    local hook_router="${CMUX_CODEX_HOOK_ROUTER:-}"
-    [[ -n "$hook_router" && -x "$hook_router" && "$hook_router" != "$SCRIPT_DIR/codex-hud" ]] || return 0
-
-    # Make every cmux wrapper invocation pass through the user-owned inject
-    # guard, even when the launching shell still carries the app-bundled CLI.
-    # Preserve one explicit real CLI so the router cannot recurse into itself.
-    local current_bundled_cli="${CMUX_BUNDLED_CLI_PATH:-}"
-    local current_real_cli="${CMUX_LIVE_TMUX_CONTEXT_REAL_CLI:-}"
-    if [[ -z "$current_real_cli" || "$current_real_cli" == "$hook_router" || ! -x "$current_real_cli" ]]; then
-        if [[ -n "$current_bundled_cli" && "$current_bundled_cli" != "$hook_router" && -x "$current_bundled_cli" ]]; then
-            current_real_cli="$current_bundled_cli"
-        elif [[ -x "/Applications/cmux.app/Contents/Resources/bin/cmux" ]]; then
-            current_real_cli="/Applications/cmux.app/Contents/Resources/bin/cmux"
-        fi
-    fi
-    if [[ -n "$current_real_cli" && "$current_real_cli" != "$hook_router" ]]; then
-        export CMUX_LIVE_TMUX_CONTEXT_REAL_CLI="$current_real_cli"
-    fi
-    export CMUX_BUNDLED_CLI_PATH="$hook_router"
-}
-
 resolve_codex_cli() {
     if [[ "${CMUX_CODEX_HOOKS_DISABLED:-}" != "1" ]]; then
         prepare_cmux_codex_hook_router
         local cmux_shim="${CMUX_CODEX_WRAPPER_SHIM:-}"
         if [[ -n "$cmux_shim" ]]; then
-            if [[ -x "$cmux_shim" && "$cmux_shim" != "$SCRIPT_DIR/codex-hud" ]]; then
+            if [[ -x "$cmux_shim" && ! "$cmux_shim" -ef "$SCRIPT_DIR/codex-hud" ]]; then
                 CODEX_CLI_PATH="$cmux_shim"
                 return 0
             fi
@@ -307,165 +230,10 @@ resolve_codex_cli() {
 
 Install Codex CLI from: https://github.com/openai/codex"
     fi
-    if [[ "$path" == "$SCRIPT_DIR/codex-hud" ]]; then
+    if [[ "$path" -ef "$SCRIPT_DIR/codex-hud" ]]; then
         error "codex resolves to codex-hud wrapper. Fix your alias to point to the real codex CLI."
     fi
     CODEX_CLI_PATH="$path"
-}
-
-cmux_session_variable() {
-    case "$1" in
-        CMUX_CODEX_PID|CMUX_CODEX_HOOK_CMUX_BIN|CMUX_AGENT_LAUNCH_*|\
-        CMUX_SESSION_OUTER_ZSH|CMUX_SESSION_PLAN|\
-        CMUX_SOCKET_CAPABILITY|CMUX_SOCKET_PASSWORD) return 1 ;;
-        *) return 0 ;;
-    esac
-}
-
-cmux_preserve_global_variable() {
-    case "$1" in
-        CMUX_*_HOOKS_DISABLED|CMUX_CLAUDE_INTEGRATION_DISABLED|\
-        CMUX_SOCKET_CAPABILITY|CMUX_SOCKET_PASSWORD) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-tmux_config_quote() {
-    local value="$1"
-    value="${value//\\/\\\\}"
-    value="${value//\"/\\\"}"
-    value="${value//\$/\\\$}"
-    if [[ "$value" == \~* ]]; then
-        value="\\$value"
-    fi
-    printf '"%s"' "$value"
-}
-
-# Deliver socket credentials via tmux stdin (source-file -) so secrets never
-# appear in process argv (`ps`).
-apply_cmux_secret_environment_to_session() {
-    local name config=""
-    for name in CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
-        if [[ -n "${!name:-}" ]]; then
-            config+="set-environment -t $(tmux_config_quote "=$SESSION_NAME") ${name} $(tmux_config_quote "${!name}")"$'\n'
-        fi
-    done
-    if [[ -n "$config" ]]; then
-        printf '%s' "$config" | tmux source-file -
-    fi
-}
-# Get zsh rc file location (respects ZDOTDIR when set)
-get_zsh_rc_file() {
-    if [[ -n "${ZDOTDIR:-}" ]]; then
-        echo "$ZDOTDIR/.zshrc"
-        return 0
-    fi
-    echo "$HOME/.zshrc"
-}
-
-# Get the RC file for the current shell
-get_shell_rc_file() {
-    local shell_name
-    shell_name=$(basename "$SHELL")
-    case "$shell_name" in
-        bash)
-            if [[ -f "$HOME/.bashrc" ]]; then
-                echo "$HOME/.bashrc"
-            elif [[ -f "$HOME/.bash_profile" ]]; then
-                echo "$HOME/.bash_profile"
-            else
-                echo "$HOME/.bashrc"
-            fi
-            ;;
-        zsh)
-            get_zsh_rc_file
-            ;;
-        fish)
-            echo "$HOME/.config/fish/config.fish"
-            ;;
-        *)
-            echo ""
-            ;;
-    esac
-}
-
-# Detect OS and package manager
-detect_os() {
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        echo "macos"
-    elif [[ -f /etc/debian_version ]]; then
-        echo "debian"
-    elif [[ -f /etc/redhat-release ]]; then
-        echo "redhat"
-    elif [[ -f /etc/arch-release ]]; then
-        echo "arch"
-    elif [[ -f /etc/alpine-release ]]; then
-        echo "alpine"
-    else
-        echo "unknown"
-    fi
-}
-
-# Install tmux automatically
-install_tmux() {
-    local os
-    os=$(detect_os)
-    
-    step "Installing tmux..."
-    
-    case "$os" in
-        macos)
-            if command_exists brew; then
-                brew install tmux
-            else
-                error "Homebrew not found. Please install Homebrew first: https://brew.sh"
-            fi
-            ;;
-        debian)
-            if command_exists sudo; then
-                sudo apt-get update && sudo apt-get install -y tmux
-            else
-                apt-get update && apt-get install -y tmux
-            fi
-            ;;
-        redhat)
-            if command_exists sudo; then
-                sudo yum install -y tmux || sudo dnf install -y tmux
-            else
-                yum install -y tmux || dnf install -y tmux
-            fi
-            ;;
-        arch)
-            if command_exists sudo; then
-                sudo pacman -S --noconfirm tmux
-            else
-                pacman -S --noconfirm tmux
-            fi
-            ;;
-        alpine)
-            if command_exists sudo; then
-                sudo apk add tmux
-            else
-                apk add tmux
-            fi
-            ;;
-        *)
-            error "Could not detect OS for automatic tmux installation.
-
-Please install tmux manually:
-  Linux (Debian/Ubuntu): sudo apt install tmux
-  Linux (RHEL/CentOS):   sudo yum install tmux
-  Linux (Arch):          sudo pacman -S tmux
-  macOS:                 brew install tmux"
-            ;;
-    esac
-    
-    # Verify installation
-    if command_exists tmux; then
-        info "tmux installed successfully!"
-    else
-        error "tmux installation failed. Please install manually."
-    fi
 }
 
 # Check dependencies (with auto-install for tmux)
@@ -474,9 +242,12 @@ check_dependencies() {
     if ! command_exists tmux; then
         warn "tmux is not installed."
         echo ""
-        read -p "Would you like to install tmux automatically? [Y/n] " -n 1 -r
-        echo ""
-        if [[ $REPLY =~ ^[Yy]$ ]] || [[ -z $REPLY ]]; then
+        local REPLY="n"
+        if [[ -t 0 ]]; then
+            read -p "Would you like to install tmux automatically? [Y/n] " -n 1 -r || REPLY="n"
+            echo ""
+        fi
+        if [[ $REPLY =~ ^[Yy]$ ]] || [[ -t 0 && -z $REPLY ]]; then
             install_tmux
         else
             error "tmux is required for codex-hud. Please install it manually."
@@ -597,7 +368,11 @@ prepare_remote_auth() {
             error "--remote-auth-token-env requires a dedicated token variable" ;;
     esac
     unset REMOTE_AUTH_VALUE
-    REMOTE_AUTH_VALUE=$(printenv "$REMOTE_AUTH_ENV") || error "Missing --remote-auth-token-env variable: $REMOTE_AUTH_ENV"
+    # Append a sentinel character so command substitution does not silently
+    # strip trailing newlines from the token value before validation.
+    local raw_auth
+    raw_auth=$(printenv "$REMOTE_AUTH_ENV" && printf 'x') || error "Missing --remote-auth-token-env variable: $REMOTE_AUTH_ENV"
+    REMOTE_AUTH_VALUE="${raw_auth%$'\n'x}"
     [[ -n "$REMOTE_AUTH_VALUE" && "$REMOTE_AUTH_VALUE" != *$'\n'* && "$REMOTE_AUTH_VALUE" != *$'\r'* ]] ||
         error "Expected a non-empty single-line --remote-auth-token-env value"
     unset "$REMOTE_AUTH_ENV"
@@ -866,6 +641,12 @@ parse_control_args() {
     shift
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
+            --target=*)
+                local target_val="${1#*=}"
+                [[ -n "$target_val" && "$target_val" != --* ]] || error '--target requires a session name or pane ID'
+                [[ -z "$CONTROL_TARGET" ]] || error '--target may only be specified once'
+                CONTROL_TARGET="$target_val"
+                ;;
             --target)
                 [[ "$#" -ge 2 && -n "$2" && "$2" != --* ]] || error '--target requires a session name or pane ID'
                 [[ -z "$CONTROL_TARGET" ]] || error '--target may only be specified once'
@@ -935,9 +716,9 @@ hud_session_checkout() {
 }
 
 install_resize_hook() {
-    local session="$1" hook="$2" command="$3" alternate="$4"
+    local session="$1" hook="$2" command="$3" legacy_c="${4:-}" legacy_utf8="${5:-}"
     local hooks inherited=0 slot previous index next=0 installed=0
-    hooks=$(LC_ALL=C.UTF-8 tmux show-hooks -t "$session" "$hook" 2>/dev/null) || return 1
+    hooks=$(LC_ALL="$HUD_UTF8_LOCALE" tmux show-hooks -t "$session" "$hook" 2>/dev/null) || return 1
     if [[ -z "$hooks" ]]; then
         # Creating a local hook array shadows the global array in tmux.
         hooks=$(tmux show-hooks -g "$hook" 2>/dev/null) || return 1
@@ -949,13 +730,15 @@ install_resize_hook() {
         if [[ "$inherited" == 1 ]]; then
             tmux set-hook -t "$session" "$slot" "$previous" || return 1
         fi
-        # Includes slot zero installed by older wrappers. A user's command
-        # that only mentions the same helper remains an independent hook.
-        if [[ "$previous" == "$command" || "$previous" == "$alternate" ]]; then
+        # Replace legacy %q hooks with the current POSIX-quoted command and
+        # deduplicate exact matches; user hooks mentioning the helper stay intact.
+        if [[ "$previous" == "$command" ]]; then
             if [[ "$installed" == 1 ]]; then
                 tmux set-hook -u -t "$session" "$slot" || return 1
             fi
             installed=1
+        elif [[ ( -n "$legacy_c" && "$previous" == "$legacy_c" ) || ( -n "$legacy_utf8" && "$previous" == "$legacy_utf8" ) ]]; then
+            tmux set-hook -u -t "$session" "$slot" || return 1
         fi
         (( next > index )) || next=$((index + 1))
     done <<< "$hooks"
@@ -1087,15 +870,16 @@ set_fixed_hud_height() {
         tmux resize-pane -t "$hud_pane_id" -y "$height" 2>/dev/null || true
     fi
 
-    local hook_cmd alternate reason hook
+    local hook_cmd legacy_c legacy_utf8 reason hook
     if [[ -x "$resize_helper" ]]; then
         source "$SCRIPT_DIR/lib/tmux-session.sh"
         for reason in client-resized pane-resized; do
             hook="$reason"
             [[ "$reason" != pane-resized ]] || hook=after-resize-pane
-            hook_cmd=$(LC_ALL=C resize_hook_command "$resize_helper" "$session_name" "$reason") || return 1
-            alternate=$(LC_ALL=C.UTF-8 resize_hook_command "$resize_helper" "$session_name" "$reason") || return 1
-            install_resize_hook "$session_name" "$hook" "$hook_cmd" "$alternate" || true
+            hook_cmd=$(resize_hook_command "$resize_helper" "$session_name" "$reason") || return 1
+            legacy_c=$(LC_ALL=C; legacy_resize_hook_command "$resize_helper" "$session_name" "$reason") || return 1
+            legacy_utf8=$(LC_ALL="$HUD_UTF8_LOCALE"; legacy_resize_hook_command "$resize_helper" "$session_name" "$reason") || return 1
+            install_resize_hook "$session_name" "$hook" "$hook_cmd" "$legacy_c" "$legacy_utf8" || true
         done
     fi
 }
@@ -1330,8 +1114,10 @@ create_session() {
     
     # Publish the reservation in the same command queue as creation, before
     # any other launcher can see this detached, still-incomplete session.
+    # Strip cmux secret/bootstrap vars before new-session so a newly booted
+    # tmux server cannot absorb raw credentials into its global environment.
     CLAIMED_SESSION="=$SESSION_NAME"
-    tmux new-session -d -s "$SESSION_NAME" -x "$term_width" -y "$term_height" \; \
+    tmux_new_session_isolated new-session -d -s "$SESSION_NAME" -x "$term_width" -y "$term_height" \; \
         set-option -t "$CLAIMED_SESSION:" @codex_hud_attach_owner "$ATTACH_OWNER"
     SESSION_CREATED="true"
     tmux set-option -q -t "$SESSION_NAME" @codex_hud_root "$HUD_DIR"
@@ -1828,7 +1614,7 @@ list_sessions() {
             fi
         done <<< "$rows" | LC_ALL=C sort -t '|' -k1,1n -k2.2,2n -k3,3 | tail -n1 | cut -d'|' -f3
     )
-    process_table=$(ps -axww -o pid=,ppid=,etime=,comm=,command= 2>/dev/null) || process_table=""
+    process_table=$(ps -axww -o pid=,ppid=,etime=,command= 2>/dev/null) || process_table=""
     outdated=$(node "$SCRIPT_DIR/lib/reload-check.mjs" --list "$HUD_DIR" <<< "$panes") || outdated=""
 
     while IFS='|' read -r name main_pane hud_pane attached created session_id marker stored; do
@@ -2206,30 +1992,27 @@ resolve_hud_node_pid() {
     fi
 
     local process_row
-    process_row=$(ps -axww -o pid=,ppid=,etime=,comm=,command= 2>/dev/null | hud_process_from_table "$pane_pid") || return 1
+    process_row=$(ps -axww -o pid=,ppid=,etime=,command= 2>/dev/null | hud_process_from_table "$pane_pid") || return 1
     [[ -n "$process_row" ]] || return 1
     printf '%s\n' "${process_row%% *}"
 }
 
-# Read one process snapshot (pid, ppid, etime, comm, command). Index children
-# once, then visit only the pane's descendants. A fixed NR-by-NR scan made
-# controls take seconds on a busy host even when the pane itself was Node.
+# Read one process snapshot (pid, ppid, etime, command). Index children once,
+# then visit only the pane's descendants. Omit `comm=` so macOS 16-byte comm
+# truncation and Node paths containing spaces (e.g. Application Support/fnm)
+# never break renderer matching.
 hud_process_from_table() {
     [[ "$1" =~ ^[0-9]+$ ]] || return 1
-    awk -v root="$1" '
+    LC_ALL=C awk -v root="$1" '
         {
             pid = $1
             parent = $2
             elapsed[pid] = $3
-            executable = $4
-            sub(/^.*\//, "", executable)
-            command_executable = $5
-            sub(/^.*\//, "", command_executable)
             command = ""
-            for (field = 5; field <= NF; field++) {
-                command = command (field == 5 ? "" : " ") $field
+            for (field = 4; field <= NF; field++) {
+                command = command (field == 4 ? "" : " ") $field
             }
-            is_hud[pid] = (executable == "node" || executable == "nodejs" || command_executable == "node" || command_executable == "nodejs") && command ~ /\/dist\/index[.]js([[:space:]]|$)/
+            is_hud[pid] = (command ~ /(^|\/)node(js)?[[:space:]]+.*\/dist\/index[.]js([[:space:]]|$)/)
             sibling[pid] = child[parent]
             child[parent] = pid
         }
@@ -2317,26 +2100,42 @@ show_hud_version() {
 
 # HUD options precede Codex arguments, whose own parsing remains untouched.
 while [[ "$#" -gt 0 ]]; do
-    case "$1" in
+    _opt="$1"
+    _val=""
+    _step=2
+    case "$_opt" in
         --attach) FORCE_ATTACH="1"; shift; continue ;;
         --new-session) FORCE_NEW_SESSION="1"; shift; continue ;;
-        --label|--layout|--tmux-style) [[ "$#" -ge 2 ]] || error "$1 requires a value" ;;
+        --label=*|--layout=*|--tmux-style=*)
+            _val="${_opt#*=}"
+            _opt="${_opt%%=*}"
+            _step=1
+            ;;
+        --label|--layout|--tmux-style)
+            [[ "$#" -ge 2 ]] || error "$_opt requires a value"
+            _val="$2"
+            ;;
         *) break ;;
     esac
-    case "$1" in
-        --label) export CODEX_HUD_LABEL="$2" ;;
+    case "$_opt" in
+        --label) export CODEX_HUD_LABEL="$_val" ;;
         --layout)
-            [[ "$2" == standard || "$2" == coexist ]] || error "--layout must be standard or coexist"
-            export CODEX_HUD_LAYOUT="$2" ;;
+            [[ "$_val" == standard || "$_val" == coexist ]] || error "--layout must be standard or coexist"
+            export CODEX_HUD_LAYOUT="$_val" ;;
         --tmux-style)
-            case "$2" in
+            case "$_val" in
                 default|blue-purple|blue-purple-light) ;;
                 *) error "--tmux-style must be default, blue-purple, or blue-purple-light" ;;
             esac
-            export CODEX_HUD_TMUX_STYLE="$2" ;;
+            export CODEX_HUD_TMUX_STYLE="$_val" ;;
     esac
-    shift 2
+    shift "$_step"
 done
+unset _opt _val _step
+
+if [[ "$FORCE_ATTACH" == 1 && "$FORCE_NEW_SESSION" == 1 ]]; then
+    error "--attach and --new-session cannot be combined"
+fi
 
 # Once a launch flag is present, the remaining arguments belong to Codex.
 # In particular a later --kill must never turn a launch into a HUD command.

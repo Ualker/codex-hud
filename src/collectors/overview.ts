@@ -67,11 +67,15 @@ function applyPaneState(row: SessionOverviewItem, bindings: OpenHudBinding[] | u
     ? { ...row.turnActivity, phase: row.rolloutPhase } : row.turnActivity;
   const watching = bindings?.filter(pane => !pane.codexExited && !pane.freshPrompt);
   const exited = !!bindings?.length && bindings.every(pane => pane.codexExited);
+  const activeAgentCount = exited
+    ? 0
+    : Math.max(0, ...(watching ?? []).map(pane => pane.activeAgentCount ?? 0));
   return {
     ...row, targets: paneTargets(bindings),
     turnActivity: withDetectorPhases(activity, watching?.some(pane => pane.approvalNeeded) === true,
       watching?.some(pane => pane.likelyInterrupted) === true, exited, row.lastActivityAt, now),
     pendingQuestionCount: exited ? 0 : row.rolloutPendingQuestionCount,
+    ...(activeAgentCount > 0 ? { activeAgentCount } : { activeAgentCount: undefined }),
   };
 }
 
@@ -91,6 +95,9 @@ export class OverviewCollector {
   constructor(private options: { shared?: boolean; now?: () => number } = {}) {}
 
   noteRolloutChanged(file?: string): void {
+    // Ignore non-rollout files (e.g. shell snapshots) so they never poison
+    // shared overview snapshot adoption.
+    if (file && !file.endsWith('.jsonl')) return;
     if (file) this.discovery.noteFileChange(file, (this.options.now ?? Date.now)());
     if (!file || (this.changedFiles && this.changedFiles.size >= 256)) this.changedFiles = null;
     else this.changedFiles?.add(file);

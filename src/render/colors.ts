@@ -41,32 +41,62 @@ export const colors = {
   brightCyan: (text: string) => ansi('96', text),
   brightWhite: (text: string) => ansi('97', text),
   
-  // Semantic colors
+  // Semantic styles (NO_COLOR disables all SGR sequences; dim stays disabled in HIGH_CONTRAST)
   dim: (text: string) => HIGH_CONTRAST ? text : ansi('2', text),
   bold: (text: string) => ansi('1', text),
   italic: (text: string) => ansi('3', text),
   underline: (text: string) => ansi('4', text.replace(/\x1b\[0m/g, '\x1b[0m\x1b[4m')),
   inverse: (text: string) => ansi('7', text.replace(/\x1b\[0m/g, '\x1b[0m\x1b[7m')),
+  background: (code: string, text: string) =>
+    COLOR_ENABLED ? `${ESC}${code}m${text.replace(/\x1b\[0m/g, `\x1b[0m${ESC}${code}m`)}${RESET}` : text,
 };
 
 // Keep ordinary content neutral. Color signals activity or a state requiring
 // attention, rather than giving each kind of metadata its own bright hue.
 const palettes = new Map([
-  ['blue-purple', { activity: '38;2;146;180;255', model: '38;2;185;163;227' }],
-  ['blue-purple-light', { activity: '38;2;36;79;153', model: '38;2;104;67;139' }],
+  ['blue-purple', { activity: '38;2;146;180;255', model: '38;2;185;163;227', selectionBg: '48;2;36;44;66' }],
+  ['blue-purple-light', { activity: '38;2;36;79;153', model: '38;2;104;67;139', selectionBg: '48;2;226;234;248' }],
 ]);
 // Classic terminals can interpret the RGB parameters as separate SGR
 // attributes. Keep semantic colors and use the base ANSI palette there.
 const basicTerminal = /^(?:ansi|linux|vt\d+|screen|tmux|xterm|rxvt)(?:-color)?$/i.test(process.env.TERM ?? '') &&
   !/^(?:truecolor|24bit)$/i.test(process.env.COLORTERM ?? '');
-const palette = basicTerminal ? undefined : palettes.get(process.env.CODEX_HUD_THEME ?? process.env.CODEX_HUD_TMUX_STYLE ?? '');
+const themeName = process.env.CODEX_HUD_THEME ?? process.env.CODEX_HUD_TMUX_STYLE ?? '';
+const palette = basicTerminal ? undefined : palettes.get(themeName);
 const foreground = (text: string) => text;
 const accentMark = (text: string) => ansi(palette?.activity ?? '36', text);
 const accent = HIGH_CONTRAST ? foreground : accentMark;
 const secondaryAccent = HIGH_CONTRAST ? foreground : (text: string) => ansi(palette?.model ?? '36', text);
 
+function detectTerminalTone(): 'dark' | 'light' | undefined {
+  const fgbg = process.env.COLORFGBG;
+  if (!fgbg) return undefined;
+  const bg = Number(fgbg.split(';').pop());
+  if (!Number.isInteger(bg)) return undefined;
+  return bg >= 7 && bg !== 8 ? 'light' : 'dark';
+}
+
+const terminalTone = detectTerminalTone();
+
+// Soft background highlight preserves semantic foreground colors and avoids
+// colliding with progress-bar tracks (▁) or OSC 8 link underlines. When the
+// terminal background polarity is unknown in the default theme, rely on the
+// bold accent indicator + highlighted title instead of guessing a dark/light bg.
+export const HAS_SELECTION_BACKGROUND = Boolean(
+  !HIGH_CONTRAST && COLOR_ENABLED && !basicTerminal && (palette?.selectionBg || terminalTone)
+);
+
+const selectionStyle = (text: string): string => {
+  if (HIGH_CONTRAST) return colors.inverse(text);
+  if (!COLOR_ENABLED) return colors.bold(text);
+  if (palette?.selectionBg) return colors.background(palette.selectionBg, text);
+  if (!basicTerminal && terminalTone === 'dark') return colors.background('48;5;237', text);
+  if (!basicTerminal && terminalTone === 'light') return colors.background('48;5;254', text);
+  return text;
+};
+
 export const theme = {
-  selection: HIGH_CONTRAST ? colors.inverse : colors.underline,
+  selection: selectionStyle,
   // Model and primary info
   model: secondaryAccent,
   modelBracket: colors.dim,
@@ -161,7 +191,9 @@ export const icons = {
   check: ASCII_MODE ? 'OK' : '✓',
   cross: ASCII_MODE ? 'X' : '✗',
   running: ASCII_MODE ? '|' : '●',       // In-progress marker
-  spinner: ASCII_MODE ? ['|', '/', '-', '\\'] : ['●', '·'],
+  // Alternate filled and hollow circles so the spinner stays legible and
+  // never collides with the inline dot separator `·`.
+  spinner: ASCII_MODE ? ['|', '/', '-', '\\'] : ['●', '○'],
   pause: ASCII_MODE ? 'II' : '▲',
   
   // Info
@@ -240,8 +272,17 @@ function graphemeWidth(grapheme: string): number {
       codePoint === 0 ||
       codePoint < 32 ||
       (codePoint >= 0x7f && codePoint < 0xa0) ||
-      codePoint === 0x200d ||
+      codePoint === 0x00ad ||
+      codePoint === 0x034f ||
+      codePoint === 0x061c ||
+      (codePoint >= 0x1160 && codePoint <= 0x11ff) ||
+      (codePoint >= 0x200b && codePoint <= 0x200f) ||
+      (codePoint >= 0x202a && codePoint <= 0x202e) ||
+      (codePoint >= 0x2060 && codePoint <= 0x206f) ||
+      (codePoint >= 0xd7b0 && codePoint <= 0xd7ff) ||
       (codePoint >= 0xfe00 && codePoint <= 0xfe0f) ||
+      codePoint === 0xfeff ||
+      (codePoint >= 0xe0000 && codePoint <= 0xe01ef) ||
       /\p{Mark}/u.test(character)
     ) {
       continue;
@@ -328,7 +369,9 @@ export function truncate(text: string, maxWidth: number, ellipsis = '…'): stri
   // stripAnsi is idempotent, so the memoized visualLength gives the same
   // width as plainVisualLength here and shares its cache.
   if (visualLength(stripped) <= maxWidth) return text;
-  const limit = Math.max(0, maxWidth - plainVisualLength(ellipsis));
+  const ellipsisWidth = plainVisualLength(ellipsis);
+  const useEllipsis = ellipsisWidth <= maxWidth ? ellipsis : '';
+  const limit = Math.max(0, maxWidth - plainVisualLength(useEllipsis));
   let output = '';
   let width = 0;
   for (const grapheme of segmentGraphemes(stripped)) {
@@ -339,7 +382,7 @@ export function truncate(text: string, maxWidth: number, ellipsis = '…'): stri
     output += grapheme;
     width += nextWidth;
   }
-  return output + ellipsis;
+  return output + useEllipsis;
 }
 
 /**
@@ -352,7 +395,8 @@ export function truncateStart(text: string, maxWidth: number, ellipsis = '…'):
   if (maxWidth <= 0) return '';
 
   const ellipsisWidth = plainVisualLength(ellipsis);
-  const limit = Math.max(0, maxWidth - ellipsisWidth);
+  const useEllipsis = ellipsisWidth <= maxWidth ? ellipsis : '';
+  const limit = Math.max(0, maxWidth - plainVisualLength(useEllipsis));
   const graphemes = segmentGraphemes(stripped);
   let output = '';
   let width = 0;
@@ -365,7 +409,7 @@ export function truncateStart(text: string, maxWidth: number, ellipsis = '…'):
     output = grapheme + output;
     width += nextWidth;
   }
-  return ellipsis + output;
+  return useEllipsis + output;
 }
 
 /**
@@ -377,7 +421,9 @@ export function truncateAnsi(text: string, maxWidth: number, ellipsis = '…'): 
   if (maxWidth <= 0) return '';
   if (visualLength(text) <= maxWidth) return text;
 
-  const limit = Math.max(0, maxWidth - plainVisualLength(ellipsis));
+  const ellipsisWidth = plainVisualLength(ellipsis);
+  const useEllipsis = ellipsisWidth <= maxWidth ? ellipsis : '';
+  const limit = Math.max(0, maxWidth - plainVisualLength(useEllipsis));
   let out = '';
   let visible = 0;
   let i = 0;
@@ -406,6 +452,11 @@ export function truncateAnsi(text: string, maxWidth: number, ellipsis = '…'): 
       i += match[0].length;
       continue;
     }
+    if (text[i] === '\x1b') {
+      // Skip bare 2-byte escape sequences rather than leaking raw ESC.
+      i += Math.min(2, text.length - i);
+      continue;
+    }
 
     const nextEscape = text.indexOf('\x1b', i);
     const segmentEnd =
@@ -427,7 +478,7 @@ export function truncateAnsi(text: string, maxWidth: number, ellipsis = '…'): 
   }
 
   // Never leave the terminal inside an unterminated hyperlink.
-  const truncated = out + (openHyperlink ? OSC8_CLOSE : '') + ellipsis;
+  const truncated = out + (openHyperlink ? OSC8_CLOSE : '') + useEllipsis;
   if (!sawAnsi) return truncated;
   return truncated + RESET;
 }
@@ -451,13 +502,15 @@ export function getContextColor(percent: number): (text: string) => string {
  */
 export function remainingBar(usedPercent: number, width: number = 10): string {
   const clamped = Math.max(0, Math.min(100, usedPercent));
-  const filled = Math.round(((100 - clamped) / 100) * width);
-  const empty = Math.max(0, width - filled);
+  const remaining = 100 - clamped;
+  const filled = Math.round((remaining / 100) * width);
+  const sliver = filled === 0 && remaining > 0 && width > 0 ? 1 : 0;
+  const empty = Math.max(0, width - filled - sliver);
 
-  const colorFn = clamped < 70 ? accentMark : getContextColor(clamped);
+  const colorFn = getContextColor(clamped);
 
   return (
-    colorFn(progressChars.filled.repeat(filled)) +
+    colorFn(progressChars.filled.repeat(filled) + (sliver ? progressChars.half : '')) +
     colors.dim(progressChars.empty.repeat(empty))
   );
 }

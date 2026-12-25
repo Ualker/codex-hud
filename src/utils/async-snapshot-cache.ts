@@ -67,11 +67,15 @@ export class AsyncSnapshotCache<T> {
       if (this.lastError === undefined) {
         if (
           this.lastSuccessAtMs > 0 &&
+          now >= this.lastSuccessAtMs &&
           now - this.lastSuccessAtMs < this.options.ttlMs
         ) {
           return Promise.resolve(this.value);
         }
-      } else if (now - this.lastAttemptAtMs < this.errorRetryMs) {
+      } else if (
+        now >= this.lastAttemptAtMs &&
+        now - this.lastAttemptAtMs < this.errorRetryMs
+      ) {
         // Failed collectors retry on their own cadence instead of on every
         // caller tick; the retained last-good snapshot keeps serving reads.
         return Promise.resolve(this.value);
@@ -114,7 +118,7 @@ export class AsyncSnapshotCache<T> {
         ? 'error'
         : this.lastSuccessAtMs === 0
           ? 'pending'
-          : now - this.lastSuccessAtMs > this.staleAfterMs
+          : now >= this.lastSuccessAtMs && now - this.lastSuccessAtMs > this.staleAfterMs
             ? 'stale'
             : 'fresh';
 

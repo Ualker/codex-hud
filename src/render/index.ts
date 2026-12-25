@@ -11,6 +11,7 @@ import {
   advanceSpinnerFrame,
   colors,
   padEnd,
+  sanitizeTerminalText,
   visualLength,
   truncateAnsi,
 } from './colors.js';
@@ -22,6 +23,11 @@ const CLEAR_LINE = '\x1b[2K';
 const CLEAR_SCROLLBACK = '\x1b[3J';
 const HIDE_CURSOR = '\x1b[?25l';
 const SHOW_CURSOR = '\x1b[?25h';
+// DEC 2026 synchronized output prevents mid-frame flicker over tmux/SSH.
+const SYNC_START = '\x1b[?2026h';
+const SYNC_END = '\x1b[?2026l';
+const SPINNER_MIN_INTERVAL_MS = 350;
+let lastSpinnerAdvanceMs = Number.NEGATIVE_INFINITY;
 // X10 button reporting plus SGR encoding. With reporting on, tmux's root
 // WheelUpPane binding sees `mouse_any_flag` and hands wheel and click events
 // to the pane (`send-keys -M`) instead of entering copy-mode — which froze
@@ -38,7 +44,7 @@ let hasEverRendered = false;
 // toggle that works from the Codex pane.
 const STATUS_HINT = `[view] [?] help · ${process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T'} view · t tools · d details · r rename · i info`;
 const OVERVIEW_HINT = '[view] [?] help · / search · j/k select · Enter open · p pin · i info';
-let headerButtons: { start: number; hasHelp: boolean } | undefined;
+let headerButtons: { start: number; width: number; hasHelp: boolean } | undefined;
 let peerButton: { row: number; start: number; width: number } | undefined;
 type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession'>;
 const paintedOverviewRows = new Map<number, OverviewTarget>();
@@ -62,6 +68,13 @@ export function headerControlAt(column: number, row: number): MouseControl | nul
   if (offset >= 0 && offset < '[view]'.length) return 'view';
   if (headerButtons.hasHelp && offset >= 7 && offset < 10) return 'help';
   return null;
+}
+
+/** True when a click lands on the non-button hint area of row 1 (not an overview row). */
+export function isHeaderHintAt(column: number, row: number): boolean {
+  if (row !== 1 || !headerButtons) return false;
+  const offset = column - headerButtons.start;
+  return offset >= 0 && offset < headerButtons.width && headerControlAt(column, row) === null;
 }
 // After the initial teaching hint expires, only the two buttons need space.
 const STATUS_HINT_VISIBLE_MS = 5 * 60_000;
@@ -111,14 +124,16 @@ export function renderFallbackFrame(summary: string): void {
     const width = getTerminalWidth();
     const height = Math.max(1, getTerminalHeight());
     const icon = process.env.CODEX_HUD_ASCII === '1' ? '!' : '⚠';
+    const safeSummary = sanitizeTerminalText(summary);
     const text = truncateAnsi(
-      colors.red(`${icon} HUD display error · retrying · ${summary}`),
+      colors.red(`${icon} HUD display error · retrying · ${safeSummary}`),
       width
     );
-    let frameOut = CURSOR_HOME;
+    let frameOut = SYNC_START + CURSOR_HOME;
     for (let i = 0; i < height; i++) {
       frameOut += CLEAR_LINE + (i === 0 ? text : '') + (i < height - 1 ? '\n' : '');
     }
+    frameOut += SYNC_END;
     process.stdout.write(frameOut);
   } catch {
     // The fallback itself must never throw; a stale frame beats a dead pane.
@@ -167,7 +182,7 @@ function applyStatusHint(lines: string[], width: number, height: number, hint: s
     }
   }
   if (visualLength(nextLines[0]) + 1 + statusLen <= width) {
-    headerButtons = { start: width - statusLen + 1, hasHelp: shownHint.startsWith('[view] [?]') };
+    headerButtons = { start: width - statusLen + 1, width: statusLen, hasHelp: shownHint.startsWith('[view] [?]') };
     nextLines[0] = padEnd(nextLines[0], width - statusLen) + status;
   }
   return nextLines;
@@ -284,8 +299,10 @@ export function renderToStdout(data: HudData): RenderedFrame {
   const clearScrollback = process.env.CODEX_HUD_CLEAR_SCROLLBACK === '1';
   
   const maxLines = Math.max(1, height);
+  const overlayOpen = Boolean(data.helpVisible || data.inspectionVisible || data.agentPage !== undefined || data.planPage !== undefined);
   const hintVisible = statusHintVisible();
-  const activeHint = data.displayMode === 'overview' ? OVERVIEW_HINT : STATUS_HINT;
+  const activeHint = overlayOpen ? compactHeaderControls(width)
+    : data.displayMode === 'overview' ? OVERVIEW_HINT : STATUS_HINT;
   const hint = data.labelDraft !== undefined || data.overviewSearching ? '' : hintVisible ? activeHint : compactHeaderControls(width);
   const options: RenderOptions = {
     measure: { wantedRows: 0 },
@@ -300,8 +317,15 @@ export function renderToStdout(data: HudData): RenderedFrame {
     reservedRow1Width: hint ? visualLength(hint) + 1 : 0,
   };
 
-  // One spinner step per painted frame, whatever the render cadence.
-  advanceSpinnerFrame();
+  // Throttle spinner advancement under event bursts while staying responsive
+  // on normal ticks; deterministic fixtures with frozen Date.now keep frame 0.
+  const nowMs = Date.now();
+  if (lastSpinnerAdvanceMs === Number.NEGATIVE_INFINITY) {
+    lastSpinnerAdvanceMs = nowMs;
+  } else if (nowMs < lastSpinnerAdvanceMs || nowMs - lastSpinnerAdvanceMs >= SPINNER_MIN_INTERVAL_MS) {
+    advanceSpinnerFrame();
+    lastSpinnerAdvanceMs = nowMs;
+  }
   const prepared = renderHud(data, options);
   const fitted = fitLinesToViewport(prepared, maxLines, width);
   const { peerSummaryRow: peerRow, peerSummaryColumn = 0, peerSummaryWidth: peerWidth } = options.measure!;
@@ -319,7 +343,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
   paintedOverviewRows.clear();
   selectedRow = undefined;
   for (const { session, line, selected } of options.measure?.overviewRows ?? []) {
-    if (line >= fitted.length) continue;
+    if (line >= fitted.length || fitted[line] !== prepared[line]) continue;
     paintedOverviewRows.set(line + 1, { id: session.id, tmuxSession: session.tmuxSession });
     if (selected) selectedRow = line + 1;
   }
@@ -344,7 +368,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
   // new panes, and again after an invalidation (resize) to drop artifacts;
   // hide the cursor at the same time (cleanupRenderer restores it). The
   // scrollback wipe stays strictly first-render-only.
-  let frameOut = (isFirstRender && clearScrollback ? CLEAR_SCROLLBACK : '') + (needsFullClear ? HIDE_CURSOR + CLEAR_SCREEN : '') + CURSOR_HOME;
+  let frameOut = SYNC_START + (isFirstRender && clearScrollback ? CLEAR_SCROLLBACK : '') + (needsFullClear ? HIDE_CURSOR + CLEAR_SCREEN : '') + CURSOR_HOME;
 
   const totalLines = Math.max(lines.length, maxLines);
   for (let i = 0; i < totalLines; i++) {
@@ -352,6 +376,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
     const suffix = i < totalLines - 1 ? '\n' : '';
     frameOut += CLEAR_LINE + text + suffix;
   }
+  frameOut += SYNC_END;
   // One write per frame: fewer syscalls and no partially painted frame when
   // the terminal refreshes mid-update.
   process.stdout.write(frameOut);

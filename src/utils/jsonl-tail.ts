@@ -226,25 +226,38 @@ export async function readCompleteJsonl<T>(filePath: string, fromOffset: number,
     const committed = bytes.subarray(scanStart, finalNewlineIndex + 1);
     const records: T[] = [];
     let malformedLines = 0;
-    for (const line of committed.toString('utf8').split('\n')) {
-      if (line.trim().length === 0) {
-        continue;
+    // Decode line by line from the Buffer instead of materializing one giant
+    // UTF-8 string + split array for multi-MiB batches.
+    let lineStart = 0;
+    while (lineStart < committed.length) {
+      let lineEnd = committed.indexOf(0x0a, lineStart);
+      if (lineEnd === -1) {
+        lineEnd = committed.length;
       }
-      // A malformed line is committed (newline-terminated), so waiting will
-      // not repair it; optionally skip it instead of failing the batch forever.
-      try {
-        const record: unknown = JSON.parse(line);
-        if (options.validateRecord && !options.validateRecord(record)) {
-          throw new JsonlReadError('JSONL_INVALID', 'Invalid JSONL record structure.');
+      const trimmedEnd = lineEnd > lineStart && committed[lineEnd - 1] === 0x0d
+        ? lineEnd - 1
+        : lineEnd;
+      if (trimmedEnd > lineStart) {
+        const line = committed.toString('utf8', lineStart, trimmedEnd);
+        if (line.trim().length > 0) {
+          // A malformed line is committed (newline-terminated), so waiting will
+          // not repair it; optionally skip it instead of failing the batch forever.
+          try {
+            const record: unknown = JSON.parse(line);
+            if (options.validateRecord && !options.validateRecord(record)) {
+              throw new JsonlReadError('JSONL_INVALID', 'Invalid JSONL record structure.');
+            }
+            records.push(record as T);
+          }
+          catch (error) {
+            if (!options.skipMalformed) {
+              throw error;
+            }
+            malformedLines++;
+          }
         }
-        records.push(record as T);
       }
-      catch (error) {
-        if (!options.skipMalformed) {
-          throw error;
-        }
-        malformedLines++;
-      }
+      lineStart = lineEnd + 1;
     }
     return {
       records,

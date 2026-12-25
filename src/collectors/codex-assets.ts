@@ -136,13 +136,17 @@ async function parseSkillManifest(filePath: string): Promise<SkillManifest | nul
   return { name, enabled };
 }
 
+const SKILL_SCAN_MAX_DEPTH = 8;
+const SKILL_IGNORED_DIRS = new Set(['node_modules', '.git', '.cache', 'dist', '.venv', '__pycache__']);
+const ASSET_CACHE_MAX_ENTRIES = 32;
+
 async function skillFiles(root: string): Promise<string[]> {
   const files: string[] = [];
   const visited = new Set<string>();
-  const pending = [root];
+  const pending: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
 
   while (pending.length > 0) {
-    const current = pending.pop() as string;
+    const { dir: current, depth } = pending.pop()!;
     const resolved = await canonicalPath(current);
     if (visited.has(resolved)) continue;
     visited.add(resolved);
@@ -160,8 +164,11 @@ async function skillFiles(root: string): Promise<string[]> {
         files.push(entryPath);
         continue;
       }
+      if (depth >= SKILL_SCAN_MAX_DEPTH || SKILL_IGNORED_DIRS.has(entry.name)) {
+        continue;
+      }
       if (entry.isDirectory() || entry.isSymbolicLink()) {
-        if (await existingDirectory(entryPath)) pending.push(entryPath);
+        if (await existingDirectory(entryPath)) pending.push({ dir: entryPath, depth: depth + 1 });
       }
     }
   }
@@ -368,7 +375,7 @@ export async function collectCodexAssetBreakdown(
   });
   const now = Date.now();
   const cached = assetCache.get(cacheKey);
-  if (!options.forceRefresh && cached && now - cached.checkedAt < ASSET_CACHE_TTL_MS) {
+  if (!options.forceRefresh && cached && now >= cached.checkedAt && now - cached.checkedAt < ASSET_CACHE_TTL_MS) {
     return cached.breakdown;
   }
 
@@ -409,6 +416,9 @@ export async function collectCodexAssetBreakdown(
       hooksEnabled ? runtimeHookOverrides : []
     ),
   };
+  if (!assetCache.has(cacheKey) && assetCache.size >= ASSET_CACHE_MAX_ENTRIES) {
+    assetCache.delete(assetCache.keys().next().value!);
+  }
   assetCache.set(cacheKey, { checkedAt: now, breakdown });
   return breakdown;
 }

@@ -4,7 +4,7 @@ import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreference
   isWorkingPhase, isLiveOverviewTarget, focusSession } from './ui/state.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
 import { setupHudInput } from './ui/input.js';
-import { LineEditor } from './ui/line-editor.js';
+import { LineEditor, type LineEditorAction } from './ui/line-editor.js';
 import { installFatalHandlers } from './utils/fatal-error.js';
 /**
  * Codex HUD - Main entry point
@@ -39,8 +39,8 @@ import {
 } from './collectors/open-huds.js';
 import { AccountQuota, ACCOUNT_LIMITS_INTERVAL_MS } from './collectors/account-quota.js';
 import { OverviewCollector } from './collectors/overview.js';
-import { ApprovalDetector } from './collectors/approval-detector.js';
-import { StallDetector } from './collectors/stall-detector.js';
+import { ApprovalDetector, isApprovalProbeCandidate } from './collectors/approval-detector.js';
+import { StallDetector, isStallProbeCandidate } from './collectors/stall-detector.js';
 import { CodexLivenessProbe, isLivenessProbeCandidate } from './collectors/codex-liveness.js';
 import { extractCodexCliPolicy } from './collectors/runtime-hooks.js';
 import { FreshPromptDetector } from './collectors/fresh-prompt-detector.js';
@@ -54,11 +54,12 @@ import { getSqliteDiagnostics, recentSqliteActivity } from './utils/sqlite-probe
 import { sampleCpu } from './utils/runtime-samples.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
 import {
+  claimSharedRefresh,
   readSharedSnapshot,
   writeSharedSnapshot,
 } from './utils/shared-snapshot.js';
 import {
-  applyPaneHeight,
+  applyPaneHeightMeasured,
   readPaneHeightSettings,
 } from './collectors/pane-height.js';
 import {
@@ -204,7 +205,7 @@ function noteWakeSignal(): void {
 }
 
 let uiPreferences = normalizePreferences({});
-let overlay: 'help' | 'inspection' | 'agents' | undefined;
+let overlay: 'help' | 'inspection' | 'agents' | 'plan' | undefined;
 let overlayPage = 0;
 let labelEditor: LineEditor | undefined;
 const overviewView = new OverviewView(() => showUiNotice('Read status not saved · this session only'));
@@ -239,7 +240,16 @@ function toggleDisplayMode(): void {
   labelEditor = undefined;
   overviewView.editor = undefined;
   persistUi();
-  showUiNotice(overviewView.peersOnly ? 'Esc return · n/N next/prev' : `View: ${displayMode}`);
+  if (overviewView.peersOnly) {
+    showUiNotice('Esc return · n/N next/prev');
+  } else if (displayMode === 'single') {
+    showUiNotice('View: single');
+  } else {
+    // Switching to overview is visually obvious; avoid a transient notice that
+    // crowds one session row out of the table for 4 seconds.
+    uiNoticeUntil = 0;
+    renderNow();
+  }
   if (displayMode === 'overview') {
     void overviewCache.refresh(true).then(requestRender).catch(() => {
       // Keep the previous overview snapshot.
@@ -304,11 +314,13 @@ let bindingGeneration = 0;
 let finishRolloutPaint: (() => void) | undefined;
 let lastBindingChange: { at: Date; reason: string } | undefined;
 let notificationBaselineReady = false;
+let initialDetectorsSettled = false;
 const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
   if (isShuttingDown) return;
   bindingGeneration++;
   finishRolloutPaint = undefined;
   notificationBaselineReady = false;
+  initialDetectorsSettled = false;
   const rolloutSession = session && fs.existsSync(session.path) ? session : null;
   const freshSession = sessionFinder.isAwaitingSessionId();
   lastBindingChange = { at: new Date(), reason: freshSession ? 'session-ready' :
@@ -462,9 +474,21 @@ const gitCache = new AsyncSnapshotCache(
     if (shared) {
       return shared;
     }
-    const fresh = await collectGitStatusAsync(cwd);
-    writeSharedSnapshot(shareKey, fresh);
-    return fresh;
+    const release = claimSharedRefresh(shareKey);
+    try {
+      if (release === 'busy') {
+        for (const delay of [20, 40, 80]) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          const freshShared = readSharedSnapshot(shareKey, GIT_CACHE_TTL_MS, reviveGitStatus);
+          if (freshShared) return freshShared;
+        }
+      }
+      const fresh = await collectGitStatusAsync(cwd);
+      writeSharedSnapshot(shareKey, fresh);
+      return fresh;
+    } finally {
+      if (typeof release === 'function') release();
+    }
   },
   {
     ttlMs: GIT_CACHE_TTL_MS,
@@ -562,7 +586,8 @@ async function publishCurrentHudBinding(retryMs = 300): Promise<void> {
     codexLiveness.isCodexGone(),
     sessionFinder.isAwaitingSessionId() || freshPromptDetector.isPaneOnFreshSession(),
     uiPreferences.label,
-    sessionFinder.getPreviousSessionId()
+    sessionFinder.getPreviousSessionId(),
+    cachedAgentActivity?.visibleAgentCount
   ).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
   if (isShuttingDown || revision !== publicationRevision) return;
   if (published === true) {
@@ -588,7 +613,8 @@ async function publishCurrentHudBinding(retryMs = 300): Promise<void> {
  * until the persisted structure has stalled; each owns its own low-frequency
  * gate after that point.
  */
-async function refreshPaneDetectors(): Promise<void> {
+async function refreshPaneDetectors(deepIdle: boolean = false): Promise<void> {
+  const generation = bindingGeneration;
   const rolloutData = rolloutParser.getCached();
   const runtimePolicy = rolloutData?.session?.approvalPolicy;
   // Launch flags outrank the config file; the liveness capture is the only
@@ -597,6 +623,7 @@ async function refreshPaneDetectors(): Promise<void> {
   const cliApprovalPolicy = codexCommand
     ? extractCodexCliPolicy(codexCommand).approvalPolicy
     : undefined;
+  const idleMultiplier = deepIdle ? 5 : 1;
   const [approvalChanged, stallChanged, livenessChanged, freshChanged] =
     await Promise.all([
       approvalDetector.refresh({
@@ -612,12 +639,16 @@ async function refreshPaneDetectors(): Promise<void> {
       codexLiveness.refresh({
         turnActivity: rolloutData?.turnActivity,
         lastEventAt: rolloutData?.lastEventTime,
-      }),
+      }, Date.now(), idleMultiplier),
       freshPromptDetector.refresh({
         turnActivity: rolloutData?.turnActivity,
         lastEventAt: rolloutData?.lastEventTime,
-      }),
+      }, Date.now(), idleMultiplier),
     ]);
+  if (generation === bindingGeneration && !initialDetectorsSettled && rolloutData?.pendingBytes === 0) {
+    initialDetectorsSettled = true;
+    notificationBaselineReady = true;
+  }
   const changed =
     approvalChanged || stallChanged || livenessChanged || freshChanged;
   if (!changed) {
@@ -686,7 +717,30 @@ async function refreshRolloutOnly(watcherSample?: () => void): Promise<boolean> 
     const parsedSession = rolloutParser.getCached()?.session;
     if (parsedSession?.id === session.sessionId && parsedSession.cwd) updateWorkingDirectory(parsedSession.cwd);
     recordCollectorSuccess('rollout');
-    if (rolloutParser.getCached()?.pendingBytes === 0) notificationBaselineReady = true;
+    const cached = rolloutParser.getCached();
+    if (cached?.pendingBytes === 0) {
+      if (initialDetectorsSettled || !process.env.CODEX_HUD_MAIN_PANE) {
+        notificationBaselineReady = true;
+      } else {
+        const needsInitialProbe =
+          isApprovalProbeCandidate({
+            turnActivity: cached.turnActivity,
+            toolActivity: cached.toolActivity,
+            lastEventAt: cached.lastEventTime,
+            approvalPolicy: cached.session?.approvalPolicy,
+          }) ||
+          isStallProbeCandidate({
+            turnActivity: cached.turnActivity,
+            lastEventAt: cached.lastEventTime,
+          });
+        if (needsInitialProbe) {
+          void refreshPaneDetectors().then(requestRender);
+        } else {
+          initialDetectorsSettled = true;
+          notificationBaselineReady = true;
+        }
+      }
+    }
   } catch (error) {
     if (generation !== bindingGeneration) return false;
     recordCollectorError('rollout', error);
@@ -718,8 +772,11 @@ async function refreshRolloutAndAgents(watcherSample?: () => void): Promise<void
   }
 }
 
+let agentRefreshPending = false;
+
 function refreshAgents(): Promise<void> {
   if (agentRefreshInFlight) {
+    agentRefreshPending = true;
     return agentRefreshInFlight;
   }
 
@@ -735,8 +792,12 @@ function refreshAgents(): Promise<void> {
       const activity = await agentActivityCollector.collect(Date.now());
       if (generation !== bindingGeneration) return;
       hudFileWatcher.setAgentRolloutPaths(agentActivityCollector.getTrackedRolloutPaths());
+      const previousAgentCount = cachedAgentActivity?.visibleAgentCount ?? 0;
       cachedAgentActivity = activity;
       recordCollectorSuccess('agents');
+      if (activity.visibleAgentCount !== previousAgentCount) {
+        void publishCurrentHudBinding();
+      }
     } catch (error) {
       if (generation !== bindingGeneration) return;
       recordCollectorError('agents', error);
@@ -744,6 +805,12 @@ function refreshAgents(): Promise<void> {
   })().finally(() => {
     if (agentRefreshInFlight === request) {
       agentRefreshInFlight = null;
+      if (agentRefreshPending && isRunning && generation === bindingGeneration) {
+        agentRefreshPending = false;
+        void refreshAgents().then(requestRender);
+      } else {
+        agentRefreshPending = false;
+      }
     }
   });
   agentRefreshInFlight = request;
@@ -776,19 +843,23 @@ function collectData(): HudData {
     layoutPreset: uiPreferences.layout,
     sessionLabel: uiPreferences.label,
     labelDraft: labelEditor?.value,
+    labelCursor: labelEditor?.cursor,
     helpVisible: overlay === 'help',
     helpPage: overlayPage,
     inspectionVisible: overlay === 'inspection',
     inspectionPage: overlayPage,
     agentPage: overlay === 'agents' ? overlayPage : undefined,
+    planPage: overlay === 'plan' ? overlayPage : undefined,
     hudSession: HUD_TMUX_SESSION,
     bindingInfo: sessionFinder.getDiagnostics(),
     uiNotice: Date.now() < uiNoticeUntil ? uiNotice : undefined,
     overviewFilter: currentFilter(),
     overviewPeersOnly: overviewView.peersOnly,
     overviewGroup: uiPreferences.group,
-    overviewSelectionId: overviewView.editor ? undefined : overviewView.selectedId,
+    overviewSelectionId: overviewView.selectedId,
+    overviewSearchSelectionId: overviewView.editor ? overviewView.searchPickedId : undefined,
     overviewSearch: overviewView.query,
+    overviewSearchCursor: overviewView.editor?.cursor,
     overviewSearching: overviewView.editor !== undefined,
     config: slowData.config,
     git: gitCache.get(),
@@ -844,7 +915,7 @@ function collectData(): HudData {
       overview: overviewView.snapshot(overviewCache.get(), uiPreferences.pinned, currentOverviewRowId(),
         session && rolloutData?.session?.id === session.sessionId && rolloutData.lastEventTime &&
         turnActivity && !rolloutData.hasMore && !rolloutData.pendingBytes && !freshPromptDetector.isPaneOnFreshSession()
-          ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime }
+          ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime, activeAgentCount: cachedAgentActivity?.visibleAgentCount }
           : undefined, uiPreferences.group, currentFilter()),
       // Lets the overview mark the row this HUD is bound to.
       overviewSelfSessionId: currentOverviewRowId(),
@@ -1004,8 +1075,8 @@ function fitPaneHeight(wantedRows: number, height: number, data: HudData): void 
     return;
   }
   heightFitInFlight = true;
-  void applyPaneHeight(HUD_TMUX_SESSION, HUD_PANE_ID, rows, height)
-    .then(applied => policy.resizeCompleted(rows, applied, Date.now()))
+  void applyPaneHeightMeasured(HUD_TMUX_SESSION, HUD_PANE_ID, rows, height)
+    .then(({ applied, actualRows }) => policy.resizeCompleted(rows, applied, Date.now(), actualRows))
     .finally(() => {
       heightFitInFlight = false;
     });
@@ -1089,7 +1160,7 @@ async function mainLoop(): Promise<void> {
       attention: binding.sessionId && !binding.error && !sessionFinder.isAwaitingSessionId() &&
         !freshPromptDetector.isPaneOnFreshSession() ? attentionFor(data) : undefined,
       sample: () => sampleRuntime(data, plan),
-    }, displayMode === 'single', requestRender);
+    }, displayMode === 'single', requestRender, plan.deepIdle);
     sessionFinder.setDeepIdle(plan.deepIdle);
     scheduleMainLoop(plan.renderMs);
   } catch (error) {
@@ -1155,6 +1226,7 @@ function startCollectorTimer(): void {
   let lastGit = 0;
   let lastAgents = 0;
   let lastSweep = 0;
+  let lastDetectors = 0;
   let lastQuota = Date.now();
   let lastProject = lastQuota;
 
@@ -1169,7 +1241,7 @@ function startCollectorTimer(): void {
       lastGit = now;
       void gitCache.refresh().catch(() => { /* Health retains the last good snapshot. */ });
     }
-    if (due(lastProject, 5000)) {
+    if (due(lastProject, plan.deepIdle ? 300_000 : 15_000)) {
       lastProject = now;
       void refreshSlowProject();
     }
@@ -1195,7 +1267,10 @@ function startCollectorTimer(): void {
       // Recover from watcher events lost to moves or network mounts.
       void refreshRolloutOnly();
     }
-    void refreshPaneDetectors();
+    if (due(lastDetectors, plan.deepIdle ? 15_000 : 1_000)) {
+      lastDetectors = now;
+      void refreshPaneDetectors(plan.deepIdle);
+    }
   }, 1000);
 }
 
@@ -1232,11 +1307,18 @@ function renderNow(): void {
   }
 }
 
-function editLine(action: Exclude<ReturnType<LineEditor['input']>, 'switch'>): void {
+function editLine(action: Exclude<LineEditorAction, 'switch'>): void {
   if (action === 'shutdown') { void shutdown(); return; }
-  if (action && overviewView.editor) {
+  if ((action === 'up' || action === 'down') && overviewView.editor) {
+    overviewView.move(currentFilter(), currentOverviewRowId(), action === 'down' ? 1 : -1);
+    renderNow();
+    return;
+  }
+  if (action && action !== 'up' && action !== 'down' && overviewView.editor) {
     overviewView.finishSearch(action === 'save', currentFilter());
-  } else if (action && labelEditor) {
+  } else if (!action && overviewView.editor) {
+    overviewView.searchPickedId = undefined;
+  } else if (action && action !== 'up' && action !== 'down' && labelEditor) {
     if (action === 'save') {
       uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor.value });
       persistUi('Label saved');
@@ -1272,7 +1354,8 @@ function overviewKey(input: string, direction: number): boolean {
     showUiNotice(`Group: ${uiPreferences.group}`);
     return true;
   } else if (input === '/') {
-    overviewView.editor = new LineEditor(overviewView.search);
+    overviewView.searchPickedId = undefined;
+    overviewView.editor = new LineEditor(overviewView.search, { verticalNav: true });
   } else if (direction) {
     overviewView.move(currentFilter(), currentOverviewRowId(), direction);
   } else if (input === 'n' || input === 'N') {
@@ -1351,8 +1434,11 @@ function setupKeyListener(): void {
       renderNow();
       return;
     }
-    const page = input === '?' ? 'help' : input.toLowerCase() === 'i' ? 'inspection'
-      : input.toLowerCase() === 'a' && displayMode === 'single' ? 'agents' : undefined;
+    const page = input === '?' ? 'help'
+      : input.toLowerCase() === 'i' ? 'inspection'
+      : input.toLowerCase() === 'a' && displayMode === 'single' ? 'agents'
+      : input === 'P' && displayMode === 'single' ? 'plan'
+      : undefined;
     if (page) {
       overlay = overlay === page ? undefined : page;
       if (overlay === 'inspection' && displayMode === 'overview') {
@@ -1360,6 +1446,12 @@ function setupKeyListener(): void {
         if (selected && displayedOverviewRow()?.id === selected.id) overviewView.acknowledge(selected.id);
       }
       overlayPage = 0;
+      uiNoticeUntil = 0;
+      renderNow();
+      return;
+    }
+    if (overlay && (input === 'q' || input === 'Q')) {
+      overlay = undefined;
       uiNoticeUntil = 0;
       renderNow();
       return;
@@ -1384,13 +1476,14 @@ function setupKeyListener(): void {
       return;
     }
     const navigation = ['j', 'k', '\u001b[A', '\u001b[B'].includes(input);
-    const direction = input === 'j' || input === '\u001b[B' ? 1 : -1;
+    const pageNav = [' ', '\u001b[C', '\u001b[D', '\u001b[5~', '\u001b[6~'].includes(input);
+    const direction = ['j', '\u001b[B', ' ', '\u001b[C', '\u001b[6~'].includes(input) ? 1 : -1;
     if (TOGGLE_KEYS.includes(input)) {
       toggleDisplayMode();
       return;
     }
     if (overlay) {
-      if (navigation) {
+      if (navigation || pageNav) {
         overlayPage += direction;
         renderNow();
       }
@@ -1416,6 +1509,7 @@ function setupKeyListener(): void {
       showUiNotice(`History/info: ${hudDetailsExpanded() ? 'full' : 'compact'}`);
     }
   };
+  let lastRowClick: { id: string; at: number } | undefined;
   setupHudInput({
     wake: noteWakeSignal,
     editor: () => labelEditor ?? overviewView.editor,
@@ -1427,13 +1521,29 @@ function setupKeyListener(): void {
       else if (click === 'attention') handleKey('f');
       else if (click && !overlay && displayMode === 'overview') {
         const row = overviewCache.get().sessions.find(item => item.id === click.id);
-        if (!row || row.tmuxSession !== click.tmuxSession) return;
+        const now = Date.now();
+        const isDoubleClick = lastRowClick?.id === click.id && now - lastRowClick.at <= 500;
+        lastRowClick = { id: click.id, at: now };
+        if (!row) {
+          // Support selecting the provisional self row during initial overview scan.
+          if (click.id === currentOverviewRowId()) {
+            overviewView.selectedId = click.id;
+            uiNoticeUntil = 0;
+            renderNow();
+          }
+          return;
+        }
+        if (row.tmuxSession !== click.tmuxSession) return;
+        const alreadySelected = overviewView.selectedId === row.id;
         overviewView.selectedId = row.id;
         overviewView.acknowledge(row.id);
         uiNoticeUntil = 0;
+        if (alreadySelected && isDoubleClick) {
+          handleKey('\r');
+          return;
+        }
         renderNow();
       } else if (wheel && (overlay || displayMode === 'overview')) handleKey(wheel > 0 ? 'j' : 'k');
-      else renderNow();
     },
   });
 }
@@ -1496,6 +1606,21 @@ async function main(): Promise<void> {
   });
 
   hudFileWatcher.onRolloutChange(async (rolloutPath, event) => {
+    const isShellSnapshot = rolloutPath.endsWith('.sh');
+    if (isShellSnapshot) {
+      // Shell snapshot churn must never poison overview shared cache or
+      // stampede all HUDs with force=true probes on unrelated unlinks.
+      if (event !== 'unlink') {
+        const generation = bindingGeneration;
+        await sessionFinder.check(false);
+        if (generation !== bindingGeneration) {
+          noteWakeSignal();
+          await refreshRolloutAndAgents();
+          void refreshPaneDetectors();
+        }
+      }
+      return;
+    }
     const wakingOverview = displayMode === 'overview' && computeCadence().deepIdle;
     overviewCollector.noteRolloutChanged(rolloutPath);
     const generation = bindingGeneration;

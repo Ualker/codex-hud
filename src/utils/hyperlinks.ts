@@ -7,7 +7,11 @@
 const ALLOWED_PROTOCOLS = /^(?:https:|file:)/;
 
 function hyperlinksEnabled(): boolean {
-  return !process.env.NO_COLOR && process.env.TERM !== 'dumb';
+  if (process.env.CODEX_HUD_HYPERLINKS === '0') return false;
+  if (process.env.NO_COLOR || process.env.TERM === 'dumb') return false;
+  const basicTerminal = /^(?:ansi|linux|vt\d+|screen)(?:-color)?$/i.test(process.env.TERM ?? '') &&
+    !/^(?:truecolor|24bit)$/i.test(process.env.COLORTERM ?? '');
+  return !basicTerminal;
 }
 
 /** Wrap text in an OSC 8 hyperlink; returns plain text for unsafe URLs. */
@@ -25,7 +29,8 @@ export function osc8Link(text: string, url: string): string {
  * and refuse to open it.
  */
 export function fileUrl(absolutePath: string): string {
-  const encoded = absolutePath
+  const normalized = absolutePath.startsWith('/') ? absolutePath : `/${absolutePath}`;
+  const encoded = normalized
     .split('/')
     .map((part) => encodeURIComponent(part))
     .join('/');

@@ -23,8 +23,13 @@ function decode(value) {
   }
 }
 
+function exactSessionTarget(name) {
+  if (/^\$\d+$/.test(name) || (name.startsWith('=') && name.endsWith(':'))) return name;
+  return name.startsWith('=') ? `${name}:` : `=${name}:`;
+}
+
 function registeredHud() {
-  const rows = execFileSync('tmux', ['list-panes', '-s', '-t', session, '-F', format], {
+  const rows = execFileSync('tmux', ['list-panes', '-s', '-t', exactSessionTarget(session), '-F', format], {
     encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
   }).trimEnd().split('\n').map(row => row.split('|'));
   if (!rows.some(([pane, pid, dead]) => pane === main && pid === mainPid && dead === '0')) {

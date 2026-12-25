@@ -23,21 +23,23 @@ const hiddenRowsLabel = (hidden: number, width: number) =>
   width < 32 ? `+${hidden}` : `+${hidden} hidden`;
 
 export function hiddenRowContentWidth(hidden: number, width: number): number {
-  return Math.max(0, width - hiddenRowsLabel(hidden, width).length - 1);
+  const sepWidth = width < 44 ? 1 : 3;
+  return Math.max(0, width - hiddenRowsLabel(hidden, width).length - sepWidth);
 }
 
 export function markHiddenRows(line: string, hidden: number, width: number): string {
   const indicator = colors.dim(hiddenRowsLabel(hidden, width));
   const available = hiddenRowContentWidth(hidden, width);
+  const divider = width < 44 ? ' ' : colors.dim(' · ');
   return available > 0
-    ? `${truncateAnsi(line, available)} ${indicator}`
+    ? `${truncateAnsi(line, available)}${divider}${indicator}`
     : truncateAnsi(indicator, width);
 }
 
 const graphemes = typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
 
-/** Split unstyled text in one pass, including paths spanning many pages. */
+/** Split unstyled text in one pass, preferring word boundaries without dropping whitespace. */
 export function wrapOverlayText(text: string, width: number): string[] {
   const safe = sanitizeTerminalText(text, true);
   if (!safe || width < 1) return [];
@@ -45,16 +47,33 @@ export function wrapOverlayText(text: string, width: number): string[] {
   const rows: string[] = [];
   let row = '';
   let used = 0;
+  let breakIndex = -1;
+  let breakWidth = 0;
   for (const part of graphemes?.segment(safe) ?? safe) {
     const glyph = typeof part === 'string' ? part : part.segment;
     const cells = visualLength(glyph);
     if (row && used + cells > width) {
-      rows.push(row);
-      row = '';
-      used = 0;
+      if (breakIndex > 0 && breakWidth >= Math.floor(width * 0.4)) {
+        rows.push(row.slice(0, breakIndex));
+        const rest = row.slice(breakIndex);
+        row = rest;
+        used = visualLength(rest);
+        breakIndex = -1;
+        breakWidth = 0;
+      } else {
+        rows.push(row);
+        row = '';
+        used = 0;
+        breakIndex = -1;
+        breakWidth = 0;
+      }
     }
     row += cells <= width ? glyph : '…';
     used += Math.min(width, cells);
+    if (glyph === ' ') {
+      breakIndex = row.length;
+      breakWidth = used;
+    }
   }
   if (row) rows.push(row);
   return rows;

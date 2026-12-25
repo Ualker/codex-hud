@@ -1,7 +1,7 @@
 import { runtimePermissions } from '../utils/runtime-permissions.js';
 import { renderOverviewLayout } from './overview.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
-import { renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
+import { renderPlanLines, renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
 /**
  * Header line renderer
  * 
@@ -85,7 +85,7 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   
   // Project + git
   parts.push(renderProjectLine(data));
-  if (data.paneFreshSession) parts.push(colors.dim('Session ready · no turns yet'));
+  if (data.paneFreshSession) parts.push(colors.dim(`${icons.pending} Session ready · no turns yet`));
 
   const agentSummary = renderCompactAgentSummary(data.agentActivity);
   if (agentSummary) {
@@ -669,16 +669,20 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   const phase = data.turnActivity?.phase;
   const now = Date.now();
   const liveTools = visibleToolActivity(data, now);
+  const hasRunningTool = Boolean(liveTools?.runningCalls?.length);
   // Actionable state and capacity precede expandable agent/history rows.
   const state = data.paneFreshSession
-    ? colors.dim('Session ready · no turns yet')
+    ? colors.dim(`${icons.pending} Session ready · no turns yet`)
     : renderTurnActivityLine(data.turnActivity, width, now, data.pendingQuestionCount, liveTools?.turn,
       data.agentActivity?.visibleAgentCount) ?? renderBindingHintLine(data, width);
   const urgentQuota = hasQuotaStop(data.rateLimits, now) ? renderRateLimitLine(data, width, now) : null;
-  const tools = renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', data.project.cwd);
-  const showFailure = phase === 'failed' && liveTools?.turn?.lastFailure;
+  const toolCwd = data.session?.cwd ?? data.project.cwd;
+  const combine = !fullDetails && phase === 'running-tool' && width >= 72 && maxLines <= 4 && !data.pendingQuestionCount;
+  const combinedWork = combine ? renderTurnWithTool(state, liveTools, width, now, toolCwd) : null;
+  const tools = combinedWork ?? renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', toolCwd);
+  const showFailure = phase === 'failed' && liveTools?.turn?.lastFailure && !hasRunningTool;
   const rows = [
-    heading(), state,
+    heading(), combinedWork ? null : state,
     urgentQuota,
     showFailure ? tools : null,
     renderHealthLine(data, width),
@@ -697,7 +701,14 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     .filter((line): line is string => Boolean(line)) : [];
   const coreRows = rows.filter(Boolean).length;
   if (measure) measure.wantedRows = coreRows + agents.length + tail.filter(Boolean).length + envLines.length + details.length;
-  if (maxLines === 1) return [renderCompactAlerts(data, headingWidth, now) ?? truncateAnsi(heading(), headingWidth)];
+  if (maxLines === 1) {
+    const alert = renderCompactAlerts(data, headingWidth, now);
+    if (alert) return [alert];
+    const h = heading();
+    const shortPhase = state && !data.paneFreshSession && visualLength(h) + 2 < headingWidth
+      ? truncateAnsi(state, headingWidth - visualLength(h) - 2) : null;
+    return [shortPhase && visualLength(shortPhase) >= 8 ? `${h}  ${shortPhase}` : h];
+  }
   let remaining = Math.max(0, maxLines - coreRows);
   if (peers && remaining > (agents.length ? 1 : 0)) {
     rows.push(peers);
@@ -760,7 +771,7 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
   const pageWidth = height === 1 ? headingWidth : width;
   let rows: string[];
   if (data.labelDraft !== undefined) {
-    rows = renderLabelEditor(data.labelDraft, width, height);
+    rows = renderLabelEditor(data.labelDraft, width, height, data.labelCursor);
   } else if (data.helpVisible) {
     rows = renderHelp(data, pageWidth, options.maxLines);
   } else if (data.inspectionVisible) {
@@ -768,6 +779,9 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
   } else if (data.agentPage !== undefined) {
     const agents = renderAgentLines(data.agentActivity, pageWidth);
     rows = renderPagedRows('Active agents', 'a', agents.length ? agents : ['No active agents'], data.agentPage, pageWidth, height);
+  } else if (data.planPage !== undefined) {
+    const steps = renderPlanLines(data.planProgress, pageWidth);
+    rows = renderPagedRows('Plan steps', 'P', steps.length ? steps : ['No active plan'], data.planPage, pageWidth, height);
   } else if (data.displayMode === 'overview') {
     rows = renderOverviewLayout(data, layout, width, height, headingWidth, options.measure);
     if (rows.length && headingWidth < width) rows[0] = truncateAnsi(rows[0], headingWidth);

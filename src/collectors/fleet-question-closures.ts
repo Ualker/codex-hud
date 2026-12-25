@@ -60,12 +60,14 @@ function fleetCursors(): Map<string, VerifiedCursor> | undefined {
       const cursor = readCursor(value, cached?.file === file ? cached.cursors.get(rollout) : undefined);
       if (cursor) cursors.set(rollout, cursor);
     }
+    cached = { file, stat, cursors };
+    return cursors;
   } catch {
     // JSON errors can contain excerpts of private prompts. Log no file content.
+    // Do not poison the cache with an empty map on a transient half-written file.
     logHudError('fleet-questions', 'Unable to read the optional Agent Fleet question cache.');
+    return cached?.file === file ? cached.cursors : undefined;
   }
-  cached = { file, stat, cursors };
-  return cursors;
 }
 
 /** Positive receipts can settle questions; absence supplies no new evidence. */
@@ -90,7 +92,9 @@ function belongsToSession(key: string, rollout: string, id: string): boolean {
   if (!key.startsWith('session:')) return false;
   const scope: unknown = JSON.parse(key.slice('session:'.length));
   if (!Array.isArray(scope) || scope.length !== 2 || typeof scope[0] !== 'string' || scope[1] !== id) return false;
-  const root = path.relative(scope[0], rollout).split(path.sep)[0];
+  let baseDir = scope[0];
+  try { baseDir = fs.realpathSync(baseDir); } catch { /* Fall back to raw scope path. */ }
+  const root = path.relative(baseDir, rollout).split(path.sep)[0];
   return root === 'sessions' || root === 'archived_sessions';
 }
 

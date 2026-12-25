@@ -110,10 +110,12 @@ export async function getProcessStartTimesMs(pids: readonly string[]): Promise<M
   const newerThanWalk = (row?: Participant) =>
     freshTable && row && Math.max(row.checked, row.claimedAt ?? 0) > freshTable.startedAt;
   for (const pid of valid) {
+    const alive = pid === String(process.pid) || isProcessAlive(pid);
+    if (!alive) continue;
     const fact = known.get(pid);
     const birth = table?.births.get(pid);
     if (freshTable && !newerThanWalk(fact)) {
-      if (birth !== undefined && isProcessAlive(pid)) {
+      if (birth !== undefined) {
         starts.set(pid, birth);
         if (!fact || fact.birth !== birth || fact.checked !== freshTable.checkedAt) fromTable.set(pid, birth);
       } else missing.add(pid);
@@ -121,7 +123,7 @@ export async function getProcessStartTimesMs(pids: readonly string[]): Promise<M
       // Our own PID cannot be recycled while this HUD is running. Do not
       // renew an expired observation in the shared cache on this path.
       starts.set(pid, birth);
-    } else if (fact?.birth !== undefined && now - fact.checked <= START_TTL_MS && isProcessAlive(pid)) {
+    } else if (fact?.birth !== undefined && now >= fact.checked && now - fact.checked <= START_TTL_MS) {
       starts.set(pid, fact.birth);
     } else missing.add(pid);
   }

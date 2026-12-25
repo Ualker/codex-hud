@@ -66,7 +66,8 @@ function rendererInventory(table: string, sessions: Registration[]) {
     // Match the actual renderer argv. A prompt or shell mentioning index.js
     // is not evidence. Never copy command lines into diagnostic output.
     const argv = match[3].startsWith(process.execPath + ' ') ? 'node' + match[3].slice(process.execPath.length) : match[3];
-    const entry = /^(?:\/\S*\/)?node(?:js)?\s+(\/.+)\/dist\/index\.js$/.exec(argv);
+    // Support Node executables installed under paths with spaces (e.g. macOS Application Support/fnm).
+    const entry = /^(?:\/.+\/)?node(?:js)?\s+(\/.+)\/dist\/index\.js$/.exec(argv);
     if (entry) renderers.set(pid, entry[1]);
   }
   function paneFor(pid: number) {

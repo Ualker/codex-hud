@@ -14,8 +14,19 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# Get the directory where this script is located
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Get the directory where this script is located (follows symlinks when invoked via symlink)
+_src="${BASH_SOURCE[0]}"
+if [[ -L "$_src" ]]; then
+    while [[ -L "$_src" ]]; do
+        _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+        _tgt="$(readlink "$_src")"
+        case "$_tgt" in /*) _src="$_tgt" ;; *) _src="$_dir/$_tgt" ;; esac
+    done
+    SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+else
+    SCRIPT_DIR="$(cd "$(dirname "$_src")" && pwd)"
+fi
+unset _src _dir _tgt
 source "$SCRIPT_DIR/scripts/shell-rc.sh"
 source "$SCRIPT_DIR/scripts/build-lock.sh"
 WRAPPER_PATH="$SCRIPT_DIR/bin/codex-hud"
@@ -27,11 +38,11 @@ BACKUP_FILE="$HOME/.codex-hud-backup-aliases"
 MARKER="# codex-hud alias"
 
 # Print functions
-error() { echo -e "${RED}Error:${NC} $1" >&2; exit 1; }
-warn() { echo -e "${YELLOW}Warning:${NC} $1" >&2; }
-info() { echo -e "${GREEN}✓${NC} $1"; }
-step() { echo -e "${BLUE}==>${NC} $1"; }
-header() { echo -e "\n${BOLD}${CYAN}$1${NC}\n"; }
+error() { printf '%bError:%b %s\n' "$RED" "$NC" "$1" >&2; exit 1; }
+warn() { printf '%bWarning:%b %s\n' "$YELLOW" "$NC" "$1" >&2; }
+info() { printf '%b✓%b %s\n' "$GREEN" "$NC" "$1"; }
+step() { printf '%b==>%b %s\n' "$BLUE" "$NC" "$1"; }
+header() { printf '\n%b%b%s%b\n\n' "$BOLD" "$CYAN" "$1" "$NC"; }
 
 show_help() {
     cat << EOF
@@ -46,11 +57,11 @@ Quick command wrapper:
 EOF
 }
 
-# Detect user's shell
+# Detect user's shell without failing on empty $SHELL under set -e
 detect_shell() {
     local shell_name
-    shell_name=$(basename "$SHELL")
-    echo "$shell_name"
+    shell_name=$(basename "${SHELL:-}" 2>/dev/null || true)
+    printf '%s\n' "$shell_name"
 }
 
 # Get zsh rc file location (respects ZDOTDIR when set)
@@ -86,7 +97,7 @@ get_rc_file() {
             get_zsh_rc_file
             ;;
         fish)
-            echo "$HOME/.config/fish/config.fish"
+            printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
             ;;
         *)
             echo ""
@@ -158,7 +169,11 @@ unconfigure_shells() {
         migrate_bash_login
     fi
     remove_alias "$zsh_rc" zsh
-    remove_alias "$HOME/.config/fish/config.fish" fish
+    local fish_rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+    remove_alias "$fish_rc" fish
+    if [[ "$fish_rc" != "$HOME/.config/fish/config.fish" ]]; then
+        remove_alias "$HOME/.config/fish/config.fish" fish
+    fi
     restore_backup
 }
 

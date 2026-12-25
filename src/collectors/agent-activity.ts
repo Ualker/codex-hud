@@ -750,11 +750,22 @@ export class AgentActivityCollector {
     }
 
     const invalid = root.invalidRecord;
-    const sameHistory = !invalid?.version ||
-      !fileWasReplaced(invalid.version, readFileVersion(root.session.path, invalid.version));
-    const stillInvalid = invalid && sameHistory && await invalid.error.stillPresent();
-    if (generation !== this.generation) return false;
-    if (stillInvalid) throw invalid.error;
+    if (invalid) {
+      let stillInvalid = false;
+      try {
+        const sameHistory = !invalid.version ||
+          !fileWasReplaced(invalid.version, readFileVersion(root.session.path, invalid.version));
+        stillInvalid = sameHistory && await invalid.error.stillPresent();
+      } catch (error) {
+        if (isMissingFileError(error)) {
+          root.invalidRecord = undefined;
+        } else {
+          throw error;
+        }
+      }
+      if (generation !== this.generation) return false;
+      if (stillInvalid) throw invalid.error;
+    }
     const observedVersion = readFileVersion(root.session.path, root.lastObservedVersion);
     const failure = root.invalidSource;
     if (failure && sameFileVersion(failure.rootVersion, observedVersion) && !sourceChanged(failure)) {
@@ -988,8 +999,10 @@ export class AgentActivityCollector {
         return;
       }
 
-      let replaced = current.trackingError !== null || (current.lastObservedVersion !== null && observedVersion !== null &&
-        fileWasReplaced(current.lastObservedVersion, observedVersion));
+      let replaced = current.invalidRecord !== undefined ||
+        (current.trackingError !== null && !current.canonicalValidated) ||
+        (current.lastObservedVersion !== null && observedVersion !== null &&
+          fileWasReplaced(current.lastObservedVersion, observedVersion));
       let candidate = replaced ? resetNode(current) : { ...current };
       const addedTurns = new Set<string>();
       if (replaced) {
