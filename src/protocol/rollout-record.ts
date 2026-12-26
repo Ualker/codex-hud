@@ -38,6 +38,12 @@ export function responseTurnId(item: ResponseItemPayload): string | undefined {
   return typeof id === 'string' ? id : undefined;
 }
 
+/** Keep text blocks separate so a quoted answer cannot join unrelated attachments. */
+export function messageTexts({ content }: ResponseItemPayload): string[] {
+  if (typeof content === 'string') return [content];
+  return (content ?? []).map(block => block.text ?? '');
+}
+
 function stringFields(record: JsonRecord, keys: string[]): boolean {
   return keys.every(key => record[key] == null || typeof record[key] === 'string');
 }

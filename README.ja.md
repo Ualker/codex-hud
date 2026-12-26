@@ -163,7 +163,7 @@ codex-hud --self-check       # 環境診断を実行
 |------|------------|------|
 | `CODEX_HUD_HEIGHT_AUTO` | 自動高：`1`、明示高：`0` | 狭い pane で最大 3 行追加 |
 | `CODEX_HUD_HEIGHT_MIN` | `auto` | レイアウトごとの下限または指定行数 |
-| `CODEX_HUD_HEIGHT_MAX` | `12` | 自動モードの最大高さ |
+| `CODEX_HUD_HEIGHT_MAX` | `12` | 自動モードの最大高さ。可能な限り Codex 用に 4 行、境界線に 1 行を確保 |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | Codex 引数がある場合も、同じディレクトリの最も古い未接続セッションを優先して再利用（接続中・予約中は除外） |
 | `CODEX_HUD_ALTERNATE_SCREEN` | `0` | codex ペインの tmux alternate-screen |
 | `CODEX_HUD_BIND_TOGGLE` | `auto` | tmux の `Prefix+H` の既存割り当てを保持。`1` で上書きを許可、`0` で設定を省略 |

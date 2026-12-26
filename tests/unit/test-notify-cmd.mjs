@@ -40,6 +40,23 @@ function recorder() {
 }
 
 {
+  const { calls, run } = recorder();
+  const notifier = new HudNotifier({ command: 'notify', runCommand: run });
+  const pending = { ...quiet, 'limit-reached': undefined };
+  assert.deepEqual(notifier.observe(pending, context, now), []);
+  assert.deepEqual(notifier.observe({ ...pending, 'approval-needed': true }, context, now + 1), ['approval-needed']);
+  const exhausted = { ...quiet, 'limit-reached': true };
+  assert.deepEqual(notifier.observe(exhausted, context, now + 2), [], 'late historical quota only seeds');
+  notifier.observe(quiet, context, now + 3);
+  notifier.observe(pending, context, now + 4);
+  assert.deepEqual(notifier.observe(exhausted, context, now + 5), ['limit-reached'], 'a real change still fires');
+  notifier.reset();
+  notifier.observe(pending, context, now + 6);
+  assert.deepEqual(notifier.observe(exhausted, context, now + 7), [], 'rebind resets each baseline');
+  assert.equal(calls.length, 2);
+}
+
+{
   // The first observation seeds the baseline silently: a HUD launched in
   // front of a session already waiting for approval must not page the user
   // about the screen they are looking at.

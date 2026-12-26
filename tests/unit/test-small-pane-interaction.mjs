@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { renderHud } from '../../dist/render/header.js';
 import { renderToStdout, invalidateRenderedFrame, headerControlAt, displayedOverviewRow, displayedOverviewRowAt } from '../../dist/render/index.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
+import { fitOverviewTitles } from '../../dist/render/session-title.js';
 import { moveSelection } from '../../dist/ui/state.js';
 
 const now = new Date();
@@ -124,8 +125,15 @@ assert.equal(displayedOverviewRowAt(2), undefined);
 const fleet = { ...input, overviewSelectionId: 'B', rateLimits: alerts.rateLimits,
   overview: { ...input.overview, sessions: sessions.map(row => row.id === 'G' ? { ...row, unavailable: true } : row) } };
 const draft = { ...fleet, overviewSearching: true, overviewSearch: 'Task' };
-assert.match(paint(draft, 32, 3).lines[0], /\/Task\|/);
-assert.equal(displayedOverviewRow(), undefined, 'both warnings and the editor leave no visible target');
+for (const width of [32, 48, 80]) {
+  const { lines, wantedRows } = paint(draft, width, 3);
+  assert.match(lines[0], /\/Task\|/);
+  assert.match(lines[1], /5h 0%.*1 (?:session log )?unavailable/);
+  assert.match(lines[2], /> .*Task A/);
+  assert.deepEqual(displayedOverviewRow(), { id: 'A', tmuxSession: 'hud-A' });
+  assert.deepEqual(displayedOverviewRowAt(3), displayedOverviewRow());
+  assert.ok(wantedRows >= sessions.length + 2);
+}
 assert.match(paint({ ...draft, overviewSearch: '不可用' }, 32, 1).lines[0], /\/不可用\|/);
 assert.equal(displayedOverviewRow(), undefined);
 const preview = paint(draft, 80, 5).lines;
@@ -151,6 +159,32 @@ for (const [index, row] of similar.entries()) {
   const { lines } = paint({ ...fleet, overviewSelectionId: row.id, overview: { ...fleet.overview, sessions: similar } }, 40, 1);
   assert.ok(lines[0].includes(`${index + 1}/2`), 'clipped titles with the same prefix can still be distinguished');
 }
+const distinct = fitOverviewTitles(['苹果', '葡萄'].map(word => `一起来检查今天的${word}价格是否符合预期`), 12);
+assert.match(distinct[0], /苹果/);
+assert.match(distinct[1], /葡萄/);
+assert.ok(distinct.every(title => visualLength(title) <= 12));
+const helpText = data => paint({ ...data, helpVisible: true }, 140, 12).lines.join('\n');
+assert.match(helpText(task), /a: agents.*P: plan/);
+assert.doesNotMatch(helpText(input), /a: agents|P: plan/);
+const reviews = ['codex-hud', 'agent-fleet', 'info-radar', 'other-task'].map((repo, i) => ({
+  ...sessions[i], title: `全面review下这个${repo}仓库，看看有哪些能够优化的点！`,
+  turnActivity: { phase: ['running-tool', 'awaiting-approval', 'idle', 'thinking'][i] },
+  activeAgentCount: [3, 0, 0, 2][i], contextUsage: { percent: 91 },
+}));
+const reviewing = { ...input, overviewSelfSessionId: 'A', overviewSelectionId: 'B',
+  overview: { ...input.overview, sessions: reviews } };
+for (const width of [48, 60, 71, 72, 73, 80]) {
+  const screen = paint(reviewing, width, 5).lines.join('\n');
+  assert.match(screen, /codex-hud/);
+  assert.match(screen, /agent-fleet.*Approval/);
+}
+assert.match(paint(reviewing, 32, 1).lines[0], /Approval.*%66/);
+const unhealthy = { ...reviewing, overviewSearching: true, overviewSearch: 'review', overviewSearchSelectionId: 'B',
+  rateLimits: alerts.rateLimits, collectorHealth: { overview: { status: 'error', errorSummary: 'unavailable' } } };
+const problem = paint(unhealthy, 80, 3).lines;
+assert.match(problem[1], /5h 0%.*i info/);
+assert.match(problem[2], /agent-fleet.*Approval/);
+assert.equal(displayedOverviewRow()?.id, 'B');
 const mixed = sessions.map(row => row.id === 'H' ? row : { ...row, tmuxSession: undefined, tmuxPane: undefined });
 const initial = { ...input, overviewSelfSessionId: undefined, overview: { ...input.overview, sessions: mixed } };
 assert.match(paint(initial, 80, 4).lines.join('\n'), /> .*Task H/, 'the default live target scrolls into view past old logs');

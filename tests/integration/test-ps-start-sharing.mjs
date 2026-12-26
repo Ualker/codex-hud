@@ -122,6 +122,15 @@ for pid in $4; do printf '%s %s\\n' "$pid" "$observed"; done
     const before = fs.readFileSync(calls, 'utf8');
     await wave(at, 'Tue Jan 2 00:00:00 2024', () => [pids[0], ...fresh]);
     assert.equal(fs.readFileSync(calls, 'utf8'), before, 'concurrent publishers retain each other’s results');
+
+    // The Darwin single-PID workers share the same claims as a bulk query.
+    // Even seven simultaneous readers must probe each PID exactly once.
+    const group = [...pids, ...fresh];
+    fs.writeFileSync(calls, '');
+    await wave(at + 751, 'Wed Jan 3 00:00:00 2024', () => group);
+    const commands = fs.readFileSync(calls, 'utf8').trim().split('\n');
+    assert.equal(commands.length, process.platform === 'darwin' ? group.length : 1);
+    assert.deepEqual(commands.flatMap(line => line.split(',')).sort(), [...group].sort());
     console.log('test-ps-start-sharing: PASS (7 readers, overlapping probes and fresh PIDs)');
   } finally {
     for (const client of clients) client.kill();

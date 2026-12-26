@@ -37,12 +37,14 @@ function fixture(name, managed = false) {
     value.getProcessTree = async () => tree;
     return value;
   };
-  const request = (id, method, thread, connection = 0, ts = stamp) => {
+  const request = (id, method, thread, connection = 0, ts = stamp, owner = managed ? daemon : pid) => {
     const body = `app_server.request{rpc.method="${method}" rpc.request_id=${id} app_server.connection_id=${connection} app_server.client_name="codex-tui"}: ` +
       (thread ? 'handled' : 'app-server event: thread/started');
     executeSql(db, `INSERT INTO logs VALUES (${id}, ${ts}, ${id}, 'INFO', 'codex_app_server::outgoing_message',
-      ${quote(body)}, ${thread ? quote(thread) : 'NULL'}, 'pid:${managed ? daemon : pid}:fixture');`);
+      ${quote(body)}, ${thread ? quote(thread) : 'NULL'}, 'pid:${owner}:fixture');`);
   };
+  const connect = (id, ts) => executeSql(db, `INSERT INTO logs VALUES (${id}, ${ts}, ${id}, 'INFO',
+    'codex_tui', 'connected app-server', NULL, 'pid:${pid}:client');`);
   const rollout = (id, hour = '00') => {
     const now = new Date();
     const dir = path.join(home, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'),
@@ -52,7 +54,7 @@ function fixture(name, managed = false) {
     fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, cwd: root, source: 'cli' } }) + '\n');
     return file;
   };
-  return { home, db, request, finder, changes, rollout };
+  return { home, db, request, connect, finder, changes, rollout };
 }
 
 try {
@@ -90,7 +92,7 @@ try {
   }
 
   {
-    const { db, request, finder, changes, rollout } = fixture('managed', true);
+    const { db, request, connect, finder, changes, rollout } = fixture('managed', true);
     const client = finder();
     const discover = client.getProcessTree;
     let scans = 0;
@@ -112,10 +114,84 @@ try {
     await client.check(true);
     assert.deepEqual(changes, [null, null], 'enter and revoke the fresh prompt exactly once each');
     const file = rollout(main);
-    executeSql(db, `INSERT INTO logs VALUES (4, ${stamp + 5}, 4, 'INFO', 'codex_tui', 'connected app-server', NULL, 'pid:${pid}:client');`);
+    connect(4, stamp + 5);
     request(5, 'thread/start', main, 1, stamp + 5);
     assert.equal((await client.check())?.path, file);
     assert.equal(client.getDiagnostics().reliability, 'verified');
+  }
+
+  // Feed OS birth observations explicitly to exercise the same generations
+  // on /proc and ps. Ledger reads, rollout discovery and selection are real.
+  for (const kind of ['delayed-resume', 'side', 'persisted-fork']) {
+    const { db, request, connect, finder, rollout } = fixture('restart-' + kind, true);
+    const client = finder();
+    const tree = await client.getProcessTree();
+    const oldDaemon = '2147483647';
+    const birth = stamp - 100, restart = stamp - 5;
+    const starts = new Map([[pid, birth * 1000], [daemon, restart * 1000]]);
+    const lookup = () => client.findDaemonConnection(tree, pid, new Set(), db, Date.now(), starts);
+    rollout(main);
+    connect(1, birth + 1);
+    request(2, 'thread/start', main, 5, birth + 1, oldDaemon);
+    if (kind !== 'delayed-resume') {
+      request(3, 'thread/fork', side, 5, birth + 5, oldDaemon);
+      request(4, 'turn/start', side, 5, birth + 6, oldDaemon);
+    }
+    if (kind === 'persisted-fork') rollout(side);
+    request(5, 'initialize', null, 2, restart + 1);
+    if (kind === 'delayed-resume') {
+      assert.equal(await lookup(), 'unpaired', 'initialize alone cannot prove the new owner');
+    }
+    const selected = kind === 'persisted-fork' ? side : main;
+    request(6, 'thread/resume', selected, 2, restart + 2);
+    const link = await lookup();
+    assert.equal(link.connectionId, 2, kind + ' must recover on the first poll with a resume');
+    assert.equal(link.inferred, false);
+    assert.equal((await client.connectionBinding(link)).threadId, selected);
+  }
+
+  {
+    const { db, request, connect, finder, rollout } = fixture('reused-pid', true);
+    const client = finder();
+    const tree = await client.getProcessTree();
+    const starts = new Map([[pid, (stamp - 100) * 1000], [daemon, (stamp - 500) * 1000]]);
+    const lookup = () => client.findDaemonConnection(tree, pid, new Set(), db, Date.now(), starts);
+    rollout(main);
+    rollout(side);
+    connect(1, stamp - 99);
+    request(2, 'thread/start', main, 5, stamp - 99);
+    const first = await lookup();
+    assert.equal(first.ledger.connections.get(5).owner.startMs, starts.get(pid));
+    request(3, 'thread/start', side, 6, stamp - 4);
+    starts.delete(pid);
+    assert.equal(await lookup(), 'unpaired', 'an old owner and connect line cannot prove a PID with unknown birth');
+    starts.set(pid, (stamp - 5) * 1000);
+    assert.equal((await lookup()).connectionId, 6, 'the next process generation selects its own connection');
+  }
+
+  {
+    const { home, request, connect, finder, rollout, changes } = fixture('idle-lock', true);
+    const locks = path.join(home, 'thread-writer-locks');
+    const writer = path.join(locks, main + '.lock');
+    fs.mkdirSync(locks);
+    fs.writeFileSync(path.join(locks, '.coordination.lock'), '');
+    fs.writeFileSync(writer, '');
+    connect(1, stamp);
+    request(2, 'thread/resume', main);
+    const file = rollout(main);
+    const owner = finder();
+    assert.equal((await owner.check(true))?.path, file);
+    owner.setDeepIdle(true);
+    assert.equal((await owner.check())?.path, file);
+    fs.unlinkSync(writer);
+    assert.equal(await owner.check(), null, 'native unload takes effect before the idle backoff expires');
+    assert.match(owner.getDiagnostics().waitingReason, /loaded session/);
+    owner.lastFullResolveAt = 0;
+    assert.equal(await owner.check(), null, 'a full idle check must not resurrect the unloaded session');
+    assert.deepEqual(changes, [main, null]);
+    fs.writeFileSync(writer, '');
+    assert.equal((await owner.check())?.path, file, 'a loaded root can be selected again without new log rows');
+    assert.equal(owner.getDiagnostics().waitingReason, undefined);
   }
 
   {

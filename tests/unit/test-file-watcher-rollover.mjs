@@ -25,6 +25,7 @@ Object.assign(process.env, { CODEX_HOME: root, CODEX_SESSIONS_PATH: sessions, HO
 const realWatch = fs.watch;
 const subscriptions = new Map();
 let suspendDirectoryEvents = false;
+let firstOnSubscribe;
 // Count OS subscriptions, including exact subscriptions for the bound file
 // and agent. Files seen in a directory listing do not own a handle.
 fs.watch = function (file, ...args) {
@@ -33,6 +34,9 @@ fs.watch = function (file, ...args) {
     if (!suspendDirectoryEvents || String(file).endsWith('.jsonl')) callback(...event);
   });
   subscriptions.set(handle, String(file));
+  if (firstOnSubscribe && String(file) === path.dirname(firstOnSubscribe) && !fs.existsSync(firstOnSubscribe)) {
+    fs.writeFileSync(firstOnSubscribe, '{}\n');
+  }
   handle.once('close', () => subscriptions.delete(handle));
   return handle;
 };
@@ -56,11 +60,16 @@ try {
   const seen = [];
   const received = (file, event) => seen.some(row => row.file === file && row.event === event);
   hud.onRolloutChange((file, event) => seen.push({ file, event }));
+  firstOnSubscribe = path.join(november, 'rollout-during-startup.jsonl');
+  suspendDirectoryEvents = true;
   hud.start();
   hud.setRolloutPath(old[0]);
   hud.setAgentRolloutPaths([old[1]]);
   const watching = name => [...subscriptions.values()].includes(name);
   await waitFor(() => watching(november) && watching(old[0]) && watching(old[1]), 'day, bound file and agent are watched');
+  await waitFor(() => received(firstOnSubscribe, 'add'), 'the first subscribed rollout is not swallowed by the baseline');
+  suspendDirectoryEvents = false;
+  assert.ok(!old.some(file => received(file, 'add')), 'the baseline does not replay historical rollouts');
   assert.equal(old.filter(watching).length, 2, 'discovery needs no per-rollout handles among 240 files');
   for (let day = 1; day <= 8; day++) {
     offset = new Date(2026, 11, day, 12).getTime() - realNow();

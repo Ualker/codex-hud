@@ -8,6 +8,8 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 ### Binding, privacy and recovery
 
+`--kill` and `--kill --all` check the exact session name against the tmux session ID captured during selection. A renamed or replaced session fails the check. If a build swap is interrupted, the installer checks the staged directories and backups before restoring the previous build. Failed restores leave the backups available for recovery.
+
 Codex 0.180 can write the TUI connect line to `$CODEX_HOME/log/tui/<uuid>.1.log` while daemon requests remain in SQLite. The HUD checks each TUI’s writable descriptor with `lsof` on macOS or `/proc` on Linux, verifies the file identity and reads at most 64 KiB from the first segment. It caches only the startup timestamp for that home, PID and process birth. Older SQLite connect lines still work. After a daemon replacement, the original timestamp helps identify the previous connection before matching its thread to a new resume.
 
 The TUI connect line must match within one second of the first daemon request, an explicit initial `startup-thread-start-*` selection, or the first `thread/resume` for the UUID in the launch command. Both directions must be unique. The command alone cannot claim a connection or override a later selection. A regular `/new` cannot supply startup evidence. Stable unresolved lookups back off from 4 to 12 seconds in normal operation. Relevant PID or connection changes can wake them sooner. A partial cold scan waits until the log cursor has caught up before publishing a selection. An inferred startup match cannot permanently claim the connection. Explicit evidence may reassign it later.
@@ -62,7 +64,7 @@ A TUI's in-process evidence is scoped to its PID and birth time when available. 
 
 When connection ownership is uncertain, the single-session info panel (`i`) and `runtime.binding.waitingReason` explain why binding is pending. Simultaneous binding and liveness probes share one pane PID lookup and one process table request. The table is discarded after the request. Background polling starts with a per-process offset under 250 ms. Initial collection, file events and keys remain immediate.
 
-On macOS, concurrent requests share process birth times per PID. A 12 ms collection window lets overlapping cold requests share one `ps` call. A new PID can be probed while an unrelated lookup is running. Readers back off for up to 500 ms if the shared cache writer holds the lock. An unavailable cache falls back to a local query. Up to 512 participants remain eligible for batching for one minute. Birth evidence for other processes expires after 750 ms. Only PIDs, timing and coordination data are shared. Linux uses `/proc` when available.
+On macOS, concurrent requests share process birth times per PID. A 12 ms window groups overlapping cold requests. For 4–24 PIDs, macOS uses up to four concurrent single-PID `ps` calls under a shared eight-second deadline. Other group sizes use a single query. A new PID can be probed while an unrelated lookup is running. Readers back off for up to 500 ms if the shared cache writer holds the lock. An unavailable cache falls back to a local query. Up to 512 participants remain eligible for batching for one minute. Birth evidence for other processes expires after 750 ms. Only PIDs, timing and coordination data are shared. Linux uses `/proc` when available.
 
 For in-process server detection, up to 64 indexed threadless checks share one query. For the remaining PIDs, start with the latest 2,048 IDs, then search up to 24 hours of history. HUDs with matching commits, process generations and compatible time windows can share historical results for up to 30 seconds. On append, recheck the first row and up to five points near the previous tail. If pruning removed the tip, replay from the newest matching point only when at least two points survive and one is within 2,048 IDs of the old tip. Rewind, changed anchors or insufficient evidence require a fresh lookup. A historical rewrite outside the samples can temporarily escape detection when committed with an append. The first incremental miss starts a 60-second deadline. The next poll after that deadline rechecks the negative even if further writes have stopped.
 
@@ -84,7 +86,7 @@ Codex 0.172.0 supports a `granular` approval policy with separate switches for d
 
 On a cold read of a long session, the history scan restores context usage and quota independently. A recent token-only record can coexist with an earlier exhausted quota window, and a recent quota-only record can coexist with earlier token usage. A windowless quota reading keeps its own observation time and the previous window's unexpired reset.
 
-Rollout reads discard stale work after rebinding, validate record envelopes, and replay large backlogs in bounded batches. `Catching up` identifies pending data. Notifications wait until the first bound log snapshot is caught up and remain suppressed while bytes are pending. Progress and reasoning records carrying an older turn ID leave the current turn intact. Turn events are scoped by session/turn; quota alerts are scoped by data scope/window, so a new turn cannot repeat an unchanged quota alert. An explicit unavailable `CODEX_HOME` reports an error instead of reading another profile.
+Rollout reads discard stale work after rebinding, validate record envelopes, and replay large backlogs in bounded batches. `Catching up` identifies pending data. Cold reads retain outstanding tool calls for the active turn even when they began before the fully replayed tail. An explicit call ID must match before a command can update a tool. Notifications wait for the bound log to catch up. Each event takes its first observation as its baseline. A late quota read cannot replay an old limit alert or delay a new approval. Progress and reasoning records carrying an older turn ID leave the current turn intact. Turn events are scoped by session/turn; quota alerts are scoped by data scope/window, so a new turn cannot repeat an unchanged quota alert. An explicit unavailable `CODEX_HOME` reports an error instead of reading another profile.
 
 Daemon binding preserves identified connections of surviving TUI processes even after hours without request logs. Connect-line evidence takes priority; overlapping startup evidence stays unbound instead of guessing by launch order. When pairing by startup time, both the client and the connection must have a unique match. The binder reads candidate log databases with the fields needed for the query and notices schema changes committed through the WAL. Shell snapshots match the tmux server’s socket and PID as well as the pane ID. Conflicting evidence leaves the HUD waiting. Unchanged snapshots reuse their parsed ownership. Replacing the SQLite log file invalidates the ledger offset and its shared snapshot. An idle in-process client can reuse a fully consumed database revision, including its WAL commit state. A new commit still triggers a lifecycle check. Shared history retains connections belonging to live clients. `/side` conversations (temporary in-memory forks) and known helper threads do not replace the main session, including when `/side` closes; a normal persisted fork, `/new`, or `/resume` still updates the binding. After rebuilding, reload the HUD panes with `codex-hud --reload --target <tmux-session>`; the main Codex process keeps running.
 
@@ -92,15 +94,17 @@ Codex 0.178 can start a temporary thread on the same connection as the foregroun
 
 Automatic reattachment, bindings, overview and shared quota use one data scope derived from canonical `CODEX_HOME` and `CODEX_SESSIONS_PATH` directories. Symlink aliases share a scope; different accounts in the same project do not. The overview shows session and attention counts plus the current filter; the scope identifier remains in diagnostics. Enter on a selection that disappeared reports it unavailable instead of opening another task. Legacy HUDs without scope metadata stay out of the overview until reloaded; `--doctor --json` marks their scope as unverified.
 
-The shared daemon ledger records the TUI PID and birth time for each confirmed connection. After a daemon replacement, a surviving TUI recovers through its previous selection and a unique initial resume observed within 30 seconds of daemon startup. The first HUD to reconnect retains the predecessor ledger for its siblings. For older ledgers without process births, the binder checks the TUI’s connect line against its live generation. If that line has rotated away, recovery also requires a unique connection at process birth and the TUI’s own matching transcript log.
+The shared daemon ledger records the TUI PID and birth time for each confirmed connection. After a daemon replacement, a surviving TUI recovers through its previous selection and a unique initial resume observed within 30 seconds of daemon startup. The first HUD to reconnect retains the predecessor ledger for its siblings. Each refresh matches that evidence against current requests, including a resume that arrived after initialization. Reconnection follows the foreground thread across side conversations. A reused PID with a different start time cannot inherit the old connection. For older ledgers without process births, the binder checks the TUI’s connect line against its live generation. If that line has rotated away, recovery also requires a unique connection at process birth and the TUI’s own matching transcript log.
 
 A confirmed `binding` in `@codex_hud_diagnostics` identifies the foreground TUI with `tuiPid` and `tuiStartedAt`, and the server connection with `daemonProcessUuid`, `daemonStartedAt` and `daemonConnectionId`. Birth times are epoch milliseconds. The selected thread and `daemonLogRowId` describe the same scan of `daemonLogPath`. Consumers can check for later selections before acting on that thread. A successful new prompt with a pending UUID carries the same evidence and a null session ID.
+
+On a narrow overview, clipped titles that look alike reveal their first differing text when space permits. A three-row search combines health and quota alerts on one row to keep the selection visible.
 
 The overview retains at most 20 parsers and advances at most 8 per refresh, with a 100 ms scheduling budget (an already-started bounded batch finishes). Current, selected and actionable sessions receive priority; other rows rotate at a slower cadence and retain their last snapshot. A fully parsed row keeps its file revision after its parser is evicted. An unchanged row can reuse that result. A Fleet receipt for an outstanding question triggers a refresh of the affected row. Rows waiting for log data show `Updating`. A confirmed approval, failure or interruption takes priority during catch-up. HUDs on the same data scope and tmux server share short-lived snapshots. Native and CLI SQLite probes are timed; native statements exceeding 50 ms log a query digest, row count and query plan without SQL literals.
 
 A changed file must match the shared revision before its row can be reused. Other verified, complete rows survive a peer append. On waking from deep idle, both the renderer and the overview data cache refresh. A refresh superseded by a binding change discards its rows and their file revisions together. An older local parser cannot overwrite a newer adopted snapshot; existing backlogs and newly appended files share an age-based queue so continuously busy peers cannot starve catch-up work.
 
-Session discovery watches directories for new names in both native and polling modes. It also checks for missed additions and releases old date directories at local midnight. The bound rollout, active agents and tracked overview rows retain exact file subscriptions. Without a usable session index, or with a separate sessions root, each overview refresh checks at most 256 additional historical files. HUDs in the same data scope share the cursor and recently active paths. An unindexed, unbound session resumed in an old directory can appear on a later page. Retries of malformed agent records check the failing bytes, including invalid field values, and pick up an in-place repair.
+Session discovery records existing names, starts directory watches and scans again for files created during startup. This applies to both native and polling modes. It also checks for missed additions and releases old date directories at local midnight. The bound rollout, active agents and tracked overview rows retain exact file subscriptions. Without a usable session index, or with a separate sessions root, each overview refresh checks at most 256 additional historical files. HUDs in the same data scope share the cursor and recently active paths. An unindexed, unbound session resumed in an old directory can appear on a later page. Retries of malformed agent records check the failing bytes, including invalid field values, and pick up an in-place repair.
 
 An up-to-date bound parse can immediately repaint its own row for the same thread and file. Shared-thread rows use the merged pane state. Peer events coalesce within a one-second refresh interval. Concurrent readers on the same tmux server and data and privacy scope can share a refresh. A reader waits up to 120 ms before collecting independently. The periodic fallback runs every five seconds, or every thirty in deep idle.
 
@@ -131,6 +135,8 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 显式指定独立的 sessions 目录后，候选文件的真实路径必须在该目录内。指向默认目录的符号链接仍可使用默认归档。日志元数据或任一可用 state 库确认的子代理都不会接管主会话。日志轮换或线程 ID 不符时，解析器会丢弃旧快照。SQLite 游标通过有限的历史行抽样识别原地恢复，仅修改未采样行时可能无法检出。
 
 发布绑定失败时，HUD 会尝试撤销自己之前的公告，标记 `binding.publicationPending`，300 毫秒后重试最新选择，间隔逐次翻倍，最长 8 秒。跳转时重新核对在线进程、选中线程及可用的诊断信息。仅有日志的行没有在线目标。原主窗格退出后，重连不会把旁边的窗格认成主窗格。
+
+`--kill` 和 `--kill --all` 在关闭前核对完整会话名和选取时记录的 tmux 会话 ID。会话改名或被替换时停止关闭该项。安装时若构建目录切换中断，安装器根据候选目录的身份和备份位置恢复旧版本。自动恢复失败时保留备份供手动处理。
 
 新建会话、安装候选版本、严格诊断和重载都用选定的 Node 实际加载运行依赖。批量重载在首次替换前检查依赖和启动脚本语法。管理进程从会话选项 `@codex_hud_node` 读取通过预检的 Node 绝对路径，把自身 PID 写入窗格选项 `@codex_hud_supervisor`，方便切换快捷键核对窗格和会话。窗口高度上限逐个计算。若旧命令无法落实要求的标题隐私设置，替换前会报错。构建指纹包含 `bin/codex-hud-renderer`。重放启动命令时，渲染器会清除继承的 cmux 凭据。旧版直启 Node 的窗格如保留了完整启动信息，可定向重载。显式要求隐藏标题时，若启动命令不能证明已启用隐藏，连接会在展示画面前停止。标签或通知脚本里提到同名设置不算启用。即使保存的选项丢失，普通重载仍会沿用原命令的隐藏设置。
 
@@ -174,7 +180,7 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 连接归属尚未确认时，在单会话按 `i` 或查看 `runtime.binding.waitingReason` 可了解原因。会话绑定和存活检查同时发起时，共用一次 pane PID 查询和一次进程表扫描，扫描结束即释放完整进程表。不同 HUD 的后台轮询起点错开不到 250 毫秒，首次采集、文件事件和按键立即处理。
 
-macOS 按 PID 共享进程启动时间。冷查询预留 12 毫秒，把包含相同 PID 的多个请求合并为一次 `ps`。新 PID 无需等待无关的慢查询。共享缓存写入锁被占用时，读取方逐步延长重试间隔，最多等待 500 毫秒。缓存不可用时改为本地查询。最近一分钟最多保留 512 个参与者供组批，其他进程的启动时间证据在 750 毫秒后过期。共享文件只保存 PID、时间和协调信息。Linux 优先使用 `/proc`。
+macOS 按 PID 共享进程启动时间。冷查询预留 12 毫秒合并重叠请求。macOS 对 4 至 24 个 PID 分别查询，最多并行 4 个 `ps`，共用 8 秒超时。其他规模的请求合并查询。新 PID 无需等待无关的慢查询。共享缓存写入锁被占用时，读取方逐步延长重试间隔，最多等待 500 毫秒。缓存不可用时改为本地查询。最近一分钟最多保留 512 个参与者供组批，其他进程的启动时间证据在 750 毫秒后过期。共享文件只保存 PID、时间和协调信息。Linux 优先使用 `/proc`。
 
 识别进程内服务端时，每批最多合并 64 个 PID 的无线程日志索引查询。其余 PID 先查最近 2,048 个 ID，再回溯最多 24 小时。数据库提交、进程代次一致且时间范围相容时，最多共享 30 秒的历史结果。追加时同时核对首行和旧尾部附近最多 5 个点。若末行已被裁剪，至少要有两个旧点仍然一致，且最近的点距原末行不超过 2,048 个 ID，才能从该点补读。游标回退、采样点改写或证据不足时重新查找。若同一次提交还改写了未采样的历史行，首次增量查询仍可能漏判。首次增量未命中后满 60 秒，下一次轮询会完整复查。持续追加或停止写入都不会推迟这个期限。
 
@@ -196,14 +202,14 @@ Codex 0.172.0 的 `granular` 策略可以按审批类别设置开关。HUD 支�
 
 长会话重载时，从历史记录分别恢复上下文用量和额度。末尾只有 token 用量时，仍可找回更早的额度耗尽记录；末尾只有额度时，也能找回更早的 token 用量和窗口大小。缺少窗口的额度记录沿用上一窗口仍然有效的重置时间，观测时间仍取自该条记录。
 
-日志解析会丢弃重绑定之前的旧读取，校验记录结构，并分批追赶大段积压。`Catching up` 表示仍在读取历史；首次绑定日志读完后才建立通知基线，积压尚未追平时暂停通知。带有旧回合 ID 的进度或推理记录不会覆盖当前回合。任务通知按会话／回合隔离，额度通知按数据范围／额度窗口去重，切换回合不会重复提醒同一个额度告警。显式 `CODEX_HOME` 不可用时报告该目录错误，避免串到默认账号目录。
+日志解析会丢弃重绑定之前的旧读取，校验记录结构，并分批追赶大段积压。冷读会找回当前回合在完整回放区之前发起、仍未结束的工具调用。命令带有调用 ID 时只更新匹配的工具。`Catching up` 表示仍在读取历史，积压追平前暂停通知。每类事件按各自首次读到的状态建立基线。额度数据晚到时不会重放历史限额提醒，也不会推迟新审批提醒。带有旧回合 ID 的进度或推理记录不会覆盖当前回合。任务通知按会话／回合隔离，额度通知按数据范围／额度窗口去重，切换回合不会重复提醒同一个额度告警。显式 `CODEX_HOME` 不可用时报告该目录错误，避免串到默认账号目录。
 
 
 已知主 pane 时，缺少进程、连接或有效 pane snapshot 的证据就保持未绑定。多个启动候选有歧义时继续等待。当前 rollout 的普通追加直接解析，不等待绑定查询；新文件、删除和周期检查仍处理换绑。跨文件额度采集保留最新耗尽状态及尚未重置的有效窗口。
 
 连接 span 已被裁剪时，TUI 自身进程的 app-server 消息处理／发送模块日志仍可证明其运行的是进程内服务端；其他进程的服务端日志和客户端消息不算归属证据。长会话因此能在 HUD 重载后重新绑定，不依赖旧渲染器的内存状态。
 
-daemon 绑定会保留仍存活 TUI 的已确认连接，即使数小时没有请求日志。优先使用明确的连接证据；启动时间重叠且证据不足时保持未绑定，不按启动顺序猜配。按启动时间配对时，客户端与连接必须互为唯一候选。绑定会按查询所需字段选取日志库，也能识别通过 WAL 提交的结构变化。Shell 快照同时核对 tmux 服务的 socket、PID 和 pane 编号，信息冲突时等待后续证据。未变化的快照复用已解析的归属。SQLite 日志文件被替换时，旧的行号和共享快照同时失效。进程内客户端已消费完整个数据库版本时，空闲检查会复用它，同时检查 WAL 的提交状态，有新提交仍会检查会话生命周期。共享历史也会保留存活客户端所属的连接。`/side` 旁路会话（未持久化的临时 fork）和已识别的辅助线程不会覆盖主会话，`/side` 结束后也继续跟随原主任务；正常持久化的 fork、`/new`、`/resume` 仍会更新绑定。重新编译后，用 `codex-hud --reload --target <tmux-session>` 重载对应 HUD，主 Codex 进程继续运行。
+daemon 绑定会保留仍存活 TUI 的已确认连接，即使数小时没有请求日志。重连时复用上一代的连接证据，每次都核对最新请求，能识别初始化后才到达的恢复请求和 `/side` 之前的主任务。PID 相同但启动时间不同的进程无法继承旧连接。优先使用明确的连接证据；启动时间重叠且证据不足时保持未绑定，不按启动顺序猜配。按启动时间配对时，客户端与连接必须互为唯一候选。绑定会按查询所需字段选取日志库，也能识别通过 WAL 提交的结构变化。Shell 快照同时核对 tmux 服务的 socket、PID 和 pane 编号，信息冲突时等待后续证据。未变化的快照复用已解析的归属。SQLite 日志文件被替换时，旧的行号和共享快照同时失效。进程内客户端已消费完整个数据库版本时，空闲检查会复用它，同时检查 WAL 的提交状态，有新提交仍会检查会话生命周期。共享历史也会保留存活客户端所属的连接。`/side` 旁路会话（未持久化的临时 fork）和已识别的辅助线程不会覆盖主会话，`/side` 结束后也继续跟随原主任务；正常持久化的 fork、`/new`、`/resume` 仍会更新绑定。重新编译后，用 `codex-hud --reload --target <tmux-session>` 重载对应 HUD，主 Codex 进程继续运行。
 
 Codex 0.178 可以在前台任务的连接上创建临时线程。HUD 从最外层 RPC 请求中识别带引号或不带引号的 `temporary-structured-*` 请求 ID。这类请求只更新连接的活动时间，主会话和任务进度保持不变。共享缓存按连接记录已确认的临时线程 ID，防止日志轮转后旧缓存再次选中它们。真正的新会话在首条消息前也可能没有会话文件，HUD 仍会正常跟随。
 
@@ -211,11 +217,13 @@ Codex 0.178 可以在前台任务的连接上创建临时线程。HUD 从最外�
 
 总览按会话 ID 去重，以活跃 pane 的已验证绑定为准；子代理在进入解析队列前排除，避免缓存淘汰后出现占位残影。
 
+窄总览中，截断后重名的标题优先显示有差异的部分。3 行窗口里搜索时，健康和额度告警共用一行，保留选中项。
+
 总览最多保留 20 个日志解析器，每轮最多推进 8 个，解析调度预算 100 ms（已开始的单批读取会完成）。当前、选中和需处理的会话优先；其他行按较慢节奏轮换，保留最近快照。已读完的行在解析器被淘汰后保留文件版本，静止行可直接复用。已有待答问题收到 Fleet 回执时，仅对应行需要重验。新文件待解析或有积压的行显示 `Updating`，已确认的审批、失败或中断优先显示。同范围、同 tmux server 的 HUD 可复用短期总览快照。原生 SQLite 在独立 Worker 中执行，兼容旧 Node 的 CLI 查询仍异步执行；查询最多等待 8 秒，超时后重建 Worker。小型查询结果按数据库与 WAL 版本复用最多 750 ms，进程启动时间也只短暂共享，不缓存完整进程命令。原生 SQLite 与 CLI 查询都计时，原生单条查询超过 50 ms 时记录查询摘要、行数和查询计划，不写入原 SQL 参数。
 
 日志变化后，只有文件指纹与当前版本一致时才可复用相应的共享行。其他已完整读取、版本一致的行可继续复用。深度空闲后的唤醒同时刷新画面和数据缓存；刷新途中换绑时，该轮的行数据和文件版本一起丢弃。已接收的新快照不会再被旧的本地解析结果覆盖。已有积压与新追加日志按等待时间一起调度，持续繁忙的其他会话不会让积压一直排不到解析机会。
 
-原生和轮询模式都通过目录发现新会话。本地午夜会补查遗漏的新文件并释放过期目录；已绑定的根日志、活跃子代理和总览正在跟踪的日志继续独立监听。缺少可用索引或单独指定会话目录时，每次总览刷新最多额外检查 256 份历史文件，同一数据范围内的 HUD 共享进度和近期活跃路径。旧目录里重新写入的会话如果没有索引或在线绑定，可能到后续一批才出现。子代理日志的语法或字段错误会记录具体位置，重试时核对出错字节，可识别原地修复。
+原生和轮询模式启动时先记录已有文件名，开始监听目录后立即补查一次，避免漏掉启动期间新增的会话。本地午夜会补查遗漏的新文件并释放过期目录；已绑定的根日志、活跃子代理和总览正在跟踪的日志继续独立监听。缺少可用索引或单独指定会话目录时，每次总览刷新最多额外检查 256 份历史文件，同一数据范围内的 HUD 共享进度和近期活跃路径。旧目录里重新写入的会话如果没有索引或在线绑定，可能到后续一批才出现。子代理日志的语法或字段错误会记录具体位置，重试时核对出错字节，可识别原地修复。
 
 当前绑定解析完成后，同一会话、同一文件的较新记录可直接更新自己的行。多个 pane 共享同一会话时，沿用合并后的探测状态。其他会话的事件按一秒间隔合并。tmux 服务、数据范围和隐私设置均相同时，可以共用一次采集，等候同伴最多 120 毫秒后自行采集。定时兜底间隔为五秒，深度空闲时为三十秒。
 

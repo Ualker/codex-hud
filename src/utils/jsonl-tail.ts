@@ -62,7 +62,7 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
     }
     let position = fromOffset;
     let nextOffset = fromOffset;
-    let fragments: Buffer[] = [];
+    const fragments: Buffer[] = [];
     let lineBytes = 0;
     const append = (fragment: Buffer): void => {
       lineBytes += fragment.length;
@@ -89,7 +89,7 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
         append(bytes.subarray(start, newline));
         const lineBuffer = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, lineBytes);
         const line = lineBuffer.toString('utf8');
-        fragments = [];
+        fragments.length = 0;
         lineBytes = 0;
         if (line.trim().length > 0) {
           let record: unknown;
@@ -100,7 +100,10 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
             throw new InvalidJsonlRecord(filePath, nextOffset, lineBuffer, error);
           }
           try {
-            await consume(record);
+            // Most records are synchronous. Only a fork-source lookup
+            // needs to suspend this scan and wait for another file.
+            const pending = consume(record);
+            if (pending) await pending;
           } catch (error) {
             if (error instanceof JsonlRecordValidationError) {
               throw new InvalidJsonlRecord(filePath, nextOffset, lineBuffer, error);

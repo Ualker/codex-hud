@@ -334,9 +334,14 @@ class SessionDirectoryWatcher extends FileChanges {
         const stat = await fs.promises.lstat(dir);
         if (!this.active) return;
         if (!stat.isDirectory()) continue;
-        // Subscribe before listing so concurrent additions queue a follow-up.
-        this.subscribe(dir, `${stat.dev}:${stat.ino}`);
+        const identity = `${stat.dev}:${stat.ino}`;
+        // On startup, freeze the list of pre-existing files before arming
+        // this directory. Otherwise the first listing can swallow a new
+        // rollout even when its creation event queued a second scan.
+        if (this.known) this.subscribe(dir, identity);
         const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        if (!this.active) return;
+        if (!this.known) this.subscribe(dir, identity);
         dirs.add(dir);
         for (const entry of entries) {
           const file = path.join(dir, entry.name);
@@ -358,7 +363,11 @@ class SessionDirectoryWatcher extends FileChanges {
       subscription.close();
       this.directories.delete(dir);
     }
-    if (this.known) {
+    if (!this.known) {
+      // Close the initial list/subscribe gap just once, including on mounts
+      // where the first poll may already include the new file.
+      this.rescan = true;
+    } else {
       for (const file of files) {
         if (!this.known.has(file)) this.notify(file, 'add');
       }

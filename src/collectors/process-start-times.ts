@@ -14,6 +14,17 @@ const START_TTL_MS = 750;
 const PARTICIPANT_TTL_MS = 60_000;
 const GATHER_MS = 12;
 const CLAIM_WAIT_MS = 500;
+const DARWIN_PARALLELISM = 4;
+const DARWIN_SINGLE_PID_LIMIT = 24;
+
+interface StartObservation {
+  birth: number;
+  checked: number;
+}
+
+function useSinglePidProbes(count: number): boolean {
+  return process.platform === 'darwin' && count >= DARWIN_PARALLELISM && count <= DARWIN_SINGLE_PID_LIMIT;
+}
 
 interface Participant {
   pid: string;
@@ -83,7 +94,7 @@ async function updateParticipants(
 
 /**
  * Process start times in epoch ms. Linux reads /proc (no spawn; starttime is
- * in USER_HZ=100 ticks); elsewhere one `ps -o lstart=` call (1s resolution).
+ * in USER_HZ=100 ticks); elsewhere use `ps -o lstart=` (1s resolution).
  * Exited or unreadable processes are simply missing from the result.
  */
 export async function getProcessStartTimesMs(pids: readonly string[]): Promise<Map<string, number>> {
@@ -175,7 +186,7 @@ async function refreshStarts(
       if (!targets.size) return false;
 
       // Allow a short window for readers with different, overlapping cold
-      // sets (one daemon, many TUIs) to register before launching one ps.
+      // sets (one daemon, many TUIs) to register before claiming a batch.
       if (!registered && [...targets].some(pid => rows.get(pid)?.birth === undefined)) {
         registered = true;
         const before = rows.size;
@@ -185,8 +196,13 @@ async function refreshStarts(
         targets.clear();
         return rows.size !== before;
       }
+      // A bulk ps can refresh extra participants cheaply. If the request
+      // already fills the Darwin workers, add only cold requests registered
+      // by concurrent readers. Smaller requests can still pool their peers.
+      const prefetch = !useSinglePidProbes(targets.size);
       for (const row of rows.values()) {
         if (targets.size >= 128) break;
+        if (!prefetch && row.birth !== undefined) continue;
         if (!row.probe && !starts.has(row.pid) &&
           (row.birth === undefined || now - row.checked > START_TTL_MS) && isProcessAlive(row.pid)) targets.add(row.pid);
       }
@@ -206,33 +222,50 @@ async function refreshStarts(
     }
 
     // A new PID gets its own probe without waiting on unrelated owners.
-    const births = await probeStarts(targets, Math.max(1, Math.floor(deadline - performance.now())));
-    const checked = Date.now();
+    const observations = await probeStarts(targets, deadline);
     if (shared) await updateParticipants(key, (rows, now) => {
       for (const pid of targets) {
         const row = rows.get(pid);
         if (row?.probe !== probe) {
           // A new full table can supersede this slow lookup.
           if (row?.birth !== undefined && now - row.checked <= START_TTL_MS && isProcessAlive(pid)) {
-            births.set(pid, row.birth);
-          } else if (row) births.delete(pid);
+            observations.set(pid, { birth: row.birth, checked: row.checked });
+          } else if (row) observations.delete(pid);
           continue;
         }
-        const birth = births.get(pid);
-        if (birth === undefined) rows.delete(pid);
-        else rows.set(pid, { pid, birth, checked, requested: row.requested });
+        const fact = observations.get(pid);
+        if (!fact) rows.delete(pid);
+        else rows.set(pid, { pid, ...fact, requested: row.requested });
       }
       return true;
     });
     for (const pid of targets) {
-      const birth = births.get(pid);
-      if (missing.delete(pid) && birth !== undefined) starts.set(pid, birth);
+      const fact = observations.get(pid);
+      if (missing.delete(pid) && fact) starts.set(pid, fact.birth);
     }
   }
 }
 
-async function probeStarts(targets: Set<string>, timeout: number): Promise<Map<string, number>> {
-  const starts = new Map<string, number>();
+async function probeStarts(targets: Set<string>, deadline: number): Promise<Map<string, StartObservation>> {
+  const observations = new Map<string, StartObservation>();
+  // BSD ps can look up a single PID directly. A comma list walks the
+  // process table. Spend extra spawns only for measured, bounded groups.
+  if (useSinglePidProbes(targets.size)) {
+    const pending = targets.values();
+    await Promise.all(Array.from({ length: DARWIN_PARALLELISM }, async () => {
+      for (const pid of pending) await readStarts(new Set([pid]), deadline, observations);
+    }));
+  } else {
+    await readStarts(targets, deadline, observations);
+  }
+  return observations;
+}
+
+async function readStarts(
+  targets: Set<string>, deadline: number, observations: Map<string, StartObservation>
+): Promise<void> {
+  const timeout = Math.floor(deadline - performance.now());
+  if (timeout <= 0) return;
   const finishProbe = startProbe('psStart');
   try {
     // lstart is localized ("三  9月/23 20:10:02 2026" under zh_CN); only the C
@@ -242,17 +275,18 @@ async function probeStarts(targets: Set<string>, timeout: number): Promise<Map<s
       timeout,
       env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
     });
+    // A stalled sibling must not extend another PID's 750ms lifetime.
+    const checked = Date.now();
     for (const line of stdout.split('\n')) {
       const match = /^\s*(\d+)\s+(\S.*\S)\s*$/.exec(line);
       const parsed = match ? Date.parse(match[2]) : Number.NaN;
       if (match && targets.has(match[1]) && Number.isFinite(parsed)) {
-        starts.set(match[1], parsed);
+        observations.set(match[1], { birth: parsed, checked });
       }
     }
   } catch {
-    // no start times: the connect-line pairing still works
+    // A process can exit between the liveness check and ps. Keep peers.
   } finally {
     finishProbe();
   }
-  return starts;
 }

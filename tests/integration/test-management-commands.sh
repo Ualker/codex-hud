@@ -148,6 +148,7 @@ chmod +x "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_BIN_DIR/codex" "$FAKE_B
 
 export PATH="$FAKE_BIN_DIR:$PATH"
 export HOME="$TEST_HOME"
+export XDG_CONFIG_HOME="$TEST_HOME/.config"
 export ZDOTDIR="$ZDOTDIR_DIR"
 export SHELL="/bin/bash"
 

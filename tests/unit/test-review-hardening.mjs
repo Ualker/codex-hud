@@ -132,7 +132,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
   assert.equal(fitter.observe(10, 7, 2000, 'standard'), 10);
 }
 
-// 6. LineEditor cursor navigation, Alt/SS3 safety, verticalNav opt-in, paste Ctrl+C escape
+// 6. LineEditor cursor navigation, Alt/SS3 safety, vertical navigation, paste Ctrl+C escape
 {
   const ed = new LineEditor('hello world');
   ed.input('\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D'); // left 5 -> before "world"
@@ -149,9 +149,13 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
   assert.equal(ed.input('\x1bOA'), undefined, 'default LineEditor ignores Up arrow');
   assert.equal(ed.input('\x1bOD'), undefined, 'SS3 Left moves cursor without cancelling');
 
-  const searchEd = new LineEditor('abc', { verticalNav: true });
-  assert.equal(searchEd.input('\x1b[B'), 'down');
-  assert.equal(searchEd.input('\x1bOA'), 'up');
+  const moves = [];
+  const searchEd = new LineEditor('abc', delta => moves.push([delta, searchEd.value]));
+  assert.equal(searchEd.input('\x1b[B'), undefined);
+  assert.equal(searchEd.input('\x1bOA'), undefined);
+  assert.deepEqual(moves, [[1, 'abc'], [-1, 'abc']]);
+  assert.equal(searchEd.input('\x0ed\x1b[B\x10\r'), 'save');
+  assert.deepEqual(moves.slice(2), [[1, 'abc'], [1, 'abcd'], [-1, 'abcd']]);
 
   const keys = [];
   const pastes = [];

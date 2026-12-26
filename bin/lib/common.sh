@@ -48,6 +48,14 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# Reserve four rows for Codex plus the border during automatic layout.
+# A fixed height or manual drag can use everything except one row and the border.
+hud_height_limit() {
+    local rows="$1" explicit="$2" reserve=5
+    [[ "$explicit" != 1 ]] || reserve=2
+    printf '%d\n' "$((rows > reserve ? rows - reserve : 1))"
+}
+
 # Pick an installed UTF-8 locale without relying on C.UTF-8 existing on older macOS.
 detect_utf8_locale() {
     if [[ -n "${HUD_UTF8_LOCALE:-}" ]]; then

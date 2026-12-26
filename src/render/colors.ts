@@ -314,7 +314,7 @@ const graphemeSegmenter =
     ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
     : null;
 
-function segmentGraphemes(text: string): string[] {
+export function segmentGraphemes(text: string): string[] {
   if (graphemeSegmenter) {
     return [...graphemeSegmenter.segment(text)].map((part) => part.segment);
   }

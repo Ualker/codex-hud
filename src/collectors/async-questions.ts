@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { EventMsgPayload, ResponseItemPayload, RolloutLine } from '../types.js';
-import { asRecord, isTurnStart, responseTurnId } from '../protocol/rollout-record.js';
+import { asRecord, isTurnStart, messageTexts, responseTurnId } from '../protocol/rollout-record.js';
 
 type QuestionId = { call: string; index: number };
 export type QuestionEvent =
@@ -99,7 +99,7 @@ export function questionEvent(record: RolloutLine, awaitingReceipt?: (call: stri
     return;
   }
   if (item.type !== 'message' || item.role !== 'user') return;
-  return userReply((item.content ?? []).map(block => block.text ?? ''), record.timestamp);
+  return userReply(messageTexts(item), record.timestamp);
 }
 
 interface Request {

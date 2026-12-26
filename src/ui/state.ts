@@ -7,6 +7,7 @@ import type { SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } f
 import { sessionTitle } from '../utils/privacy.js';
 import { exactSession } from '../utils/tmux-server.js';
 import { sanitizeTerminalText } from '../render/colors.js';
+import { editorGraphemes } from './line-editor.js';
 import { attentionKind } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
@@ -44,7 +45,7 @@ export function normalizePreferences(raw: unknown): UiPreferences {
       Object.assign(defaults, { [key]: values[key] });
   }
   if (typeof values.label === 'string')
-    defaults.label = Array.from(sanitizeTerminalText(values.label)).slice(0, 80).join('');
+    defaults.label = editorGraphemes(sanitizeTerminalText(values.label)).join('');
   if (Array.isArray(values.pinned)) {
     // Keep the encoded tmux preference well inside the 16 KiB read budget.
     defaults.pinned = [...new Set(values.pinned.filter((id): id is string =>

@@ -19,6 +19,16 @@ import { stripAnsi } from '../../dist/render/colors.js';
 const now = Date.parse('2026-08-20T12:00:00.000Z');
 const ago = (ms) => new Date(now - ms);
 
+// This table also exercises the wrapper's passthrough cases in test-cli-passthrough.sh.
+for (const [args, interactive] of [
+  ['--env demo exec echo', false], ['--env exec write a test', true], ['--env=demo --cloud agents', false],
+  ['--cloud resume', true], ['-- exec', true], ['--version', false], ['-h', false],
+  ['migrate-nfs-db', false], ['app-server --managed-daemon', false], ['--profile work review', false],
+]) {
+  const table = '10 1 zsh\n11 10 codex ' + args;
+  assert.equal(treeContainsCodex(table, '10'), interactive, args);
+}
+
 // ---- candidacy ------------------------------------------------------------
 
 const quietIdle = {

@@ -27,7 +27,8 @@ try {
       record('response_item', { type: 'reasoning', content: 'RAW_ROLLOUT_MARKER' }) + turn('task_complete'));
     return { namespace, sessionId: id, tmuxSession: 'hud-' + id, rolloutPath };
   });
-  // Remove shell startup latency from the 100 ms parser scheduling budget.
+  // Count inventories independently of host load. The injected clock keeps
+  // all three cold reads within the same 100 ms scheduling window.
   let probes = 0;
   childProcess.execFile = (executable, args, options, callback) => {
     assert.equal(executable, 'tmux');

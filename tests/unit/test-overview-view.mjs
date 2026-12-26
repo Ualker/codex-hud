@@ -46,6 +46,15 @@ assert.equal(normalizePreferences({ pinned: Array.from({ length: 200 }, (_, i) =
 assert.equal(normalizePreferences({ group: 'invalid' }).group, 'status');
 assert.equal(normalizePreferences({ group: 'project' }).group, 'project');
 
+for (const query of ['', 'desktop']) {
+  const pick = new OverviewView();
+  pick.snapshot(sample([active, idle]), []);
+  pick.editor = new LineEditor('', delta => pick.move('all', active.id, delta));
+  assert.equal(pick.editor.input(query + '\x1b[B\r'), 'save');
+  assert.equal(pick.searchPickedId, idle.id);
+  pick.finishSearch(true, 'all');
+  assert.equal(pick.selectedId, idle.id, 'Enter commits the preview even without a search term');
+}
 const view = new OverviewView();
 const baseline = sample(rows);
 const opened = view.snapshot(baseline, prefs.pinned);

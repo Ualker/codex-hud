@@ -90,10 +90,10 @@ Codex 后台服务自动更新时，已开的终端可以同时重连。HUD 根�
 | `c` | 切换 `standard`／`coexist` 布局 |
 | 单击、双击、`j` / `k`、方向键或滚轮 | 选择任意总览行（双击直接打开在线目标），包括仅从日志发现的会话；状态旁同步显示活跃子代理数，有告警时选中项也保持可见 |
 | `Enter` | 打开选中会话的 Codex 主 pane 或 cmux 标签。目标已变或没有在线 HUD 时，停在原终端并提示原因。按 `i` 可查看会话 ID 和日志路径 |
-| `/` | 搜索当前筛选范围内的标题、标签、项目名、会话 ID 或 tmux 地址。支持光标编辑与 `↑`/`↓`（`Ctrl+P`/`N`）切换预览结果；`Enter` 应用并选中高亮项，再按一次才跳转，`Ctrl+U` 清空输入 |
+| `/` | 搜索当前筛选范围内的标题、标签、项目名、会话 ID 或 tmux 地址。支持光标编辑，空搜索也能用 `↑`/`↓`（`Ctrl+P`/`N`）切换预览。`Enter` 保留高亮项，再按一次跳转，`Ctrl+U` 清空输入 |
 | `f` | 单会话打开其他在线会话的待处理列表。普通总览中筛选待审批、待回答、失败、中断或日志不可用的会话，包含只有日志的会话 |
 | `u` / `m` | 只看未读 / 切换选中行的已读状态。未读列表中读完一项后自动选中下一项 |
-| `n` / `N` | 在当前搜索和筛选范围内循环选择下一项 / 上一项待处理会话。按 `Enter` 才跳转 |
+| `n` / `N` | 在当前搜索和筛选范围内循环选择下一项 / 上一项待处理会话。没有已知待办且仍在更新时，下次刷新后自动重试一次。按 `Enter` 才跳转 |
 | `4` / `5` | 仅显示在线 HUD ／ 折叠安静会话。后者保留进行中、待处理、置顶和未读行 |
 | `g` | 按项目分组或恢复状态排序，置顶行优先 |
 | `1` / `2` / `3` / `0` | 运行中、等待审批或回答、已完成、全部。重复按当前状态键也可恢复全部 |
@@ -213,10 +213,10 @@ Ctx: ███████▁▁▁▁▁ 55% left (70.4K) · ↻3
 | **安全与环境** | `[FULL ACCESS]`、审批、Sandbox 与 Fast 优先；MCP、skill、hook、AGENTS.md 与配置来源放在 `full` 详情中。审批与沙箱只来自当前会话日志或明确的 CLI 覆盖参数；没有证据就显示 `?` / `[ACCESS ?]`。完整的普通 argv、完整日志扫描和 Codex 退出都不能证明全局配置就是生效配置，项目、profile、系统策略仍可能覆盖它。新会话提示出现后，不复用上一会话的权限。 |
 | **容量** | 默认显示 Context 剩余百分比/剩余 token 与 compact 次数；输入/cache/输出拆分和累计消耗在完整详情中显示；只要版面还有空行就显示限额窗口及其 reset 时刻——以剩余量表述（`5h 6% left`），与上方的 Context 仪表、下方 Codex 自己的底栏方向一致——使用率达到 70% 后转为高亮告警；reset 时刻已过的限额快照直接不显示，不再重放。使用同一额度池的会话共享限额，HUD 取同池会话中**确实报出了读数的**最新快照——窗口耗尽后 Codex 会写出不含任何窗口的快照，直接取最新的那份会让配额行在 100% 时反而消失。若快照没有任何窗口但信用额度为空，则显示 `credits: 0`；处于这种耗尽期时，扫描会继续向更旧的文件走，直到找到仍然写明 reset 时刻的读数，而不是数满固定文件数就停。找到的那份读数的窗口会被保留到耗尽快照本身上，因此配额行仍然给出「什么时候能继续干活」这一个数字：`5h 0% left · resets in 3h47m · credits: 0`——2026-08-31 实测，5h 窗口的 reset 时刻（Codex pane 自己写着 "try again at 9:18 PM"）此前会在整整 3h47m 里从 HUD 上消失。reset 距今不足一天时改为倒计时（`resets in 2h13m`）；窗口用掉一半之后——或者基线已有整整一天的读数，两者先到为准——两份带时间戳的读数即可算出该窗口的燃速，若按此速率会在其 reset 之前耗尽，则在行上标出并注明窗口（`→ 7d empty ~08/22`、`→ 5h empty in 40m`）。Codex 0.150 把单一 weekly 窗口换成了 5h primary、weekly 降为 secondary；追踪器按窗口长度各存一条基线，weekly 预测因此在换位后仍然成立——单序列追踪器会把每份 5h 快照误判为 weekly 的陈旧重放，从此静默停止学习。每个额度池用单独的状态文件共享燃速基线，各块 HUD 对同一额度池给出一致预测——此前两块面板曾相差约一天——`--reload` 也不再把基线清零重来 |
 | **健康** | Git、会话日志、agent、项目扫描、配置、概览采集以及 HUD 自身显示的状态（自然语言描述），以及本版本无法识别的 Codex 响应/事件记录条数与类型名（`2 unrecognized Codex records: item_started`）。未知的**顶层**记录类型（Codex 几乎每次发版都会新增一种，0.153 是 `token_usage_record`）单独放在一条暗色备注里、写明类型名，是最先让位的行，不算告警；同一条备注在 tmux/ps/git 探测超过两秒时写 `probes slow · tmux 5.4s`，让"机器太忙导致面板陈旧"与"面板死了"区分开。尚未完成首轮的采集器保持沉默，只有跑过又停了才算告警。磁盘上的运行内容发生变化时，这里会出现一条暗色的 `HUD updated on disk · codex-hud --reload`——pane 里跑的永远是它启动那一刻的构建 |
-| **活动** | Thinking/Running tool/Responding/Idle、工具耗时/结果、计划进度和活跃 subagent；空闲会话还会显示上一轮耗时。被 Codex 自己以错误结束的回合（`task_complete.error`：撞上用量限额、模型满载、流中途断开）显示为 `✗ Turn failed · usage limit · after 16m17s`——给出提供方的裁决和被浪费掉的时长，绝不当作完成：2026-08-31 实测，两个活跃会话 12 个回合里有 4 个以这种方式结束（其中一个跑了 35 分钟），此前每一个都显示为 `✓ Idle · waiting for you` 并按「跑完了」发了通知。所有被包装的 shell 命令统一显示为 `exec`——同一类活动只有一个名字，无论 Codex 发来的是单条命令还是一段跑多条的脚本（包装的非 shell 工具如 `web_search`、`update_plan` 仍显示各自的名字）。`@目录` 标记只出现在跑在会话目录之外的命令上；Codex 每次调用都携带 workdir，给会话 cwd 本身打标记说不出任何信息。命令非零退出会标记为 `✗` 并显示退出码——包括 Codex 把它放在一段自身执行成功的脚本里运行的情况。stream error 只画在 Codex TUI 上、不写入会话日志，被它打断的回合会永远停在 `Thinking`；静默数分钟后 HUD 会去主 pane 查错误横幅，只有确认存在才显示 `✗ Turn likely interrupted`。Codex 自身退出（quit、崩溃或拒绝信任提示）时，wrapper 会把 pane 交还给你的 shell，而磁盘上没有任何记录说明这件事；对安静的会话，HUD 会探测主 pane 进程树里是否还有活着的 Codex（Codex 以孙进程形态运行，tmux 自己的 pane 命令始终显示为 shell），没有则显示 `○ Codex exited · run codex to restart`，不再假装在等待一个没人会输入的回合。`/clear` 或 `/new` 后，HUD 根据当前 pane 对应进程和连接的成功会话创建记录切换；新会话 ID 或 rollout 尚未到达时也显示 `Session ready · no turns yet`，不依赖自定义状态栏是否包含 Context。生命周期记录每两秒增量检查，旧请求的迟到日志不能恢复上一任务；旧标题、Context/Token、工具、子代理、计划和时长一起清空，保留目录与账号配额。普通任务完成和 `Ctrl+L` 保留当前任务；缺少生命周期证据的旧版 CLI 继续使用保守的 `Context 100% left · Ready` 底栏回退检测 |
+| **活动** | 显示思考、执行、回复和空闲状态，以及回合耗时、计划和活跃子代理。Shell 命令统一为 `exec`，在会话目录外执行才显示 `@目录`。命令失败显示退出码，回合失败显示原因和耗时。长时间无进展且主窗格出现错误横幅时提示 `Turn likely interrupted`。确认进程退出后提示 `Codex exited`。成功执行 `/new` 或 `/clear` 会清除上一轮任务状态，保留目录和账户额度。详见[运行机制](./docs/RUNTIME.md) |
 | **Session** | 工作目录、Session ID、CLI 版本；排在计划和工具历史之后，小 pane 优先保留动态信息。Session ID 在行宽允许时完整显示——`codex resume`、`fork`、`archive`、`delete` 接受的正是它；pane 更窄时才回退为缩写形式 |
 
-自适应高度在需要更多内容时立即展开，受 `CODEX_HUD_HEIGHT_MAX` 和实际窗口空间限制。目标行数和布局稳定两分钟后才会收缩。临时帮助、详情页和改名不会改变高度。手动拖动的高度保留到内容需要的行数发生变化，终端缩放时仍会尽量保留。`CODEX_HUD_HEIGHT_FIT=0` 可关闭自动调整。布局更新会保留焦点，新建会话时默认选择 Codex 主 pane，沿用 tmux 服务的 `escape-time` 设置。
+自适应高度按需立即展开，上限为 `CODEX_HUD_HEIGHT_MAX`。空间允许时给 Codex 留 4 行、分隔线留 1 行，因此 9 行窗口里 HUD 最多占 4 行。固定高度和手动拖动可以占用更多空间。目标行数和布局稳定两分钟后才会收缩。临时帮助、详情页和改名不会改变高度。手动拖动的高度保留到内容需要的行数发生变化，终端缩放时仍会尽量保留。`CODEX_HUD_HEIGHT_FIT=0` 可关闭自动调整。布局更新会保留焦点，新建会话时默认选择 Codex 主 pane，沿用 tmux 服务的 `escape-time` 设置。
 
 空间有限时优先显示当前任务、审批和待答问题。计划在工具返回成功或收到明确的计划事件后生效，更新失败会保留原计划并显示失败信息。已完成的计划在空闲和新回合中收进 `d` 完整详情。工具计数按当前回合统计，历史不全时 `≥` 表示下限。最近一次失败在本轮执行期间最多保留 60 秒。展开工具历史后，只有连续、同目标且同结果的调用才会合并。合计耗时只涵盖该组可见调用，多个工具并发时可能超过回合实际用时。
 
@@ -314,7 +314,6 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | `CODEX_HUD_POSITION` | `bottom` | HUD 面板位置（`top` / `bottom`） |
 | `CODEX_HUD_HEIGHT` | 初始 `5–12` | 默认取终端高度的六分之一，也可显式指定固定行数 |
 | `CODEX_HUD_MOUSE` | `1` | 为会话启用 tmux 鼠标模式；点击 `[view]` 切换视图，点击 `[?]` 打开帮助。滚轮选择概览会话，或翻阅帮助、诊断和子代理列表，不改变显示模式 |
-| `CODEX_HUD_TOOL_DETAILS` | `targets` | 工具详情：`off` / `targets` / `full`，聚焦后按 `t` 切换 |
 | `CODEX_HUD_DETAILS` | `compact` | HUD 信息量：`compact` / `full`，聚焦后按 `d` 切换 |
 
 <details>
@@ -342,7 +341,7 @@ HUD 显示类变量在会话创建时从你的 shell 捕获，`codex-hud --reloa
 | `CODEX_HUD_SHOW_OTHER_AGENT_SKILLS` | `0` | 保留兼容；`.agents` 已计入 Codex skill 清单，不再单列 |
 | `CODEX_HUD_NOTIFY_CMD` | （未设置） | 会话进入需要人来处理的状态——等待审批、回合被打断、撞上限额（`approval-needed` / `turn-interrupted` / `limit-reached`）——或跑完一个三分钟以上的回合（`turn-completed`，payload 带 `turnDurationMs`；更短的回合结束时你多半正看着屏幕）时执行的 shell 命令；被 Codex 以错误结束的回合不论长短都改发 `turn-failed`，payload 带 `turnDurationMs` 与提供方的 `error`（`code`、`message`）。事件 JSON 通过 stdin 与 `CODEX_HUD_EVENT_JSON` 传入，事件名单独放在 `CODEX_HUD_EVENT`。只在状态跃迁时触发——启动或换绑后的首次观察只记基线不通知，同一次审批的重复检测每五分钟至多通知一次；同一回合内不同待批调用或审批提示分别通知。示例：`CODEX_HUD_NOTIFY_CMD='osascript -e "display notification \"$CODEX_HUD_EVENT\" with title \"codex-hud\""'` |
 | `CODEX_HUD_ASCII` | `0` | 使用 ASCII 进度条和状态符号 |
-| `CODEX_HUD_HYPERLINKS` | `1` | 设为 `0` 禁用 OSC 8 终端超链接（基础终端与 `TERM=dumb` 下也会自动禁用） |
+| `CODEX_HUD_HYPERLINKS` | `1` | 启动或重载时设为 `0` 可禁用 OSC 8 终端超链接。基础终端与 `TERM=dumb` 下自动禁用 |
 | `NO_COLOR` | （未设置） | 设置非空值后禁用 ANSI 颜色 |
 | `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | running agent 的界面 timeout；只接受正 safe integer 毫秒值 |
 | `CODEX_HUD_CWD` | （未设置） | 覆盖工作目录 |

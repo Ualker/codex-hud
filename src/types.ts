@@ -279,7 +279,7 @@ export interface ResponseItemPayload {
     | 'configuration_update'
     | (string & {});
   role?: 'user' | 'assistant' | 'developer';
-  content?: ContentBlock[];
+  content?: string | ContentBlock[];
   id?: string;
   call_id?: string;
   name?: string;
@@ -299,6 +299,7 @@ export interface ContentBlock {
 
 export interface FunctionOutput {
   content?: string;
+  exit_code?: number;
   success?: boolean;
   content_items?: ContentBlock[];
 }

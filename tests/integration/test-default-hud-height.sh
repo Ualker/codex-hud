@@ -99,7 +99,7 @@ run_case() {
     exit 1
   fi
 
-  if ! grep -q "^resize=$expected_resize$" "$log_file"; then
+  if ! grep -Eq "^if-shell .*resize-pane -t %2 -y $expected_resize( |$)" "$log_file"; then
     echo "Expected resize-pane height $expected_resize for $label, log:" >&2
     cat "$log_file" >&2
     exit 1
@@ -121,6 +121,7 @@ run_case default-60 10 10 "" 60 120 "" 1 1
 run_case default-120-capped 12 12 "" 120 120 "" 1 1
 run_case default-narrow 10 12 "" 60 70 "" 1 1
 run_case default-auto-disabled 10 10 "" 60 70 0 0 1
+run_case default-short-narrow 3 3 "" 8 50 "" 1 1
 run_case explicit-fixed 7 7 7 60 50 "" 0 0
 run_case explicit-short-window 8 8 9 10 120 "" 0 0
 run_case explicit-auto 7 9 7 60 70 1 1 0

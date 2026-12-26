@@ -11,7 +11,7 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES,
-  isTurnStart, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId, turnTimestampMs,
+  isTurnStart, messageTexts, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId, turnTimestampMs,
 } from '../protocol/rollout-record.js';
 import { readApprovalPolicy } from '../protocol/approval-policy.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
@@ -33,7 +33,7 @@ import type {
 } from '../types.js';
 import { MAX_JSONL_RECORD_BYTES, readCompleteJsonl } from '../utils/jsonl-tail.js';
 import { extractCommandHead } from '../utils/command-head.js';
-import { runsShellCommand } from '../utils/tool-names.js';
+import { isExecutionTool, runsShellCommand } from '../utils/tool-names.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import {
   MAX_TOOL_SUMMARY_LENGTH, MAX_TOOL_TARGET_LENGTH, MAX_WORKDIR_LENGTH,
@@ -106,15 +106,14 @@ export interface RolloutParseOutput {
 interface ExecutionState {
   questions: PendingQuestions;
   plans: PendingPlans;
-  openCallId: string | null;
-  sawCommand?: boolean;
-  failures: Map<string, number>;
+  /** Presence marks a command seen in this call. Keep its first nonzero exit. */
+  commandFailures: Map<string, number | undefined>;
   turn?: ToolActivity['turn'];
   namedSandbox?: { mode: string; profile: PermissionProfilePayload };
 }
 
 function emptyExecutionState(): ExecutionState {
-  return { openCallId: null, failures: new Map(), questions: new PendingQuestions(), plans: new PendingPlans() };
+  return { commandFailures: new Map(), questions: new PendingQuestions(), plans: new PendingPlans() };
 }
 
 export function computeNextOffset(
@@ -138,13 +137,6 @@ const MAX_SESSION_TITLE_LENGTH = 240;
  */
 const INJECTED_USER_MESSAGE_PATTERN = /^\s*(?:#\s*AGENTS\.md\b|<[a-z_]+[\s>/])/i;
 
-function messageText(payload: ResponseItemPayload): string {
-  return (payload.content ?? [])
-    .map((block) => (typeof block.text === 'string' ? block.text : ''))
-    .join(' ')
-    .trim();
-}
-
 /**
  * Retain the first substantive prompt. A standalone greeting can occur
  * before the user supplies the task.
@@ -155,7 +147,7 @@ function sessionTitleFromMessage(
   if (payload.type !== 'message' || payload.role !== 'user') {
     return undefined;
   }
-  const text = messageText(payload);
+  const text = messageTexts(payload).join(' ').trim();
   if (!text || INJECTED_USER_MESSAGE_PATTERN.test(text) ||
       /^(?:你好(?:呀|啊|吗)?|您好|嗨|哈[啰喽]|hi|hello|hey)[\s!！。.,，~～?？]*$/iu.test(text)) {
     return undefined;
@@ -388,9 +380,8 @@ function getMcpDurationMs(payload: EventMsgPayload): number | undefined {
  */
 const INITIAL_HEAD_BYTES = 64 * 1024;
 /**
- * How much of a large rollout's end is read on the first pass. Everything the
- * HUD renders live — turn state, plan, token counts, recent calls — is written
- * at the end, while the middle is transcript the HUD never displays.
+ * How much of a large rollout's end is fully replayed on the first pass.
+ * A long-running tool can start before this window and still need approval.
  */
 const INITIAL_TAIL_BYTES = 2 * 1024 * 1024;
 // Match quoted values so valid spaces or tabs around a JSON colon do not
@@ -404,7 +395,11 @@ const HISTORY_STATE_MARKERS = [
 ].map((marker) => Buffer.from(marker));
 const HISTORY_WITH_TOKENS = [...HISTORY_STATE_MARKERS, Buffer.from('"token_count"'), Buffer.from('"rate_limit"')];
 const HISTORY_WAIT = Buffer.from('"wait"');
-const HISTORY_MARKER_OVERLAP = Math.max(...HISTORY_WITH_TOKENS.map(marker => marker.length - 1));
+const HISTORY_REQUESTS = ['"function_call"', '"custom_tool_call"', '"tool_search_call"', '"mcp_tool_call_begin"']
+  .map(marker => Buffer.from(marker));
+const HISTORY_OUTPUTS = ['"function_call_output"', '"custom_tool_call_output"', '"tool_search_output"', '"mcp_tool_call_end"']
+  .map(marker => Buffer.from(marker));
+const PLAN_ID_PROBE_BYTES = 32;
 
 // Historical tool calls can update questions or plans without creating orphaned running tools.
 const historyQuestion = Symbol('question');
@@ -416,7 +411,7 @@ interface RolloutBatch {
   pendingBytes?: number;
   hasMore?: boolean;
   records: BatchRecord[];
-  /** Recovered state before the fully replayed tail. Its tool calls were skipped. */
+  /** Recovered state before the fully replayed tail. Tool counts are partial. */
   historyRecords?: number;
   nextOffset: number;
   truncated: boolean;
@@ -444,8 +439,43 @@ function mergeTokenUsage(previous: TokenUsageInfo | null, update: TokenUsageInfo
 interface HistoricalReadings {
   planCalls: Map<string, Buffer>;
   planCells: Set<string>;
+  tailTurnId?: string;
+  openTurn?: { id: string; calls: Map<string, RolloutLine> };
   usage?: { info: TokenUsageInfo | null; timestamp: string };
   quota?: { limits: RateLimitSnapshot | null; timestamp: string };
+}
+
+/** Track only a turn which can still be live at the start of the tail. */
+function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings): void {
+  const turn = readings.openTurn;
+  if (record.type === 'event_msg') {
+    const event = record.payload as EventMsgPayload;
+    if (isTurnStart(event.type)) {
+      const id = event.turn_id;
+      if (id !== turn?.id) {
+        readings.openTurn = id && (!readings.tailTurnId || readings.tailTurnId === id)
+          ? { id, calls: new Map() } : undefined;
+      }
+      return;
+    }
+    if (!turn || (event.turn_id && event.turn_id !== turn.id)) return;
+    if (event.type === 'turn_aborted' || (event.type === 'task_complete' && event.turn_id)) {
+      readings.openTurn = undefined;
+    } else if (event.type === 'mcp_tool_call_end' && event.call_id) {
+      turn.calls.delete(event.call_id);
+    } else if (event.type === 'mcp_tool_call_begin' && event.call_id && !turn.calls.has(event.call_id)) {
+      turn.calls.set(event.call_id, record);
+    }
+    return;
+  }
+  if (!turn || record.type !== 'response_item') return;
+  const item = record.payload as ResponseItemPayload;
+  const turnId = responseTurnId(item);
+  if (turnId && turnId !== turn.id) return;
+  const id = item.call_id ?? item.id;
+  if (!id) return;
+  if (isToolCallOutputPayload(item)) turn.calls.delete(id);
+  else if (isToolCallPayload(item) && !turn.calls.has(id)) turn.calls.set(id, record);
 }
 
 /** Never retain instructions or other transcript text from historical settings. */
@@ -464,8 +494,8 @@ function historicalSettings(settings: TurnContextPayload): TurnContextPayload {
 /**
  * Convert a skipped-history record into state that is safe to replay.
  *
- * Keep only the candidate plan and its acknowledgement. The main reducer
- * still checks turn identity and owns the decision to publish the update.
+ * Retain plan and question state separately from ordinary in-flight calls.
+ * The main reducer still owns the decision to publish each plan update.
  */
 function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], readings: HistoricalReadings): RolloutLine | undefined {
   if (!normalizeRolloutRecord(record)) throw new Error('Invalid rollout record shape.');
@@ -487,6 +517,7 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
 
   if (record.type === 'event_msg') {
     const payload = record.payload as EventMsgPayload;
+    trackHistoricalCall(record, readings);
     const update = readings.usage && tokenUsageUpdate(payload);
     if (readings.usage && update) {
       readings.usage.info = mergeTokenUsage(readings.usage.info, update);
@@ -571,14 +602,25 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
   if (!call) return;
   let event: PlanEvent | undefined;
   if (isToolCallPayload(payload)) {
-    const tool = analyzeToolCall(payload);
-    event = planRequest(call, tool.name, tool.parsedArguments);
-    if (!event || (event.kind === 'poll' && !readings.planCells.delete(event.cell))) return;
+    // Avoid interpreting every script in a long history. Only surviving
+    // requests need display details, unless they can confirm a plan.
+    const name = payload.name?.toLowerCase();
+    if (name === 'update_plan' || name === 'wait' ||
+        (name === 'exec' && typeof payload.input === 'string' && /update_plan|\bwait\b/i.test(payload.input))) {
+      const tool = analyzeToolCall(payload);
+      event = planRequest(call, tool.name, tool.parsedArguments);
+    }
+    if (!event || (event.kind === 'poll' && !readings.planCells.delete(event.cell))) {
+      trackHistoricalCall(record, readings);
+      return;
+    }
     // A missing acknowledgement must not force us to decode every subsequent
     // tool output. Probe just a prefix that fits across stream boundaries.
-    const probe = /^[a-zA-Z0-9_.:-]+$/.test(call) ? JSON.stringify(call).slice(0, HISTORY_MARKER_OVERLAP) : '"call_id"';
+    const probe = /^[a-zA-Z0-9_.:-]+$/.test(call) ? JSON.stringify(call).slice(0, PLAN_ID_PROBE_BYTES) : '"call_id"';
     readings.planCalls.set(call, Buffer.from(probe));
-  } else if (isToolCallOutputPayload(payload) && readings.planCalls.delete(call)) {
+  } else if (isToolCallOutputPayload(payload)) {
+    trackHistoricalCall(record, readings);
+    if (!readings.planCalls.delete(call)) return;
     event = { kind: 'output', call, ...parseToolCompletion('update_plan', payload.output, payload.status) };
     if (!event.failed && event.result?.cellId) readings.planCells.add(event.result.cellId);
   }
@@ -594,8 +636,8 @@ interface HistoryStateScan {
 
 /**
  * Stream the skipped byte range as bytes and JSON.parse only low-frequency
- * state records. Non-matching lines are never decoded into strings or objects,
- * which was the expensive part of the old full-file first read.
+ * state records. Inspect short envelopes without materializing the remaining
+ * transcript and tool output as JavaScript strings.
  */
 async function readSkippedHistoryState(
   rolloutPath: string,
@@ -609,104 +651,88 @@ async function readSkippedHistoryState(
 
   const records: BatchRecord[] = [];
   let malformedLines = 0;
-  let lineFragments: Buffer[] = [];
-  let lineBytes = 0;
-  let markerTail = Buffer.alloc(0);
-  let candidate = false;
-  let rejected = false;
   let scannedBytes = 0;
   let recoveredTitle = false;
   const markers = readings.usage || readings.quota ? HISTORY_WITH_TOKENS : HISTORY_STATE_MARKERS;
-  const matchesMarker = (fragment: Buffer): boolean => {
-    if (markers.some(marker => fragment.includes(marker))) return true;
-    if (readings.planCells.size && fragment.includes(HISTORY_WAIT)) return true;
+
+  const probeBytes = 64 * 1024;
+  // Decide from one contiguous prefix, even if a marker crosses read chunks.
+  // Most lines fit in one chunk and need neither a copy nor a full decode.
+  const needsRecord = (prefix: Buffer): boolean => {
+    const header = prefix.toString('latin1', 0, 192);
+    if (/^\{"timestamp":"[^"]+","type":"response_item","payload":\{"type":"reasoning",/.test(header)) return false;
+    const turn = readings.openTurn;
+    if (turn?.calls.size && HISTORY_OUTPUTS.some(marker => prefix.includes(marker))) return true;
+    if (markers.some(marker => prefix.includes(marker))) return true;
+    if (turn && HISTORY_REQUESTS.some(marker => prefix.includes(marker))) return true;
+    if (readings.planCells.size && prefix.includes(HISTORY_WAIT)) return true;
     for (const probe of readings.planCalls.values()) {
-      if (fragment.includes(probe)) return true;
+      if (prefix.includes(probe)) return true;
     }
     return false;
   };
 
-  const resetLine = (): void => {
-    lineFragments = [];
-    lineBytes = 0;
-    markerTail = Buffer.alloc(0);
-    candidate = false;
-    rejected = false;
-  };
-
-  const HISTORY_PROBE_LIMIT_BYTES = 64 * 1024;
-  const appendFragment = (fragment: Buffer): void => {
-    if (fragment.length === 0 || rejected) {
-      return;
-    }
-
-    lineBytes += fragment.length;
-    if (lineBytes > MAX_JSONL_RECORD_BYTES) {
-      if (candidate) {
-        malformedLines++;
-      }
-      // State markers occur in the JSON envelope or at the start of an
-      // update_plan source cell. Do not retain an unbounded line or crash.
-      rejected = true;
-      lineFragments = [];
-      markerTail = Buffer.alloc(0);
-      return;
-    }
-
-    if (!candidate) {
-      candidate = matchesMarker(fragment);
-      if (!candidate && markerTail.length > 0) {
-        const boundaryProbe = Buffer.concat([
-          markerTail,
-          fragment.subarray(0, HISTORY_MARKER_OVERLAP),
-        ]);
-        candidate = matchesMarker(boundaryProbe);
-      }
-      if (!candidate && lineBytes > HISTORY_PROBE_LIMIT_BYTES) {
-        // Envelope/header markers appear near the start of the record; stop
-        // buffering large non-state tool outputs instead of holding up to 64 MiB.
-        rejected = true;
-        lineFragments = [];
-        markerTail = Buffer.alloc(0);
-        return;
-      }
-    }
-
-    if (fragment.length >= HISTORY_MARKER_OVERLAP) {
-      markerTail = Buffer.from(
-        fragment.subarray(fragment.length - HISTORY_MARKER_OVERLAP)
-      );
-    } else {
-      const combinedTail = Buffer.concat([markerTail, fragment]);
-      markerTail = Buffer.from(
-        combinedTail.subarray(
-          Math.max(0, combinedTail.length - HISTORY_MARKER_OVERLAP)
-        )
-      );
-    }
-    lineFragments.push(fragment);
-  };
-
-  const finishLine = (): void => {
-    if (candidate && !rejected) {
-      try {
-        const line = lineFragments.length === 1
-          ? lineFragments[0]
-          : Buffer.concat(lineFragments, lineBytes);
-        const recovered = recoverHistoryStateRecord(
-          JSON.parse(line.toString('utf8')) as RolloutLine, records, readings
-        );
-        if (recovered) {
-          const isTitle = recovered.type === 'response_item' &&
-            sessionTitleFromMessage(recovered.payload as ResponseItemPayload) !== undefined;
-          if (!isTitle || !recoveredTitle) records.push(recovered);
-          recoveredTitle ||= isTitle;
+  // Large string outputs can sit before call_id or turn_id. Elide the
+  // string only, retaining both sides of the envelope. Plans, questions
+  // and structured receipts still need the complete payload.
+  const readRecord = (line: Buffer): RolloutLine => {
+    const calls = readings.openTurn?.calls;
+    if (calls?.size && line.length > probeBytes) {
+      const head = line.toString('latin1', 0, 4096);
+      const output = /,\s*"output"\s*:\s*"/.exec(head);
+      if (output && /"(?:function_call_output|custom_tool_call_output)"/.test(head)) {
+        const start = output.index + output[0].length;
+        for (let end = line.indexOf('"', start); end >= 0; end = line.indexOf('"', end + 1)) {
+          let slash = end;
+          while (slash > start && line[slash - 1] === 0x5c) slash--;
+          if ((end - slash) % 2) continue; // escaped quote
+          const record = JSON.parse(line.toString('utf8', 0, start) + line.toString('utf8', end));
+          const item = record.payload;
+          if (record.type === 'response_item' && item && isToolCallOutputPayload(item) &&
+              item.output === '' && calls.has(item.call_id) && !readings.planCalls.has(item.call_id)) return record;
+          break;
         }
-      } catch {
-        malformedLines++;
       }
     }
-    resetLine();
+    return JSON.parse(line.toString('utf8'));
+  };
+
+  const recover = (line: Buffer): void => {
+    try {
+      const record = recoverHistoryStateRecord(readRecord(line), records, readings);
+      if (!record) return;
+      const title = record.type === 'response_item' &&
+        sessionTitleFromMessage(record.payload as ResponseItemPayload) !== undefined;
+      if (!title || !recoveredTitle) records.push(record);
+      recoveredTitle ||= title;
+    } catch {
+      malformedLines++;
+    }
+  };
+
+  let fragments: Buffer[] = [];
+  let bytes = 0;
+  let keep: boolean | undefined;
+  const consume = (fragment: Buffer, complete: boolean): void => {
+    if (keep !== false) {
+      if (fragment.length) fragments.push(fragment);
+      bytes += fragment.length;
+      if (keep === undefined && (complete || bytes >= probeBytes)) {
+        const size = Math.min(bytes, probeBytes);
+        const prefix = fragments.length === 1 ? fragments[0].subarray(0, size) : Buffer.concat(fragments, size);
+        keep = needsRecord(prefix);
+      }
+      if (keep && bytes > MAX_JSONL_RECORD_BYTES) {
+        malformedLines++;
+        keep = false;
+      }
+      if (keep && complete) recover(fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, bytes));
+    }
+    if (keep === false || complete) fragments = [];
+    if (complete) {
+      bytes = 0;
+      keep = undefined;
+    }
   };
 
   const input = fs.createReadStream(rolloutPath, {
@@ -721,11 +747,10 @@ async function readSkippedHistoryState(
       for (;;) {
         const newline = chunk.indexOf(0x0a, fragmentStart);
         if (newline < 0) {
-          appendFragment(chunk.subarray(fragmentStart));
+          consume(chunk.subarray(fragmentStart), false);
           break;
         }
-        appendFragment(chunk.subarray(fragmentStart, newline));
-        finishLine();
+        consume(chunk.subarray(fragmentStart, newline), true);
         fragmentStart = newline + 1;
         if (fragmentStart >= chunk.length) {
           break;
@@ -753,9 +778,8 @@ async function readSkippedHistoryState(
  * and first entry into the overview, once per session. The first pass over a
  * large file therefore reads a bounded head and tail instead.
  *
- * Only state records are kept from the head and skipped middle. Replaying
- * arbitrary tool calls would strand calls whose completions fell outside the
- * bounded windows, leaving them "running" forever and pinning the turn phase.
+ * State and still-open calls from the current turn cross the boundary.
+ * Completed tools in the skipped middle stay out of the visible history.
  */
 async function readRolloutBatch(
   rolloutPath: string,
@@ -823,6 +847,9 @@ async function readRolloutBatch(
   const readings: HistoricalReadings = {
     planCalls: new Map(),
     planCells: new Set(),
+    tailTurnId: (tail.records.find(record =>
+      record.type === 'event_msg' && isTurnStart((record.payload as EventMsgPayload).type)
+    )?.payload as EventMsgPayload | undefined)?.turn_id,
     usage: tailHasUsage ? undefined : { info: null, timestamp: '' },
     quota: tailHasBothWindows ? undefined : { limits: null, timestamp: '' },
   };
@@ -839,6 +866,9 @@ async function readRolloutBatch(
     tail.recordsStartOffset,
     readings
   );
+  if (readings.openTurn) {
+    for (const request of readings.openTurn.calls.values()) middleState.records.push(request);
+  }
   if (readings.usage?.info) {
     middleState.records.push({ timestamp: readings.usage.timestamp, type: 'event_msg',
       payload: { type: 'token_count', info: readings.usage.info } });
@@ -981,62 +1011,40 @@ export async function parseRolloutFile(
   }
 
   // Within a turn Codex emits a CommandExecution between the script call
-  // and its output. Never attribute a late item from a different turn to
-  // the current script just because it is open. This stream is the only
-  // place an exit code appears: the `exec` script that wrapped the command
-  // reports "Script completed" even when the command inside it exits 1, which
-  // is why failures used to render as ✓.
-  const execFailures = executionState.failures;
+  // and its output. This can be the only evidence of a nonzero exit when
+  // the wrapper reports "Script completed". Track each script separately.
+  const { commandFailures } = executionState;
   if (executionState.turn && batch.malformedLines) executionState.turn.partial = true;
 
-  const resolveActiveCallId = (
-    item: Record<string, unknown>,
-    predicate?: (call: ToolCall) => boolean
-  ): string | null => {
-    const explicitId = stringValue(item.call_id) ?? stringValue(item.id);
-    if (explicitId && runningCalls.has(explicitId)) {
-      return explicitId;
+  const resolveActiveCall = (
+    callId: unknown,
+    itemId: unknown,
+    matches: (call: ToolCall) => boolean
+  ): ToolCall | undefined => {
+    // A late explicit call_id cannot belong to the remaining sibling. The
+    // unified item's own id, in contrast, is often an unrelated exec-UUID.
+    if (callId != null || (typeof itemId === 'string' && runningCalls.has(itemId))) {
+      const id = callId ?? itemId;
+      const call = typeof id === 'string' ? runningCalls.get(id) : undefined;
+      return call && matches(call) ? call : undefined;
     }
-    if (runningCalls.size === 1) {
-      return runningCalls.keys().next().value ?? null;
+    if (itemId && toolActivity.recentCalls.some(call => call.id === itemId)) return;
+    let match: ToolCall | undefined;
+    for (const call of runningCalls.values()) {
+      if (!matches(call)) continue;
+      if (match) return;
+      match = call;
     }
-    if (predicate) {
-      const matching = [...runningCalls.entries()].filter(([, call]) => predicate(call));
-      if (matching.length === 1) {
-        return matching[0][0];
-      }
-      if (matching.length > 1) {
-        // Multiple parallel calls of the same kind without an explicit correlation ID:
-        // do not cross-attribute one call's failure or summary to a sibling call.
-        return null;
-      }
-    }
-    if (executionState.openCallId && runningCalls.has(executionState.openCallId) && runningCalls.size <= 1) {
-      return executionState.openCallId;
-    }
-    return null;
+    return match;
   };
 
-  const recordCommandExecution = (item: Record<string, unknown>): void => {
-    const callId = resolveActiveCallId(item, (call) => runsShellCommand(call.name));
-    if (!callId) {
-      return;
-    }
-    const call = runningCalls.get(callId);
-    if (!call) {
-      return;
-    }
-
+  const recordCommandExecution = (item: Record<string, unknown>, call: ToolCall): void => {
     const exitCode = item.exit_code;
-    if (execFailures.has(callId)) return;
-    const firstFailure = typeof exitCode === 'number' && exitCode !== 0;
-    if (firstFailure) {
-      // Keep the first failure: it is the one that explains the rest. The
-      // exit code belongs to whichever call was open — a `wait` whose cell
-      // failed did fail — even when the command text below does not.
-      execFailures.set(callId, exitCode);
-    }
-
+    if (commandFailures.get(call.id) !== undefined) return;
+    const sawCommand = commandFailures.has(call.id);
+    const firstFailure = typeof exitCode === 'number' && Number.isSafeInteger(exitCode) && exitCode !== 0;
+    commandFailures.set(call.id, firstFailure ? exitCode : undefined);
+    // A wait may observe the failure of a command without itself running it.
     if (!runsShellCommand(call.name)) {
       return;
     }
@@ -1050,12 +1058,11 @@ export async function parseRolloutFile(
     const rawCommand = shellScript ?? stringValue(parsedCommands.find(isRecord)?.cmd) ?? stringValue(item.command);
     // A script may run several commands. Its first failure is more useful
     // than the first successful command or the wrapper's invocation count.
-    if (firstFailure && executionState.sawCommand) {
+    if (firstFailure && sawCommand) {
       // Do not attribute the new exit code to a preceding successful command
       // if this command has no reliable text or working directory.
       call.target = call.summary = call.workdir = undefined;
     }
-    executionState.sawCommand = true;
     if (rawCommand && (firstFailure || !call.summary)) {
       call.summary = sanitizeDisplayText(rawCommand, MAX_TOOL_SUMMARY_LENGTH);
     }
@@ -1075,22 +1082,7 @@ export async function parseRolloutFile(
     }
   };
 
-  const recordWebSearch = (item: Record<string, unknown>): void => {
-    if (
-      item.type !== 'Extension' ||
-      item.kind !== 'web.search'
-    ) {
-      return;
-    }
-    const callId = resolveActiveCallId(item, (call) => call.name.toLowerCase() === 'web__run');
-    if (!callId) {
-      return;
-    }
-    const call = runningCalls.get(callId);
-    if (!call || call.name.toLowerCase() !== 'web__run') {
-      return;
-    }
-
+  const recordWebSearch = (item: Record<string, unknown>, call: ToolCall): void => {
     const action = isRecord(item.action) ? item.action : undefined;
     const actionQueries = Array.isArray(action?.queries)
       ? action.queries
@@ -1168,15 +1160,15 @@ export async function parseRolloutFile(
     const completion = parseToolCompletion(name, payload.output, payload.status);
     // A command that exited non-zero inside the script is a failure even
     // though the script itself succeeded; the envelope cannot see it.
-    const execExitCode = execFailures.get(callId);
-    execFailures.delete(callId);
+    const execExitCode = commandFailures.get(callId);
+    commandFailures.delete(callId);
     const failed = completion.failed || execExitCode !== undefined;
     if (confirmsPlan) applyPlan({ kind: 'output', call: callId, failed, result: completion.result }, timestamp);
     if (!runningCall) return;
     runningCall.status = failed ? 'error' : 'completed';
     runningCall.duration = timestamp.getTime() - runningCall.timestamp.getTime();
     runningCall.result =
-      execExitCode !== undefined && completion.result?.exitCode === undefined
+      execExitCode !== undefined
         ? {
             ...completion.result,
             kind: 'exited',
@@ -1191,13 +1183,12 @@ export async function parseRolloutFile(
   const finishRunningCalls = (timestamp: Date, status: 'completed' | 'error'): void => {
     executionState.plans.clear();
     for (const [callId, runningCall] of runningCalls) {
-      const exitCode = execFailures.get(callId);
+      const exitCode = commandFailures.get(callId);
       runningCall.status = exitCode === undefined ? status : 'error';
       // A terminal turn proves the call is no longer live, but cannot supply
       // an exit code when its output was missing or malformed.
       runningCall.result ??= exitCode === undefined ? { kind: 'unknown' } : { kind: 'exited', exitCode };
-      execFailures.delete(callId);
-      executionState.openCallId = null;
+      commandFailures.delete(callId);
       runningCall.duration = Math.max(
         0,
         timestamp.getTime() - runningCall.timestamp.getTime()
@@ -1339,8 +1330,6 @@ export async function parseRolloutFile(
           payload.call_id ?? payload.id ?? `call_${timestamp.getTime()}`;
         if (runningCalls.has(callId)) continue;
         addToolCall(toolName, callId, timestamp, details);
-        executionState.openCallId = callId;
-        executionState.sawCommand = false;
         const itemTurnId = responseTurnId(payload);
         turnActivity = transitionTurn(
           turnActivity,
@@ -1353,9 +1342,6 @@ export async function parseRolloutFile(
         if (request) applyPlan(request, timestamp);
       } else if (isToolCallOutputPayload(payload) && payload.call_id) {
         lastToolActivityTime = timestamp;
-        if (executionState.openCallId === payload.call_id) {
-          executionState.openCallId = null;
-        }
         completeToolCall(payload.call_id, timestamp, payload);
         const itemTurnId = responseTurnId(payload);
         if (
@@ -1412,10 +1398,14 @@ export async function parseRolloutFile(
       // call: counting them would duplicate the response_item stream.
       const item = (payload as { item?: unknown }).item;
       if (isRecord(item)) {
+        const callId = item.call_id ?? payload.call_id;
         if (item.type === 'CommandExecution') {
-          recordCommandExecution(item);
+          const call = resolveActiveCall(callId, item.id, candidate =>
+            isExecutionTool(candidate.name) || candidate.name.toLowerCase() === 'wait');
+          if (call) recordCommandExecution(item, call);
         } else if (item.type === 'Extension' && item.kind === 'web.search') {
-          recordWebSearch(item);
+          const call = resolveActiveCall(callId, item.id, candidate => candidate.name.toLowerCase() === 'web__run');
+          if (call) recordWebSearch(item, call);
         }
       }
     } else if ((payload.type === 'token_count' || payload.type === 'rate_limit') && payload.rate_limits) {
@@ -1444,8 +1434,7 @@ export async function parseRolloutFile(
         // A restart can leave the preceding turn without a terminal event.
         // Keep its call totals, without inventing an outcome for orphaned tools.
         runningCalls.clear();
-        execFailures.clear();
-        executionState.openCallId = null;
+        commandFailures.clear();
         toolActivity.recentCalls = toolActivity.recentCalls.filter(call => call.status !== 'running');
       }
       turnActivity = transitionTurn(
@@ -1589,8 +1578,7 @@ export async function parseRolloutFile(
         if (existingCall.status !== 'error') existingCall.status = status;
         existingCall.duration = duration ?? existingCall.duration;
         runningCalls.delete(callId);
-        execFailures.delete(callId);
-        if (executionState.openCallId === callId) executionState.openCallId = null;
+        commandFailures.delete(callId);
         rememberCall(existingCall, 'output', timestamp);
       } else {
         const toolCall: ToolCall = {
@@ -1724,7 +1712,7 @@ export class RolloutParser {
       this.maxRecentCalls,
       stagedCalls,
       this.cachedResult,
-      { ...this.executionState, failures: new Map(this.executionState.failures),
+      { ...this.executionState, commandFailures: new Map(this.executionState.commandFailures),
         turn: this.executionState.turn && { ...this.executionState.turn },
         plans: new PendingPlans(this.executionState.plans),
         questions: new PendingQuestions(this.executionState.questions) }

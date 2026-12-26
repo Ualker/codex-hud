@@ -1,6 +1,6 @@
 import type { ResponseItemPayload, ToolResult } from '../types.js';
 import { extractCommandHead } from '../utils/command-head.js';
-import { EXECUTION_TOOL_NAMES, runsShellCommand } from '../utils/tool-names.js';
+import { isExecutionTool, runsShellCommand } from '../utils/tool-names.js';
 import { findJsStringContaining, parseJsLiteral } from '../utils/js-literal.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 
@@ -681,6 +681,15 @@ export function parseToolCompletion(
 ): ToolCompletion {
   let failed = status === 'failed' || status === 'error' || status === 'cancelled' ||
     (isRecord(output) && output.success === false);
+  // Structured process receipts are authoritative. Their content is stdout,
+  // even when it resembles a process or script status header.
+  if (isExecutionTool(toolName) && isRecord(output) &&
+      typeof output.exit_code === 'number' && Number.isSafeInteger(output.exit_code)) {
+    return {
+      failed: failed || output.exit_code !== 0,
+      result: { kind: 'exited', exitCode: output.exit_code },
+    };
+  }
   let result: ToolResult | undefined;
   const outputTexts = extractToolOutputTexts(output);
   if (toolName.toLowerCase() === 'update_plan') {
@@ -717,7 +726,7 @@ export function parseToolCompletion(
 
   if (
     !result &&
-    EXECUTION_TOOL_NAMES.has(toolName.toLowerCase()) &&
+    isExecutionTool(toolName) &&
     outputTexts.length > 0
   ) {
     result = { kind: 'unknown' };

@@ -5,7 +5,7 @@
 #
 # Environment variables:
 #   CODEX_HUD_POSITION - HUD pane position: bottom (default), top
-#   CODEX_HUD_HEIGHT   - HUD pane height in lines (default: terminal height / 6, min 5, max 12)
+#   CODEX_HUD_HEIGHT   - Fixed height, or auto-size with four rows left for Codex when possible
 #   CODEX_HUD_HEIGHT_AUTO - Auto-adjust height for narrow panes (default: 1 unless height is explicit)
 #   CODEX_HUD_HEIGHT_MIN - Fitted minimum (default: standard 4, coexist 2, overview 5)
 #   CODEX_HUD_HEIGHT_MAX - Maximum HUD height when auto-adjusting (default: 12)
@@ -19,6 +19,7 @@
 #   CODEX_HUD_HISTORY_LIMIT - HUD pane scrollback lines (default: 10000)
 #   CODEX_HUD_TOOL_DETAILS - Tool details: off, targets (default), or full
 #   CODEX_HUD_ASCII - Use ASCII-only status glyphs (default: 0)
+#   CODEX_HUD_HYPERLINKS - Set to 0 to disable OSC 8 links
 #
 
 set -e
@@ -602,13 +603,18 @@ attach_claimed_session() {
 # is resolved on this server; session names must match exactly, not by prefix.
 resolve_control_session() {
     local sessions current candidates count
-    sessions=$(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
+    if [[ "$#" -gt 0 ]]; then
+        # Destructive operations retain the IDs from the same inventory.
+        sessions="$1"
+    else
+        sessions=$(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
+    fi
     if [[ -n "$CONTROL_TARGET" ]]; then
         current="$CONTROL_TARGET"
         if [[ "$current" =~ ^%[0-9]+$ ]]; then
             current=$(tmux display-message -p -t "$CONTROL_TARGET" '#{session_name}' 2>/dev/null || true)
         fi
-        if [[ "$current" == codex-hud-* ]] && printf '%s\n' "$sessions" | grep -Fxq -- "$current"; then
+        if [[ "$current" == codex-hud-* && "$current" != *$'\n'* ]] && printf '%s\n' "$sessions" | grep -Fxq -- "$current"; then
             printf '%s\n' "$current"
             return 0
         fi
@@ -914,11 +920,8 @@ resolve_hud_height() {
     local term_height="$1"
     local requested="$HUD_HEIGHT"
     local min_height=5
-    # Keep one row for Codex and one for the pane border.
-    local max_height=$((term_height - 2))
-    if [[ "$max_height" -lt 1 ]]; then
-        max_height=1
-    fi
+    local max_height
+    max_height=$(hud_height_limit "$term_height" "$HUD_HEIGHT_EXPLICIT")
     
     if [[ -n "$requested" ]]; then
         if ! [[ "$requested" =~ ^[0-9]+$ ]]; then
@@ -987,6 +990,7 @@ HUD_PASSTHROUGH_ENV_VARS=(
     CODEX_HUD_TOOL_DETAILS
     CODEX_HUD_DETAILS
     CODEX_HUD_ASCII
+    CODEX_HUD_HYPERLINKS
     CODEX_HUD_ANIMATION
     CODEX_HUD_LOG_FILE
     CODEX_HUD_NOTIFY_CMD
@@ -1499,7 +1503,8 @@ Environment Variables:
   reload keeps those data roots aligned with its still-running main Codex.
 
   CODEX_HUD_POSITION  HUD pane position: bottom (default), top
-  CODEX_HUD_HEIGHT    HUD pane height in lines (default: terminal height / 6, min 5, max 12)
+  CODEX_HUD_HEIGHT    Fixed height in rows. Auto sizing starts at 1/6 of the window
+                      (5 to 12 rows) and leaves four rows for Codex when possible.
   CODEX_HUD_HEIGHT_AUTO Auto-adjust height for narrow panes (default: 1 unless height is explicit)
   CODEX_HUD_HEIGHT_MIN Fitted minimum (default: standard 4, coexist 2, overview 5)
   CODEX_HUD_HEIGHT_MAX Maximum HUD height when auto-adjusting (default: 12)
@@ -1530,6 +1535,7 @@ Environment Variables:
                       name in CODEX_HUD_EVENT. Transitions only. (default: unset)
   CODEX_HUD_SHOW_OTHER_AGENT_SKILLS Show non-Codex .agents skill count (default: 0)
   CODEX_HUD_ASCII      Use ASCII status glyphs (default: 0)
+  CODEX_HUD_HYPERLINKS Set to 0 to disable OSC 8 terminal links
   CODEX_HUD_HIGH_CONTRAST Use terminal foreground instead of dim metadata (default: 0)
   NO_COLOR             Disable ANSI colors when set
 
@@ -1561,22 +1567,35 @@ EOF
 # and view controls. A failed resolution must not reach a mutation.
 kill_session() {
     local scope="${1:-current}"
-    local sessions
-    if [[ "$scope" == "all" ]]; then
-        sessions=$(find_all_hud_sessions || true)
-    else
-        sessions=$(resolve_control_session) || return 1
+    local rows selected id session_name result matched=0 failed=0
+    rows=$(tmux list-sessions -F '#{session_id}|#{session_name}' 2>/dev/null || true)
+    if [[ "$scope" != "all" ]]; then
+        selected=$(resolve_control_session "$(cut -d '|' -f2- <<< "$rows")") || return 1
     fi
-    if [[ -z "$sessions" ]]; then
+    while IFS='|' read -r id session_name; do
+        [[ "$id" =~ ^\$[0-9]+$ ]] || continue
+        if [[ "$scope" == all ]]; then
+            session_matches_current_directory "$session_name" || continue
+        elif [[ "$session_name" != "$selected" ]]; then
+            continue
+        fi
+        matched=1
+        # The original name may now be gone or reused. Check its ID in the
+        # command queue and never let kill-session resolve a name prefix.
+        if result=$(tmux if-shell -F -t "=$session_name:" "#{==:#{session_id},$id}" \
+            "kill-session -t '$id'; display-message -p killed" '') && [[ "$result" == killed ]]; then
+            info "Killed session: $session_name"
+        else
+            warn "Could not close the original session: $session_name"
+            failed=1
+        fi
+    done <<< "$rows"
+    [[ "$failed" == 0 ]] || return 1
+    if [[ "$matched" == 0 ]]; then
         warn "No session found: $SESSION_PREFIX or $LEGACY_SESSION_PREFIX"
+        [[ "$scope" == all ]]
         return
     fi
-    while IFS= read -r session_name; do
-        if [[ -n "$session_name" ]]; then
-            tmux kill-session -t "$session_name"
-            info "Killed session: $session_name"
-        fi
-    done <<< "$sessions"
     if [[ "$scope" != "all" ]]; then
         local remaining
         remaining=$(find_all_hud_sessions | grep -c . || true)

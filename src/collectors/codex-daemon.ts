@@ -38,7 +38,7 @@ const NON_INTERACTIVE_SUBCOMMANDS = new Set([
   'exec', 'e', 'review', 'login', 'logout', 'mcp', 'plugin', 'mcp-server',
   'app-server', 'exec-server', 'remote-control', 'app', 'completion', 'update',
   'doctor', 'sandbox', 'debug', 'apply', 'a', 'archive', 'delete', 'unarchive',
-  'cloud', 'features', 'help', 'agents', 'queue', 'migrate-rollouts',
+  'cloud', 'features', 'help', 'agents', 'queue', 'migrate-rollouts', 'migrate-nfs-db',
 ]);
 
 /** Session/fork candidates; previews (thread/read) do not change selection. */
@@ -586,12 +586,14 @@ export function mapConnectionsToClients(
   candidates.sort((left, right) => left - right);
 
   const ownerMatchesClient = (owner: DaemonClient, client: DaemonClient): boolean =>
-    owner.pid === client.pid &&
-    (!Number.isFinite(client.startMs) || owner.startMs === client.startMs);
+    owner.pid === client.pid && owner.startMs === client.startMs;
 
   const pairs = new Map<string, number>();
   const taken = (id: number) => [...pairs.values()].includes(id);
   for (const client of clients) {
+    // A PID alone cannot inherit an old owner's connection, even via a
+    // cached pairing. An independent, unowned connect line is checked below.
+    if (!Number.isFinite(client.startMs)) continue;
     const recorded = candidates.filter(id => {
       const owner = connections.get(id)?.owner;
       return owner && ownerMatchesClient(owner, client);
@@ -605,7 +607,7 @@ export function mapConnectionsToClients(
     if (remembered !== undefined && candidates.includes(remembered) && !taken(remembered) &&
       owner !== null && (!owner || ownerMatchesClient(owner, client)) &&
       [...(fixed?.values() ?? [])].filter(id => id === remembered).length <= 1 &&
-      (!Number.isFinite(client.startMs) || (firstMs ?? 0) >= client.startMs - START_SLACK_MS)) {
+      (firstMs ?? 0) >= client.startMs - START_SLACK_MS) {
       pairs.set(client.pid, remembered);
     }
   }
@@ -637,6 +639,7 @@ export function mapConnectionsToClients(
       if (pairedId === id && pid !== owner) pairs.delete(pid);
     }
     pairs.set(owner, id);
+    if (!Number.isFinite(client.startMs)) lifecycle?.inferred?.add(owner);
   }
 
   // Without a birth or an exact match, this client could be another owner
@@ -690,13 +693,14 @@ export function mapConnectionsToClients(
  * connect-line pairing, its final thread, and the new connection's initial
  * thread/resume. Missing/pruned history or duplicate readers stay unpaired.
  */
-export function mapReconnectedClients(
+export async function mapReconnectedClients(
   clients: readonly DaemonClient[],
   connections: ReadonlyMap<number, DaemonConnection>,
   previousLedgers: readonly DaemonLedger[],
   daemonStartedAtMs: number,
+  selectEvent: (events: readonly ThreadEvent[]) => Promise<ThreadEvent | undefined>,
   tuiTranscripts: ReadonlyMap<string, ReadonlySet<string>> = new Map()
-): Map<string, number> {
+): Promise<Map<string, number>> {
   const history = new Map<string, DaemonConnection[]>();
   const oldClients = clients.filter((c) => c.startMs < daemonStartedAtMs - START_SLACK_MS);
   for (const ledger of previousLedgers) {
@@ -716,7 +720,7 @@ export function mapReconnectedClients(
       const near = legacy.filter(([, conn]) => nearBirth(client, conn));
       if (near.length !== 1) continue;
       const [cid, conn] = near[0];
-      const thread = connectionThreads(conn).current;
+      const thread = (await selectEvent(conn.events))?.threadId;
       if (thread && tuiTranscripts.get(client.pid)?.has(thread) &&
         oldClients.filter(c => nearBirth(c, conn)).length === 1 && ![...exact.values()].includes(cid) &&
         ![...ledger.connectedAtMs.values()].some(at => matchesConnectLine(conn, at))) {
@@ -739,7 +743,13 @@ export function mapReconnectedClients(
     // A proved connection of a later daemon supersedes a generation that
     // had already ended. Overlapping contradictory claims remain blockers.
     const latestBirth = Math.max(...previous.map(c => c.firstMs));
-    const threads = new Set(previous.filter(c => c.lastMs >= latestBirth).map(c => connectionThreads(c).current));
+    const threads = new Set<string | null>();
+    for (const connection of previous) {
+      if (connection.lastMs < latestBirth) continue;
+      // The latest request may belong to an unpersisted /side conversation.
+      // Use the same selection as the live HUD before matching a resume.
+      threads.add((await selectEvent(connection.events))?.threadId ?? null);
+    }
     if (threads.size === 1 && !threads.has(null)) unique.add(pid);
     const ids: number[] = [];
     for (const [id, connection] of connections) {
@@ -762,22 +772,4 @@ export function mapReconnectedClients(
     }
   }
   return pairs;
-}
-
-/** The thread a connection is on (its latest thread request), and the ones it left. */
-export function connectionThreads(
-  connection: DaemonConnection | undefined
-): { current: string | null; before: string[] } {
-  const events = connection?.events ?? [];
-  const last = events[events.length - 1];
-  if (!last) {
-    return { current: null, before: [] };
-  }
-  const before: string[] = [];
-  for (const event of events) {
-    if (event.threadId && event.threadId !== last.threadId && !before.includes(event.threadId)) {
-      before.push(event.threadId);
-    }
-  }
-  return { current: last.threadId, before };
 }
