@@ -31,7 +31,7 @@ case "$1" in
  esac;;
  list-clients) case "$3" in
   %11) printf '%s' "$HUD_TEST_CLIENTS";;
-  *) printf 'source-client\\t%s\\n' "$HUD_TEST_SOURCE_SURFACE";;
+  *) printf 'source-client\\t%s\\t\\t12345\\t123456\\t$1\\tsource\\n' "$HUD_TEST_SOURCE_SURFACE";;
  esac;;
  if-shell) printf '%s\\n' "$6" >> "$HUD_TEST_ACTIONS";;
 esac
@@ -40,6 +40,8 @@ esac
  await savePreferences('target',prefs);
  process.env.HUD_TEST_RECEIPTS = Buffer.from('{"rows":[]}').toString('base64');
  const loaded = await loadUiState('target');
+ assert.equal(loaded.sources.label, 'preferences');
+ assert.equal(loaded.sources.group, 'default');
  assert.deepEqual(loaded.receipts, { rows: [] });
  assert.equal(fs.readFileSync(state + '.calls','utf8'), 'write\nread\n', 'one tmux client reads both options');
  process.env.HUD_TEST_FAIL_WRITE='1';
@@ -58,9 +60,11 @@ esac
  await savePreferences('target',pinned);
  process.env.HUD_TEST_RECEIPTS = 'bad-base64';
  const restored = await loadUiState('target');
+ assert.equal(restored.sources.group,'preferences');
  assert.equal(restored.receipts, undefined);
  assert.deepEqual(restored.preferences,pinned, 'pins, project grouping and status filter survive reload');
  process.env.CODEX_HUD_LAYOUT='standard';assert.equal((await loadUiState('target')).preferences.layout,'standard');
+ assert.equal((await loadUiState('target')).sources.layout,'env');
  delete process.env.CODEX_HUD_LAYOUT;
  assert.equal(await focusSession('target','stale-thread'),false);assert.equal(fs.existsSync(log),false,'stale binding causes no navigation');
  assert.equal(await focusSession('target','thread'),true);
@@ -173,6 +177,15 @@ exit 1
    assert.equal(fallback.preferences.mode,'single');
    assert.deepEqual(fallback.receipts,{rows:[1]},'empty or invalid preferences preserve receipts');
  }
+ // A temporary t override in a private session must not expose the previous
+ // command on the first frame of an explicitly private restart.
+ process.env.CODEX_HUD_TOOL_DETAILS = 'off';
+ await savePreferences('target', { ...prefs, tools: 'full' });
+ const hidden = await loadUiState('target');
+ assert.equal(hidden.preferences.tools, 'off');
+ assert.equal(hidden.sources.tools, 'env');
+ delete process.env.CODEX_HUD_TOOL_DETAILS;
+ assert.equal((await loadUiState('target')).preferences.tools, 'full', 'ordinary preference restore still works');
  console.log('test-ui-preferences-and-navigation: PASS');
 }finally{
  for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);

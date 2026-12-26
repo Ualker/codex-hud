@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { AgentActivityCollector } from '../../dist/collectors/agent-activity.js';
 import {
   makeAgentTestRoot, cleanupAgentTestRoot, canonicalSessionMeta, taskStarted,
@@ -65,6 +66,12 @@ try {
   fs.appendFileSync(child, line(end('B', 10)) + line(start('B', 11)));
   assert.equal((await collect(12)).rows[0].elapsedStartedAt.getTime(), base + 11000,
     'the same turn ID may restart later');
+  fs.appendFileSync(child, line(end('B', 10)));
+  assert.equal((await collect(12)).rows[0]?.status, 'running',
+    'the replayed end of the previous instance must stay there');
+  fs.appendFileSync(child, line({ ...end('B', 10), timestamp: at(12) }));
+  assert.equal((await collect(12)).rows[0]?.status, 'running',
+    'completed_at identifies a replay even in a new outer envelope');
 
   // A syntax error in an unrelated payload still rejects the exact batch.
   // The worker must keep byte offsets across multibyte text and blank lines.
@@ -110,6 +117,66 @@ try {
   assert.equal((await fork.collect(base + 9000)).rows[0].status, 'starting');
   fs.appendFileSync(child, '\n');
   assert.equal((await fork.collect(base + 10000)).rows[0].lastActivityAt.getTime(), base + 8000);
+
+  // Force a temporary append between the version probe and worker open.
+  // By commit the file contains only the original prefix and a shorter append.
+  fs.writeFileSync(main, rootData);
+  fs.writeFileSync(child, line(kidMeta) + line(first) + padding);
+  const concurrent = new AgentActivityCollector({
+    inactivityTimeoutMs: 900000, resolveRollout: id => rolloutSessionFile(child, id),
+  });
+  concurrent.setRootSession(rolloutSessionFile(main, 'root'));
+  const snapshotSize = fs.statSync(child).size;
+  const post = Worker.prototype.postMessage;
+  let committedOffset;
+  try {
+    Worker.prototype.postMessage = function(request, ...args) {
+      if (request?.file === child) {
+        const transient = end('K', 5);
+        transient.payload.last_agent_message = 'x'.repeat(5000);
+        fs.appendFileSync(child, line(transient));
+        this.prependOnceListener('message', data => {
+          committedOffset = data.nextOffset;
+          fs.truncateSync(child, snapshotSize);
+          fs.appendFileSync(child, line({ timestamp: at(6), type: 'event_msg', payload: { type: 'token_count' } }));
+        });
+      }
+      return post.call(this, request, ...args);
+    };
+    const result = await concurrent.collect(base + 8000);
+    assert.equal(committedOffset, snapshotSize, 'worker must stop at the requested snapshot');
+    assert.equal(result.rows[0]?.status, 'running');
+  } finally {
+    Worker.prototype.postMessage = post;
+  }
+  const refreshed = await concurrent.collect(base + 9000);
+  assert.equal(refreshed.rows[0]?.status, 'running');
+  assert.equal(refreshed.rows[0]?.lastActivityAt.getTime(), base + 6000);
+
+  // Both scan paths preserve action and tool identity without projecting
+  // scripts, arguments, credentials or receipt text into the tree.
+  const tool = (id, name) => ({ timestamp: at(3), type: 'response_item',
+    payload: { type: 'function_call', call_id: id, name, arguments: '{"cmd":"private data"}' } });
+  const action = line(tool('1', 'exec_command')) + line(tool('2', 'read_file')) +
+    line({ timestamp: at(3), type: 'response_item', payload: {
+      type: 'function_call_output', call_id: '1', output: 'private data' } }) +
+    line({ timestamp: at(4), type: 'event_msg', payload: { type: 'token_count' } });
+  for (const prefix of ['', padding]) {
+    fs.writeFileSync(child, line(kidMeta) + line(first) + prefix + action);
+    const replay = new AgentActivityCollector({
+      inactivityTimeoutMs: 900000, resolveRollout: id => rolloutSessionFile(child, id),
+    });
+    replay.setRootSession(rolloutSessionFile(main, 'root'));
+    const result = await replay.collect(base + 5000);
+    assert.equal(result.tree[0].lastAction, 'tool-result');
+    assert.equal(result.tree[0].toolName, 'exec_command');
+    assert.equal(result.tree[0].lastActivityAt.getTime(), base + 4000);
+    assert.ok(!JSON.stringify(result.tree).includes('private data'));
+    fs.appendFileSync(child, line({ ...tool('3', 'bad\x1b[2Jprivate data'), timestamp: at(6) }));
+    const event = (await replay.collect(base + 7000)).tree[0];
+    assert.equal(event.lastAction, 'tool-call');
+    assert.equal(event.toolName, undefined);
+  }
   console.log('test-agent-replay: PASS');
 } finally {
   cleanupAgentTestRoot(root);

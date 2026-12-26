@@ -8,6 +8,12 @@ import type { HudData, ContextUsage, LayoutConfig } from '../../types.js';
 import { theme, colors, remainingBar, getContextColor, icons, sanitizeTerminalText, truncate, truncateAnsi, visualLength } from '../colors.js';
 import { getModelDisplayName } from '../../collectors/codex-config.js';
 import { buildContextUsage } from '../../context-usage.js';
+import { text } from '../locale.js';
+
+export function renderRemainingContext(percent: number): string {
+  const amount = Math.max(0, 100 - percent);
+  return getContextColor(percent)(text(`${amount}% left`, `剩余 ${amount}%`));
+}
 
 /**
  * Format token count for display (e.g., 12500 -> "12.5K")
@@ -30,10 +36,10 @@ function renderContextBreakdown(context: ContextUsage): string {
   const parts: string[] = [];
   
   if (context.inputTokens > 0) {
-    parts.push(`in: ${formatTokenCount(context.inputTokens)}`);
+    parts.push(text('in: ', '输入 ') + formatTokenCount(context.inputTokens));
   }
   if (context.cachedTokens > 0) {
-    parts.push(`cache: ${formatTokenCount(context.cachedTokens)}`);
+    parts.push(text('cache: ', '缓存 ') + formatTokenCount(context.cachedTokens));
   }
   // Show compact count if any compactions occurred
   if (context.compactCount && context.compactCount > 0) {
@@ -74,7 +80,7 @@ export function renderIdentityLine(
   const modelUnknown = partialRuntime && runtimeModel === undefined;
   const modelName = modelUnknown
     ? '?'
-    : runtimeModel ?? getModelDisplayName(data.config);
+    : runtimeModel ?? (data.config.model ? getModelDisplayName(data.config) : text('default', '默认'));
   const runtimeReasoningEffort = data.session?.reasoningEffort;
   const reasoningUnknown =
     partialRuntime && runtimeModel !== undefined && runtimeReasoningEffort === undefined;
@@ -95,7 +101,7 @@ export function renderIdentityLine(
         showReasoningEffort
           ? `${modelName} ${reasoningEffort ?? '?'}`
           : modelName
-      ) || 'default';
+      ) || text('default', '默认');
   let contextDisplay = '';
 
   // Expanded mode suppresses this because its token line already renders the
@@ -104,9 +110,7 @@ export function renderIdentityLine(
   const ctx = showContext ? data.contextUsage ?? buildContextUsage(data.tokenUsage, undefined, undefined) : undefined;
   if (ctx) {
     const bar = remainingBar(ctx.percent, layout.barWidth);
-    const percentStr = getContextColor(ctx.percent)(
-      `${Math.max(0, 100 - ctx.percent)}% left`
-    );
+    const percentStr = renderRemainingContext(ctx.percent);
     
     contextDisplay = `${bar} ${percentStr}`;
     
@@ -118,7 +122,7 @@ export function renderIdentityLine(
   } else if (showContext && data.tokenUsage?.total_token_usage) {
     // Older logs may have only cumulative spend, even when they name the window.
     const total = data.tokenUsage.total_token_usage.total_tokens;
-    if (total != null) contextDisplay = colors.dim(`Total: ${formatTokenCount(total)}`);
+    if (total != null) contextDisplay = colors.dim(text('Total: ', '合计 ') + formatTokenCount(total));
   }
 
   const maxWidth = options.maxWidth;

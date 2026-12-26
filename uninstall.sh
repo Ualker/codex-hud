@@ -144,18 +144,33 @@ kill_sessions() {
             state=$(tmux display-message -p -t "$hud" '#{?pane_dead,dead,#{pane_pid}}') || continue
             [[ "$state" == dead || "$state" =~ ^[1-9][0-9]*$ ]] || continue
             command=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$hud" '#{pane_start_command}') || continue
-            actual=$(hud_checkout_from_command "$command") || continue
-            [[ "$actual" -ef "$SCRIPT_DIR" ]] || continue
             target="$hud"
             guard="#{&&:$guard,#{==:#{?pane_dead,dead,#{pane_pid}},$state}}"
-            cleanup+="; kill-pane -t '$hud'"
+            actual=$(hud_checkout_from_command "$command") || actual=""
+            if [[ "$actual" -ef "$SCRIPT_DIR" ]]; then
+                cleanup+="; kill-pane -t '$hud'"
+            elif [[ "$owner" -ef "$SCRIPT_DIR" ]]; then
+                # A reused %ID can now host a shell or another application.
+                # Retire this checkout's registration without touching the
+                # process. A live foreign installation still owns its HUD.
+                if [[ -n "$actual" && -x "$actual/bin/codex-hud" ]]; then
+                    warn "Keeping $session. Its HUD belongs to another installation."
+                    continue
+                fi
+                actual="$SCRIPT_DIR"
+            else
+                continue
+            fi
         fi
         while read -r key _; do
             [[ "$key" =~ ^@codex_hud_[a-z0-9_]+$ && "$key" != @codex_hud_unmanaged ]] || continue
             cleanup+="; set-option -qu -t '$id' $key"
         done < <(tmux show-options -t "$id")
         result=$(tmux if-shell -F -t "$target" "$guard" "$cleanup; display-message -p stopped" '') || continue
-        [[ "$result" == stopped ]] || continue
+        if [[ "$result" != stopped ]]; then
+            warn "Registration changed during uninstall in $session. Check the session before retrying."
+            continue
+        fi
         remove_resize_hooks "$session" "$actual"
         if [[ -n "$owner" && ! "$owner" -ef "$SCRIPT_DIR" ]]; then
             remove_resize_hooks "$session" "$owner"

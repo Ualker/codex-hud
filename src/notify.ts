@@ -24,8 +24,9 @@ import { runShellCommand } from './notify-command.js';
 export { runShellCommand, stopNotifications } from './notify-command.js';
 
 import { logHudError } from './utils/hud-log.js';
+import { sanitizeTurnError } from './utils/privacy.js';
 import { alertWindow } from './collectors/rate-limit-windows.js';
-import { claimQuotaNotification } from './utils/quota-notification.js';
+import { claimQuotaNotification, quotaClaimScopes } from './utils/quota-notification.js';
 import type { RateLimitSnapshot } from './types.js';
 
 export type HudNotifyEvent =
@@ -95,8 +96,8 @@ export function isCompletedTurnNotifiable(
 /** A state that clears and trips again within this window fires once. */
 const REFIRE_COOLDOWN_MS = 5 * 60_000;
 
-/** Bucket resets_at to 1-minute anchors so 1-2s upstream jitter shares one scope. */
-const RESET_BUCKET_SECONDS = 60;
+/** Bound the cooldown table even for a producer generating a new ID on every tick. */
+const MAX_COOLDOWN_SCOPES = 1024;
 
 export function rateLimitNotificationScope(account: string, limits?: RateLimitSnapshot, observedAtMs?: number): string {
   const window = alertWindow(limits);
@@ -106,7 +107,7 @@ export function rateLimitNotificationScope(account: string, limits?: RateLimitSn
   // snapshot after midnight must not send another notification.
   const readingDay = observedAtMs === undefined ? 'undated' : `day-${Math.floor(observedAtMs / 86_400_000)}`;
   const resetAnchor = window?.resets_at !== undefined && Number.isFinite(window.resets_at)
-    ? Math.round(window.resets_at / RESET_BUCKET_SECONDS) * RESET_BUCKET_SECONDS
+    ? Math.round(window.resets_at)
     : readingDay;
   return JSON.stringify([account, limits?.limit_id, scope, resetAnchor]);
 }
@@ -130,8 +131,7 @@ export class HudNotifier {
   private readonly run: (command: string, payload: string) => Promise<void>;
   private lastState: Partial<NotifyStates> = {};
   private lastScopes: Partial<Record<HudNotifyEvent, string>> = {};
-  private lastFiredScopes: Partial<Record<HudNotifyEvent, string>> = {};
-  private lastFiredMs: Partial<Record<HudNotifyEvent, number>> = {};
+  private readonly firedAt = new Map<string, number>();
 
   constructor(options?: {
     command?: string;
@@ -146,8 +146,7 @@ export class HudNotifier {
    * seeds the new baseline instead of reading the switch as transitions.
    */
   reset(): void {
-    this.lastFiredMs = {};
-    this.lastFiredScopes = {};
+    this.firedAt.clear();
     this.lastScopes = {};
     this.lastState = {};
   }
@@ -171,21 +170,28 @@ export class HudNotifier {
         const previous = this.lastState[event];
         this.lastState[event] = active;
         const scope = eventScope(event, context);
-        const scopeChanged = scope !== this.lastScopes[event];
+        const prior = this.lastScopes[event];
+        const quota = event === 'limit-reached' && context.quotaScope;
+        if (!this.command || previous === undefined || !active || (previous && scope === prior)) {
+          this.lastScopes[event] = scope;
+          continue;
+        }
+        const scopes = quota ? quotaClaimScopes(scope) : [scope];
+        // Retain the original anchor so a silent startup baseline also
+        // tolerates reset jitter, without drifting along with every sample.
+        if (previous && quota && prior && quotaClaimScopes(prior).some(key => scopes.includes(key))) continue;
         this.lastScopes[event] = scope;
-        if (!this.command || previous === undefined) continue;
-        if (!active || (previous && !scopeChanged)) {
-          continue;
+        for (const [key, at] of this.firedAt) {
+          if (nowMs < at || nowMs - at >= REFIRE_COOLDOWN_MS) this.firedAt.delete(key);
         }
-        const firedAt = this.lastFiredMs[event];
-        const sameFiredScope = scope === this.lastFiredScopes[event];
-        if (sameFiredScope && firedAt !== undefined && nowMs >= firedAt && nowMs - firedAt < REFIRE_COOLDOWN_MS) {
-          continue;
+        const keys = scopes.map(key => `${event}/${key}`);
+        if (keys.some(key => this.firedAt.has(key))) continue;
+        for (const key of keys) this.firedAt.set(key, nowMs);
+        while (this.firedAt.size > MAX_COOLDOWN_SCOPES) {
+          const first = this.firedAt.keys().next();
+          if (!first.done) this.firedAt.delete(first.value);
         }
-        this.lastFiredScopes[event] = scope;
-        this.lastFiredMs[event] = nowMs;
-        if (event === 'limit-reached' && context.quotaScope &&
-          !claimQuotaNotification(scope, this.command, nowMs)) continue;
+        if (quota && !claimQuotaNotification(scopes, this.command, nowMs)) continue;
         fired.push(event);
         const payload = JSON.stringify({
           event,
@@ -199,7 +205,7 @@ export class HudNotifier {
             ? { turnDurationMs: Math.round(context.lastTurnDurationMs) }
             : {}),
           ...(event === 'turn-failed' && context.lastTurnError
-            ? { error: context.lastTurnError }
+            ? { error: sanitizeTurnError(context.lastTurnError.code, context.lastTurnError.message) }
             : {}),
         });
         void this.run(this.command, payload).catch((error) => {

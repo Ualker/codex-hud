@@ -33,7 +33,9 @@ The HUD defaults to English. Interactive launches open a tmux split. Commands su
 
 ## Find a task and act on it
 
-Single view shows the task, model, directory, Git, context usage, tools and quota. Short panes prioritize approvals, questions, failures and exhausted limits. Press `i` for the most recent tool failure in this turn, its exit code and age, binding evidence, collector health and the source of quota estimates. The agent panel shows elapsed time and time since the last recorded activity separately. A quiet agent may still be working.
+Single view shows the task, model, directory, Git, context usage, tools and quota. Short panes keep exits, approvals, questions, failures and exhausted limits visible. Press `i` for the last five recorded tool failures, turn timing, recent binding changes, setting sources and collector health. Tool time counts overlapping calls once. Approval time covers waits observed by this HUD and can overlap tool time.
+
+Press `a` to see the agent tree, each agent’s elapsed time, last action and active tool. A quiet agent may still be working.
 
 ![Multi-session overview](./doc/fig/overview.svg)
 
@@ -47,17 +49,18 @@ Click the HUD to focus it. In the main pane, the tmux prefix followed by `H` swi
 | `j/k`, arrows, wheel, click | Select an overview row. `[me]` identifies your session |
 | `/` | Search titles, labels, projects, session IDs and tmux targets. Preview with arrows, confirm with `Enter`, then press `Enter` again to open |
 | `Enter` / double-click | Open a live pane. Inspect log-only rows with `i`. Reselect a missing or changed target |
-| `b` | Return to the previous live session. Press again to switch back. The HUD checks the destination before moving |
-| `f` / `n` / `N` | Show live peers needing attention from single view, filter issues in overview, select the next or previous issue |
+| `b` / `B` | Return to the last session or pick from up to eight recent live destinations for this client. Use `j/k` and `Enter` or double-click |
+| `z` | Focus on the current task and urgent alerts. Press again, enter overview or reload to leave focus mode |
+| `f` / `n` / `N` | Show attention items for other live sessions or filter the overview. Approvals come first, then questions and problems. Move to the next or previous item |
 | `1` / `2` / `3` / `4` / `5` / `0` | Running, waiting, completed, live, active or all |
 | `g` / `p` | Group by project or status, pin or unpin a row (`*`) |
 | `u` / `m` | Show unread rows (`+`) or toggle read status |
 | `r` | Rename this HUD. `Ctrl+U` clears the input and `Enter` saves |
 | `t` / `d` / `c` | Cycle tool text, toggle history and detail density or switch between `standard` and `coexist` |
-| `v` | Fold to one row or restore the previous height. The main and HUD panes must be vertically adjacent with matching edges |
+| `v` | Fold to one row or restore. If a split prevents safe resizing, the HUD releases the fold so you can drag the border |
 | `Esc` / `q` | Back out one layer or close an overlay. `Esc` also returns focus to Codex |
 
-[Light](./doc/fig/single-light.svg) · [60 columns](./doc/fig/single-narrow.svg) · [Coexist](./doc/fig/coexist.svg) · [Alerts](./doc/fig/overview-compact.svg) · [Inspection](./doc/fig/inspection.svg) · [Help](./doc/fig/help.svg)
+[Attention](./doc/fig/attention.svg) · [History](./doc/fig/history.svg) · [Agents](./doc/fig/agents.svg) · [Focus](./doc/fig/focus.svg) · [Light](./doc/fig/single-light.svg) · [60 columns](./doc/fig/single-narrow.svg) · [Coexist](./doc/fig/coexist.svg) · [Alerts](./doc/fig/overview-compact.svg) · [Inspection](./doc/fig/inspection.svg) · [Help](./doc/fig/help.svg)
 
 ## Privacy and diagnostics
 
@@ -67,6 +70,8 @@ To hide automatic titles and tool targets when sharing a terminal, start a sessi
 CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session
 codex-hud --doctor --share
 ```
+
+Explicit `CODEX_HUD_TOOL_DETAILS=off` takes priority over a saved display preference on startup or targeted reload. When a live pane cannot confirm this setting, reattachment asks you to reload the target first.
 
 `--share` writes aggregate version, binding, collector and performance data to stdout. Nothing is uploaded. Keep `--doctor --json` local because it includes paths and per-pane identifiers. Use `--doctor --strict` for deployment checks or `--doctor --watch 30` to observe changes.
 
@@ -83,7 +88,7 @@ codex-hud --doctor --share
 | `codex-hud-uninstall` | Remove this installation’s aliases, HUD panes and registrations. Keep the main panes |
 | `codex-hud --kill --target SESSION` | End the entire session, including the main process |
 
-Cross-directory reload preserves each pane’s launch options, directory, notification hook and layout. It covers the same tmux server, checkout and Codex data scope. The preview checks the installed build. Rebuild pending source changes before selecting outdated renderers.
+Cross-directory reload restores each pane’s saved `PATH`, launch options, directory, notification hook and layout. Preview reports whether Node and `PATH` differ. A legacy pane with no saved `PATH` is skipped. Reload it once from the original project environment with `codex-hud --reload --target SESSION`. It covers the same tmux server, checkout and Codex data scope. The preview checks the installed build. Rebuild pending source changes before selecting outdated renderers.
 
 ```bash
 codex-hud --reload --all-dirs --outdated --dry-run

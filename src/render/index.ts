@@ -46,6 +46,13 @@ interface Screen {
 }
 let lastStdoutFrame: Screen | null = null;
 let hasEverRendered = false;
+let skippedFrames = 0;
+let paintedRows = 0;
+
+/** Process totals count only successful writes and frames skipped as identical. */
+export function getRenderStats(): { skippedFrames: number; paintedRows: number } {
+  return { skippedFrames, paintedRows };
+}
 // The hint is the only on-screen record of the hotkeys, so it must describe
 // the binding this session actually has. It used to teach only the clunky
 // path (focus the pane first) even when the wrapper had installed a global
@@ -57,8 +64,9 @@ const OVERVIEW_HINT = text('[view] [?] help · / search · j/k select · Enter o
   '[view] [?] 帮助 · / 搜索 · j/k 选择 · Enter 打开 · p 置顶 · i 信息');
 let headerButtons: { start: number; width: number; hasHelp: boolean } | undefined;
 let peerButton: { row: number; start: number; width: number } | undefined;
-type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession'>;
+type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession' | 'tmuxPane'>;
 const paintedOverviewRows = new Map<number, OverviewTarget>();
+const paintedHistoryRows = new Map<number, { index: number; width: number }>();
 let selectedRow: number | undefined;
 
 /** Mouse row numbers are one-based, like SGR mouse reports. */
@@ -74,11 +82,13 @@ export function headerControlAt(column: number, row: number): MouseControl | nul
   if (peerButton?.row === row && column >= peerButton.start && column < peerButton.start + peerButton.width) {
     return 'attention';
   }
-  if (row !== 1 || !headerButtons) return null;
-  const offset = column - headerButtons.start;
-  if (offset >= 0 && offset < '[view]'.length) return 'view';
-  if (headerButtons.hasHelp && offset >= 7 && offset < 10) return 'help';
-  return null;
+  if (row === 1 && headerButtons) {
+    const offset = column - headerButtons.start;
+    if (offset >= 0 && offset < '[view]'.length) return 'view';
+    if (headerButtons.hasHelp && offset >= 7 && offset < 10) return 'help';
+  }
+  const entry = paintedHistoryRows.get(row);
+  return entry && column > 0 && column <= entry.width ? { historyIndex: entry.index } : null;
 }
 
 /** True when a click lands on the non-button hint area of row 1 (not an overview row). */
@@ -118,6 +128,7 @@ export function invalidateRenderedFrame(): void {
   headerButtons = undefined;
   peerButton = undefined;
   paintedOverviewRows.clear();
+  paintedHistoryRows.clear();
   selectedRow = undefined;
 }
 
@@ -136,16 +147,17 @@ export function renderFallbackFrame(summary: string): void {
     const height = Math.max(1, getTerminalHeight());
     const icon = process.env.CODEX_HUD_ASCII === '1' ? '!' : '⚠';
     const safeSummary = sanitizeTerminalText(summary);
-    const text = truncateAnsi(
-      colors.red(`${icon} HUD display error · retrying · ${safeSummary}`),
+    const message = truncateAnsi(
+      colors.red(`${icon} ${text('HUD display error · retrying', 'HUD 显示异常 · 正在重试')} · ${safeSummary}`),
       width
     );
     let frameOut = SYNC_START + CURSOR_HOME;
     for (let i = 0; i < height; i++) {
-      frameOut += CLEAR_LINE + (i === 0 ? text : '') + (i < height - 1 ? '\n' : '');
+      frameOut += CLEAR_LINE + (i === 0 ? message : '') + (i < height - 1 ? '\n' : '');
     }
     frameOut += SYNC_END;
     process.stdout.write(frameOut);
+    paintedRows += height;
   } catch {
     // The fallback itself must never throw; a stale frame beats a dead pane.
   }
@@ -324,7 +336,8 @@ export function renderToStdout(data: HudData): RenderedFrame {
   const clearScrollback = process.env.CODEX_HUD_CLEAR_SCROLLBACK === '1';
   
   const maxLines = Math.max(1, height);
-  const overlayOpen = Boolean(data.helpVisible || data.inspectionVisible || data.agentPage !== undefined || data.planPage !== undefined);
+  const overlayOpen = Boolean(data.helpVisible || data.inspectionVisible || data.sessionHistory ||
+    data.agentPage !== undefined || data.planPage !== undefined);
   const hintVisible = statusHintVisible();
   const activeHint = overlayOpen ? compactHeaderControls(width)
     : data.displayMode === 'overview' ? OVERVIEW_HINT : STATUS_HINT;
@@ -336,6 +349,12 @@ export function renderToStdout(data: HudData): RenderedFrame {
     const extra = maxLines === 1 && data.uiNoticeShort ? visualLength(data.uiNoticeShort) + 1 : 0;
     const spare = width - 25 - (width >= 25 + extra ? extra : 0);
     if (spare < 11) hint = spare >= 7 ? '[view]' : '';
+  } else if (hint && !overlayOpen && data.displayMode !== 'overview' && maxLines === 1 && width < 48 &&
+      hasQuotaStop(data.rateLimits, Date.now())) {
+    // A spend cap can coexist with both exhausted windows. Yield controls
+    // before clipping the last warning, even without a transient notice.
+    const fits = (controls: string) => !renderCompactAlerts(data, width - controls.length - 1)?.includes('…');
+    if (!fits(compactHeaderControls(width))) hint = fits('[view]') ? '[view]' : '';
   }
   const options: RenderOptions = {
     measure: { wantedRows: 0 },
@@ -365,9 +384,8 @@ export function renderToStdout(data: HudData): RenderedFrame {
   peerButton = peerRow !== undefined && peerWidth && peerRow < fitted.length && fitted[peerRow] === prepared[peerRow]
     ? { row: peerRow + 1, start: peerSummaryColumn + 1, width: peerWidth } : undefined;
   // The one/two-row overview composes notices with the target and quota itself.
-  const headerNoticeFits = data.displayMode !== 'overview' || maxLines > 2;
-  const notice = headerNoticeFits ? data.uiNotice ?? null : null;
-  const feedback = maxLines === 1 && notice && !overlayOpen && data.labelDraft === undefined
+  const notice = options.measure?.overviewNoticeHandled ? null : data.uiNotice ?? null;
+  const feedback = maxLines === 1 && notice && !overlayOpen && !data.overviewSearching && data.labelDraft === undefined
     ? fitSingleNotice(data, options, fitted[0] ?? '', notice) : undefined;
   const lines = truncateLines(
     feedback ? applyStatusHint([feedback.line], width, maxLines, feedback.controls, null)
@@ -377,10 +395,16 @@ export function renderToStdout(data: HudData): RenderedFrame {
   // Only the layout knows which columns identify a row. A clipped project or
   // a blank group marker can still precede a fully visible title and target.
   paintedOverviewRows.clear();
+  paintedHistoryRows.clear();
   selectedRow = undefined;
+  for (const { line, index } of options.measure?.historyRows ?? []) {
+    if (line >= fitted.length || fitted[line] !== prepared[line]) continue;
+    paintedHistoryRows.set(line + 1, { index, width: visualLength(fitted[line]) });
+  }
   for (const { session, line, selected } of options.measure?.overviewRows ?? []) {
     if (line >= fitted.length || fitted[line] !== prepared[line]) continue;
-    paintedOverviewRows.set(line + 1, { id: session.id, tmuxSession: session.tmuxSession });
+    paintedOverviewRows.set(line + 1, { id: session.id, tmuxSession: session.tmuxSession,
+      ...(session.tmuxPane ? { tmuxPane: session.tmuxPane } : {}) });
     if (selected) selectedRow = line + 1;
   }
   // The layout reports its uncompressed height using the cells already
@@ -394,10 +418,12 @@ export function renderToStdout(data: HudData): RenderedFrame {
   const previous = lastStdoutFrame;
   const clear = !previous || previous.width !== width || previous.height !== height || previous.tty !== tty;
   if (!clear && previous.lines.length === lines.length && lines.every((line, i) => line === previous.lines[i])) {
+    skippedFrames++;
     return rendered;
   }
 
   let frameOut = SYNC_START;
+  let updatedRows = 0;
   if (!hasEverRendered && clearScrollback) frameOut += CLEAR_SCROLLBACK;
   if (clear) frameOut += HIDE_CURSOR + CLEAR_SCREEN;
   if (tty) {
@@ -408,17 +434,20 @@ export function renderToStdout(data: HudData): RenderedFrame {
     for (let i = 0; i < rows; i++) {
       const line = lines[i] ?? '';
       if (!clear && line === (previous.lines[i] ?? '')) continue;
+      updatedRows++;
       frameOut += `\x1b[${i + 1};1H` + CLEAR_LINE + line;
     }
     frameOut += '\x1b[?7h';
   } else {
     // Pipe consumers need a complete, independently decodable snapshot.
+    updatedRows = maxLines;
     frameOut += CURSOR_HOME;
     for (let i = 0; i < maxLines; i++) {
       frameOut += CLEAR_LINE + (lines[i] ?? '') + (i < maxLines - 1 ? '\n' : '');
     }
   }
   process.stdout.write(frameOut + SYNC_END);
+  paintedRows += updatedRows;
   hasEverRendered = true;
   lastStdoutFrame = { width, height, tty, lines };
   return rendered;

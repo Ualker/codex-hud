@@ -1,11 +1,14 @@
 import { buildState } from '../../scripts/build-identity.mjs';
 import { DIAGNOSTIC_PROBES, PROBE_BOUNDS_MS } from './probe-latency.js';
+import { REFRESH_REASONS } from './refresh-metrics.js';
+import { text } from '../render/locale.js';
 export { buildState };
 
 interface Pane {
   pane?: string;
   diagnosticsFresh: boolean;
   pssBytes?: number;
+  childCpuMs?: number;
   runtime: Record<string, unknown> | null;
 }
 
@@ -123,11 +126,14 @@ export function summarizeActivity(rows: Observation[]) {
   const recovery = counters(rows, r => r.processHistory,
     ['pruneRecoveries', 'anchorMissing', 'anchorChanged', 'rewind', 'rechecks']);
   const ledger = counters(rows, r => r.ledgerTail, ['scans', 'sharedHits', 'skipped']);
+  const refresh = counters(rows, r => object(r.resources).refresh,
+    [...REFRESH_REASONS, 'coalesced', 'skippedFrames', 'paintedRows', 'syncOpens', 'syncReadBytes']);
   const starts = counters(rows, readWorker, ['starts']);
   const retired = counters(rows, readWorker, ['retirements']);
   const access = counters(rows, r => object(r.sqlite).access, ['attempts', 'failures', 'cacheHits', 'coalesced'], 'byStage');
   const probes = summarizeProbes(rows);
   return {
+    ...(refresh.samples && { refresh: { samples: refresh.samples, ...refresh.counts } }),
     ...(history.samples && { processHistory: { samples: history.samples, ...history.counts, reasons: history.breakdown,
       ...(recovery.samples && { recoverySamples: recovery.samples, ...recovery.counts }) } }),
     ...(ledger.samples && { ledgerTail: { samples: ledger.samples, ...ledger.counts } }),
@@ -156,7 +162,11 @@ export function probeP95(p: ProbeSummary): string {
 export function summarizeRuntime(panes: Pane[], root: string, buildId: string | null) {
   const rows: Observation[] = [];
   let busiest: BusyPane | undefined;
+  const group = () => ({ count: 0, cpuSamples: 0, percentOfCore: 0, rssBytes: 0, memorySamples: 0 });
   const summary = {
+    groups: { working: group(), 'recent-activity': group(), 'deep-idle': group() },
+    tickDelay: { samples: 0, maxMs: 0 },
+    cpuTotals: { rendererMs: 0, rendererSamples: 0, childrenMs: 0, childrenSamples: 0, workerMs: 0, workerSamples: 0 },
     total: panes.length, fresh: 0, bound: 0, ready: 0, bindingErrors: 0, deepIdle: 0,
     pendingBytes: 0, rssBytes: 0, memorySamples: 0, sqliteWorkers: 0, workerSamples: 0,
     pssBytes: 0, pssSamples: 0, longestBacklogMs: 0,
@@ -167,7 +177,7 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
     sqlite: { statements: 0, failures: 0, overBudget: 0, maxMs: 0 },
     sqliteSamples: 0, sqliteMaxSamples: 0,
   };
-  for (const { pane, runtime, diagnosticsFresh, pssBytes } of panes) {
+  for (const { pane, runtime, diagnosticsFresh, pssBytes, childCpuMs } of panes) {
     if (!diagnosticsFresh || !runtime) continue;
     rows.push({ runtime });
     summary.fresh++;
@@ -190,9 +200,27 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
       summary.pssBytes += metric(pssBytes);
       summary.pssSamples++;
     }
+    const delay = object(resources.refresh).maxTickDelayMs;
+    if (measured(delay)) {
+      summary.tickDelay.samples++;
+      summary.tickDelay.maxMs = Math.max(summary.tickDelay.maxMs, delay);
+    }
     const cpu = object(resources.cpu);
+    const totals = summary.cpuTotals;
+    if (measured(cpu.totalMs)) { totals.rendererMs += cpu.totalMs; totals.rendererSamples++; }
+    if (measured(childCpuMs)) { totals.childrenMs += childCpuMs; totals.childrenSamples++; }
+    const worker = object(resources.sqliteWorker);
+    if (worker.active === true && measured(worker.cpuMs)) { totals.workerMs += worker.cpuMs; totals.workerSamples++; }
+    const reason = object(runtime.cadence).idleReason;
+    const bucket = reason === 'working' || reason === 'recent-activity' || reason === 'deep-idle'
+      ? summary.groups[reason] : undefined;
+    if (bucket) {
+      bucket.count++;
+      if (metric(resources.rssBytes)) { bucket.rssBytes += metric(resources.rssBytes); bucket.memorySamples++; }
+    }
     if (metric(cpu.windowMs) && measured(cpu.percentOfCore)) {
       summary.cpu.samples++;
+      if (bucket) { bucket.cpuSamples++; bucket.percentOfCore += cpu.percentOfCore; }
       summary.cpu.percentOfCore += metric(cpu.percentOfCore);
       summary.cpu.minWindowMs = Math.min(summary.cpu.minWindowMs, metric(cpu.windowMs));
       summary.cpu.maxWindowMs = Math.max(summary.cpu.maxWindowMs, metric(cpu.windowMs));
@@ -231,6 +259,7 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
       summary.sqlite.maxMs = Math.max(summary.sqlite.maxMs, sqlite.maxMs);
     }
   }
+  for (const bucket of Object.values(summary.groups)) bucket.percentOfCore = Number(bucket.percentOfCore.toFixed(2));
   if (!summary.cpu.samples) summary.cpu.minWindowMs = 0;
   summary.cpu.percentOfCore = Number(summary.cpu.percentOfCore.toFixed(2));
   return { ...summary, ...summarizeActivity(rows), ...(busiest && { busiest }) };
@@ -238,54 +267,67 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
 
 export function formatRuntime(summary: ReturnType<typeof summarizeRuntime>): string[] {
   const { total, fresh, bound, ready, bindingErrors, deepIdle, builds, memorySamples, probes, sqlite } = summary;
-  const lines = [`Live HUD diagnostics: ${fresh}/${total} fresh`];
+  const lines = [text(`Live HUD diagnostics: ${fresh}/${total} fresh`, `HUD 实时诊断，${fresh}/${total} 个状态有效`)];
   if (fresh) {
     lines.push(
-      `  Sessions: ${bound} bound, ${ready} ready, ${bindingErrors} binding errors, ${deepIdle} deep idle`,
-      `  Builds: ${builds.current} current, ${builds.outdated} outdated, ${builds.unknown} unknown`,
-      `  Rollout backlog: ${summary.pendingBytes} bytes` +
-        (summary.longestBacklogMs ? `, oldest ${Math.round(summary.longestBacklogMs / 1000)}s` : ''),
+      text(`  Sessions: ${bound} bound, ${ready} ready, ${bindingErrors} binding errors, ${deepIdle} deep idle`, `  会话，已绑定 ${bound}，就绪 ${ready}，绑定异常 ${bindingErrors}，深度空闲 ${deepIdle}`),
+      text(`  Builds: ${builds.current} current, ${builds.outdated} outdated, ${builds.unknown} unknown`, `  构建，最新 ${builds.current}，过期 ${builds.outdated}，未知 ${builds.unknown}`),
+      text(`  Rollout backlog: ${summary.pendingBytes} bytes`, `  日志待处理 ${summary.pendingBytes} 字节`) +
+        (summary.longestBacklogMs ? text(`, oldest ${Math.round(summary.longestBacklogMs / 1000)}s`, `，最久 ${Math.round(summary.longestBacklogMs / 1000)} 秒`) : ''),
     );
-    const coverage = (samples: number) => samples < fresh ? ` (${samples}/${fresh} sampled)` : '';
+    const coverage = (samples: number) => samples < fresh ? text(` (${samples}/${fresh} sampled)`, `（采样 ${samples}/${fresh}）`) : '';
     const breakdown = (counters: Record<string, number>, limit = 4) => {
       const parts = Object.entries(counters).sort((a, b) => b[1] - a[1]);
       return parts.length ? ` (${parts.slice(0, limit).map(([k, n]) => `${k} ${n}`).join(', ')}${parts.length > limit ? ', …' : ''})` : '';
     };
-    if (memorySamples) lines.push(`  RSS sum: ${(summary.rssBytes / 1048576).toFixed(1)} MiB (${memorySamples}/${fresh} sampled, includes shared pages)`);
-    if (summary.pssSamples) lines.push(`  PSS sum: ${(summary.pssBytes / 1048576).toFixed(1)} MiB (${summary.pssSamples}/${fresh} sampled)`);
+    if (memorySamples) lines.push(text(`  RSS sum: ${(summary.rssBytes / 1048576).toFixed(1)} MiB (${memorySamples}/${fresh} sampled, includes shared pages)`, `  RSS 合计 ${(summary.rssBytes / 1048576).toFixed(1)} MiB（采样 ${memorySamples}/${fresh}，含共享页）`));
+    if (summary.pssSamples) lines.push(text(`  PSS sum: ${(summary.pssBytes / 1048576).toFixed(1)} MiB (${summary.pssSamples}/${fresh} sampled)`, `  PSS 合计 ${(summary.pssBytes / 1048576).toFixed(1)} MiB（采样 ${summary.pssSamples}/${fresh}）`));
     const { recentSqlite, cpu, busiest, processHistory, ledgerTail, sqliteWorker, sqliteAccess } = summary;
     if (cpu.samples) {
       const min = Math.round(cpu.minWindowMs / 1000), max = Math.round(cpu.maxWindowMs / 1000);
       const window = min === max ? `${max}s` : `${min}–${max}s`;
-      lines.push(`  CPU sum: ${cpu.percentOfCore}% of one core (${cpu.samples}/${fresh} sampled, ${window})` +
-        (busiest ? `, busiest ${busiest.pane} ${busiest.percentOfCore}%` : ''));
+      lines.push(text(`  CPU sum: ${cpu.percentOfCore}% of one core (${cpu.samples}/${fresh} sampled, ${window})`, `  CPU 合计占单核 ${cpu.percentOfCore}%（采样 ${cpu.samples}/${fresh}，${window}）`) +
+        (busiest ? text(`, busiest ${busiest.pane} ${busiest.percentOfCore}%`, `，最高 ${busiest.pane} ${busiest.percentOfCore}%`) : ''));
     }
+    const { refresh, tickDelay, cpuTotals } = summary;
+    if (refresh) {
+      const counts = REFRESH_REASONS.map(key => refresh[key]).join('/');
+      lines.push(text(
+        `  Frames (timer/data/UI/resize/bind/probe) ${counts}, ${refresh.coalesced} coalesced, ${refresh.skippedFrames} unchanged, ${refresh.paintedRows} rows`,
+        `  刷新（定时/数据/交互/调整/绑定/探测）${counts}，合并 ${refresh.coalesced} 次，跳过相同帧 ${refresh.skippedFrames} 次，绘制 ${refresh.paintedRows} 行`) + coverage(refresh.samples));
+      lines.push(text(`  Sync input: ${refresh.syncOpens} opens, ${refresh.syncReadBytes} bytes`,
+        `  同步读取，打开 ${refresh.syncOpens} 次，读取 ${refresh.syncReadBytes} 字节`) + coverage(refresh.samples));
+    }
+    if (tickDelay.samples) lines.push(text(`  Max timer delay in last 60s: ${tickDelay.maxMs}ms`,
+      `  最近 60 秒最大定时器延迟 ${tickDelay.maxMs} 毫秒`) + coverage(tickDelay.samples));
     const workers = [];
-    if (summary.workerSamples) workers.push(`${summary.sqliteWorkers} active` + coverage(summary.workerSamples));
-    if (sqliteWorker) workers.push(`${sqliteWorker.starts} starts` + coverage(sqliteWorker.samples));
-    if (sqliteWorker?.retirementSamples) workers.push(`${sqliteWorker.retirements} retired` + coverage(sqliteWorker.retirementSamples));
-    if (workers.length) lines.push(`  SQLite workers: ${workers.join(', ')}`);
+    if (cpuTotals.workerSamples) workers.push(text(`${cpuTotals.workerMs.toFixed(1)} ms thread CPU`,
+      `线程 CPU ${cpuTotals.workerMs.toFixed(1)} 毫秒`) + coverage(cpuTotals.workerSamples));
+    if (summary.workerSamples) workers.push(text(`${summary.sqliteWorkers} active`, `活跃 ${summary.sqliteWorkers}`) + coverage(summary.workerSamples));
+    if (sqliteWorker) workers.push(text(`${sqliteWorker.starts} starts`, `启动 ${sqliteWorker.starts}`) + coverage(sqliteWorker.samples));
+    if (sqliteWorker?.retirementSamples) workers.push(text(`${sqliteWorker.retirements} retired`, `已释放 ${sqliteWorker.retirements}`) + coverage(sqliteWorker.retirementSamples));
+    if (workers.length) lines.push(text(`  SQLite workers: ${workers.join(', ')}`, `  SQLite 工作线程，${workers.join('，')}`));
     if (recentSqlite.samples) {
-      lines.push(`  SQLite last 60s: ${recentSqlite.statements} native statements, ${recentSqlite.failures} failures, ${recentSqlite.overBudget} >=50ms` +
+      lines.push(text(`  SQLite last 60s: ${recentSqlite.statements} native statements, ${recentSqlite.failures} failures, ${recentSqlite.overBudget} >=50ms`, `  SQLite 最近 60 秒，原生语句 ${recentSqlite.statements}，失败 ${recentSqlite.failures}，耗时至少 50 毫秒 ${recentSqlite.overBudget}`) +
         breakdown(recentSqlite.slowQueries) + coverage(recentSqlite.samples));
     }
-    if (summary.sqliteSamples) lines.push(`  SQLite since startup: ${sqlite.statements} native statements, ${sqlite.failures} failures` +
-      `, ${sqlite.overBudget} >=50ms` + (sqlite.statements && summary.sqliteMaxSamples ? `, max ${Math.round(sqlite.maxMs)}ms` : '') +
+    if (summary.sqliteSamples) lines.push(text(`  SQLite since startup: ${sqlite.statements} native statements, ${sqlite.failures} failures`, `  SQLite 启动至今，原生语句 ${sqlite.statements}，失败 ${sqlite.failures}`) +
+      text(`, ${sqlite.overBudget} >=50ms`, `，耗时至少 50 毫秒 ${sqlite.overBudget}`) + (sqlite.statements && summary.sqliteMaxSamples ? text(`, max ${Math.round(sqlite.maxMs)}ms`, `，最长 ${Math.round(sqlite.maxMs)} 毫秒`) : '') +
       coverage(summary.sqliteSamples));
-    if (sqliteAccess) lines.push(`  SQLite access: ${sqliteAccess.attempts} attempts, ${sqliteAccess.cacheHits} cache hits, ${sqliteAccess.coalesced} coalesced` +
-      (Object.keys(sqliteAccess.byStage).length ? `, failures by stage${breakdown(sqliteAccess.byStage, 6)}` : '') + coverage(sqliteAccess.samples));
-    if (processHistory) lines.push(`  Process history: ${processHistory.scans} scans` + breakdown(processHistory.reasons) +
-      `, ${processHistory.sharedHits} shared hits, ${processHistory.waits} waits, ${processHistory.deltas} deltas` + coverage(processHistory.samples) +
+    if (sqliteAccess) lines.push(text(`  SQLite access: ${sqliteAccess.attempts} attempts, ${sqliteAccess.cacheHits} cache hits, ${sqliteAccess.coalesced} coalesced`, `  SQLite 访问 ${sqliteAccess.attempts} 次，命中缓存 ${sqliteAccess.cacheHits} 次，合并 ${sqliteAccess.coalesced} 次`) +
+      (Object.keys(sqliteAccess.byStage).length ? text(`, failures by stage${breakdown(sqliteAccess.byStage, 6)}`, `，各阶段失败${breakdown(sqliteAccess.byStage, 6)}`) : '') + coverage(sqliteAccess.samples));
+    if (processHistory) lines.push(text(`  Process history: ${processHistory.scans} scans`, `  进程历史，扫描 ${processHistory.scans} 次`) + breakdown(processHistory.reasons) +
+      text(`, ${processHistory.sharedHits} shared hits, ${processHistory.waits} waits, ${processHistory.deltas} deltas`, `，共享命中 ${processHistory.sharedHits}，等待 ${processHistory.waits}，增量读取 ${processHistory.deltas}`) + coverage(processHistory.samples) +
       (processHistory.recoverySamples && (processHistory.pruneRecoveries || processHistory.rechecks)
-        ? `, ${processHistory.pruneRecoveries} prune recoveries, ${processHistory.rechecks} rechecks` + coverage(processHistory.recoverySamples) : ''));
-    if (ledgerTail) lines.push(`  Ledger tail: ${ledgerTail.scans} scans, ${ledgerTail.sharedHits} shared hits, ${ledgerTail.skipped} skipped` + coverage(ledgerTail.samples));
+        ? text(`, ${processHistory.pruneRecoveries} prune recoveries, ${processHistory.rechecks} rechecks`, `，裁剪恢复 ${processHistory.pruneRecoveries}，复核 ${processHistory.rechecks}`) + coverage(processHistory.recoverySamples) : ''));
+    if (ledgerTail) lines.push(text(`  Ledger tail: ${ledgerTail.scans} scans, ${ledgerTail.sharedHits} shared hits, ${ledgerTail.skipped} skipped`, `  日志库尾部，扫描 ${ledgerTail.scans}，共享命中 ${ledgerTail.sharedHits}，跳过 ${ledgerTail.skipped}`) + coverage(ledgerTail.samples));
     const timings = Object.entries(probes).map(([name, p]) => {
       return `${name} ${p.count}x ${Math.round(p.totalMs / p.count)}/${p.maxMs === undefined ? '?' : Math.round(p.maxMs)}` +
         (p.distribution ? ` ${probeP95(p)}` : '');
     });
-    if (timings.length) lines.push(`  Probes since startup (count, mean/max ms): ${timings.join(', ')}`);
+    if (timings.length) lines.push(text(`  Probes since startup (count, mean/max ms): ${timings.join(', ')}`, `  探测统计（次数、平均/最长毫秒）${timings.join('，')}`));
   }
-  if (fresh < total || bindingErrors) lines.push('  Inspect stale panes and binding errors with --doctor --json.');
-  if (builds.outdated) lines.push('  Preview outdated HUDs with --reload --all-dirs --outdated --dry-run.');
+  if (fresh < total || bindingErrors) lines.push(text('  Inspect stale panes and binding errors with --doctor --json.', '  用 --doctor --json 检查过期窗格和归属异常。'));
+  if (builds.outdated) lines.push(text('  Preview outdated HUDs with --reload --all-dirs --outdated --dry-run.', '  用 --reload --all-dirs --outdated --dry-run 预览过期的 HUD。'));
   return lines;
 }

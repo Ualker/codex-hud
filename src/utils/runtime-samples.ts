@@ -29,6 +29,7 @@ export function readPss(pid: number): number | undefined {
 
 interface WatchPane {
   pane: string;
+  childCpuMs?: number;
   diagnosticsFresh: boolean;
   runtime: Record<string, unknown> | null;
 }
@@ -40,6 +41,7 @@ interface WatchSample {
   runtime: Record<string, unknown>;
   sql?: { statements: number; overBudget: number; failures: number };
   cpuMs?: number;
+  childCpuMs?: number;
 }
 
 /** Differences are meaningful only within one renderer lifetime. Keep
@@ -55,6 +57,9 @@ export class RuntimeWatch {
       (sqlPairs < pairs ? ` (${sqlPairs}/${pairs} sampled)` : ''));
     if (change.cpuPairs) parts.push(`${change.cpuMs.toFixed(1)} ms CPU (${change.cpuPairs})` +
       (busiest ? `, busiest ${busiest.pane} ${busiest.percentOfCore}%` : ''));
+    if (change.children) parts.push(`${change.children.ms.toFixed(1)} ms reaped child CPU (${change.children.samples})`);
+    if (change.refresh) parts.push(`${change.refresh.skippedFrames} unchanged frames, ${change.refresh.paintedRows} painted rows, ` +
+      `${change.refresh.syncOpens} sync opens, ${change.refresh.syncReadBytes} B`);
     if (sqliteWorker?.starts || sqliteWorker?.retirements) parts.push(`workers ${sqliteWorker.starts} started` +
       (sqliteWorker.retirementSamples ? `, ${sqliteWorker.retirements} retired` : ''));
     if (sqliteAccess?.failures) {
@@ -82,7 +87,8 @@ export class RuntimeWatch {
     const rows = [];
     let sqlPairs = 0, statements = 0, failures = 0, slow = 0, cpuMs = 0, cpuPairs = 0;
     let busiest: BusyPane | undefined;
-    for (const { pane, diagnosticsFresh, runtime } of panes) {
+    const children = { samples: 0, ms: 0 };
+    for (const { pane, diagnosticsFresh, runtime, childCpuMs } of panes) {
       if (!diagnosticsFresh || !runtime) continue;
       const { pid, updatedAt, startedAt } = runtime;
       const at = typeof updatedAt === 'string' ? Date.parse(updatedAt) : NaN;
@@ -97,7 +103,7 @@ export class RuntimeWatch {
         current.set(pane, old);
         continue;
       }
-      current.set(pane, { pid, at, started, runtime, sql, cpuMs: cpu });
+      current.set(pane, { pid, at, started, runtime, sql, cpuMs: cpu, childCpuMs });
       if (!old || old.pid !== pid || old.started !== started) continue;
       if (measured(cpu) && measured(old.cpuMs) && cpu < old.cpuMs) continue;
       if (sql && old.sql) {
@@ -108,6 +114,10 @@ export class RuntimeWatch {
         slow += sql.overBudget - old.sql.overBudget;
       }
       rows.push({ runtime, previous: old.runtime });
+      if (measured(childCpuMs) && measured(old.childCpuMs) && childCpuMs >= old.childCpuMs) {
+        children.ms += childCpuMs - old.childCpuMs;
+        children.samples++;
+      }
       if (measured(cpu) && measured(old.cpuMs)) {
         const diff = cpu - old.cpuMs;
         const windowMs = at - old.at;
@@ -121,6 +131,6 @@ export class RuntimeWatch {
     }
     this.previous = current;
     return { pairs: rows.length, sqlPairs, statements, failures, slow, cpuPairs, cpuMs,
-      ...summarizeActivity(rows), ...(busiest && { busiest }) };
+      ...summarizeActivity(rows), ...(children.samples && { children }), ...(busiest && { busiest }) };
   }
 }

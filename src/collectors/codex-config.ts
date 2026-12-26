@@ -3,7 +3,6 @@
  * Reads configuration from ~/.codex/config.toml
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 import * as TOML from '@iarna/toml';
 import type {
@@ -13,6 +12,7 @@ import type {
   PermissionState,
 } from '../types.js';
 import { getCodexHome } from '../utils/codex-path.js';
+import { readTextSync, readRegularText } from '../utils/regular-file.js';
 import { readApprovalPolicy } from '../protocol/approval-policy.js';
 
 /**
@@ -42,11 +42,12 @@ function optionalString(
  */
 export function readCodexConfigStrict(): CodexConfig {
   const configPath = getConfigPath();
-  if (!fs.existsSync(configPath)) {
-    return {};
+  try {
+    return parseCodexConfig(readTextSync(configPath));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw error;
   }
-
-  return parseCodexConfig(fs.readFileSync(configPath, 'utf-8'));
 }
 
 function parseCodexConfig(content: string): CodexConfig {
@@ -87,7 +88,7 @@ export async function readCodexConfigStrictAsync(): Promise<CodexConfig> {
   const configPath = getConfigPath();
   let content: string;
   try {
-    content = await fs.promises.readFile(configPath, 'utf-8');
+    content = await readRegularText(configPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return {};

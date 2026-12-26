@@ -88,6 +88,22 @@ export async function readPaneHeightSettings(
 export interface PaneHeightApplyResult {
   applied: boolean;
   actualRows?: number;
+  manualRestore?: boolean;
+}
+
+// A horizontal split of the Codex pane leaves a single shared border with
+// the HUD. Only resize that row if its panes still span the whole border
+// at the same height. Staggered or nested vertical splits need a manual drag.
+function spansBorder(boxes: string, top: number, height: number, left: number, width: number): boolean {
+  const row = boxes.split('.').map(box => box.split('/').map(Number))
+    .filter(([h, y, x]) => h === height && y === top && x >= left && x < left + width)
+    .sort((a, b) => a[2] - b[2]);
+  let edge = left;
+  for (const [, , x, w] of row) {
+    if (x !== edge || !(w > 0)) return false;
+    edge += w + 1;
+  }
+  return edge === left + width + 1;
 }
 
 /**
@@ -110,25 +126,30 @@ export async function applyPaneHeightMeasured(
   // vertically stacked third pane must not be counted towards Codex's floor.
   const box = '#{pane_height}/#{pane_top}/#{pane_left}/#{pane_width}';
   const main = '#{P:#{?#{==:#{@codex_hud_main_pane},#{pane_id}},' + box + ',}}';
-  const layout = ['#{window_height}', box, main, '#{@codex_hud_height_adaptive}',
-    '#{@codex_hud_manual_height}', '#{@codex_hud_collapsed}'].join('|');
-  const snapshot = (await tmux(['display-message', '-p', '-t', target, layout]))?.trim();
-  if (!snapshot || !/^[0-9/|]+$/.test(snapshot)) return { applied: false };
-  const [window, hud, codex, adaptive, manual, saved] = snapshot.split('|');
-  const windowRows = Number(window);
-  if (!Number.isSafeInteger(windowRows) || windowRows < 3 || !hud || !codex) return { applied: false };
-  const [height, top, left, width] = hud.split('/').map(Number);
-  const [mainHeight, mainTop, mainLeft, mainWidth] = codex.split('/').map(Number);
-  if (height !== observedRows || !(mainHeight > 0)) return { applied: false };
-  const adjacent = left === mainLeft && width === mainWidth &&
-    (top === mainTop + mainHeight + 1 || mainTop === top + height + 1);
   const { collapsed } = options;
-  // Do not collapse a user-rearranged split if we cannot safely restore it.
-  if (collapsed !== undefined && !adjacent) return { applied: false };
+  const layout = ['#{window_height}', box, main, '#{@codex_hud_height_adaptive}',
+    '#{@codex_hud_manual_height}', '#{@codex_hud_collapsed}',
+    ...(collapsed === undefined ? [] : ['#{P:' + box + '.}'])].join('|');
+  const snapshot = (await tmux(['display-message', '-p', '-t', target, layout]))?.trim();
+  if (!snapshot || !/^[0-9/|.]+$/.test(snapshot)) return { applied: false };
+  const [window, hud, codex, adaptive, manual, saved, boxes] = snapshot.split('|');
+  const windowRows = Number(window);
+  if (!Number.isSafeInteger(windowRows) || !hud || (collapsed !== false && (windowRows < 3 || !codex))) return { applied: false };
+  const [height, top, left, width] = hud.split('/').map(Number);
+  const [mainHeight, mainTop, mainLeft, mainWidth] = (codex ?? '').split('/').map(Number);
+  if (height !== observedRows) return { applied: false };
+  const adjacent = mainHeight > 0 && (top === mainTop + mainHeight + 1 || mainTop === top + height + 1) &&
+    ((left === mainLeft && width === mainWidth) || (boxes && mainLeft >= left && mainLeft < left + width &&
+      spansBorder(boxes, mainTop, mainHeight, left, width)));
+  // A changed layout must never trap the user in a one-row pane. If its
+  // former neighbour is gone, release the lock without resizing other panes.
+  if (collapsed === true && (!adjacent || saved)) return { applied: false };
+  if (collapsed === false && Number(saved) !== rows) return { applied: false };
   if (collapsed === undefined && (adaptive !== '1' || saved)) return { applied: false };
   const explicit = collapsed === false && (adaptive === '0' || Number(manual) > 0);
   const limit = adjacent ? Math.max(1, height + mainHeight - (explicit ? 1 : 4)) : height;
-  const fitted = collapsed ? 1 : Math.min(rows, limit);
+  const manualRestore = collapsed === false && !adjacent;
+  const fitted = manualRestore ? height : collapsed ? 1 : Math.min(rows, limit);
   const owned = `#{&&:#{==:#{pane_id},${paneId}},#{==:#{@codex_hud_pane},${paneId}}}`;
   const guard = `#{&&:${owned},#{==:${layout},${snapshot}}}`;
   // A drag or fixed-height reload between paint and this command takes
@@ -138,7 +159,7 @@ export async function applyPaneHeightMeasured(
     command.push(`set-option -q -t ${paneId} ${FIT_HEIGHT_OPTION} ${rows}`,
       `set-option -qu -t ${paneId} @codex_hud_manual_height`);
   } else if (collapsed) {
-    command.push(`set-option -q -t ${paneId} @codex_hud_collapsed ${Number(saved) || observedRows}`);
+    command.push(`set-option -q -t ${paneId} @codex_hud_collapsed ${observedRows}`);
   } else {
     command.push(`set-option -qu -t ${paneId} @codex_hud_collapsed`);
   }
@@ -155,6 +176,7 @@ export async function applyPaneHeightMeasured(
   const actualRows = match[1] ? Number(match[1]) : undefined;
   return {
     applied: true,
+    ...(manualRestore ? { manualRestore: true } : {}),
     ...(actualRows !== undefined && Number.isInteger(actualRows) && actualRows > 0 ? { actualRows } : {}),
   };
 }

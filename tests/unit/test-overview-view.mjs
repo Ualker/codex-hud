@@ -110,6 +110,31 @@ for (const filter of ['active', 'unread']) {
   assert.equal(lookup.finishSearch(true, filter), false, 'a reused session name requires reselection');
 }
 const baseline = sample(rows);
+for (const changes of [{ tmuxSession: 'hud-replacement' }, { tmuxPane: '%989' }]) {
+  const choice = new OverviewView();
+  choice.editor = new LineEditor('Ship new');
+  choice.snapshot(sample([active]), []);
+  assert.equal(choice.finishSearch(true, 'all'), true);
+  choice.snapshot(sample([{ ...active, ...changes }]), []);
+  assert.equal(choice.selection('all'), undefined, 'a confirmed search cannot follow a new window');
+  choice.move('all', undefined, 1);
+  assert.equal(choice.selection('all')?.id, active.id, 'the new address may be explicitly selected');
+}
+const queue = new OverviewView();
+const waiting = (id, start, phase = 'awaiting-approval') => ({ ...active, id, tmuxSession: 'hud-' + id,
+  turnActivity: { ...activity(phase, 't-' + id), since: new Date(start) } });
+const work = [waiting('failed', 1, 'failed'), waiting('short', 90), waiting('old', 30),
+  { ...waiting('question', 20, 'thinking'), pendingQuestionCount: 1 }];
+const tasks = items => queue.snapshot(sample(items), ['failed'], 'failed', undefined, 'status', 'attention');
+assert.deepEqual(tasks(work).sessions.map(s => s.id), ['old', 'short', 'question', 'failed']);
+assert.equal(queue.selection('attention', 'failed')?.id, 'old');
+assert.equal(queue.selection('attention')?.attentionSince?.getTime(), 30);
+queue.moveAttention('attention', undefined, 1);
+assert.equal(queue.selectedId, 'short');
+tasks(work.map(row => row.id === 'short' ? waiting('short', 100, 'idle') : row));
+assert.equal(queue.selectedId, 'old', 'a settled task advances to the most urgent remaining item');
+tasks(work.filter(row => row.id !== 'old'));
+assert.equal(queue.selection('attention'), undefined, 'disappearing does not establish that a task was handled');
 const opened = view.snapshot(baseline, prefs.pinned);
 assert.equal(opened.sessions[0].id, 'idle');
 assert.ok(opened.sessions[0].pinned);

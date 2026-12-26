@@ -1,3 +1,4 @@
+import { readTextSync } from '../utils/regular-file.js';
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { promisify } from 'node:util';
@@ -24,7 +25,7 @@ export function readProcStartTimes(pids: Iterable<string>): Map<string, number> 
   if (process.platform === 'darwin') return null;
   let boot: number;
   try {
-    const match = /^btime\s+(\d+)$/m.exec(fs.readFileSync('/proc/stat', 'utf8'));
+    const match = /^btime\s+(\d+)$/m.exec(readTextSync('/proc/stat'));
     if (!match) return null;
     boot = Number(match[1]);
   } catch { return null; }
@@ -32,7 +33,7 @@ export function readProcStartTimes(pids: Iterable<string>): Map<string, number> 
   for (const pid of pids) {
     if (!/^\d+$/.test(pid)) continue;
     try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const stat = readTextSync(`/proc/${pid}/stat`);
       const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
       if (Number.isFinite(ticks)) starts.set(pid, (boot + ticks / 100) * 1000);
     } catch { /* Exited or inaccessible between the two probes. */ }

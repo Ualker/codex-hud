@@ -1,3 +1,4 @@
+import { openInputSync, readInputSync, readTextSync } from '../utils/regular-file.js';
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -49,7 +50,7 @@ async function writers(dir: string, pids: string[]): Promise<Map<string, Writer 
         try {
           const file = fs.readlinkSync(link);
           if (!belongs(file)) continue;
-          const flags = /^flags:\s+([0-7]+)$/m.exec(fs.readFileSync(proc + '/fdinfo/' + fd, 'utf8'));
+          const flags = /^flags:\s+([0-7]+)$/m.exec(readTextSync(proc + '/fdinfo/' + fd));
           if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
           const { dev, ino } = fs.statSync(link, { bigint: true });
           record(pid, { file, dev, ino });
@@ -62,19 +63,19 @@ async function writers(dir: string, pids: string[]): Promise<Map<string, Writer 
 
 function startupTime(writer: Writer, startMs: number): number | undefined {
   const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
-  const current = fs.openSync(writer.file, flags);
+  const current = openInputSync(writer.file, flags);
   try {
     const stat = fs.fstatSync(current, { bigint: true });
     if (!stat.isFile() || stat.ino !== writer.ino || stat.dev !== writer.dev) return;
     // Rotation keeps the per-process UUID. Only the first segment can
     // supply startup evidence, even when the writer is now on a later one.
     const first = writer.file.replace(/\.\d+\.log$/, '.1.log');
-    const fd = first === writer.file ? current : fs.openSync(first, flags);
+    const fd = first === writer.file ? current : openInputSync(first, flags);
     try {
       const header = fs.fstatSync(fd, { bigint: true });
       if (!header.isFile() || header.uid !== stat.uid) return;
       const bytes = Buffer.allocUnsafe(Math.min(HEADER_BYTES, Number(header.size)));
-      const n = fs.readSync(fd, bytes, 0, bytes.length, 0);
+      const n = readInputSync(fd, bytes, 0);
       const text = bytes.toString('utf8', 0, n);
       const match = connectLine.exec(text.slice(0, text.lastIndexOf('\n') + 1));
       if (!match) return;

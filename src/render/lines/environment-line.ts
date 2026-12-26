@@ -6,6 +6,7 @@
 
 import type { HudData } from '../../types.js';
 import { runtimePermissions } from '../../utils/runtime-permissions.js';
+import { text } from '../locale.js';
 import {
   theme,
   colors,
@@ -22,6 +23,15 @@ import {
 interface EnvironmentOptions {
   compact?: boolean;
   badgeInHeading?: boolean;
+}
+
+const approvalLabels = new Map([
+  ['granular', '细粒度'], ['ask for approval', '请求审批'], ['ask', '询问'],
+  ['on failure', '失败时询问'], ['approve for me', '自动审批'], ['unknown', '未知'],
+]);
+
+export function fullAccessBadge(): string {
+  return theme.info(text('[FULL ACCESS]', '[完全访问]'));
 }
 
 /** Pack complete cells in priority order so wrapped details never start
@@ -65,7 +75,7 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
   const partialRuntime = data.partialHistory === true && data.runtimeStateComplete !== true;
   const { sandboxMode: sandbox, approvalPolicy } = runtimePermissions(data);
   const fullAccess = sandbox === 'danger-full-access';
-  const badgePart = fullAccess && !options.badgeInHeading ? theme.info('[FULL ACCESS]') : null;
+  const badgePart = fullAccess && !options.badgeInHeading ? fullAccessBadge() : null;
 
   // Approval and sandbox are security state, so they must survive before
   // inventory counts on narrow panes. The badge already states the whole
@@ -75,7 +85,7 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
   // visible.
   const approvalUncertain =
     approvalPolicy === undefined || (approvalPolicy === 'never' && sandbox === undefined);
-  const shortApproval = options.compact || width < 'Approval: ask for approval'.length;
+  const shortApproval = options.compact || width < visualLength(text('Approval: ask for approval', '审批 请求审批'));
   const approvalDisplay = approvalUncertain
     ? '?'
     : shortApproval && (approvalPolicy === 'on-request' || approvalPolicy === 'untrusted') ? 'ask'
@@ -86,18 +96,14 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
       });
   const approvalPart =
     !fullAccess || approvalDisplay !== 'full access'
-      ? colors.dim('Approval: ') + theme.value(approvalDisplay)
+      ? colors.dim(text('Approval: ', '审批 ')) + theme.value(text(approvalDisplay, approvalLabels.get(approvalDisplay) ?? approvalDisplay))
       : null;
 
+  const sandboxLabel = text('Sandbox: ', '沙箱 ');
   const sandboxPart = !fullAccess && !options.badgeInHeading
-    ? sandbox !== undefined && (options.compact || visualLength('Sandbox: ' + sandbox) > width)
+    ? sandbox !== undefined && (options.compact || visualLength(sandboxLabel + sandbox) > width)
       ? theme.info(`[${sanitizeTerminalText(sandbox)}]`)
-      : colors.dim('Sandbox: ') +
-      (sandbox === undefined
-        ? colors.dim('?')
-        : sandbox === 'workspace-write'
-          ? theme.value('workspace-write')
-          : theme.value(sanitizeTerminalText(sandbox)))
+      : colors.dim(sandboxLabel) + (sandbox === undefined ? colors.dim('?') : theme.value(sanitizeTerminalText(sandbox)))
     : null;
 
   // The default state carries no signal, and since 0.149 the Codex footer two
@@ -111,10 +117,10 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
         serviceTier: runtimeServiceTier,
       });
   const fastPart = fastUnknown
-    ? colors.dim(fastDisplay)
+    ? colors.dim(text(fastDisplay, '快速模式 ?'))
     : fastDisplay === 'Fast: off'
       ? null
-      : theme.value(fastDisplay);
+      : theme.value(text(fastDisplay, '快速模式已开启'));
 
   const details = [badgePart, approvalPart, sandboxPart, fastPart]
     .filter((part): part is string => Boolean(part));
@@ -124,12 +130,12 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
     data.project.mcpCount || getMcpServerCount(data.config);
   if (mcpCount > 0) {
     details.push(
-      colors.dim('MCP configured: ') + theme.value(`${mcpCount}`)
+      colors.dim(text('MCP configured: ', '已配置 MCP ')) + theme.value(`${mcpCount}`)
     );
   }
   if (data.project.skillsCount > 0 || (data.project.installedSkillsCount ?? 0) > 0) {
     details.push(
-      colors.dim('Skills enabled: ') +
+      colors.dim(text('Skills enabled: ', '已启用技能 ')) +
         theme.value(data.project.installedSkillsCount === undefined ? `${data.project.skillsCount}` : `${data.project.skillsCount}/${data.project.installedSkillsCount}`)
     );
   }
@@ -138,13 +144,13 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
     (data.project.otherAgentSkillsCount ?? 0) > 0
   ) {
     details.push(
-      colors.dim('Other-agent skills: ') +
+      colors.dim(text('Other-agent skills: ', '其他代理的技能 ')) +
         theme.info(`${data.project.otherAgentSkillsCount}`)
     );
   }
   if (data.project.hooksCount > 0) {
     details.push(
-      colors.dim('Hooks: ') + theme.value(`${data.project.hooksCount}`)
+      colors.dim(text('Hooks: ', '钩子 ')) + theme.value(`${data.project.hooksCount}`)
     );
   }
   if (data.project.agentsMdCount > 0) {
@@ -159,16 +165,16 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
     data.project.configsCount;
   if (configSources > 0) {
     const sourceLabel = [
-      data.project.globalConfigActive ? 'global' : '',
+      data.project.globalConfigActive ? text('global', '全局') : '',
       data.project.configsCount > 0
-        ? `${data.project.configsCount} project`
+        ? text(`${data.project.configsCount} project`, `${data.project.configsCount} 个项目配置`)
         : '',
     ].filter(Boolean).join('+');
-    details.push(colors.dim(`Config: ${sourceLabel}`));
+    details.push(colors.dim(text('Config: ', '配置 ') + sourceLabel));
   }
   if (data.project.rulesCount > 0) {
     details.push(
-      colors.dim('Rules: ') + theme.info(`${data.project.rulesCount}`)
+      colors.dim(text('Rules: ', '规则 ')) + theme.info(`${data.project.rulesCount}`)
     );
   }
 

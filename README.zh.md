@@ -9,7 +9,7 @@
 
 Codex HUD 把任务进度、工具结果、上下文用量和待处理事项放在 Codex 主窗格旁边。多个终端同时工作时，可以在总览里找出等待审批或回复的会话，直接跳过去。
 
-![单会话视图](./doc/fig/single.svg)
+![单会话视图](./doc/fig/single-zh.svg)
 
 ## 安装与启动
 
@@ -33,9 +33,11 @@ codex-hud --layout coexist --new-session
 
 ## 看进度，处理待办
 
-单会话视图显示当前任务、模型、工作目录、Git、上下文、最近工具和额度。短窗格优先显示审批、待答、失败和额度耗尽。用 `i` 核对最近一次工具失败的退出码与回合、会话归属依据、采集状态和额度来源。`a` 页把子代理的运行时长和距最近活动的时间分开显示。长时间安静只说明暂时没有新记录。
+单会话显示任务、模型、目录、Git、上下文、工具和额度。窄窗优先保留退出、审批、待答、失败及额度耗尽等状态。按 `i` 可查最近 5 条工具失败、回合耗时、归属变化、配置来源和采集健康。并行工具重叠的时间只算一次。审批只统计当前 HUD 观察到的等待，可能与工具耗时重叠。
 
-![多会话总览](./doc/fig/overview.svg)
+按 `a` 查看子代理树，核对每个代理的运行时长、最近行为和当前工具。长时间安静只说明暂时没有新记录。
+
+![多会话总览](./doc/fig/overview-zh.svg)
 
 点击 HUD 后可以直接使用以下按键。主窗格中可按 tmux 前缀键再按 `H` 切换视图，默认保留已有的同名绑定。也可以运行 `codex-hud --toggle-mode`。
 
@@ -47,17 +49,18 @@ codex-hud --layout coexist --new-session
 | `j/k`、方向键、滚轮、单击 | 选择总览行。`[me]` 是当前会话 |
 | `/` | 搜索标题、标签、项目、会话 ID 或 tmux 目标。用上下键预览，按 `Enter` 确认，再按一次打开 |
 | `Enter` / 双击 | 打开选中的在线窗格。纯日志可按 `i` 查看。目标消失或换绑后需要重新选择 |
-| `b` | 返回上一个在线会话。再次按可来回切换，跳转前会核对目标身份 |
-| `f` / `n` / `N` | 单会话中查看其他在线会话的待办，总览中筛选待办，或选择下一项和上一项 |
+| `b` / `B` | 返回上次访问的会话，或打开本客户端最近访问的在线会话，最多 8 条。用 `j/k` 选择，`Enter` 或双击打开 |
+| `z` | 临时专注当前任务和紧急提醒。再按一次、进入总览或重载即可退出 |
+| `f` / `n` / `N` | 单会话中查看其他在线会话的待办，总览中筛选待办。先审批、再待答和异常，同级等待最久的排在前面。用 `n/N` 前后切换 |
 | `1` / `2` / `3` / `4` / `5` / `0` | 运行中、等待、完成、在线、活跃、全部 |
 | `g` / `p` | 按项目或状态分组，置顶或取消置顶（`*`） |
 | `u` / `m` | 只看未读（`+`），切换选中项的已读状态 |
 | `r` | 修改当前 HUD 的标签。`Ctrl+U` 清空，`Enter` 保存 |
 | `t` / `d` / `c` | 切换工具文字、历史与详情密度、`standard` 或 `coexist` 布局 |
-| `v` | 临时收为一行，再按恢复。需要 HUD 与主窗格上下相邻且左右边界一致 |
+| `v` | 收为一行或恢复。分屏后若无法安全恢复高度，会解除锁定，允许手动拖动边界 |
 | `Esc` / `q` | 逐层退出或关闭浮层。`Esc` 也可将焦点交还主窗格 |
 
-[浅色界面](./doc/fig/single-light.svg) · [窄窗格](./doc/fig/single-narrow.svg) · [紧凑布局](./doc/fig/coexist.svg) · [告警](./doc/fig/overview-compact.svg) · [详情](./doc/fig/inspection.svg) · [快捷键](./doc/fig/help.svg)
+[待办](./doc/fig/attention-zh.svg) · [最近会话](./doc/fig/history-zh.svg) · [子代理树](./doc/fig/agents-zh.svg) · [专注](./doc/fig/focus-zh.svg) · [浅色界面](./doc/fig/single-light.svg) · [窄窗格](./doc/fig/single-narrow.svg) · [紧凑布局](./doc/fig/coexist.svg) · [告警](./doc/fig/overview-compact.svg) · [详情](./doc/fig/inspection.svg) · [快捷键](./doc/fig/help.svg)
 
 ## 隐私与诊断
 
@@ -67,6 +70,8 @@ codex-hud --layout coexist --new-session
 CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session
 codex-hud --doctor --share
 ```
+
+启动或定向重载时显式设置 `CODEX_HUD_TOOL_DETAILS=off` 会覆盖已保存的工具偏好。复连时如果无法确认当前窗格已关闭工具详情，会提示定向重载。
 
 `--share` 只向本机标准输出写入汇总 JSON，包含构建、归属状态、采集健康和性能计数，不自动上传。`--doctor --json` 提供逐窗格详情，可能包含本地路径和会话标识。验收部署请用 `--doctor --strict`，观察变化可用 `--doctor --watch 30`。
 
@@ -83,7 +88,7 @@ codex-hud --doctor --share
 | `codex-hud-uninstall` | 移除本安装管理的别名、HUD 和会话登记，保留主窗格 |
 | `codex-hud --kill --target SESSION` | 结束整个目标会话，包含主进程 |
 
-跨目录更新会保留原有启动参数、工作目录、通知和布局，范围限定在同一 tmux 服务、安装和 Codex 数据目录。预览只检查已安装的构建，若有待构建的源码，先完成构建再预览。
+跨目录更新会恢复每个窗格保存的 `PATH`、启动参数、工作目录、通知和布局，范围限定在同一 tmux 服务、安装和 Codex 数据目录。预览会提示 Node 和 `PATH` 是否变化。旧会话没有保存 `PATH` 时会跳过，请先在原项目环境执行一次 `codex-hud --reload --target SESSION`。若有待构建的源码，先完成构建再预览。
 
 ```bash
 codex-hud --reload --all-dirs --outdated --dry-run

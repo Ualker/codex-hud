@@ -6,12 +6,14 @@ import { buildState, currentBuildId } from '../../scripts/build-identity.mjs';
 
 const inspectOnly = process.argv[2] === '--inspect';
 const control = process.argv[2] === '--signal';
+const toolsOff = process.argv[2] === '--tools-off';
 const [session, hud, main, mainPid, oldPanePid, oldNode, oldBinding, timestamp, root, expectedNamespace] =
-  process.argv.slice(inspectOnly || control ? 3 : 2);
+  process.argv.slice(inspectOnly || control || toolsOff ? 3 : 2);
 const started = Number(timestamp);
 const format = [
   '#{pane_id}', '#{pane_pid}', '#{pane_dead}', '#{@codex_hud_main_pane}', '#{@codex_hud_pane}',
   '#{@codex_hud_namespace}', '#{@codex_hud_bound}', '#{@codex_hud_diagnostics}', '#{pane_height}',
+  ...(toolsOff ? ['#{@codex_hud_ui}'] : []),
 ].join('|');
 
 function decode(value) {
@@ -21,6 +23,19 @@ function decode(value) {
   } catch {
     throw new Error('Invalid HUD session metadata.');
   }
+}
+
+// Each activity, label or approval update republishes the binding. A
+// refreshed payload is safe only while both the owner and the thread (or
+// the same pending prompt) are unchanged. Never accept a lost publication.
+function sameBindingIdentity(previous, current) {
+  if (previous === current) return true;
+  if (!previous || !current) return false;
+  const before = decode(previous), after = decode(current);
+  if (!before || !after || !(typeof before.sessionId === 'string' && before.sessionId ||
+      before.sessionId === null && before.freshPrompt === true)) return false;
+  return ['namespace', 'tmuxSession', 'sessionId', 'ownerPid', 'ownerStartedAt',
+    'freshPrompt', 'previousSessionId', 'codexExited'].every(key => before[key] === after[key]);
 }
 
 function exactSessionTarget(name) {
@@ -40,6 +55,21 @@ function registeredHud() {
     throw new Error('HUD pane registration changed.');
   }
   return row;
+}
+
+// The launch command is only a seed. A later 't' is persisted immediately,
+// while the renderer periodically republishes its live preferences. Require
+// both snapshots so a stale 'off' cannot authorize showing a public frame.
+async function checkToolsOff() {
+  const { recentDiagnostic } = await import('../../dist/utils/diagnostics-contract.js');
+  const [, pid, dead, , , namespace, , diagnostics, , ui] = registeredHud();
+  const runtime = decode(diagnostics);
+  if (dead !== '0' || pid !== oldPanePid || String(runtime?.pid) !== oldNode ||
+      String(runtime?.parentPid) !== pid || runtime.mainPane !== main || runtime.namespace !== namespace ||
+      !recentDiagnostic(Date.parse(runtime.updatedAt)) || runtime.preferences?.tools !== 'off' ||
+      decode(ui)?.preferences?.tools !== 'off') {
+    throw new Error('Cannot verify that tool details are hidden.');
+  }
 }
 
 // Never authorize a restart across checkouts, even for identical code.
@@ -96,7 +126,7 @@ async function signalRenderer(signal, checkout) {
       throw new Error('HUD process start time changed or is unavailable. No signal sent.');
     }
     const latest = registeredHud();
-    if (latest[1] !== pid || latest[2] !== '0' || latest[6] !== encoded) {
+    if (latest[1] !== pid || latest[2] !== '0' || !sameBindingIdentity(encoded, latest[6])) {
       throw new Error('HUD changed while verifying ownership. No signal sent.');
     }
   }
@@ -105,7 +135,7 @@ async function signalRenderer(signal, checkout) {
 
 function inspect() {
   const [, pid, dead, , , namespace, binding, diagnostics, height] = registeredHud();
-  if ((dead === '1' ? 'dead' : pid) !== oldPanePid || binding !== oldBinding) {
+  if ((dead === '1' ? 'dead' : pid) !== oldPanePid || !sameBindingIdentity(oldBinding, binding)) {
     throw new Error('HUD changed during reload preparation.');
   }
   const current = decode(binding);
@@ -171,7 +201,8 @@ try {
     const { AGENT_INACTIVITY_TIMEOUT_ENV, parseAgentInactivityTimeoutMs } =
       await import('../../dist/collectors/agent-activity.js');
     parseAgentInactivityTimeoutMs(process.env[AGENT_INACTIVITY_TIMEOUT_ENV]);
-  } else if (control) await signalRenderer(...process.argv.slice(9));
+  } else if (toolsOff) await checkToolsOff();
+  else if (control) await signalRenderer(...process.argv.slice(9));
   else process.stdout.write(String(inspectOnly ? inspect() : await verify()));
 } catch (error) {
   console.error(error.message);

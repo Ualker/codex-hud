@@ -1,15 +1,18 @@
 /** Overview rows, column budgets and selection visibility. */
 import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
 import { needsAttention, resolveOverviewSelection } from '../ui/state.js';
-import { isChinese, text } from './locale.js';
+import { isChinese, settingWord, text } from './locale.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
 import { colors, theme, remainingBar, getContextColor, padEnd, HAS_SELECTION_BACKGROUND,
   sanitizeTerminalText, segmentGraphemes, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
+import { renderRemainingContext } from './lines/identity-line.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle, fitOverviewTitles, fitSessionTitle } from './session-title.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
+import { attentionKind } from '../utils/detector-phases.js';
+import { attentionLabels } from './lines/peer-summary.js';
 import { fitNotice, renderBuildNotice } from './viewport.js';
 
 // Keep a stable scroll offset across upward/downward navigation so pressing `k`
@@ -53,11 +56,6 @@ function overviewViewport(
   return visible;
 }
 
-const FILTER_NAMES = {
-  all: '全部', attention: '待处理', running: '进行中', waiting: '等待中',
-  completed: '已完成', live: '在线', active: '活跃', unread: '未读',
-};
-
 /** The summary owns the overflow count. It never consumes a target's cells. */
 function overviewHeading(
   data: HudData, sessions: readonly SessionOverviewItem[], hidden: number, width: number, compact: boolean
@@ -69,10 +67,10 @@ function overviewHeading(
   const matchingCount = filter === 'unread' ? unread : sessions.length;
   const matches = `${matchingCount}/${all.length}`;
   const overflow = hidden ? text(` · +${hidden} hidden`, ` · 隐藏 ${hidden} 条`) : '';
-  const group = data.overviewPeersOnly ? text('Peer attention', '其他会话待处理')
-    : isChinese ? FILTER_NAMES[filter] : filter[0].toUpperCase() + filter.slice(1);
+  const group = data.overviewPeersOnly ? (width < 18 ? text('Peers', '其他会话') : text('Peer attention', '其他会话待处理'))
+    : isChinese ? settingWord(filter) : filter[0].toUpperCase() + filter.slice(1);
   const count = (filter === 'all' || data.overviewPeersOnly) && !query ? String(sessions.length) : matches;
-  const projectMode = data.overviewGroup === 'project';
+  const projectMode = data.overviewGroup === 'project' && filter !== 'attention';
   let heading = group + ' ' + count;
   if (query || data.overviewSearching) {
     const suffix = [` · ${group} ${matches}${overflow}`, ` · ${matches}${overflow}`, overflow, '']
@@ -119,6 +117,15 @@ function overviewHeading(
   const append = (text: string) => {
     if (visualLength(heading + ' · ' + text) <= width) heading += ' · ' + text;
   };
+  if (filter === 'attention') {
+    const queue = { approvals: 0, questions: 0, issues: 0 };
+    for (const row of sessions) {
+      const kind = attentionKind(row.turnActivity?.phase, row.pendingQuestionCount, row.unavailable);
+      if (kind) queue[kind]++;
+    }
+    for (const label of attentionLabels(queue)) append(label);
+    append(text('n/N next/prev', 'n/N 下个/上个'));
+  }
   if (unread && filter !== 'unread') append(text(`${unread} unread`, `${unread} 条未读`));
   const attention = filter === 'all' && all.filter(needsAttention).length;
   if (attention) append(text(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`, `${attention} 项待处理`));
@@ -191,7 +198,9 @@ function overviewAddress(
     );
   }
   const id = sanitizeTerminalText(logId ?? session.id.slice(0, 8));
-  return maxWidth >= 7 ? 'log ' + truncateStart(id, maxWidth - 4) : truncate('log', maxWidth);
+  const prefix = text('log', '日志');
+  const room = maxWidth - visualLength(prefix) - 1;
+  return room >= 3 ? prefix + ' ' + truncateStart(id, room) : truncate(prefix, maxWidth);
 }
 
 function rowTitle(row: SessionOverviewItem): string {
@@ -233,7 +242,10 @@ export function renderOverviewLayout(
     if (measure) measure.wantedRows = wanted;
     return rows;
   };
-  if (measure) measure.overviewRows = [];
+  if (measure) {
+    measure.overviewRows = [];
+    measure.overviewNoticeHandled = false;
+  }
   const scanned = (data.overview?.updatedAt?.getTime() ?? 0) > 0;
   const sessions = data.overview?.sessions ?? [];
   // The bound task has an identity even before the first fleet scan finishes.
@@ -322,8 +334,13 @@ export function renderOverviewLayout(
   const wanted = allSessions.length + warnings + Number(wantsSummary) + Number(scanning) + Number(Boolean(buildNotice)) +
     Number(Boolean(combined && !joinAlerts));
 
-  const formatAge = (timestamp: Date | undefined): string =>
-    timestamp ? formatCompactAge(now - timestamp.getTime()) : '--';
+  const ageOf = (row: SessionOverviewItem): string => {
+    if (filter === 'attention' && row.attentionSince) {
+      const age = formatCompactAge(now - row.attentionSince.getTime());
+      return text('wait ', '已等 ') + age;
+    }
+    return row.lastActivityAt ? formatCompactAge(now - row.lastActivityAt.getTime()) + text(' ago', ' 前') : '--';
+  };
   const phaseLabel = (
     session: SessionOverviewItem
   ): string => {
@@ -366,6 +383,7 @@ export function renderOverviewLayout(
   };
 
   if (maxLines <= 2) {
+    if (measure) measure.overviewNoticeHandled = true;
     const stopped = hasQuotaStop(data.rateLimits, now);
     const shortQuota = quotaAlert && renderRateLimitLine(data, headingWidth, now, { compact: true });
     const warning = healthLine ?? (unavailableCount
@@ -416,6 +434,7 @@ export function renderOverviewLayout(
         if (!details.length) details.push(feedback);
         else if (visualLength(details[0] + ' ' + feedback) <= budget) details[0] += ' ' + feedback;
       }
+      if (filter === 'attention' && selected.attentionSince) details.push(colors.dim(ageOf(selected)));
       if (indicators(selected)) details.push(indicators(selected));
       if (position && (urgent || !includeQuota)) details.push(position);
       if (!separateBanner) details.push(...alerts.filter(item => item !== notice && !(includeQuota && item === shortQuota)));
@@ -470,15 +489,12 @@ export function renderOverviewLayout(
   // shifts left and the table stops scanning as a table.
   const contextText = (session: SessionOverviewItem): string => {
     const ctx = session.freshPrompt || session.unavailable ? undefined : session.contextUsage;
-    return ctx
-      ? getContextColor(ctx.percent)(`${Math.max(0, 100 - ctx.percent)}%${compactColumns ? '' : text(' left', ' 剩余')}`)
-      : colors.dim('--');
+    if (!ctx) return colors.dim('--');
+    return compactColumns ? getContextColor(ctx.percent)(`${Math.max(0, 100 - ctx.percent)}%`) : renderRemainingContext(ctx.percent);
   };
   let ctxDisplays = visible.map(contextText);
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
-  const ageTexts = visible.map((session) =>
-    session.lastActivityAt ? formatAge(session.lastActivityAt) + text(' ago', ' 前') : '--'
-  );
+  const ageTexts = visible.map(ageOf);
   // Reserve 7 cells (` 5m ago` / `12m ago`) so 1-digit vs 2-digit ages never shift neighbouring columns.
   const ageColumnWidth = Math.max(7, ...ageTexts.map(visualLength));
   const ageDisplays = ageTexts.map((text) =>
@@ -516,7 +532,13 @@ export function renderOverviewLayout(
   const titleMinimum = Math.min(6, desiredTitleWidth);
   const nameMinimum = Math.max(3, prefixWidth + (prefixWidth && titleMinimum ? separatorWidth : 0) + titleMinimum);
   addressBudget = Math.min(addressBudget, Math.max(0, tableWidth - fixed - nameMinimum));
-  const nameRoom = tableWidth - fixed - addressBudget;
+  // Waiting time is part of the queue's sort key. Reserve it before
+  // expanding long titles, while still leaving a recognisable task.
+  const ageWidth = separatorWidth + ageColumnWidth;
+  const available = tableWidth - fixed - addressBudget;
+  const reserveWait = filter === 'attention' && visible.some(row => row.attentionSince) &&
+    available >= ageWidth + Math.max(nameMinimum, 12);
+  const nameRoom = available - (reserveWait ? ageWidth : 0);
   const titleReserve = desiredTitleWidth ? Math.min(12, desiredTitleWidth) + separatorWidth : 0;
   let projectColumnWidth = Math.min(desiredProjectWidth, nameRoom - titleReserve);
   if (projectColumnWidth < prefixWidth + (prefixWidth ? 4 : 3)) {
@@ -544,8 +566,8 @@ export function renderOverviewLayout(
     showModel = true;
     spare -= separatorWidth + modelColumnWidth;
   }
-  const showAge = visible.some(session => session.lastActivityAt) && spare >= separatorWidth + ageColumnWidth;
-  if (showAge) spare -= separatorWidth + ageColumnWidth;
+  const showAge = reserveWait || (ageTexts.some(age => age !== '--') && spare >= ageWidth);
+  if (showAge && !reserveWait) spare -= ageWidth;
   const barWidth = layout.barWidth ?? 12;
   if (barWidth > 0 && spare >= barWidth + 1 && hasContext) {
     ctxDisplays = visible.map((session, index) => {
@@ -557,17 +579,11 @@ export function renderOverviewLayout(
     ctxColumnWidth += barWidth + 1;
     spare -= barWidth + 1;
   }
-  // Keep the phase, numbers and pane at the same right edge when values
-  // change, while capping extreme expansion on ultra-wide (>160 col) terminals.
+  // Leave breathing room after short titles without pushing the status and
+  // address across the screen. Transient feedback belongs in the header.
   if (titleColumnWidth) {
-    const titleCap = top.length === 0
-      ? Math.max(longestTitle, 68)
-      : Math.max(longestTitle, 80);
-    const maxTitleGrowth = Math.max(0, titleCap - titleColumnWidth);
-    const growth = data.uiNotice
-      ? Math.min(spare, Math.max(0, longestTitle - titleColumnWidth))
-      : Math.min(spare, maxTitleGrowth);
-    titleColumnWidth += Math.max(0, growth);
+    const target = Math.max(longestTitle, compactColumns ? 16 : 28);
+    titleColumnWidth += Math.max(0, Math.min(spare, target - titleColumnWidth));
   }
 
   const fittedTitles = titleColumnWidth ? fitOverviewTitles(titles, titleColumnWidth) : [];
@@ -578,7 +594,7 @@ export function renderOverviewLayout(
       measure?.overviewRows?.push({ session, line, selected: isSelected });
     }
     if (addressBudget < Math.min(addressWidth, 3) || nameRoom < nameMinimum) {
-      const address = !session.tmuxSession && !scanning ? 'log' : '';
+      const address = !session.tmuxSession && !scanning ? text('log', '日志') : '';
       const phase = tableWidth <= 32 && !session.freshPrompt && session.pendingQuestionCount &&
         session.turnActivity?.phase === 'awaiting-approval'
         ? theme.warning(text('Appr Q', '审批 Q') + session.pendingQuestionCount) : phaseLabels[index];

@@ -26,6 +26,8 @@ jobs:
             node: '26'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -36,12 +38,56 @@ jobs:
       - name: Install tmux on macOS
         if: runner.os == 'macOS'
         run: brew install tmux
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
       - name: Unit tests
         run: bash tests/run-suite.sh unit
       - name: Integration tests
         run: bash tests/run-suite.sh integration
       - name: Agent status end-to-end
         run: node tests/e2e/test-agent-status-hud.mjs
+      - name: Compare offline benchmark
+        if: runner.os == 'Linux' && matrix.node == '24'
+        shell: bash
+        run: |
+          if ! git rev-parse --verify -q HEAD^ >/dev/null || ! git diff --quiet HEAD^ HEAD -- package-lock.json; then
+            echo 'No comparable parent with the same dependency lock.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          parent=$(mktemp -d)
+          git archive HEAD^ | tar -x -C "$parent"
+          cp -R node_modules "$parent/"
+          (cd "$parent" && npm run build)
+          node scripts/benchmark-hud.mjs --build "$parent/dist" > "$RUNNER_TEMP/before.json"
+          node scripts/benchmark-hud.mjs > "$RUNNER_TEMP/after.json"
+          node scripts/benchmark-delta.mjs "$RUNNER_TEMP/before.json" "$RUNNER_TEMP/after.json" >> "$GITHUB_STEP_SUMMARY"
+
+  matrix-report:
+    name: Matrix outcomes
+    if: always()
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    steps:
+      - name: Separate unstarted jobs, setup failures and failed test stages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+            jq -r '
+              "| Runner | Outcome | Stage |", "|---|---|---|",
+              (.jobs[] | select(.name | test("^(macos|ubuntu)-latest / Node [0-9.]+$")) |
+                ([.steps[]? | select(.conclusion == "failure") | .name] | first) as $failed |
+                (if (.steps | length) == 0 then "No steps executed"
+                 elif $failed == null then "No failed step"
+                 elif (["Unit tests","Integration tests","Agent status end-to-end","Typecheck","Build","Compare offline benchmark"] | index($failed))
+                   then $failed
+                 else "Setup or runner" end) as $stage |
+                "| \(.name) | \(.conclusion // .status) | \($stage) |")
+            ' >> "$GITHUB_STEP_SUMMARY"

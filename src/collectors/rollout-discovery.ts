@@ -5,6 +5,7 @@ import { getCodexHome, getSessionsDir } from '../utils/codex-path.js';
 import { fileWasReplaced, sameFileVersion, readFileVersion, type FileVersion } from '../utils/file-version.js';
 import { MAX_JSONL_RECORD_BYTES, JsonlReadError } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
+import { openRegularFileSync, readInputSync } from '../utils/regular-file.js';
 import type { SessionInfo } from '../types.js';
 export const DEFAULT_LOOKBACK_DAYS = 30;
 
@@ -52,14 +53,14 @@ export function normalizePath(input?: string | null): string | null {
  * Peek at the first line of a rollout file to get its CWD
  */
 function readFirstLine(filePath: string): string | null {
-  const fd = fs.openSync(filePath, 'r');
+  const { fd } = openRegularFileSync(filePath);
   try {
     const chunks: Buffer[] = [];
     let length = 0;
     while (length < MAX_JSONL_RECORD_BYTES) {
       const chunkSize = length === 0 ? 4096 : 64 * 1024;
       const buffer = Buffer.allocUnsafe(Math.min(chunkSize, MAX_JSONL_RECORD_BYTES - length));
-      const count = fs.readSync(fd, buffer, 0, buffer.length, length);
+      const count = readInputSync(fd, buffer, length);
       if (count === 0) break;
       const bytes = buffer.subarray(0, count);
       const newline = bytes.indexOf(0x0a);
@@ -83,6 +84,7 @@ interface RolloutCwdCacheEntry {
   sessionId: string | null;
   source?: SessionInfo['source'];
   version: FileVersion;
+  checkedAt: number;
   readLimitExceeded?: boolean;
 }
 
@@ -91,8 +93,19 @@ interface RolloutCwdCacheEntry {
 const rolloutCwdCache = new Map<string, RolloutCwdCacheEntry>();
 const ROLLOUT_CWD_CACHE_LIMIT = 8192;
 
-export function peekRolloutMetadata(filePath: string): RolloutCwdCacheEntry | null {
+// Only inactive quota candidates may reuse a recent check based on stat.
+// Binding, overview and hot quota paths always verify content on the open fd.
+const INACTIVE_RECHECK_MS = 5 * 60_000;
+
+export function peekRolloutMetadata(filePath: string, inactiveStat?: FileVersion): RolloutCwdCacheEntry | null {
   const cached = rolloutCwdCache.get(filePath);
+  const now = Date.now();
+  if (cached) {
+    rolloutCwdCache.delete(filePath);
+    rolloutCwdCache.set(filePath, cached);
+    if (inactiveStat && now >= cached.checkedAt && now - cached.checkedAt < INACTIVE_RECHECK_MS &&
+        sameFileVersion(inactiveStat, cached.version)) return cached;
+  }
   let version: FileVersion;
   try {
     version = readFileVersion(filePath, cached?.version);
@@ -103,6 +116,7 @@ export function peekRolloutMetadata(filePath: string): RolloutCwdCacheEntry | nu
   if (cached && !fileWasReplaced(cached.version, version) &&
     (cached.readLimitExceeded || (cached.cwd !== null && cached.sessionId !== null) || sameFileVersion(cached.version, version))) {
     cached.version = version;
+    cached.checkedAt = now;
     return cached;
   }
 
@@ -133,10 +147,19 @@ export function peekRolloutMetadata(filePath: string): RolloutCwdCacheEntry | nu
     }
   }
 
-  if (rolloutCwdCache.size >= ROLLOUT_CWD_CACHE_LIMIT) {
-    rolloutCwdCache.clear();
+  const metadata = { cwd, sessionId, source, version, checkedAt: now, readLimitExceeded };
+  if (!cached && rolloutCwdCache.size >= ROLLOUT_CWD_CACHE_LIMIT) {
+    const oldest = rolloutCwdCache.entries().next();
+    if (!oldest.done) {
+      const [key, entry] = oldest.value;
+      // A sequential sweep just larger than capacity otherwise evicts the
+      // next file on *every* lookup. Read the cold overflow without admitting
+      // it until space ages out. Active callers can always evict one entry.
+      const age = now - entry.checkedAt;
+      if (inactiveStat && age >= 0 && age < INACTIVE_RECHECK_MS) return metadata;
+      rolloutCwdCache.delete(key);
+    }
   }
-  const metadata = { cwd, sessionId, source, version, readLimitExceeded };
   rolloutCwdCache.set(filePath, metadata);
   return metadata;
 }

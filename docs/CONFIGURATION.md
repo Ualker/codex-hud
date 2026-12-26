@@ -2,9 +2,9 @@
 
 [English](../README.md) · [中文](../README.zh.md) · [Runtime / 运行机制](RUNTIME.md)
 
-Set display variables in the shell that starts the HUD. An ordinary `--reload --target SESSION` picks up the caller's display options. A cross-directory `--reload --all-dirs` replays the original command of each pane. Changing the shell environment alone does not update a running renderer. A saved session preference can override an initial display choice.
+Set display variables in the shell that starts the HUD. An ordinary `--reload --target SESSION` picks up the caller's display options. A cross-directory `--reload --all-dirs` replays the original command of each pane. Changing the shell environment alone does not update a running renderer. Saved display preferences take priority over defaults. Explicit `CODEX_HUD_TOOL_DETAILS=off` overrides the saved tool mode. The `i` panel lists the source of each preference without revealing label text or pin IDs.
 
-在启动 HUD 的 shell 中设置显示变量。对指定会话运行普通重载可应用新显示选项，跨目录重载沿用每个窗格原有的启动命令。会话保存过的视图、布局等偏好优先于初始值。不要手动设置 `CODEX_HUD_MAIN_PANE`、`CODEX_HUD_TMUX_SESSION`、`CODEX_HUD_TOGGLE_KEY` 或 `CODEX_HUD_SESSION_START`。
+在启动 HUD 的 shell 中设置显示变量。对指定会话运行普通重载可应用新显示选项，跨目录重载沿用每个窗格原有的启动命令。会话保存过的视图、布局等偏好优先于初始值。显式 `CODEX_HUD_TOOL_DETAILS=off` 优先于已保存的工具模式。按 `i` 查看偏好来源，来源列表隐藏标签正文和置顶 ID。不要手动设置 `CODEX_HUD_MAIN_PANE`、`CODEX_HUD_TMUX_SESSION`、`CODEX_HUD_TOGGLE_KEY` 或 `CODEX_HUD_SESSION_START`。
 
 ```bash
 CODEX_HUD_LANG=zh codex-hud --new-session
@@ -17,6 +17,10 @@ CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session
 The wrapper resolves the data roots for new sessions and checks their identity on reload. To switch accounts, launch a new Codex session with the desired data directories. An invalid explicit directory blocks launch. A missing default sessions tree can be created by the first turn.
 
 新建会话时会保存实际数据目录，重载时会检查它与主进程使用的范围是否一致。要换账号，请在新目录配置下新开会话。自动标题、工具详情可分别隐藏，手动标签、项目名、路径与终端内的其他输出仍可能包含私人内容。请勿把凭据直接写入 `CODEX_HUD_NOTIFY_CMD`，建议调用独立脚本。
+
+Automatic titles, tool summaries, provider errors and failure notifications share credential masking. Use `CODEX_HUD_HIDE_TITLES=1` together with `CODEX_HUD_TOOL_DETAILS=off` to hide automatic titles and tool targets. Manual labels, paths, project names and unrecognized free text can still identify a task. Existing private snapshots created by older versions expire through normal cache cleanup.
+
+启动和定向重载时，`off` 会压过之前保存的 `full`，当前会话仍可按 `t` 切换。显式要求 `off` 复连时，若当前渲染器和偏好记录不能同时确认已隐藏，启动器会提示定向重载。错误摘要与失败通知共用凭据遮蔽规则。新总览缓存使用独立版本，旧文件按原有过期策略清理。
 
 ## Environment / 环境变量
 
@@ -45,7 +49,7 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 | `CODEX_HUD_BIND_TOGGLE` | `auto` | Check the full tmux prefix table and preserve existing user bindings for `Prefix+H`. `1` allows replacement and `0` skips installation | 检查整个 tmux prefix 按键表，默认保留用户的 `Prefix+H` 绑定。`1` 允许覆盖，`0` 跳过安装 |
 | `CODEX_HUD_CLEAR_SCROLLBACK` | `0` | Clear scrollback on first render | 首次渲染时清理 scrollback |
 | `CODEX_HUD_HISTORY_LIMIT` | `10000` | Scrollback lines for the HUD pane only. the main pane keeps its inherited value | 仅 HUD pane 使用的 scrollback 行数。主 pane 保留继承值 |
-| `CODEX_HUD_TOOL_DETAILS` | `targets` | Show command heads (`npm test`) for execution tools by default. `full` shows sanitized summaries and `off` retains running counts and failures, hiding targets (the `t` key or `codex-hud --cycle-details` cycles this at runtime). Shell builtins never count as the command: `ffmpeg … . echo . exit` reads `ffmpeg` | 执行类默认显示命令头部（如 `npm test`）。`full` 显示脱敏摘要，`off` 隐藏目标细节，仍保留运行数量与失败结果（运行时可用 `t` 键或 `codex-hud --cycle-details` 循环切换）。shell 内建命令不算命令：`ffmpeg … ; echo ; exit` 显示为 `ffmpeg` |
+| `CODEX_HUD_TOOL_DETAILS` | `targets` | `targets` shows command heads, `full` shows sanitized summaries and `off` hides targets while retaining counts and outcomes. Press `t` or run `codex-hud --cycle-details` to cycle. Explicit `off` wins over saved preferences at launch. | `targets` 显示命令头，`full` 显示脱敏摘要，`off` 只保留计数与结果。按 `t` 或执行 `codex-hud --cycle-details` 切换。启动时显式 `off` 优先于保存的偏好。 |
 | `CODEX_HUD_ANIMATION` | `1` | Set `0` for static activity glyphs. text status still updates | 设为 `0` 固定活动图标，保留文字状态变化 |
 | `CODEX_HUD_MODE` | `single` | Initial display mode: `single` or `overview` | 初始显示模式：`single` 或 `overview` |
 | `CODEX_HUD_THEME` | follows `CODEX_HUD_TMUX_STYLE` | `default`, `blue-purple` for dark terminals, or `blue-purple-light` for light terminals. Honors `NO_COLOR` | HUD 强调色可选 `default`、深色终端用的 `blue-purple` 和浅色终端用的 `blue-purple-light`，支持 `NO_COLOR` |
@@ -54,7 +58,7 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 | `CODEX_HUD_LOG_FILE` | per-user default | Append HUD diagnostics (watcher/render/tracking errors) to this file. Defaults to `~/Library/Logs/codex-hud/hud.log` on macOS, `$XDG_STATE_HOME/codex-hud/hud.log` elsewhere. set `off` to discard them | 将 HUD 诊断信息（watcher/渲染/追踪错误）追加写入该文件。macOS 默认 `~/Library/Logs/codex-hud/hud.log`，其他平台为 `$XDG_STATE_HOME/codex-hud/hud.log`。设为 `off` 则丢弃 |
 | `CODEX_HUD_NO_ATTACH` | `0` | Deprecated: force a new session instead of attaching | 已废弃：强制新建会话而不复用 |
 | `CODEX_HUD_SHOW_OTHER_AGENT_SKILLS` | `0` | Legacy compatibility. `.agents` is included in Codex inventory, not counted separately | 保留兼容。`.agents` 已计入 Codex skill 清单，不再单列 |
-| `CODEX_HUD_NOTIFY_CMD` | (unset) | Shell command run when a session starts needing a human — an approval wait, an interrupted turn, or a hit limit (`approval-needed` / `turn-interrupted` / `limit-reached`) — or finishes a turn of three minutes or longer (`turn-completed`, whose payload carries `turnDurationMs`. shorter turns end with you already watching). a turn Codex ends on an error fires `turn-failed` instead, whatever its length, with `turnDurationMs` and the provider's `error` (`code`, `message`) in the payload. The event JSON arrives on stdin and in `CODEX_HUD_EVENT_JSON`, the bare name in `CODEX_HUD_EVENT`. Fires on transitions only — the first observation after start or rebind seeds silently, and repeated observations of the same approval are limited to one notification per five minutes. Different pending calls/prompts in the same turn have independent approval identities. Example: `CODEX_HUD_NOTIFY_CMD='osascript -e "display notification \"$CODEX_HUD_EVENT\" with title \"codex-hud\""'` | 会话进入需要人来处理的状态——等待审批、回合被打断、撞上限额（`approval-needed` / `turn-interrupted` / `limit-reached`）——或跑完一个三分钟以上的回合（`turn-completed`，payload 带 `turnDurationMs`。更短的回合结束时你多半正看着屏幕）时执行的 shell 命令。被 Codex 以错误结束的回合不论长短都改发 `turn-failed`，payload 带 `turnDurationMs` 与提供方的 `error`（`code`、`message`）。事件 JSON 通过 stdin 与 `CODEX_HUD_EVENT_JSON` 传入，事件名单独放在 `CODEX_HUD_EVENT`。只在状态跃迁时触发——启动或换绑后的首次观察只记基线不通知，同一次审批的重复检测每五分钟至多通知一次。同一回合内不同待批调用或审批提示分别通知。示例：`CODEX_HUD_NOTIFY_CMD='osascript -e "display notification \"$CODEX_HUD_EVENT\" with title \"codex-hud\""'` |
+| `CODEX_HUD_NOTIFY_CMD` | (unset) | Run a shell command for `approval-needed`, `turn-interrupted`, `limit-reached`, `turn-failed` and `turn-completed` (at least three minutes). The event name is in `CODEX_HUD_EVENT`. JSON goes to stdin and `CODEX_HUD_EVENT_JSON`. Finished turns can include `turnDurationMs` and sanitized failure `error`. First observation after startup or rebind is silent. Each approval has its own five-minute cooldown. | 需要审批、意外中断、额度耗尽、回合失败或完成时执行，正常完成要求至少三分钟。`CODEX_HUD_EVENT` 存放事件名，stdin 与 `CODEX_HUD_EVENT_JSON` 传递 JSON，结束时可附 `turnDurationMs` 和脱敏的 `error`。启动或换绑后的首次观测只记录基线。每个审批独立冷却五分钟。 |
 | `CODEX_HUD_ASCII` | `0` | Use ASCII progress and status glyphs | 使用 ASCII 进度条和状态符号 |
 | `CODEX_HUD_HYPERLINKS` | `1` | Set `0` at launch or reload to disable OSC 8 links. Basic terminals and `TERM=dumb` disable links automatically | 启动或重载时设为 `0` 可禁用 OSC 8 终端超链接。基础终端与 `TERM=dumb` 下自动禁用 |
 | `NO_COLOR` | (unset) | Disable ANSI colors when nonempty | 设置非空值后禁用 ANSI 颜色 |

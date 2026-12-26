@@ -130,6 +130,25 @@ try {
     assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), appPid);
     assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
   }
+  const userMain = option(reused, 'main_pane');
+  const userMainPid = tmux('display', '-pt', userMain, '#{pane_pid}');
+  for (const flags of [['--target', reused], ['--all']]) {
+    assert.throws(() => control(a, 'codex-hud', '--kill', ...flags), /Cannot verify the registered HUD/);
+    assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), appPid);
+  }
+  control(b, 'codex-hud-uninstall');
+  assert.equal(option(reused, 'pane'), pane, 'a foreign uninstaller must not retire this registration');
+  control(a, 'codex-hud-uninstall');
+  assert.equal(option(reused, 'unmanaged'), '1');
+  for (const key of ['main_pane', 'pane', 'root', 'namespace', 'cwd', 'bound', 'diagnostics']) {
+    assert.equal(option(reused, key), '');
+  }
+  assert.equal(hooks(reused, 'after-resize-pane').length, 0);
+  assert.ok(!control(a, 'codex-hud', '--list').includes(reused));
+  assert.throws(() => control(a, 'codex-hud', '--kill', '--target', reused), /No exact codex-hud/);
+  control(a, 'codex-hud', '--kill', '--all');
+  assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), appPid);
+  assert.equal(tmux('display', '-pt', userMain, '#{pane_pid}'), userMainPid);
   tmux('kill-session', '-t', reused);
   const closed = 'codex-hud-closed';
   const kept = tmux('new-session', '-d', '-s', closed, '-P', '-F', '#{pane_id}', 'sleep 90');

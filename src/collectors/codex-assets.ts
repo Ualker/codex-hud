@@ -11,6 +11,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as TOML from '@iarna/toml';
 import type { CodexConfig } from '../types.js';
+import { readRegularText } from '../utils/regular-file.js';
 
 export interface CodexAssetCounts {
   skillsCount: number;
@@ -105,7 +106,7 @@ function parseScalar(value: string): string {
 async function parseSkillManifest(filePath: string): Promise<SkillManifest | null> {
   let content: string;
   try {
-    content = await fs.readFile(filePath, 'utf8');
+    content = await readRegularText(filePath);
   } catch {
     return null;
   }
@@ -296,7 +297,7 @@ async function collectHookCount(
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await fs.readFile(existing, 'utf8'));
+      parsed = JSON.parse(await readRegularText(existing));
     } catch {
       continue;
     }

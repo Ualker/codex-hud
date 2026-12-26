@@ -9,6 +9,7 @@ import { ledgerEvidence } from './ledger-tail.js';
 // prunes the original thread/start. Client-side thread mentions do not count.
 const SERVER_EVIDENCE = `(feedback_log_body LIKE 'app_server.request{%app_server.connection_id=%' OR ` +
   `target IN ('codex_app_server::message_processor', 'codex_app_server::outgoing_message'))`;
+const CONNECT_EVIDENCE = "feedback_log_body LIKE 'connected app-server%'";
 
 function logProcessWhere(pid: string, startedAt: number | undefined): string {
   if (!/^\d+$/.test(pid)) throw new Error('Invalid log process PID');
@@ -19,7 +20,7 @@ function logProcessWhere(pid: string, startedAt: number | undefined): string {
 export async function findThreadlessLogs(
   dbPath: string, pids: readonly string[], starts: ReadonlyMap<string, number>, kind: 'server' | 'connect'
 ): Promise<Set<string> | null> {
-  const evidence = kind === 'server' ? SERVER_EVIDENCE : "feedback_log_body LIKE 'connected app-server%'";
+  const evidence = kind === 'server' ? SERVER_EVIDENCE : CONNECT_EVIDENCE;
   const hits = new Set<string>();
   // Keep the partial-index seek and early exit for each process, with a
   // single worker round trip per batch. Bound CLI argv and UNION size too.
@@ -35,6 +36,24 @@ export async function findThreadlessLogs(
     if (output) for (const pid of output.split('\n')) hits.add(pid);
   }
   return hits;
+}
+
+/** Without a birth time, a prior in-process server can have the same PID as
+ * today's managed client. Check their process UUIDs across all live schemas
+ * before choosing a mode. A native TUI can emit both kinds of evidence. */
+export async function hasConflictingTuiProcesses(
+  files: readonly string[], pid: string, sinceMs: number
+): Promise<boolean | null> {
+  let processUuid: string | undefined;
+  for (const file of files) {
+    const rows = await querySqlite(file, [`SELECT DISTINCT hex(process_uuid) FROM logs
+      WHERE ${logProcessWhere(pid, sinceMs)} AND (${SERVER_EVIDENCE} OR ${CONNECT_EVIDENCE}) LIMIT 2`]);
+    if (rows === null) return null;
+    if (!rows) continue;
+    if (rows.includes('\n') || (processUuid && processUuid !== rows)) return true;
+    processUuid = rows;
+  }
+  return false;
 }
 
 const RECENT_IDS = 2048;

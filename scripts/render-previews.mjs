@@ -1,5 +1,6 @@
 // Render deterministic README previews from the actual terminal renderer.
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,7 +12,10 @@ const outputDirectory = path.resolve(option('--output-dir', fileURLToPath(new UR
 process.env.CODEX_HUD_THEME = option('--theme', 'default');
 process.env.CODEX_HUD_HIGH_CONTRAST = option('--high-contrast', '0');
 process.env.CODEX_HUD_ASCII = '0';
-process.env.CODEX_HUD_LANG = 'en';
+// Locale strings are resolved when the renderer loads. Render the Chinese
+// README examples in their own process with the same dimensions and palette.
+const chinese = process.argv.includes('--zh');
+process.env.CODEX_HUD_LANG = chinese ? 'zh' : 'en';
 // Snapshot the full frame even when the generator is run in a terminal.
 Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
 delete process.env.CODEX_HUD_HIDE_TITLES;
@@ -33,15 +37,17 @@ const data = {
   config: { model: 'gpt-6-astra', sandbox_mode: 'workspace-write', approval_policy: 'on-request' },
   git: { isGitRepo: true, branch: 'main', isDirty: true, modified: 3, added: 1, deleted: 0, untracked: 0, ahead: 0, behind: 0 },
   project: { cwd: '/work/codex-hud', projectName: 'codex-hud', mcpCount: 6, skillsCount: 17, hooksCount: 2 },
-  session: { sandboxMode: 'workspace-write', approvalPolicy: 'on-request', id: 'session-demo-001', model: 'gpt-6-astra', reasoningEffort: 'max', startTime: ago(3600), title: 'Fix compact visibility and session controls', cwd: '/work/codex-hud', cliVersion: '0.153.4' },
+  session: { sandboxMode: 'workspace-write', approvalPolicy: 'on-request', id: 'session-demo-001', model: 'gpt-6-astra', reasoningEffort: 'max', startTime: ago(3600), title: chinese ? '优化紧凑视图和会话操作' : 'Fix compact visibility and session controls', cwd: '/work/codex-hud', cliVersion: '0.153.4' },
   tokenUsage: { last_token_usage: { total_tokens: 71_093 }, total_token_usage: { total_tokens: 325_845 } },
   contextUsage: { used: 71_093, total: 258400, percent: 28, compactCount: 3 },
   rateLimits: { primary: { used_percent: 35, window_minutes: 300, resets_at: now / 1000 + 3600 } },
   turnActivity: { phase: 'running-tool', since: ago(42), lastActivityAt: ago(1) },
   toolActivity: { turn: { calls: 13, partial: false }, recentCalls: calls, runningCalls: calls, totalCalls: 28, callsByType: {}, lastUpdateTime: ago(1) },
-  planProgress: { totalSteps: 7, completedSteps: 4, steps: [{ step: 'Verify layout and control regressions', status: 'in_progress' }] },
+  planProgress: { totalSteps: 7, completedSteps: 4, steps: [{ step: chinese ? '验证布局和交互回归' : 'Verify layout and control regressions', status: 'in_progress' }] },
 };
-const sessions = ['Review compact layout', 'Check async collectors', 'Release checklist'].map((title, i) => ({
+const titles = chinese ? ['检查紧凑布局', '验证异步采集', '准备发布'] :
+  ['Review compact layout', 'Check async collectors', 'Release checklist'];
+const sessions = titles.map((title, i) => ({
   id: `session-demo-00${i + 1}`, projectName: 'codex-hud', cwd: '/work/codex-hud', title,
   model: 'gpt-6-astra', tmuxSession: `codex-hud-demo-20260909${100000 + i * 1000}-${11223 + i}`,
   tmuxPane: `%${11 + i * 2}`, pinned: i === 0, unread: i === 2,
@@ -52,6 +58,10 @@ const escape = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').r
 const palette = { 30: '#161b22', 31: '#ff7b72', 32: '#7ee787', 33: '#e3b341', 34: '#79c0ff', 35: '#d2a8ff', 36: '#56d4dd', 37: '#c9d1d9', 90: '#8b949e', 91: '#ffa198', 92: '#aff5b4', 93: '#f8e3a1', 94: '#a5d6ff', 95: '#e2c5ff', 96: '#a5f3fc', 97: '#f0f6fc' };
 const lightPalette = { ...palette, 30: '#24292f', 31: '#cf222e', 32: '#1a7f37', 33: '#9a6700', 34: '#0969da', 35: '#8250df', 36: '#0e7490', 37: '#57606a', 90: '#6e7781' };
 function preview(name, title, value, columns = 140, rows = 6, light = false) {
+  if (chinese) {
+    if (!['single', 'overview', 'attention', 'agents', 'focus', 'history'].includes(name)) return;
+    name += '-zh';
+  }
   process.stdout.columns = columns;
   process.stdout.rows = rows;
   let raw = '';
@@ -161,3 +171,29 @@ preview('overview-compact', 'Codex HUD / quota and collection warnings / 4 rows'
   },
   collectorHealth: { overview: { status: 'error' } },
 }, 139, 4);
+
+preview('history', 'Codex HUD / recent live sessions', { ...data, sessionHistory: { selected: 1,
+  entries: sessions.slice(1).map(({ tmuxSession, tmuxPane }, i) => ({
+    tmuxSession, tmuxPane, at: ago(42 + 240 * i).getTime(),
+  })),
+} }, 80, 4);
+preview('focus', 'Codex HUD / temporary focus', { ...data, focusMode: true }, 100, 5);
+preview('attention', 'Codex HUD / attention queue', {
+  ...overviewData, overviewFilter: 'attention', overviewPeersOnly: true, overviewSelectionId: sessions[1].id,
+  overview: { ...overviewData.overview, sessions: [
+    { ...sessions[1], attentionSince: ago(45) },
+    { ...sessions[2], pendingQuestionCount: 2, attentionSince: ago(600) },
+  ] },
+}, 100, 4);
+const agent = { status: 'running', elapsedStartedAt: ago(120), lastActivityAt: ago(18) };
+preview('agents', 'Codex HUD / agent tree', { ...data, agentPage: 0, agentActivity: {
+  visibleAgentCount: 2, rootTrackingError: false, rows: [], updatedAt: ago(0),
+  tree: [
+    { threadId: 'a', parentThreadId: 'root', depth: 0, status: 'idle', label: 'Coordinator' },
+    { ...agent, threadId: 'b', parentThreadId: 'a', depth: 1, label: 'Layout', lastAction: 'thinking' },
+    { ...agent, threadId: 'c', parentThreadId: 'a', depth: 1, label: 'Tests',
+      elapsedStartedAt: ago(30), lastActivityAt: ago(4), lastAction: 'tool-call', toolName: 'exec_command' },
+  ],
+} }, 92, 5);
+
+if (!chinese) execFileSync(process.execPath, [...process.argv.slice(1), '--zh'], { stdio: 'inherit' });

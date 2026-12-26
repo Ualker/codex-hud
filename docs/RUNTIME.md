@@ -16,6 +16,10 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 ### Binding, privacy and recovery
 
+The SQLite scan splits old and new daemon evidence at the precise known process birth, including connections in the same second. With no birth timestamp, conflicting process identities stay pending. A single unverified candidate remains inferred. Each lookup retains its pagination cursors until it finishes. The inspection panel keeps four recent binding changes in memory.
+
+Before closing a registered session, the launcher checks the HUD entry point, pane and process again in the tmux command queue. Uninstall removes the registration for this installation even when the old pane now runs a different program. It leaves that program running.
+
 `--kill` and `--kill --all` check the exact session name against the tmux session ID captured during selection. A renamed or replaced session fails the check. If a build swap is interrupted, the installer checks the staged directories and backups before restoring the previous build. Failed restores leave the backups available for recovery.
 
 Codex 0.180 can write the TUI connect line to `$CODEX_HOME/log/tui/<uuid>.1.log` while daemon requests remain in SQLite. The HUD checks each TUI’s writable descriptor with `lsof` on macOS or `/proc` on Linux, verifies the file identity and reads at most 64 KiB from the first segment. It caches only the startup timestamp for that home, PID and process birth. Older SQLite connect lines still work. After a daemon replacement, the original timestamp helps identify the previous connection before matching its thread to a new resume.
@@ -36,6 +40,12 @@ Binding publications and preference writes target the exact tmux session name. P
 
 ### Activity and quotas
 
+Cold and incremental reads retain up to five confirmed tool failures, including a bounded command summary, time, turn and exit code when available. A terminal record predating the active turn cannot close it, even if the ID was reused. A background agent scan stops at the captured file boundary and a truncated cursor triggers a new read. Agent trees retain the connecting ancestors of visible agents.
+
+Tool elapsed time is the union of observed intervals. Missing history is marked as partial. Approval time begins when this renderer observes the prompt and may overlap a tool call. Other time includes waits. The HUD cannot determine exact model computation time from a rollout.
+
+A named exhaustion can be cleared only by its own reset or updated evidence. An exact record at the 256 KiB tail boundary is included. Quota scans check file attributes on every pass and resample content in the newest batch, active files and changed files. Unchanged inactive files can reuse a previous check for up to five minutes. At 8,192 metadata entries, hot callers can evict the least recently accessed entry. A cold sweep reads overflow without displacing recently checked data. Quota notification claims overlap for resets up to two seconds apart across renderers using the same destination.
+
 The bound rollout drains complete backlog batches with an event-loop yield between batches. Partial records wait for more bytes. Pending forks keep their parent and child cursors and track turn IDs for the lifetime of the tracked thread. Both `task_started` and `turn_started` open a turn. A yielded script stays active while polling its cell. Nested MCP `isError` results count as failures. A non-null turn error with an unknown shape prevents success notifications. Tagged progress cannot reopen a finished turn. Tool acknowledgements update the matching call ID in place. Plan proposals wait for successful completion, including a yielded cell, or an authoritative plan update.
 
 An agent keeps its original spawn time for file discovery across archive moves. Each turn has its own elapsed timer. A damaged fork source uses bounded retries while its revision is unchanged. A new revision triggers a new read.
@@ -48,7 +58,7 @@ The wrapper passes the renderer command to Bash explicitly on split and reload. 
 
 For a new session, tmux queues the Codex launch after a successful attach. A failed initial attach or split can remove only this launcher's unfinished, unattached session. A later attach reuses the existing shell. If only the registered split has disappeared, reattachment or a targeted reload can rebuild it from the saved launch parameters after checking that the pane did not move. A directory-wide replay with `--all-dirs` needs the original command. Use a targeted reload to repair a missing split. Reload verifies the pane command and process generation before replacing the renderer. It then checks two consecutive readings of the new PID, main pane, scope, collector health and any previously bound session ID. A concurrent thread switch fails verification and leaves the main pane running.
 
-`--reload --all-dirs` enumerates registered `codex-hud-*` sessions on the current tmux server. The checkout and data namespace must match. It preserves each pane's original launch arguments and re-enters its saved directory. An inaccessible launch directory prevents replay. If the current saved directory still exists, use `--reload --target NAME` to rebuild that command. `--dry-run` reports pane and build IDs, command handling, effective title privacy, height policy, notification enablement, Node path and blockers. It leaves the build and panes unchanged. `--outdated` requires verified, different runtime fingerprints. Reload old timestamp-only panes without this flag once. Unverified registrations are skipped and individual validation failures yield an overall failure after the remaining sessions are checked.
+`--reload --all-dirs` enumerates registered `codex-hud-*` sessions on the current tmux server. The checkout and data namespace must match. It restores each pane's original launch arguments, `@codex_hud_path` and working directory. Legacy sessions without this option are skipped until a targeted reload from their original environment. Session identity and data scope must stay stable. Activity, approvals and labels can change during preflight. An inaccessible launch directory prevents replay. If the current saved directory still exists, use `--reload --target NAME` to rebuild that command. `--dry-run` reports pane and build IDs, command handling, effective title privacy, height policy, notification enablement, preference sources, Node version, changes to Node and `PATH`, and blockers. It leaves the build and panes unchanged. `--outdated` requires verified, different runtime fingerprints. Use a targeted reload for older timestamp-only panes. Unverified registrations are skipped and individual validation failures yield an overall failure after the remaining sessions are checked.
 
 `npm run build` records input and output fingerprints in `dist/.codex-hud-build.json`. Keep this file when moving `dist`. Startup checks the source, configuration, package files and emitted artifacts. Fast-forwarding a staged upgrade can change file timestamps without invalidating its build. `--list`, `--reload`, `--doctor` and the update reminder compare runtime code and the dependency lock. Identical code with different timestamps or declaration files does not require a reload.
 
@@ -58,6 +68,8 @@ In JSON, `hud.buildPending` reports whether the source needs a build. `hud.build
 
 `--doctor --strict [--json]` verifies the current checkout and Codex data scope on the current tmux server, across project directories. It checks installed dependencies, the build, required executables and SQLite backend, registered main and HUD panes, live renderer ownership, fresh diagnostics, published binding and exclusive process or connection identities. The Codex check looks for a usable executable on PATH and makes no authenticated call. A ready prompt is allowed, as are independent clients on the same thread. A missing process table, an unverified renderer, two consecutive unresolved reads of the same database, no matching HUD or another failed check returns 1. The JSON result adds `strict.ok`, `strict.checked`, `strict.processScan` and `strict.issues` with machine-readable codes. The ordinary `panes` and `summary` retain their original scope. Plain `--doctor --json` returns 0 when a report is produced.
 
+`--doctor --share` and `--doctor --json` include activity groups, refresh reasons, skipped frames, painted rows, synchronous input counters and the 60-second maximum delay of the existing one-second collector timer. CPU totals are milliseconds. Renderer CPU includes SQLite worker threads. Worker CPU covers only the current worker lifetime on supported Node runtimes. On macOS and Linux, reports and `--watch` optionally sample reaped children with Python 3 outside the renderer. Check sample counts before interpreting a zero.
+
 `--doctor --watch [SECONDS]` starts with a baseline and compares newer fresh samples with the same pane, PID and renderer start time about every ten seconds. Missing or reset counters do not create work. Check `summary.busiest` for the largest measured CPU share, `processHistory` for scans, reasons, rechecks and pruning recovery, `ledgerTail` for shared log-tail work and `sqliteWorker` for worker starts and retirements. A mixed fleet can have fewer measurements than panes. See `samples` and `distribution.count` for coverage. `resources.cpu` covers up to five minutes as a percentage of one core. Linux PSS is read on demand when available.
 
 `probes.*.distribution` reports p50 and p95 upper bounds from fixed latency buckets. A null bound means over 8,000 ms. `rolloutPaint` measures a change notification for the bound rollout through parsing changed data and the next render call. This excludes time before notification and terminal display latency. Several changes can share one frame.
@@ -65,6 +77,8 @@ In JSON, `hud.buildPending` reports whether the source needs a build. `hud.build
 `sqlite.statements` counts native SQL statements. `sqlite.access` separates backend requests, cache hits, coalesced reads and failure stages (`open`, `init`, `statement`, `cli`, `timeout`, `worker`). One incident that cancels several queued reads counts once. `sqlite.failures` covers those same incidents, including CLI failures. `resources.recentSqlite` covers 60 seconds. `lastFailure` records a stage, safe code and time. A successful read of the affected database clears its streak and sets `lastRecoveryAt`. The renderer publishes no database filename or SQL in these fields.
 
 Single view reads a short `@codex_hud_attention` signal on the same tmux call that publishes diagnostics. Signals require a matching pane and live owner, namespace and age under 30 seconds. A thread counts once, excluding the current one. No peer logs are opened by this check. The overview saves up to 128 hashed thread/turn receipts for seven days in `@codex_hud_read` on its own tmux session. Startup reads preferences and receipts together in one tmux call. Each is decoded separately so a corrupt value cannot reset the other. Search text stays local to the renderer.
+
+`b` returns to the previous live session. `B` shows the client’s recent destinations (up to eight, less than 24 hours old). A confirmed search keeps its session and pane identity. Navigation verifies the source client and destination before switching. If a pane disappears, choose again. `z` is temporary and clears on entering overview or restarting the renderer. `v` can release the one-row lock after a layout change so the user can resize manually.
 
 In single view `f` opens a temporary list of other live HUDs that need attention. Dismiss it to restore the normal search, selection and filter. The normal overview’s `f` includes log-only issues. `u` filters unread rows, `m` toggles a mark and `n/N` cycle through actionable rows within the current filter and search. The receipt limit applies after merging previous records. Manual marks and unread completions take priority over working and read rows.
 
@@ -140,6 +154,10 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 ### 绑定、隐私与恢复
 
+SQLite 按已知进程启动时刻区分前后两代，即使连接日志落在同一秒也分别判断。缺少进程启动时间时，证据冲突会等待复核，单一的未核实候选只标记为推断。历史分页进度保留到本次查找结束。`i` 在内存中保留最近 4 次归属变化，显示时间、线程短 ID 或状态及依据。
+
+关闭登记会话前，在 tmux 命令队列中再次核对 HUD 入口、窗格和进程。卸载时分别判断是否可以停止进程、撤销本安装的管理登记。原窗格被其他程序复用时保留该程序。
+
 Codex 0.180 可将 TUI 的连接记录写到 `$CODEX_HOME/log/tui/<uuid>.1.log`，daemon 的请求仍留在 SQLite。HUD 在 macOS 上通过 `lsof`、Linux 上通过 `/proc` 核对每个 TUI 正在写入的文件，确认文件身份后最多读取第一段日志开头的 64 KiB。缓存按数据目录、PID 和进程启动时间区分，只保留连接时间。旧版 SQLite 连接记录仍可用。daemon 重启时，先用原始连接时间找到上代连接，再根据会话匹配新的恢复请求。
 
 TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-start-*` 选择，或与启动命令中 UUID 一致的首次 `thread/resume` 请求相差不超过 1 秒时，仍须双向唯一匹配。启动命令不能单独决定归属，也不会覆盖后续切换。普通 `/new` 不提供启动证据。进程和日志稳定但归属未明时，正常模式的完整检查间隔从 4 秒逐步延长到 12 秒。相关进程或连接的新证据可以提前唤醒检查。冷启动分批读取连接历史，追平后才发布选择。按启动时间推断的结果不会固化为永久归属，后到的明确证据可纠正它。
@@ -160,6 +178,12 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 ### 活动与额度
 
+冷读与增量解析都保留最近 5 条已确认的工具失败，包括有记录的时间、脱敏命令头、退出码和所属回合。即使复用同一回合 ID，早于本轮开始的旧终态也不能结束当前任务。子代理后台读取以本批开始时的文件末尾为界，截断导致游标失效时重新读取。子代理树保留可见节点及连接它们的祖先。
+
+工具时间按观测到的执行区间取并集，历史缺失时标记为部分统计。审批计时从当前 HUD 观察到提示开始，与工具时间可能重叠。其余时间还包含等待，无法从日志精确推算模型计算时间。
+
+明确的额度告警按对应窗口的重置时间或新读数解除。文件尾部 256 KiB 边界恰好是行首时保留完整记录。每轮检查候选文件属性，优先核验最新一批、活跃和变化文件的内容。未变化的非活跃文件最多复用五分钟。元数据缓存达到 8,192 项时，活跃调用逐项淘汰最久未访问的记录，冷扫描仍会读取超出容量的文件，但不会挤掉近期核验的条目。相同通知目标对同一额度窗口容忍两秒重置时间偏差，跨进程去重。
+
 主会话对完整的积压记录连续分批读取，每批之间让出事件循环，末尾不完整的记录等后续写入。尚未开始新回合的 fork 会保留父子日志游标。跟踪中的线程保留其回合 ID 集合。`task_started` 和 `turn_started` 都能开启新回合。脚本让出执行后，轮询 cell 时仍标为进行中。嵌套的 MCP `isError` 也计入失败。即使无法提取错误摘要，非空的回合错误也会阻止成功通知。带回合 ID 的迟到进度无法重启已结束的回合。工具确认按调用 ID 更新，计划在工具成功返回或收到权威更新后生效，脚本让出执行时继续等相应 cell 的结果。
 
 子代理归档移动后按原始创建时间查找文件，耗时按本轮开始时间计算。fork 来源日志损坏后，在文件版本不变时逐步延长重试间隔，检测到文件修复后立即重读。
@@ -172,7 +196,7 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 新会话的 tmux 命令队列在连接成功后才执行 Codex。分屏或初次接入失败时，只清理本次启动占有且无人连接的未完成会话。重新接入已有会话沿用原来的 shell。重载会先核对 HUD 的启动命令和进程，替换后连续两次检查新进程、主 pane、数据范围、采集状态和此前已绑定的会话 ID。若用户同时切换了会话，验证会返回失败并保留主 pane。
 
-`--reload --all-dirs` 枚举当前 tmux 服务上登记的 `codex-hud-*` 会话，要求安装目录与 Codex 数据范围相符。跨目录重载复用各 pane 原有的启动参数，再进入保存的工作目录。原启动目录已删除时会拒绝重放，若保存的工作目录仍存在，可以用 `--reload --target NAME` 重建启动命令。如果只有登记的 HUD 分屏消失，重连或定向重载可以检查原分屏是否被移动，再依据完整的启动信息补回分屏。跨目录重放需要原命令，缺失时请定向修复。`--dry-run` 会预览窗格、构建、命令处理方式、标题隐私、高度策略、通知开关、Node 路径和阻塞原因，保留磁盘构建与运行实例。`--outdated` 只选择确认运行内容与磁盘构建指纹不同的进程。旧版仅记录时间，首次升级请去掉这个选项。归属未确认时跳过，已登记的会话验证失败时继续检查其余会话，最后返回失败。
+`--reload --all-dirs` 枚举当前 tmux 服务上登记的 `codex-hud-*` 会话，要求安装目录与 Codex 数据范围相符。跨目录重载复用各窗格原有的启动参数、`@codex_hud_path` 和工作目录。缺少 PATH 记录的旧会话会跳过，请先从原项目环境定向重载。预检仍要求进程、线程和数据范围稳定，允许审批状态、标签或活跃子代理数变化。原启动目录已删除时会拒绝重放，若保存的工作目录仍存在，可以用 `--reload --target NAME` 重建启动命令。如果只有登记的 HUD 分屏消失，重连或定向重载可以检查原分屏是否被移动，再依据完整的启动信息补回分屏。跨目录重放需要原命令，缺失时请定向修复。`--dry-run` 会预览窗格、构建、命令处理方式、标题隐私、高度策略、通知开关、偏好来源、Node 版本、Node 与 `PATH` 的变化及阻塞原因，保留磁盘构建与运行实例。`--outdated` 只选择确认运行内容与磁盘构建指纹不同的进程。仅有时间戳的旧会话请用定向重载。归属未确认时跳过，已登记的会话验证失败时继续检查其余会话，最后返回失败。
 
 `npm run build` 把输入和产物指纹写入 `dist/.codex-hud-build.json`。复制 `dist` 时要包含此文件。启动时核对源码、配置、包清单、锁文件和实际产物，暂存升级快进后即使源码时间变新也能直接复用。`--list`、`--reload`、`--doctor` 和更新提醒都按运行代码及依赖锁文件判断版本。只有时间或类型声明变化时，无需重载。
 
@@ -182,6 +206,8 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 `--doctor --strict [--json]` 遍历当前 tmux 服务器上属于本安装目录和 Codex 数据范围的所有项目。验收项包括依赖、构建、可执行文件、SQLite 后端、主窗格与 HUD 窗格、渲染进程归属、诊断时效、绑定公告及进程和连接的唯一性。Codex 只检查 PATH 中的可执行文件，不发起带身份的请求。等待首条消息的就绪会话、各自独立连接同一线程的客户端都可以通过。无法读取进程表、无法核验渲染器、同一数据库连续两次访问失败且尚未恢复、没有匹配的 HUD 或其他检查失败时返回 1。JSON 新增 `strict.ok`、`strict.checked`、`strict.processScan` 和带错误码的 `strict.issues`。`panes`、`summary` 保持普通报告的统计范围。普通 `--doctor --json` 成功输出报告时仍返回 0。
 
+`--doctor --share` 与 `--doctor --json` 提供工作中、近期活动和深度空闲分组，含刷新原因、跳过的相同帧、绘制行数、同步打开文件次数和读取字节数。事件循环延迟复用每秒采集定时器，取最近 60 秒最大偏差。CPU 累计时间单位为毫秒。渲染进程 CPU 已包含 SQLite 线程，不能相加。支持线程计量时只统计当前工作线程生命周期。macOS 和 Linux 上，诊断与 `--watch` 可通过 Python 3 从渲染器外部采样已回收子进程。请先核对各项采样数，零份样本表示缺少数据。
+
 `--doctor --watch [秒数]` 先显示基线，之后约每 10 秒比较同一窗格、同一 PID、同一渲染器启动时间的新鲜样本。乱序样本和计数回退不会产生虚增。`summary.busiest` 标出 CPU 占用最高的窗格。`processHistory` 区分历史扫描、原因、到期复查和日志裁剪恢复，`ledgerTail` 统计尾部索引与共享命中，`sqliteWorker` 统计启动和回收。混合版本下可从 `samples` 和 `distribution.count` 确认采样覆盖量。`resources.cpu` 为最近至多 5 分钟占用的单核百分比，Linux 权限允许时按需读取 PSS。
 
 `probes.*.distribution` 按固定区间统计 p50、p95 耗时上界。上界为 `null` 表示超过 8,000 毫秒。`rolloutPaint` 从收到当前会话文件的变更通知算起，包含解析出新内容到下一次渲染调用结束的时间。通知前的等待、终端实际显示的耗时均不计入，多次变更可以合并到一帧。
@@ -189,6 +215,8 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 `sqlite.statements` 统计原生语句。`sqlite.access` 区分后端访问、缓存命中、并发请求合并以及 `open`、`init`、`statement`、`cli`、`timeout`、`worker` 各阶段故障。一次故障导致多个排队请求取消时只计一次。`sqlite.failures` 统计同一批故障，包含 CLI 回退失败。`resources.recentSqlite` 统计近 60 秒。`lastFailure` 只记录阶段、脱敏错误码和时间，相关数据库恢复读取后清除对应的连续失败次数并更新 `lastRecoveryAt`。这些字段不包含数据库路径或 SQL。
 
 单会话复用发布诊断的 tmux 调用读取 `@codex_hud_attention`。只有 pane、存活进程和数据范围匹配，且年龄不到 30 秒的信号会进入汇总。排除自身，同一线程只计一次。这项检查不读取其他会话日志。总览在当前 tmux 会话的 `@codex_hud_read` 中最多保留 128 份会话和回合摘要、读状态与时间，7 天有效。启动时一次读取偏好与回执，分别解码，单项损坏不影响另一项。搜索词仅留在进程内。
+
+`b` 返回上一在线会话，`B` 列出本客户端最近 24 小时内访问的在线目标，最多 8 条。搜索确认后保留目标会话和窗格身份，跳转前核对来源客户端和目标，失效时要求重新选择。`z` 专注状态不写入偏好，进入总览或重载后自动清除。`v` 收起后即使布局变化也允许解除锁定并手动调整高度。
 
 单会话按 `f` 临时查看其他需要处理的在线 HUD，退出后恢复普通总览的搜索、选中项和筛选。普通总览的 `f` 仍包含只有日志的待处理项。`u` 只看未读，`m` 切换读状态，`n/N` 在当前搜索和筛选范围内循环选择下一项或上一项待处理会话。先合并历史回执再限制数量，优先保留手动标记和新完成的未读项。
 

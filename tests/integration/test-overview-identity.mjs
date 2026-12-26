@@ -63,14 +63,20 @@ try {
     now += 5001;
     assert.equal((await collector.refresh()).sessions.length, 0, 'subagents never become deferred or evicted ghost rows');
   }
-  create(id, '02');
+  const privateFile = create(id, '02');
+  const failed = taskComplete();
+  failed.payload.error = { codex_error_info: 'other', message: 'API_KEY：SYNTH_ERROR 无效' };
+  fs.appendFileSync(privateFile, JSON.stringify(failed) + '\n');
   process.env.CODEX_HUD_HIDE_TITLES = '1';
   snapshot = await new OverviewCollector().refresh();
   assert.equal(snapshot.sessions[0].title, undefined);
+  assert.equal(snapshot.sessions[0].turnActivity.lastTurnError.message, 'API_KEY：*** 无效');
   const state = process.platform === 'darwin' ? path.join(root, 'Library/Application Support/codex-hud') : path.join(root, '.local/state/codex-hud');
   for (const file of fs.readdirSync(state)) assert.doesNotMatch(fs.readFileSync(path.join(state, file), 'utf8'), /PRIVATE PROMPT TITLE/);
+  const privateCache = fs.readdirSync(state).find(file => /^shared-overview-v\d+-.+-private\.json$/.test(file));
+  assert.match(fs.readFileSync(path.join(state, privateCache), 'utf8'), /API_KEY：\*\*\*/);
   delete process.env.CODEX_HUD_HIDE_TITLES;
-  create(id, '03', 'cli', false, String.raw`curl -d "{\"password\":\"SYNTH_PASSWORD\"}" https://example.test?sig=SYNTH_SIGNATURE`);
+  create(id, '03', 'cli', false, String.raw`curl -ualice:SYNTH_PASS --oauth2-bearer SYNTH_AUTH -d "{\"password\":\"SYNTH_PASSWORD\"}" https://example.test?sig=SYNTH_SIGNATURE&key=SYNTH_KEY`);
   const shared = await new OverviewCollector().refresh();
   assert.match(shared.sessions[0].title, /password.*\*\*\*.*sig=\*\*\*/);
   const cached = fs.readdirSync(state).filter(file => /^shared-overview-v.*\.json$/.test(file))

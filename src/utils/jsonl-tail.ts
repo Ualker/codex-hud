@@ -1,5 +1,5 @@
-import { open } from 'fs/promises';
 import { createHash } from 'node:crypto';
+import { openRegularFile } from './regular-file.js';
 
 export const MAX_JSONL_RECORD_BYTES = 64 * 1024 * 1024;
 
@@ -37,7 +37,7 @@ export class InvalidJsonlRecord extends JsonlReadError {
     // Include both line boundaries so an edited or joined line cannot inherit the old error.
     const { offset, length, digest } = this.line;
     const hash = createHash('sha256');
-    const handle = await open(this.file, 'r');
+    const { handle } = await openRegularFile(this.file);
     for await (const chunk of handle.createReadStream({ start: Math.max(0, offset - 1), end: offset + length })) {
       hash.update(chunk);
     }
@@ -55,7 +55,8 @@ export async function scanCompleteJsonl(
   filePath: string,
   fromOffset: number,
   consume: (record: unknown, offset: number, line: Buffer) => void | Promise<void>,
-  maxLineBytes: number = MAX_JSONL_RECORD_BYTES
+  maxLineBytes: number = MAX_JSONL_RECORD_BYTES,
+  toOffset?: number
 ): Promise<number> {
   if (!Number.isSafeInteger(fromOffset) || fromOffset < 0) {
     throw new RangeError('JSONL offset must be a non-negative safe integer.');
@@ -63,9 +64,17 @@ export async function scanCompleteJsonl(
   if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes <= 0) {
     throw new RangeError('JSONL line limit must be a positive safe integer.');
   }
-  const handle = await open(filePath, 'r');
+  if (toOffset !== undefined && (!Number.isSafeInteger(toOffset) || toOffset < 0)) {
+    throw new RangeError('JSONL end offset must be a non-negative safe integer.');
+  }
+  const { handle, stat } = await openRegularFile(filePath);
   try {
-    const { size } = await handle.stat();
+    // An asynchronous worker can open the file long after its caller sampled
+    // the file version. Never commit records past that version's boundary.
+    const size = toOffset ?? stat.size;
+    if (size > stat.size) {
+      throw new JsonlReadError('JSONL_TRUNCATED', `JSONL file was truncated below snapshot end ${size}: ${filePath}`);
+    }
     if (size < fromOffset) {
       throw new JsonlReadError('JSONL_TRUNCATED', `JSONL file was truncated below committed offset ${fromOffset}: ${filePath}`);
     }
@@ -173,10 +182,8 @@ export interface JsonlTailOptions {
    */
   toOffset?: number;
   /**
-   * Treat `fromOffset` as an arbitrary byte position rather than a known line
-   * boundary: bytes up to the first newline are discarded instead of being
-   * parsed as a truncated record. Required for tail reads, which would
-   * otherwise report the leading fragment as a malformed line.
+   * For arbitrary tail offsets, sample one preceding byte outside the content
+   * budget. Discard the first fragment only if it starts within a line.
    */
   alignToLineStart?: boolean;
 }
@@ -187,9 +194,8 @@ export async function readCompleteJsonl<T>(filePath: string, fromOffset: number,
   if (options.batchBytes !== undefined && (!Number.isSafeInteger(options.batchBytes) || options.batchBytes <= 0)) {
     throw new RangeError('JSONL batchBytes must be a positive safe integer.');
   }
-  const handle = await open(filePath, 'r');
+  const { handle, stat: { size: fileSize } } = await openRegularFile(filePath);
   try {
-    const { size: fileSize } = await handle.stat();
     const truncated = fileSize < fromOffset;
     const startOffset = truncated ? 0 : fromOffset;
     const requestedEnd = options.toOffset !== undefined
@@ -236,11 +242,15 @@ export async function readCompleteJsonl<T>(filePath: string, fromOffset: number,
         hasMore: endOffset < fileSize,
       };
     }
-    // A tail read starts mid-record; those leading bytes belong to a line
-    // whose beginning was never read, so they are dropped rather than parsed.
-    const scanStart = options.alignToLineStart && startOffset > 0
-      ? bytes.indexOf(0x0a) + 1
-      : 0;
+    // A bounded tail can land exactly on the start of a complete record.
+    // Only discard leading bytes when the preceding byte was not a newline.
+    let scanStart = 0;
+    if (options.alignToLineStart && startOffset > 0) {
+      const previous = Buffer.allocUnsafe(1);
+      const { bytesRead } = await handle.read(previous, 0, 1, startOffset - 1);
+      if (bytesRead !== 1) throw new Error(`Unexpected end of JSONL file before offset ${startOffset}.`);
+      if (previous[0] !== 0x0a) scanStart = bytes.indexOf(0x0a) + 1;
+    }
     const committed = bytes.subarray(scanStart, finalNewlineIndex + 1);
     const records: T[] = [];
     let malformedLines = 0;

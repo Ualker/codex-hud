@@ -85,7 +85,11 @@ try {
   assert.doesNotMatch(frame(idle, 'standard'), /exit 7/);
   fs.appendFileSync(file, start('next'));
   const next = await parser.parse();
-  assert.deepEqual(next.toolActivity.turn, { calls: 0, partial: false });
+  assert.deepEqual(next.toolActivity.turn, { calls: 0, partial: false,
+    timing: { startedAtMs: now, endedAtMs: undefined, toolMs: 0, partial: false } });
+  assert.deepEqual(next.toolActivity.recentFailures, [{
+    name: 'exec', summary: 'npm test', endedAtMs: failedAt, exitCode: 7, turnId: 'first',
+  }]);
   assert.doesNotMatch(frame(next, 'coexist'), /exit 7|13 tool calls/);
   fs.appendFileSync(file, success('new', 'pytest -q') + success('new2', 'pytest -v'));
   const recent = await parser.parse();
@@ -136,10 +140,12 @@ try {
     item('function_call_output', 'large', { output: 'x'.repeat(2_400_000) }) +
     event('token_count', {}) + success('latest', 'pytest'));
   const partial = await read();
-  assert.deepEqual(partial.toolActivity.turn, { calls: 1, partial: true });
+  assert.deepEqual(partial.toolActivity.turn, { calls: 1, partial: true,
+    timing: { startedAtMs: now - 600, endedAtMs: undefined, toolMs: 200, partial: false } });
   assert.match(stripAnsi(renderTurnActivityLine(partial.turnActivity, 120, now, 0, partial.toolActivity.turn)), /≥1 tool call this turn/);
   fs.appendFileSync(file, start('tail') + success('after', 'git log'));
-  assert.deepEqual((await read()).toolActivity.turn, { calls: 1, partial: false });
+  assert.deepEqual((await read()).toolActivity.turn, { calls: 1, partial: false,
+    timing: { startedAtMs: now - 200, endedAtMs: undefined, toolMs: 100, partial: false } });
   console.log('test-tool-turn-summary: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

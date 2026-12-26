@@ -20,24 +20,18 @@ function hitTest(column: number, row: number) {
 /** Dispatch in stream order. A click or view change and a trailing Enter
  * must never activate an unrelated target in the newly painted view. */
 export function createHudInput(handlers: InputHandlers) {
-  let skipEnter = false;
-  let switchedView = false;
+  let guardEnter = false;
   let wheel = 0;
   const edit = (editor: LineEditor, key: string): void => {
     const action = editor.input(key);
-    if (action && action !== 'switch') skipEnter = true;
     if (action === 'switch') {
-      switchedView = true;
+      guardEnter = true;
       handlers.key('\u0014');
     } else handlers.edited(action);
   };
   const reader = createTerminalReader(token => {
-    // Suppress only an Enter adjacent to Ctrl+T, including a split read.
-    // Scrolling or filtering explicitly selects a new target. Extending
-    // this guard on each read used to swallow Enter during fast navigation.
-    const enter = token === '\r' || token === '\n';
-    const trailingEnter = switchedView && enter;
-    if (token !== '\x1b[I' && token !== '\x1b[O') switchedView = false;
+    // Guard an adjacent Enter after a click or view switch. Read boundaries
+    // are irrelevant. CRLF was folded by the reader, two CRs are two keys.
     if (token.startsWith('\x1b[<')) {
       if (handlers.editor()) return;
       const intent = interpretMouseInput(token, hitTest);
@@ -45,12 +39,14 @@ export function createHudInput(handlers: InputHandlers) {
       // Only coalesce scaled wheel notches. Presses are distinct even if
       // two presses and their releases arrive in the same terminal read.
       wheel = intent.wheel;
-      skipEnter = true;
+      guardEnter = !!intent.click;
       revealStatusHint();
       handlers.mouse(intent);
       return;
     }
     wheel = 0;
+    const trailingEnter = guardEnter && (token === '\r' || token === '\n');
+    if (token !== '\x1b[I' && token !== '\x1b[O') guardEnter = false;
     if (token !== '\x1b[O') revealStatusHint();
     const editor = handlers.editor();
     if (editor) return edit(editor, token);
@@ -59,16 +55,15 @@ export function createHudInput(handlers: InputHandlers) {
       else if (/^\x1bO[ABCD]$/.test(token)) handlers.key('\x1b[' + token[2]);
       return;
     }
-    if (trailingEnter || (skipEnter && enter)) return;
+    if (trailingEnter) return;
     // The opener and its first text can share a read. Validate just the
     // command prefix. Once an editor opens it owns the remaining text.
     const opener = token.search(/[rR/]/);
     const commands = opener < 0 ? token : token.slice(0, opener + 1);
-    if (!/^[?abcdfgijkmnpqrtuv/0-5 \r\n\u0003\u0014]+$/i.test(commands)) return;
+    if (!/^[?abcdfgijkmnpqrtuvz/0-5 \r\n\u0003\u0014]+$/i.test(commands)) return;
     for (const key of commands) {
       handlers.key(key);
-      if (key === '\u0014') switchedView = true;
-      if (/^[?abfgimpuv0-5\r\n]$/i.test(key)) skipEnter = true;
+      guardEnter = key === '\u0014';
     }
     const opened = handlers.editor();
     if (opened && commands.length < token.length) edit(opened, token.slice(commands.length));
@@ -81,13 +76,12 @@ export function createHudInput(handlers: InputHandlers) {
   });
   return {
     write(chunk: string) {
-      skipEnter = false;
       wheel = 0;
       reader.write(chunk);
     },
     flush() {
       reader.flush();
-      switchedView = false;
+      guardEnter = false;
     },
   };
 }

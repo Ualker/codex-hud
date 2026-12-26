@@ -21,6 +21,7 @@ const dateDirectory = [now.getFullYear(), String(now.getMonth() + 1).padStart(2,
 const padding = { type: 'response_item', timestamp: now.toISOString(), payload: { type: 'reasoning', encrypted_content: 'x'.repeat(8200) } };
 const open = fsp.open;
 let tailBytes = 0;
+let boundaryBytes = 0;
 let unreadable;
 try {
   const files = Array.from({ length: 24 }, (_, i) => {
@@ -33,9 +34,12 @@ try {
     const handle = await open(file, ...args);
     if (file.endsWith('.jsonl')) {
       const read = handle.read.bind(handle);
+      const boundary = (await handle.stat()).size - 256 * 1024 - 1;
       handle.read = async (...params) => {
         const result = await read(...params);
-        tailBytes += result.bytesRead;
+        // The single preceding byte proves whether the tail starts on a line.
+        if (params[3] === boundary && params[2] === 1) boundaryBytes += result.bytesRead;
+        else tailBytes += result.bytesRead;
         return result;
       };
     }
@@ -46,9 +50,12 @@ try {
   const firstHud = new AccountQuota('empty', () => files[0]);
   assert.equal(await firstHud.refresh(), null);
   assert.equal(tailBytes, 24 * 256 * 1024);
-  tailBytes = 0;
+  assert.equal(boundaryBytes, 24, 'one alignment byte per file, outside the 256 KiB content budget');
+  tailBytes = boundaryBytes = 0;
   assert.equal(await findLatestAccountRateLimits(files), null);
   assert.equal(tailBytes, 0, 'an unscoped scan reuses verified file versions even after the shared result expires');
+
+  assert.equal(boundaryBytes, 0, 'cache hits do not read the alignment byte');
 
   const module = new URL('../../dist/collectors/account-quota.js', import.meta.url).href;
   const peer = execFileSync(process.execPath, ['--input-type=module', '-e', `
@@ -74,6 +81,7 @@ try {
   const recovered = await new AccountQuota('empty', () => files[0]).refresh();
   assert.equal(recovered.limits.primary.used_percent, 99, 'another HUD retries after a read error at the same file version');
   assert.equal(tailBytes, 256 * 1024, 'only the appended file needed another tail read');
+  assert.equal(boundaryBytes, 1, 'only the changed file requires a fresh alignment check');
   console.log('test-account-quota-empty-scan: PASS');
 } finally {
   fsp.open = open;

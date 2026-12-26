@@ -1,3 +1,4 @@
+import { readTextSync } from '../utils/regular-file.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -55,7 +56,7 @@ function fleetCursors(): Map<string, VerifiedCursor> | undefined {
 
   const cursors = new Map<string, VerifiedCursor>();
   try {
-    const entries = asRecord(JSON.parse(fs.readFileSync(file, 'utf8')));
+    const entries = asRecord(JSON.parse(readTextSync(file)));
     for (const [rollout, value] of Object.entries(entries ?? {})) {
       const cursor = readCursor(value, cached?.file === file ? cached.cursors.get(rollout) : undefined);
       if (cursor) cursors.set(rollout, cursor);

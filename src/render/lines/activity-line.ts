@@ -8,7 +8,6 @@ import {
   theme,
   colors,
   remainingBar,
-  getContextColor,
   inlineSeparator,
   icons,
   getSpinnerFrame,
@@ -29,6 +28,7 @@ import type {
   TurnActivity,
 } from '../../types.js';
 import { quotaFreshness, renderCompactAlerts } from './quota-line.js';
+import { renderRemainingContext } from './identity-line.js';
 import { hudDetailsExpanded } from '../detail-level.js';
 import { isExecutionTool } from '../../utils/tool-names.js';
 import { extractCommandHead } from '../../utils/command-head.js';
@@ -123,44 +123,69 @@ function renderAgentRow(
   return truncateAnsi(color(plain), width);
 }
 
-function renderAgentActivityRow(row: AgentActivityRow, width: number, nowMs: number, showActivity: boolean): string {
-  const safeLabel = sanitizeTerminalText(row.label) || 'agent';
-  if (row.status === 'tracking-error') {
-    return renderAgentRow(icons.cross, safeLabel, text(' tracking error', ' 跟踪异常'), theme.error, width);
+type TreeAgent = NonNullable<AgentActivity['tree']>[number];
+
+function agentAction(row: TreeAgent): string {
+  if (row.status === 'idle') return text('Idle', '空闲');
+  switch (row.lastAction) {
+    case 'started': return text('Started', '已启动');
+    case 'thinking': return text('Thinking', '思考中');
+    case 'responding': return text('Responding', '回复中');
+    case 'completed': return text('Completed', '已完成');
+    case 'tool-call':
+    case 'tool-result': {
+      const action = row.lastAction === 'tool-call' ? text('Tool', '执行') : text('Result', '返回');
+      const tool = row.toolName && toolDetailsMode() !== 'off' ? sanitizeTerminalText(row.toolName) : '';
+      return tool ? action + ' ' + tool : action;
+    }
+    default: return row.status === 'starting' ? text('Starting', '启动中') : '';
   }
+}
+
+function renderAgentActivityRow(row: AgentActivityRow | TreeAgent, width: number, nowMs: number, showActivity: boolean): string {
+  const safeLabel = sanitizeTerminalText(row.label) || text('agent', '子代理');
+  const depth = 'depth' in row ? Math.floor(row.depth) : 0;
+  const prefix = depth > 0 ? ' '.repeat(Math.min((depth - 1) * 2, Math.floor(width / 4), 16)) + icons.descendant + ' ' : '';
+  if (row.status === 'tracking-error') {
+    return renderAgentRow(prefix + icons.cross, safeLabel, text(' tracking error', ' 跟踪异常'), theme.error, width);
+  }
+  const idle = row.status === 'idle';
   // Unknown upstream statuses or a missing/invalid timer degrade to a visible
   // error row. Throwing here would fail renderHud every frame and blank the
   // whole HUD over one bad rollout record.
-  if (
-    (row.status !== 'starting' && row.status !== 'running') ||
-    !row.elapsedStartedAt ||
-    !Number.isFinite(row.elapsedStartedAt.getTime())
-  ) {
-    return renderAgentRow(icons.cross, safeLabel, text(' display error', ' 显示异常'), theme.error, width);
+  const timerInvalid = row.elapsedStartedAt ? !Number.isFinite(row.elapsedStartedAt.getTime()) : !('depth' in row);
+  if (!idle && (timerInvalid || (row.status !== 'starting' && row.status !== 'running'))) {
+    return renderAgentRow(prefix + icons.cross, safeLabel, text(' display error', ' 显示异常'), theme.error, width);
   }
 
-  const spinner = getSpinnerFrame();
-  const elapsed = formatAgentElapsed(row.elapsedStartedAt, nowMs);
-  const descendants = row.activeDescendantCount > 0
+  const spinner = prefix + (idle ? icons.pending : getSpinnerFrame());
+  const style = idle ? colors.dim : theme.agentRunning;
+  const elapsed = !idle && row.elapsedStartedAt ? ' ' + formatAgentElapsed(row.elapsedStartedAt, nowMs) : '';
+  const descendants = 'activeDescendantCount' in row && row.activeDescendantCount > 0
     ? ` ${icons.descendant}${row.activeDescendantCount}`
     : '';
-  const suffix = ` ${elapsed}${descendants}`;
+  const suffix = elapsed + descendants;
+  if (!showActivity) return renderAgentRow(spinner, safeLabel, suffix, style, width);
+  const action = 'depth' in row ? agentAction(row) : '';
+  const minimumWidth = visualLength(spinner + suffix) + 1 + Math.min(visualLength(safeLabel), 12);
   // Elapsed time and silence answer different questions. Do not imply that
   // a quiet agent has stalled, or sacrifice its name just to show two clocks.
-  if (showActivity && row.lastActivityAt && Number.isFinite(row.lastActivityAt.getTime())) {
+  if (row.lastActivityAt && Number.isFinite(row.lastActivityAt.getTime())) {
     const age = formatAgentElapsed(row.lastActivityAt, nowMs);
-    const minimumWidth = visualLength(spinner + suffix) + 1 + Math.min(visualLength(safeLabel), 12);
+    const full = text(` · last activity ${age} ago`, ` · 最近活动 ${age} 前`);
     const note = [
-      text(` · last activity ${age} ago`, ` · 最近活动 ${age} 前`),
+      ...(action ? [' · ' + action + full, ' · ' + action + text(` ${age} ago`, ` ${age} 前`)] : []),
+      full,
       text(` · ${age} ago`, ` · ${age} 前`),
       text(` ${age} ago`, ` ${age} 前`),
     ].find(clue => visualLength(clue) + minimumWidth <= width);
     if (note) {
-      const status = renderAgentRow(spinner, safeLabel, suffix, theme.agentRunning, width - visualLength(note));
+      const status = renderAgentRow(spinner, safeLabel, suffix, style, width - visualLength(note));
       return status + colors.dim(note);
     }
   }
-  return renderAgentRow(spinner, safeLabel, suffix, theme.agentRunning, width);
+  const detail = action && minimumWidth + 3 + visualLength(action) <= width ? ' · ' + action : '';
+  return renderAgentRow(spinner, safeLabel, suffix + detail, style, width);
 }
 
 export function renderAgentLines(
@@ -173,9 +198,10 @@ export function renderAgentLines(
     return [];
   }
   if (agentActivity.rootTrackingError) {
-    return [renderAgentRow(icons.cross, 'agent', text(' tracking error', ' 跟踪异常'), theme.error, width)];
+    return [renderAgentRow(icons.cross, text('agent', '子代理'), text(' tracking error', ' 跟踪异常'), theme.error, width)];
   }
-  return agentActivity.rows.map((row) => renderAgentActivityRow(row, width, nowMs, showActivity));
+  const rows = showActivity && agentActivity.tree?.length ? agentActivity.tree : agentActivity.rows;
+  return rows.map((row) => renderAgentActivityRow(row, width, nowMs, showActivity));
 }
 
 /**
@@ -271,7 +297,7 @@ interface ToolCallGroup extends ToolCall {
   combinedDuration?: number;
 }
 
-function formatToolDuration(durationMs: number): string {
+export function formatToolDuration(durationMs: number): string {
   if (durationMs < 1000) {
     return `${Math.max(0, Math.round(durationMs))}ms`;
   }
@@ -494,19 +520,20 @@ function plural(count: number, noun: string): string {
   return count === 1 ? noun : `${noun}s`;
 }
 
-const COLLECTOR_LABELS: Record<string, string> = {
+export const COLLECTOR_LABELS: Record<string, string> = {
   git: text('git status', 'Git 状态'),
   rollout: text('session log', '会话日志'),
   agents: text('agent tracking', '子代理跟踪'),
   session: text('session binding', '会话绑定'),
   publication: text('overview sync', '总览同步'),
   environment: text('project scan', '项目扫描'),
+  project: text('project', '项目'),
   config: text('Codex config', 'Codex 配置'),
   overview: text('session overview', '会话总览'),
   renderer: text('HUD display', 'HUD 显示'),
 };
 
-const COLLECTOR_ERROR_HINTS = {
+export const COLLECTOR_ERROR_HINTS = {
   'missing-file': text('file missing', '文件缺失'),
   'access-denied': text('permission denied', '权限不足'),
   'invalid-log': text('invalid log', '日志损坏'),
@@ -622,7 +649,8 @@ function describeUnknownRecords(
     .filter(Boolean);
   const named = names.slice(0, MAX_NAMED_UNKNOWN_TYPES);
   const suffix = names.length > named.length ? ', …' : '';
-  return `${total} unrecognized Codex ${plural(total, 'record')}: ${named.join(', ')}${suffix}`;
+  return text(`${total} unrecognized Codex ${plural(total, 'record')}: `, `${total} 条未知 Codex 记录 · `) +
+    named.join(', ') + suffix;
 }
 
 /**
@@ -668,7 +696,9 @@ export function renderNoteLine(
     : null;
   const nested = data.protocolHealth && Object.keys({...data.protocolHealth.unknownResponseTypes,...data.protocolHealth.unknownEventTypes}).length > 0;
   if (protocolNote && (hudDetailsExpanded() || !nested)) {
-    notes.push(hudDetailsExpanded() ? protocolNote : `Protocol notice · ${Object.keys(data.protocolHealth!.unknownTopLevelTypes).length} ${plural(Object.keys(data.protocolHealth!.unknownTopLevelTypes).length, 'type')} · d details`);
+    const types = Object.keys(data.protocolHealth!.unknownTopLevelTypes).length;
+    notes.push(hudDetailsExpanded() ? protocolNote : text(`Protocol notice · ${types} ${plural(types, 'type')} · d details`,
+      `协议提示 · ${types} 种未知类型 · d 详情`));
   }
   if (hudDetailsExpanded() && data.rateLimitsObservedAt) {
     notes.push(quotaFreshness(data));
@@ -676,7 +706,7 @@ export function renderNoteLine(
   const slowest = data.slowProbes?.[0];
   if (slowest) {
     notes.push(
-      `probes slow · ${sanitizeTerminalText(slowest.name)} ${formatToolDuration(slowest.ms)}`
+      `${text('probes slow', '探测缓慢')} · ${sanitizeTerminalText(slowest.name)} ${formatToolDuration(slowest.ms)}`
     );
   }
   if (notes.length === 0) {
@@ -694,7 +724,7 @@ export function visibleToolActivity(data: HudData, nowMs: number): ToolActivity 
   const { turn, recentCalls } = activity;
   const runningCalls = activity.runningCalls ?? recentCalls.filter(call => call.status === 'running');
   const current = turn ? recentCalls.slice(Math.max(0, recentCalls.length - turn.calls)) : recentCalls;
-  const full = hudDetailsExpanded();
+  const full = !data.focusMode && hudDetailsExpanded();
   const history = full ? current.filter(call => call.status !== 'running') : [];
   // Older logs without a start marker can only supply the bounded history.
   const failure = turn ? turn.lastFailure : [...current].reverse().find(call => call.status === 'error');
@@ -780,8 +810,8 @@ function isSessionCwd(
 
 function yieldedTarget({ result }: ToolCall): string | undefined {
   if (result?.kind !== 'yielded') return undefined;
-  if (result.cellId) return `cell ${sanitizeTerminalText(result.cellId)}`;
-  if (result.sessionId) return `session ${sanitizeTerminalText(result.sessionId)}`;
+  if (result.cellId) return text('cell ', '执行单元 ') + sanitizeTerminalText(result.cellId);
+  if (result.sessionId) return text('session ', '会话 ') + sanitizeTerminalText(result.sessionId);
   return undefined;
 }
 
@@ -811,7 +841,7 @@ function renderToolCallDetail(
 
   // A group already has one live marker next to its running/paused count.
   const repeated = 'count' in call && call.count > 1;
-  const safeName = sanitizeTerminalText(call.name) || 'tool';
+  const safeName = sanitizeTerminalText(call.name) || text('tool', '工具');
   const name = repeated ? `${safeName} ${icons.multiply}${call.count}` : safeName;
   const prefix = grouped && status === 'running' ? name : `${icon} ${name}`;
   // The active marker/name is accented; the command itself uses the normal
@@ -839,7 +869,7 @@ function renderToolCallDetail(
     : repeated ? call.combinedDuration : call.result?.wallTimeMs ?? call.duration;
   const duration =
     durationMs !== undefined && Number.isFinite(durationMs)
-    ? formatToolDuration(durationMs) + (repeated ? ' total' : '')
+      ? formatToolDuration(durationMs) + (repeated ? text(' total', ' 合计') : '')
       : undefined;
   const result = call.result?.kind === 'exited' && call.result.exitCode !== undefined
     ? `exit ${call.result.exitCode}`
@@ -963,7 +993,7 @@ function renderToolGroup(group: ToolCallGroup): string {
   const detail = head ? ` (${truncate(head, 24)})` : '';
   const target = yieldedTarget(group);
   const duration = group.count > 1 && group.combinedDuration !== undefined
-    ? ` ${formatToolDuration(group.combinedDuration)} total` : '';
+    ? ` ${formatToolDuration(group.combinedDuration)}${text(' total', ' 合计')}` : '';
   return colorFn(`${icon} ${group.name}${count}`) + colors.dim(detail + (target ? ' ' + target : '') + duration);
 }
 
@@ -1047,8 +1077,9 @@ export function renderToolsLine(
     // Reserve one cell on 2-9 tools so 9 -> 10 never shifts following tool cells,
     // while keeping a single space between `running` and `·`.
     const countPad = running.length > 1 && running.length < 10 && width >= 60 ? ' ' : '';
+    const activity = text(`${plural(running.length, 'tool')} ${paused ? 'paused' : 'running'}`, `个工具${paused ? '已暂停' : '运行中'}`);
     const summary = running.length
-      ? runningColor(`${paused ? icons.pause : getSpinnerFrame()} ${countPad}${running.length} ${plural(running.length, 'tool')} ${paused ? 'paused' : 'running'}`)
+      ? runningColor(`${paused ? icons.pause : getSpinnerFrame()} ${countPad}${running.length} ${activity}`)
       : '';
     const failure = reversedFinished.find((call) => call.status === 'error');
     if (hideDetails) return joinToolParts([
@@ -1079,7 +1110,7 @@ export function renderToolsLine(
   const totalPart =
     toolActivity.totalCalls > toolActivity.recentCalls.length && (width >= 60 || detailedFinished?.status !== 'error')
       ? colors.dim(
-          `(${partialHistory ? icons.atLeast : ''}${toolActivity.totalCalls} total)`
+          `(${partialHistory ? icons.atLeast : ''}${toolActivity.totalCalls} ${text('total', '次调用')})`
         )
       : null;
 
@@ -1146,7 +1177,8 @@ export function renderToolsLine(
  */
 export function renderTodosLine(
   planProgress: PlanProgress | undefined,
-  width: number = Number.POSITIVE_INFINITY
+  width: number = Number.POSITIVE_INFINITY,
+  showHistory = true
 ): string | null {
   if (!planProgress) {
     return null;
@@ -1178,7 +1210,7 @@ export function renderTodosLine(
   }
 
   // Recent completed steps (last 2)
-  const completedSteps = planProgress.steps.filter(s => s.status === 'completed').slice(-2);
+  const completedSteps = showHistory ? planProgress.steps.filter(s => s.status === 'completed').slice(-2) : [];
   for (const step of completedSteps) {
     const stepText = truncate(sanitizeTerminalText(step.step), completedStepCap);
     parts.push(theme.planStepCompleted(`${icons.check} ${stepText}`));
@@ -1277,14 +1309,15 @@ export function renderTokenLine(
   // Protect the numeric capacity and compact count before spending cells on
   // the bar or the equivalent token count. This also works on 24-40 columns.
   const contextCell = (percent: number, remainingTokens: number): string => {
-    const percentDisplay = getContextColor(percent)(`${Math.max(0, 100 - percent)}% left`);
-    const label = colors.dim('Ctx: ');
+    const percentDisplay = renderRemainingContext(percent);
+    const label = colors.dim(text('Ctx: ', '上下文 '));
     const bar = remainingBar(percent, barWidth);
     const candidates = [
       `${label}${bar} ${percentDisplay} ${colors.dim(`(${formatTokenCount(remainingTokens)})`)}`,
       `${label}${bar} ${percentDisplay}`,
       `${label}${remainingBar(percent, 4)} ${percentDisplay}`,
       `${label}${percentDisplay}`,
+      percentDisplay,
     ];
     const available = width - (compactPart ? visualLength(compactPart) + visualLength(tokenSeparator) : 0);
     return candidates.find((candidate) => visualLength(candidate) <= available) ?? candidates[candidates.length - 1];
@@ -1295,7 +1328,7 @@ export function renderTokenLine(
   }
 
   // A compact HUD keeps capacity; full details expose per-call and total spend.
-  const showTokenDetails = hudDetailsExpanded() || parts.length === 0;
+  const showTokenDetails = (!data.focusMode && hudDetailsExpanded()) || parts.length === 0;
   if (usage && showTokenDetails) {
     const cachedInput = usage.cached_input_tokens ?? 0;
     const nonCachedInput = Math.max(0, (usage.input_tokens ?? 0) - cachedInput);
@@ -1303,23 +1336,23 @@ export function renderTokenLine(
     // A user turn can contain many model requests. last_token_usage is only
     // the latest request, never the aggregate spend of that user turn.
     if (usage.total_tokens != null) {
-      tokensPart = colors.dim(`${data.tokenUsage?.last_token_usage ? 'Last call' : 'Total'}: `) +
+      tokensPart = colors.dim(data.tokenUsage?.last_token_usage ? text('Last call: ', '上次调用 ') : text('Total: ', '合计 ')) +
         theme.tokenCount(formatTokenCount(usage.total_tokens));
       parts.push(tokensPart);
     }
 
     const breakdown: string[] = [];
     if (nonCachedInput > 0) {
-      breakdown.push(`in: ${formatTokenCount(nonCachedInput)}`);
+      breakdown.push(text('in: ', '输入 ') + formatTokenCount(nonCachedInput));
     }
     if (cachedInput > 0) {
-      breakdown.push(`cache: ${formatTokenCount(cachedInput)}`);
+      breakdown.push(text('cache: ', '缓存 ') + formatTokenCount(cachedInput));
     }
     if (usage.output_tokens && usage.output_tokens > 0) {
-      breakdown.push(`out: ${formatTokenCount(usage.output_tokens)}`);
+      breakdown.push(text('out: ', '输出 ') + formatTokenCount(usage.output_tokens));
     }
     if (usage.reasoning_output_tokens && usage.reasoning_output_tokens > 0) {
-      breakdown.push(`reason: ${formatTokenCount(usage.reasoning_output_tokens)}`);
+      breakdown.push(text('reason: ', '推理 ') + formatTokenCount(usage.reasoning_output_tokens));
     }
 
     if (breakdown.length > 0) {
@@ -1338,7 +1371,7 @@ export function renderTokenLine(
     sessionTotal > (usage?.total_tokens ?? 0)
   ) {
     totalPart =
-      colors.dim('Total: ') +
+      colors.dim(text('Total: ', '合计 ')) +
       theme.tokenCount(`${atLeast}${formatTokenCount(sessionTotal)}`);
     parts.push(totalPart);
   }
@@ -1405,17 +1438,18 @@ function buildSessionDetailParts(
     session?.cwd || data.project.cwd
   );
   if (cwd) {
+    const directoryLabel = text('Dir: ', '目录 ');
     const home = process.env.HOME || '';
     let displayPath = cwd;
     if (home && cwd.startsWith(home)) {
       displayPath = '~' + cwd.slice(home.length);
     }
     if (Number.isFinite(width)) {
-      const pathWidth = Math.max(1, width - visualLength('Dir: '));
+      const pathWidth = Math.max(1, width - visualLength(directoryLabel));
       displayPath = truncateStart(displayPath, pathWidth);
     }
     const directoryPart =
-      colors.dim('Dir: ') + osc8Link(theme.value(displayPath), fileUrl(cwd));
+      colors.dim(directoryLabel) + osc8Link(theme.value(displayPath), fileUrl(cwd));
     if (
       Number.isFinite(width) &&
       visualLength(directoryPart) >= width
@@ -1430,7 +1464,7 @@ function buildSessionDetailParts(
   if (session?.id) {
     const id = sanitizeTerminalText(session.id);
     sessionPart = staleCell(
-      colors.dim('Session: ') +
+      colors.dim(text('Session: ', '会话 ')) +
         colors.dim(abbreviateSessionId ? formatSessionId(id) : id)
     );
     optionalParts.push(sessionPart);
@@ -1448,7 +1482,7 @@ function buildSessionDetailParts(
   // Show model provider if available
   if (session?.modelProvider) {
     optionalParts.push(staleCell(
-      colors.dim('Provider: ') +
+      colors.dim(text('Provider: ', '服务商 ')) +
       theme.value(sanitizeTerminalText(session.modelProvider))
     ));
   }

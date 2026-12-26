@@ -50,4 +50,13 @@ def darwin():
 
 if __name__ == "__main__":
     sample = {"darwin": darwin, "linux": linux}[sys.platform]()
-    print(json.dumps([sample(int(pid)) for pid in sys.argv[1:]]))
+    available = sys.argv[1:2] == ["--available"]
+    results = []
+    for pid in sys.argv[2 if available else 1:]:
+        try:
+            results.append(sample(int(pid)))
+        except (OSError, IndexError, ValueError):
+            if not available:
+                raise
+            results.append(None)
+    print(json.dumps(results))

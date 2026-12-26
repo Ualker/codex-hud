@@ -1,3 +1,4 @@
+import { openInputSync, readInputSync } from '../utils/regular-file.js';
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
@@ -52,6 +53,7 @@ export function setSqliteDeepIdle(idle: boolean): void {
 const pending = new Map<number, Pending>();
 
 interface WorkerResources {
+  cpuMs?: number;
   sampledAt: number;
   heapUsedMiB: number;
   heapTotalMiB: number;
@@ -194,6 +196,7 @@ function readHeader(file: string, size: number) {
   let fd: number | undefined;
   try {
     const stat = fs.statSync(file, { bigint: true });
+    if (!stat.isFile()) return null;
     const identity = fileIdentity(stat);
     const contentVersion = `${identity}:${stat.size}:${stat.mtimeNs}`;
     const version = `${contentVersion}:${stat.ctimeNs}`;
@@ -204,7 +207,7 @@ function readHeader(file: string, size: number) {
       if (files && files.size >= MAX_HEADER_FILES) {
         return { identity, version, bytes: undefined };
       }
-      fd = fs.openSync(file, 'r');
+      fd = openInputSync(file);
       // A rename can race open(). Keep an unverified descriptor until
       // worker exit too, but never reuse it as the original inode.
       files?.set(String(fd), fd);
@@ -213,7 +216,7 @@ function readHeader(file: string, size: number) {
       files?.set(identity, fd);
     }
     const bytes = Buffer.alloc(size);
-    const count = fs.readSync(fd, bytes, 0, size, 0);
+    const count = readInputSync(fd, bytes, 0);
     return { identity, version, contentVersion, bytes: bytes.subarray(0, count) };
   } catch { return null; }
   finally { if (!files && fd !== undefined) fs.closeSync(fd); }

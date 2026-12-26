@@ -1,5 +1,6 @@
 /** One complete SGR mouse report from the terminal decoder. */
-export type MouseControl = 'view' | 'help' | 'attention' | { id: string; tmuxSession?: string };
+export type MouseControl = 'view' | 'help' | 'attention' | { historyIndex: number } |
+  { id: string; tmuxSession?: string; tmuxPane?: string };
 type HitTest = (column: number, row: number) => MouseControl | null;
 
 export interface MouseIntent {

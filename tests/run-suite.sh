@@ -36,16 +36,37 @@ if [[ "${#files[@]}" -eq 0 ]]; then
     exit 1
 fi
 
+summary="${GITHUB_STEP_SUMMARY:-}"
+if [[ -n "$summary" ]]; then
+    printf '### %s tests\n\n| File | Group | Seconds | Exit |\n|---|---|---:|---:|\n' "$suite" >> "$summary"
+fi
 for file in "${files[@]}"; do
     echo "==> $file"
+    started=$SECONDS
+    rc=0
     case "$file" in
         *.mjs)
             # Snapshot fixtures expect complete pipe frames. Real terminal tests
             # allocate their own tmux panes or explicitly emulate a TTY.
-            node "$file" | cat
+            node "$file" | cat || rc=$?
             ;;
         *.sh)
-            bash "$file"
+            bash "$file" || rc=$?
             ;;
     esac
+    elapsed=$((SECONDS - started))
+    case "$file" in
+        *reload*|*concurrent*|*race*|*navigation*|*generation*|*ownership*) group=timing ;;
+        *) group=general ;;
+    esac
+    if [[ -n "$summary" ]]; then
+        # Never echo fixture content, tmux names, process arguments or paths.
+        name="${file##*/}"
+        [[ "$name" =~ ^[a-zA-Z0-9_.-]+$ ]] || name=other
+        printf '| %s | %s | %s | %s |\n' "$name" "$group" "$elapsed" "$rc" >> "$summary"
+    fi
+    if (( elapsed >= 2 || rc != 0 )); then
+        printf '    [%s] %ss, exit %s\n' "$group" "$elapsed" "$rc"
+    fi
+    if (( rc != 0 )); then exit "$rc"; fi
 done

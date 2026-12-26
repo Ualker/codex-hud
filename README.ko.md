@@ -15,7 +15,9 @@
 
 이 포크는 macOS와 Linux를 지원합니다. Windows / WSL은 미검증입니다.
 
-`b` 키로 이전 세션에 돌아가고 `v` 키로 HUD를 접거나 복원합니다. `CODEX_HUD_LANG=zh`로 중국어 UI를 선택할 수 있습니다. `codex-hud --doctor --share`는 공유용 통계만 로컬에 출력합니다.
+`b` 키로 이전 세션에 돌아갑니다. `B` 로 이 클라이언트에서 24시간 안에 방문한 세션을 최대 8개까지 보고 `j/k` 와 `Enter` 로 이동합니다. `v` 는 접기와 복원, `z` 는 임시 집중 모드입니다. 개요를 열면 집중 모드가 해제됩니다. `a` 는 에이전트 계층과 최근 동작, `i` 는 최근 도구 실패 5건, 소요 시간, 연결 기록과 설정 출처를 표시합니다.
+
+시작하거나 대상을 지정해 다시 불러올 때 `CODEX_HUD_TOOL_DETAILS=off` 를 명시하면 저장된 설정보다 우선합니다. `CODEX_HUD_LANG=zh`로 중국어 UI를 선택할 수 있습니다. `codex-hud --doctor --share`는 공유용 통계만 로컬에 출력합니다.
 
 [Configuration](./docs/CONFIGURATION.md) · [Troubleshooting](./docs/TROUBLESHOOTING.md) · [Changelog](./CHANGELOG.md)
 
@@ -45,9 +47,9 @@
 
 단일 화면에서 연 목록에는 다른 온라인 HUD만 표시됩니다. `f` 또는 `Esc` 로 돌아가면 기존 개요의 검색, 선택 및 필터가 복원됩니다. `u` 로 읽지 않은 항목만 표시하고 `m` 으로 읽음 상태를 전환합니다. `n/N` 으로 현재 필터 안에서 확인이 필요한 다음 또는 이전 항목을 선택하고 `Enter` 로 이동합니다.
 
-`codex-hud --reload --all-dirs --dry-run` 으로 같은 tmux 서버, 설치 경로 및 Codex 데이터 범위의 대상을 미리 확인합니다. `--dry-run` 을 빼면 다시 불러옵니다. `--outdated` 는 빌드 지문이 서로 다르다고 확인된 HUD에만 적용됩니다. 기존 버전에서 처음 업데이트할 때는 이 옵션을 빼세요.
+`codex-hud --reload --all-dirs --dry-run` 으로 같은 tmux 서버, 설치 경로 및 Codex 데이터 범위의 대상을 미리 확인합니다. `--dry-run` 을 빼면 다시 불러옵니다. `--outdated` 는 빌드 지문이 서로 다르다고 확인된 HUD에만 적용됩니다. 저장된 `PATH` 가 없는 이전 세션은 건너뜁니다. 원래 환경에서 `codex-hud --reload --target SESSION_NAME` 을 한 번 실행하세요.
 
-미리보기에서 대상 창, 빌드, 제목 공개 설정, 높이, 알림 사용 여부, Node 경로와 차단 사유를 확인할 수 있습니다. HUD 창만 닫았다면 `codex` 로 분리된 세션에 다시 연결하거나 `codex-hud --reload --target SESSION_NAME` 을 실행하세요. 기존 창과 시작 정보를 확인할 수 있으면 기본 창을 유지한 채 HUD를 복원합니다. 단일 화면에서 `i` 를 누르면 세션 연결 근거와 각 사용량 한도의 갱신 시점을 볼 수 있습니다.
+미리보기에서 대상 창, 빌드, 제목 공개 설정, 높이, 알림 사용 여부, Node 및 `PATH` 변경 여부와 차단 사유를 확인할 수 있습니다. HUD 창만 닫았다면 `codex` 로 분리된 세션에 다시 연결하거나 `codex-hud --reload --target SESSION_NAME` 을 실행하세요. 기존 창과 시작 정보를 확인할 수 있으면 기본 창을 유지한 채 HUD를 복원합니다. 단일 화면에서 `i` 를 누르면 세션 연결 근거와 각 사용량 한도의 갱신 시점을 볼 수 있습니다.
 
 ![Codex HUD — 멀티 세션 개요](./doc/fig/overview.svg)
 

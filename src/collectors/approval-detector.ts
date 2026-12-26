@@ -168,6 +168,10 @@ export class ApprovalDetector {
   private lastProbeAtMs = Number.NEGATIVE_INFINITY;
   private probeInFlight = false;
   private generation = 0;
+  private turnStartedAtMs?: number;
+  private turnId?: string;
+  private waitingSince?: number;
+  private waitedMs?: number;
 
   constructor(options: ApprovalDetectorOptions = {}) {
     this.mainPane = options.mainPane;
@@ -181,6 +185,24 @@ export class ApprovalDetector {
     return this.approvalNeeded;
   }
 
+  /** Prompt time comes from observed pane state, never the duration of a quiet command. */
+  observedWaitMs(turn: TurnActivity | null | undefined, nowMs = Date.now()): number | undefined {
+    if (!turn || turn.turnStartedAtMs !== this.turnStartedAtMs || turn.turnId !== this.turnId) return;
+    if (this.waitingSince === undefined) return this.waitedMs;
+    const end = turn.phase === 'running-tool' ? nowMs : Math.min(nowMs, dateMs(turn.lastActivityAt));
+    return (this.waitedMs ?? 0) + Math.max(0, end - this.waitingSince);
+  }
+
+  private updateWait(next: boolean, turn: TurnActivity | null | undefined, nowMs: number): void {
+    if (next === this.approvalNeeded) return;
+    if (next) this.waitingSince = nowMs;
+    else {
+      this.waitedMs = this.observedWaitMs(turn, nowMs);
+      this.waitingSince = undefined;
+    }
+    this.approvalNeeded = next;
+  }
+
   getApprovalId(): string | undefined {
     // Keep the last identity while the prompt is absent: clearing it would
     // reset the notifier's cooldown when the same prompt briefly flaps.
@@ -192,6 +214,7 @@ export class ApprovalDetector {
     this.generation++;
     this.approvalNeeded = false;
     this.approvalId = undefined;
+    this.turnStartedAtMs = this.turnId = this.waitingSince = this.waitedMs = undefined;
     this.lastProbeAtMs = Number.NEGATIVE_INFINITY;
     return changed;
   }
@@ -201,14 +224,17 @@ export class ApprovalDetector {
     input: ApprovalProbeInput,
     nowMs: number = Date.now()
   ): Promise<boolean> {
+    const turn = input.turnActivity;
+    const changedTurn = this.turnStartedAtMs !== turn?.turnStartedAtMs || this.turnId !== turn?.turnId;
+    const cleared = changedTurn && this.reset();
+    this.turnStartedAtMs = turn?.turnStartedAtMs;
+    this.turnId = turn?.turnId;
     if (!isApprovalProbeCandidate(input, nowMs, this.stallMs)) {
       if (this.probeInFlight) {
         this.generation++;
       }
-      if (!this.approvalNeeded) {
-        return false;
-      }
-      this.approvalNeeded = false;
+      if (!this.approvalNeeded) return cleared;
+      this.updateWait(false, turn, nowMs);
       return true;
     }
 
@@ -217,7 +243,7 @@ export class ApprovalDetector {
       this.probeInFlight ||
       (nowMs >= this.lastProbeAtMs && nowMs - this.lastProbeAtMs < this.probeIntervalMs)
     ) {
-      return false;
+      return cleared;
     }
 
     this.lastProbeAtMs = nowMs;
@@ -231,15 +257,13 @@ export class ApprovalDetector {
       }
       // A transient tmux timeout does not prove a previously observed prompt
       // disappeared; the structural state or a later successful probe clears it.
-      if (screen === null) {
-        return false;
-      }
+      if (screen === null) return cleared;
       const next = containsApprovalPrompt(screen);
       const nextId = next ? approvalIdentity(screen, input) : this.approvalId;
       if (next === this.approvalNeeded && nextId === this.approvalId) {
-        return false;
+        return cleared;
       }
-      this.approvalNeeded = next;
+      this.updateWait(next, turn, nowMs);
       this.approvalId = nextId;
       return true;
     } finally {

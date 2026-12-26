@@ -16,6 +16,10 @@ npm run docs:previews
 
 如果此工作树是正在使用的安装，测试会改动它的 `dist`。建议在单独副本中验证，分别设置 `HOME`、`TMPDIR`、`TMUX_TMPDIR` 和 XDG 目录，并清除继承的 `TMUX`、`TMUX_PANE`、`CODEX_HOME`、`CODEX_SESSIONS_PATH`。并行验证两个分支时使用独立的依赖目录和 tmux 服务。macOS 的 Unix socket 路径有长度限制，临时目录名应简短。
 
+The CI job summary records test filenames, elapsed seconds, exit status and a separate group for timing-sensitive cases. Reload preflight failures add pane dimensions, liveness and identity comparisons. The matrix report distinguishes jobs with no recorded steps from setup and test failures. The Linux Node 24 job compares the current build with the first parent when their dependency locks match. Timing deltas are informational.
+
+CI 按文件记录耗时、退出码和时序敏感分组。重载预检失败时，保留窗格尺寸、存活状态和进程是否一致，不写入命令或会话名。矩阵摘要区分无步骤、准备失败和测试阶段失败。Linux Node 24 在依赖锁文件一致时对比首个父提交，计时差异仅供观察。
+
 ## Regression coverage / 回归场景
 
 - The same final history must yield the same ownership and turn state across staggered reconnects, incremental appends, cold reads, malformed lines and file replacement. Verify the exit code and failed command after an intervening large record.

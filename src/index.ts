@@ -1,7 +1,10 @@
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
 import { attentionFor, peerAttention, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
-import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences,
-  isWorkingPhase, isLiveOverviewTarget, focusSession, focusPreviousSession } from './ui/state.js';
+import { COLLECTOR_TICK_MS, RefreshMetrics, type RefreshReason } from './utils/refresh-metrics.js';
+import { syncInputStats } from './utils/regular-file.js';
+import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, type PreferenceSources,
+  isWorkingPhase, isLiveOverviewTarget, focusSession, focusPreviousSession, recentSessions, cancelNavigation } from './ui/state.js';
+import type { HistoryEntry } from './ui/session-history.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
 import { setupHudInput } from './ui/input.js';
 import { LineEditor, type LineEditorAction } from './ui/line-editor.js';
@@ -70,6 +73,7 @@ import {
 import { HudFileWatcher } from './collectors/file-watcher.js';
 import {
   renderToStdout,
+  getRenderStats,
   getTerminalHeight,
   cleanupRenderer,
   invalidateRenderedFrame,
@@ -82,7 +86,7 @@ import {
   toolDetailsMode,
 } from './render/lines/activity-line.js';
 import { toggleHudDetails, setHudDetails, hudDetailsExpanded } from './render/detail-level.js';
-import { text } from './render/locale.js';
+import { settingWord, text } from './render/locale.js';
 import { HudNotifier, isCompletedTurnNotifiable, rateLimitNotificationScope, stopNotifications } from './notify.js';
 import { logHudError } from './utils/hud-log.js';
 import { recordCollectorFailure } from './utils/collector-health.js';
@@ -207,7 +211,24 @@ function noteWakeSignal(): void {
 }
 
 let uiPreferences = normalizePreferences({});
-let overlay: 'help' | 'inspection' | 'agents' | 'plan' | undefined;
+// Temporary focus never enters the tmux preference or a restored session.
+let focusMode = false;
+let preferenceSources: PreferenceSources;
+let lastPreferences = uiPreferences;
+let overlay: 'help' | 'inspection' | 'agents' | 'plan' | 'history' | undefined;
+let historyList: { entries: HistoryEntry[]; selected: number; loading: boolean } | undefined;
+let navigationGeneration = 0;
+function cancelFocus(): void {
+  navigationGeneration++;
+  cancelNavigation();
+}
+
+function inspectPreferences(): HudData['configSources'] {
+  // Never send a label, path, or list of thread IDs to the inspector.
+  return (['mode', 'details', 'tools', 'layout', 'filter', 'group', 'label', 'pinned'] as const)
+    .map(key => ({ key, source: preferenceSources[key],
+      ...(key === 'label' || key === 'pinned' ? {} : { value: uiPreferences[key] }) }));
+}
 let overlayPage = 0;
 let labelEditor: LineEditor | undefined;
 const overviewView = new OverviewView(() => showUiNotice(text('Read status not saved · this session only', '未能保存已读状态，仅本次有效')));
@@ -220,6 +241,10 @@ let preferenceSave = Promise.resolve();
 function persistUi(confirmation?: string): void {
   uiPreferences = { ...uiPreferences, mode: overviewView.peersOnly ? 'single' : displayMode,
     details: hudDetailsExpanded() ? 'full' : 'compact', tools: toolDetailsMode() };
+  for (const key of Object.keys(preferenceSources) as (keyof PreferenceSources)[]) {
+    if (JSON.stringify(lastPreferences[key]) !== JSON.stringify(uiPreferences[key])) preferenceSources[key] = 'preferences';
+  }
+  lastPreferences = { ...uiPreferences };
   const snapshot = uiPreferences;
   preferenceSave = savePreferences(HUD_TMUX_SESSION, snapshot).then(saved => {
     if (confirmation && snapshot === uiPreferences) {
@@ -237,15 +262,18 @@ function showUiNotice(message: string, short?: string): void {
 }
 
 function toggleDisplayMode(): void {
+  cancelFocus();
+  historyList = undefined;
   pendingAttention = undefined;
   noteWakeSignal();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
   overviewHiddenAt = displayMode === 'single' ? Date.now() : 0;
   if (displayMode === 'single') overviewView.closePeers();
+  else focusMode = false;
   overlay = undefined;
   labelEditor = undefined;
   overviewView.editor = undefined;
-  persistUi();
+  if (!focusMode) persistUi();
   if (overviewView.peersOnly) {
     showUiNotice(text('Esc return · n/N next/prev', 'Esc 返回 · n/N 下个/上个'));
   } else if (displayMode === 'single') {
@@ -315,6 +343,7 @@ const freshPromptDetector = new FreshPromptDetector({
 // Edge-triggered outbound notifications (CODEX_HUD_NOTIFY_CMD); inert unless
 // the user configured a command.
 const notifier = new HudNotifier();
+const refreshMetrics = new RefreshMetrics();
 
 let bindingGeneration = 0;
 let finishRolloutPaint: (() => void) | undefined;
@@ -342,7 +371,7 @@ const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
   void publishCurrentHudBinding().then(async () => {
     if (displayMode === 'overview') {
       await overviewCache.refresh(true);
-      renderNow();
+      renderNow('binding');
     }
   }).catch(() => {
     // The overview degrades to the mtime scan; never fail a binding on this.
@@ -380,7 +409,7 @@ const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
 
   rolloutParser.setRolloutPath(null);
   hudFileWatcher.setRolloutPath(null);
-  renderNow();
+  renderNow('binding');
 }, HUD_SESSION_START);
 
 const rolloutParser = new RolloutParser(10);
@@ -672,7 +701,7 @@ async function refreshPaneDetectors(deepIdle: boolean = false): Promise<void> {
       // Keep the previous overview snapshot.
     }
   }
-  renderNow();
+  renderNow('detector');
 }
 
 // Newest tool completion already reflected in the git snapshot. Codex's own
@@ -857,6 +886,12 @@ function collectData(): HudData {
     sessionLabel: uiPreferences.label,
     labelDraft: labelEditor?.value,
     labelCursor: labelEditor?.cursor,
+    focusMode,
+    configSources: overlay === 'inspection' ? inspectPreferences() : undefined,
+    sessionHistory: overlay === 'history' && historyList ? {
+      selected: historyList.selected, loading: historyList.loading,
+      entries: historyList.entries.map(({ tmuxSession, tmuxPane, at }) => ({ tmuxSession, tmuxPane, at })),
+    } : undefined,
     helpVisible: overlay === 'help',
     helpPage: overlayPage,
     inspectionVisible: overlay === 'inspection',
@@ -865,6 +900,7 @@ function collectData(): HudData {
     planPage: overlay === 'plan' ? overlayPage : undefined,
     hudSession: HUD_TMUX_SESSION,
     bindingInfo: sessionFinder.getDiagnostics(),
+    approvalWaitMs: approvalDetector.observedWaitMs(rolloutParser.getCached()?.turnActivity),
     uiNotice: Date.now() < uiNoticeUntil ? uiNotice : undefined,
     uiNoticeShort: Date.now() < uiNoticeUntil ? uiNoticeShort : undefined,
     overviewFilter: currentFilter(),
@@ -1091,6 +1127,13 @@ async function toggleCollapsed(): Promise<void> {
   }
   heightFitInFlight = true;
   try {
+    // The tmux resize hook may have unfolded the HUD after a manual drag.
+    const settings = await readPaneHeightSettings(HUD_TMUX_SESSION);
+    if (!settings) {
+      showUiNotice(text('Resize unavailable · try again', '暂时无法调整高度，请重试'));
+      return;
+    }
+    collapsedFrom = settings.collapsedFrom;
     const height = getTerminalHeight();
     const target = collapsedFrom ?? 1;
     const collapsing = collapsedFrom === undefined;
@@ -1101,6 +1144,10 @@ async function toggleCollapsed(): Promise<void> {
     }
     collapsedFrom = collapsing ? height : undefined;
     if (!collapsing) heightFit?.resizeCompleted(target, true, Date.now(), result.actualRows);
+    if (result.manualRestore) {
+      showUiNotice(text('Layout changed · drag the HUD border to resize', '布局已变化，请拖动 HUD 边框调整高度'));
+      return;
+    }
     uiNoticeUntil = 0;
     requestRender();
   } finally {
@@ -1178,6 +1225,7 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
     cadence: plan, preferences: uiPreferences, mainPane: process.env.CODEX_HUD_MAIN_PANE,
     resources: {
       rssBytes: process.memoryUsage.rss(),
+      refresh: { ...refreshMetrics.snapshot(), ...getRenderStats(), ...syncInputStats() },
       cpu: sampleCpu(), recentSqlite: recentSqliteActivity(),
       sqliteWorker: getSqliteWorkerResources(true),
       subscriptions: hudFileWatcher.getDiagnostics(),
@@ -1192,7 +1240,7 @@ async function mainLoop(): Promise<void> {
   }
 
   try {
-    const data = paintFrame();
+    const data = paintFrame('cadence');
     const plan = computeCadence();
     if (overviewHiddenAt && Date.now() - overviewHiddenAt >= 30_000 && overviewCollector.releaseIdleParsers()) {
       overviewHiddenAt = 0;
@@ -1229,6 +1277,7 @@ async function shutdown(): Promise<void> {
     return;
   }
   isShuttingDown = true;
+  cancelFocus();
   isRunning = false;
   stopNotifications();
 
@@ -1279,6 +1328,7 @@ function startCollectorTimer(): void {
   // One policy evaluation per tick, even for a busy overview. Collectors
   // remain independent so a slow subprocess never blocks another refresh.
   collectorTimer = setInterval(() => {
+    refreshMetrics.tick();
     const now = Date.now();
     const plan = computeCadence(now);
     const due = (last: number, interval: number) => now < last || now - last >= interval;
@@ -1317,20 +1367,32 @@ function startCollectorTimer(): void {
       lastDetectors = now;
       void refreshPaneDetectors(plan.deepIdle);
     }
-  }, 1000);
+  }, COLLECTOR_TICK_MS);
 }
 
 // File watchers often finish the rollout and agent scans in the same frame.
 // A keypress, resize or cadence tick consumes the pending update immediately.
 let renderTimer: NodeJS.Timeout | undefined;
 function requestRender(): void {
-  if (!renderTimer && !isShuttingDown) renderTimer = setTimeout(renderNow, 16);
+  if (isShuttingDown) return;
+  if (renderTimer) refreshMetrics.merge();
+  else renderTimer = setTimeout(() => renderNow('collector'), 16);
 }
 
-function paintFrame(): HudData {
-  if (renderTimer) clearTimeout(renderTimer);
+function paintFrame(reason: RefreshReason): HudData {
+  refreshMetrics.record(reason);
+  if (renderTimer) {
+    if (reason !== 'collector') refreshMetrics.merge();
+    clearTimeout(renderTimer);
+  }
   renderTimer = undefined;
   const data = collectData();
+  // A refresh may have retired a target or advanced the attention queue.
+  // Paint the new identity in the very frame that observed the change.
+  if (data.overview) {
+    data.overviewSelectionId = overviewView.selectedId;
+    data.overviewSearchSelectionId = overviewView.searchPickedId;
+  }
   // A row can acquire a title one pass before its status. Retry n/N once
   // after the view has ordered the new rows, before painting the selection.
   if (pendingAttention && data.overview && overviewCache.get() !== pendingAttention.snapshot) {
@@ -1359,10 +1421,10 @@ function paintFrame(): HudData {
   return data;
 }
 
-function renderNow(): void {
+function renderNow(reason: RefreshReason = 'interaction'): void {
   if (isShuttingDown) return;
   try {
-    paintFrame();
+    paintFrame(reason);
   } catch (error) {
     recordCollectorError('renderer', error);
     renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error');
@@ -1437,7 +1499,8 @@ function overviewKey(input: string, direction: number): boolean {
     };
     if (!selected && overviewView.selectedId !== undefined) {
       unavailable();
-    } else if (!selected || !visible || visible.id !== selected.id || visible.tmuxSession !== selected.tmuxSession) {
+    } else if (!selected || !visible || visible.id !== selected.id || visible.tmuxSession !== selected.tmuxSession ||
+        visible.tmuxPane !== selected.tmuxPane) {
       showUiNotice(text('Select a visible session with j/k', '按 j/k 选择可见会话'));
     } else if (input.toLowerCase() === 'm') {
       if (overviewView.toggleUnread(selected, currentFilter())) {
@@ -1462,7 +1525,9 @@ function overviewKey(input: string, direction: number): boolean {
         : text('Log only · no live HUD', '仅有日志，无在线 HUD');
       showUiNotice(inactive, text('no live HUD', '无在线 HUD'));
     } else {
-      void focusSession(selected.tmuxSession, selected.id, currentOverviewRowId()).then(ok => {
+      const generation = navigationGeneration;
+      void focusSession(selected.tmuxSession, selected.id, currentOverviewRowId(), selected.tmuxPane).then(ok => {
+        if (generation !== navigationGeneration) return;
         if (!ok) return unavailable();
         overviewView.acknowledge(selected.id, selected.turnActivity?.turnId, false);
         requestRender();
@@ -1479,8 +1544,36 @@ function cycleToolText(): void {
   noteWakeSignal();
   cycleToolDetailsMode();
   persistUi();
-  const mode = toolDetailsMode();
+  const mode = settingWord(toolDetailsMode());
   showUiNotice(text(`Tool text: ${mode} · t cycle`, `工具信息 · ${mode} · t 切换`), `t ${mode}`);
+}
+
+function openHistory(): void {
+  overlay = 'history';
+  uiNoticeUntil = 0;
+  const list: NonNullable<typeof historyList> = { entries: [], selected: 0, loading: true };
+  historyList = list;
+  const id = currentOverviewRowId();
+  renderNow();
+  void recentSessions(id).then(entries => {
+    if (overlay !== 'history' || historyList !== list || isShuttingDown) return;
+    list.loading = false;
+    if (id === currentOverviewRowId()) list.entries = entries;
+    renderNow();
+  });
+}
+
+function returnToSession(entry?: HistoryEntry): void {
+  const generation = navigationGeneration;
+  if (overlay === 'history') {
+    overlay = undefined;
+    historyList = undefined;
+    renderNow();
+  }
+  void focusPreviousSession(currentOverviewRowId(), entry).then(ok => {
+    if (!ok && generation === navigationGeneration)
+      showUiNotice(text('Previous session unavailable', '上一个会话不可用'));
+  });
 }
 
 function setupKeyListener(): void {
@@ -1497,8 +1590,20 @@ function setupKeyListener(): void {
       return;
     }
     if (input === '\u001b[O') return;
+    cancelFocus();
+    if (input === 'B' && (!overlay || overlay === 'history')) {
+      if (!overlay) openHistory();
+      else { overlay = undefined; historyList = undefined; renderNow(); }
+      return;
+    }
+    if (overlay === 'history' && historyList && (input === '\r' || input === '\n')) {
+      const entry = historyList.entries[historyList.selected];
+      if (entry) returnToSession(entry);
+      return;
+    }
     if (input === 'r' || input === 'R') {
       overlay = undefined;
+      historyList = undefined;
       uiNoticeUntil = 0;
       labelEditor = new LineEditor(uiPreferences.label);
       renderNow();
@@ -1510,6 +1615,7 @@ function setupKeyListener(): void {
       : input === 'P' && displayMode === 'single' ? 'plan'
       : undefined;
     if (page) {
+      historyList = undefined;
       overlay = overlay === page ? undefined : page;
       if (overlay === 'inspection' && displayMode === 'overview') {
         const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
@@ -1522,6 +1628,7 @@ function setupKeyListener(): void {
     }
     if (overlay && (input === 'q' || input === 'Q')) {
       overlay = undefined;
+      historyList = undefined;
       uiNoticeUntil = 0;
       renderNow();
       return;
@@ -1530,6 +1637,7 @@ function setupKeyListener(): void {
       uiNoticeUntil = 0;
       if (overlay) {
         overlay = undefined;
+        historyList = undefined;
         renderNow();
       } else if (displayMode === 'overview' && overviewView.search) {
         overviewView.clearSearch();
@@ -1539,8 +1647,9 @@ function setupKeyListener(): void {
       } else if (displayMode === 'overview' && uiPreferences.filter !== 'all') {
         overviewKey('0', 0);
       } else {
+        const generation = navigationGeneration;
         void focusSession(HUD_TMUX_SESSION).then(ok => {
-          if (!ok) showUiNotice(text('Main pane unavailable', '主窗格不可用'));
+          if (!ok && generation === navigationGeneration) showUiNotice(text('Main pane unavailable', '主窗格不可用'));
         });
       }
       return;
@@ -1554,15 +1663,23 @@ function setupKeyListener(): void {
     }
     if (overlay) {
       if (navigation || pageNav) {
-        overlayPage += direction;
+        if (overlay === 'history' && historyList) {
+          const size = historyList.entries.length;
+          if (size) historyList.selected = (historyList.selected + direction + size) % size;
+        } else overlayPage += direction;
         renderNow();
       }
       return;
     }
-    if (input === 'b' || input === 'B') {
-      void focusPreviousSession(currentOverviewRowId()).then(ok => {
-        if (!ok) showUiNotice(text('Previous session unavailable', '上一个会话不可用'));
-      });
+    if (input === 'b') {
+      returnToSession();
+      return;
+    }
+    if (input === 'z' || input === 'Z') {
+      focusMode = displayMode === 'overview' || !focusMode;
+      if (displayMode === 'overview') toggleDisplayMode();
+      showUiNotice(focusMode ? text('Focus on · z restore', '专注模式 · z 恢复') : text('Focus off', '已退出专注模式'),
+        focusMode ? text('z focus', 'z 专注') : text('z off', 'z 关闭'));
       return;
     }
     if (input === 'v' || input === 'V') {
@@ -1591,7 +1708,7 @@ function setupKeyListener(): void {
       showUiNotice(text(`History/info: ${level}`, `详情 · ${level}`), `d ${level}`);
     }
   };
-  let lastRowClick: { id: string; tmuxSession?: string; at: number } | undefined;
+  let lastRowClick: { id: string; tmuxSession?: string; tmuxPane?: string; at: number } | undefined;
   setupHudInput({
     wake: noteWakeSignal,
     editor: () => labelEditor ?? overviewView.editor,
@@ -1601,12 +1718,26 @@ function setupKeyListener(): void {
       handleKey(key);
     },
     mouse: ({ click, wheel }) => {
+      cancelFocus();
       const previousClick = lastRowClick;
       lastRowClick = undefined;
       pendingAttention = undefined;
       if (click === 'view') toggleDisplayMode();
       else if (click === 'help') handleKey('?');
       else if (click === 'attention') handleKey('f');
+      else if (click && 'historyIndex' in click) {
+        const entry = historyList?.entries[click.historyIndex];
+        if (overlay !== 'history' || !historyList || !entry) return;
+        const now = Date.now();
+        const id = 'history:' + click.historyIndex;
+        if (previousClick?.id === id && now >= previousClick.at && now - previousClick.at <= 500) {
+          returnToSession(entry);
+          return;
+        }
+        lastRowClick = { id, at: now };
+        historyList.selected = click.historyIndex;
+        renderNow();
+      }
       else if (click && !overlay && displayMode === 'overview') {
         const row = overviewCache.get().sessions.find(item => item.id === click.id);
         if (!row) {
@@ -1618,11 +1749,11 @@ function setupKeyListener(): void {
           }
           return;
         }
-        if (row.tmuxSession !== click.tmuxSession) return;
+        if (row.tmuxSession !== click.tmuxSession || row.tmuxPane !== click.tmuxPane) return;
         const now = Date.now();
         const isDoubleClick = previousClick?.id === row.id && previousClick.tmuxSession === row.tmuxSession &&
-          now >= previousClick.at && now - previousClick.at <= 500;
-        lastRowClick = { id: row.id, tmuxSession: row.tmuxSession, at: now };
+          previousClick.tmuxPane === row.tmuxPane && now >= previousClick.at && now - previousClick.at <= 500;
+        lastRowClick = { id: row.id, tmuxSession: row.tmuxSession, tmuxPane: row.tmuxPane, at: now };
         const alreadySelected = overviewView.selectedId === row.id;
         overviewView.selectedId = row.id;
         overviewView.acknowledge(row.id);
@@ -1641,7 +1772,9 @@ function setupKeyListener(): void {
  * Main entry point
  */
 async function main(): Promise<void> {
-  const { preferences, receipts } = await loadUiState(HUD_TMUX_SESSION);
+  const { preferences, receipts, sources } = await loadUiState(HUD_TMUX_SESSION);
+  preferenceSources = sources;
+  lastPreferences = { ...preferences };
   uiPreferences = preferences;
   overviewView.restore(HUD_TMUX_SESSION, receipts);
   displayMode = uiPreferences.mode;
@@ -1676,9 +1809,12 @@ async function main(): Promise<void> {
   // refresh interval; the invalidation forces a full-screen clear so no
   // artifacts of the old geometry survive.
   process.stdout.on('resize', () => {
+    // A manual drag may open the folded pane before the hook clears its
+    // saved height. The guarded resize still consults the live tmux policy.
+    if (collapsedFrom && !heightFitInFlight && getTerminalHeight() > 1) collapsedFrom = undefined;
     noteWakeSignal();
     invalidateRenderedFrame();
-    renderNow();
+    renderNow('resize');
   });
 
   // Set up file watchers

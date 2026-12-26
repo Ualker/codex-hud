@@ -5,6 +5,7 @@
 
 import type { HudData, LayoutConfig } from '../../types.js';
 import { colors } from '../colors.js';
+import { text } from '../locale.js';
 import { formatUptime } from '../../utils/format-age.js';
 
 /**
@@ -29,5 +30,5 @@ export function renderUsageLine(data: HudData, layout: LayoutConfig): string | n
   if (!startTime) {
     return null;
   }
-  return colors.dim(`up ${formatUptime(startTime)}`);
+  return colors.dim(text('up ', '已运行 ') + formatUptime(startTime));
 }

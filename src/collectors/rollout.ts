@@ -11,7 +11,7 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES,
-  isReplayedStart, isTurnStart, messageTexts, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId,
+  isReplayedEnd, isReplayedStart, isTurnStart, messageTexts, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId,
   turnTimestampMs, type TurnClock,
 } from '../protocol/rollout-record.js';
 import { readApprovalPolicy } from '../protocol/approval-policy.js';
@@ -33,9 +33,11 @@ import type {
   TurnActivity,
 } from '../types.js';
 import { MAX_JSONL_RECORD_BYTES, readCompleteJsonl } from '../utils/jsonl-tail.js';
+import { openRegularFile } from '../utils/regular-file.js';
 import { extractCommandHead } from '../utils/command-head.js';
 import { isExecutionTool, runsShellCommand } from '../utils/tool-names.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
+import { sanitizeTurnError } from '../utils/privacy.js';
 import {
   MAX_TOOL_SUMMARY_LENGTH, MAX_TOOL_TARGET_LENGTH, MAX_WORKDIR_LENGTH,
   type ToolDisplayDetails, isRecord, stringValue,
@@ -103,18 +105,92 @@ export interface RolloutParseOutput {
   executionState: ExecutionState;
 }
 
+type FailureSummary = NonNullable<ToolActivity['recentFailures']>[number];
+type TurnTiming = NonNullable<NonNullable<ToolActivity['turn']>['timing']>;
+
+/** Only disjoint spans for this turn survive. Calls can complete in any
+ * order; an end-only MCP receipt may also describe an earlier interval. */
+class ToolTimeline {
+  private spans: [number, number][];
+  endedAtMs?: number;
+  partial = false;
+
+  constructor(readonly startedAtMs: number, previous?: ToolTimeline) {
+    this.spans = previous?.spans.slice() ?? [];
+    this.endedAtMs = previous?.endedAtMs;
+    this.partial = previous?.partial ?? false;
+  }
+
+  add(start: number, end: number): void {
+    if (start < this.startedAtMs || end < start) this.partial = true;
+    start = Math.max(start, this.startedAtMs);
+    if (start >= end) return;
+    let right = this.spans.length;
+    while (right && this.spans[right - 1][0] > end) right--;
+    let left = right;
+    while (left && this.spans[left - 1][1] >= start) {
+      const [from, to] = this.spans[--left];
+      start = Math.min(start, from);
+      end = Math.max(end, to);
+    }
+    this.spans.splice(left, right - left, [start, end]);
+  }
+
+  snapshot(running: Iterable<ToolCall>): TurnTiming {
+    let live = Infinity;
+    if (this.endedAtMs === undefined) {
+      for (const call of running) live = Math.min(live, Math.max(this.startedAtMs, call.timestamp.getTime()));
+    }
+    const end = this.endedAtMs ?? live;
+    let toolMs = 0;
+    for (const [from, to] of this.spans) {
+      if (from >= end) break;
+      toolMs += Math.min(end, to) - from;
+    }
+    // A whole-second terminal clock may round down into the last measured
+    // interval. Keep it bounded by elapsed time and flag the loss of precision.
+    const clipped = this.endedAtMs !== undefined && (this.spans.at(-1)?.[1] ?? this.startedAtMs) > end;
+    return { startedAtMs: this.startedAtMs, endedAtMs: this.endedAtMs, toolMs, partial: this.partial || clipped,
+      ...(Number.isFinite(live) ? { toolStartedAtMs: live } : {}) };
+  }
+}
+
+interface ToolLedger {
+  turn?: ToolActivity['turn'];
+  timeline?: ToolTimeline;
+  failures: { id: string; startedAtMs?: number; value: FailureSummary }[];
+}
+
+function rememberFailure(state: ToolLedger, turnId: string | undefined, call: ToolCall, endedAtMs: number): void {
+  if (state.turn) state.turn.lastFailure = { ...call, endedAtMs };
+  const startedAtMs = state.timeline?.startedAtMs;
+  // A generic output and an MCP verdict can refer to one physical call.
+  const safeTurnId = turnId && sanitizeDisplayText(turnId, 80);
+  const previous = state.failures.findIndex(item => item.id === call.id &&
+    item.startedAtMs === startedAtMs && item.value.turnId === safeTurnId);
+  if (previous >= 0) state.failures.splice(previous, 1);
+  state.failures.unshift({ id: call.id, startedAtMs, value: {
+    endedAtMs, turnId: safeTurnId,
+    name: sanitizeDisplayText(call.name, 160) ?? 'unknown',
+    // Only shell targets are command heads. Other targets can be paths,
+    // search queries, patches or user text and must not enter the history.
+    summary: runsShellCommand(call.name) ? call.target : undefined,
+    exitCode: call.result?.exitCode,
+  } });
+  if (state.failures.length > 5) state.failures.pop();
+}
+
 /** CommandExecution events and their enclosing output may arrive in different reads. */
-interface ExecutionState {
+interface ExecutionState extends ToolLedger {
   questions: PendingQuestions;
   plans: PendingPlans;
   /** Presence marks a command seen in this call. Keep its first nonzero exit. */
   commandFailures: Map<string, number | undefined>;
-  turn?: ToolActivity['turn'];
   namedSandbox?: { mode: string; profile: PermissionProfilePayload };
 }
 
 function emptyExecutionState(): ExecutionState {
-  return { commandFailures: new Map(), questions: new PendingQuestions(), plans: new PendingPlans() };
+  return { failures: [], commandFailures: new Map(), questions: new PendingQuestions(), plans: new PendingPlans() };
 }
 
 export function computeNextOffset(
@@ -245,9 +321,6 @@ function transitionTurn(
   };
 }
 
-const MAX_TURN_ERROR_CODE_LENGTH = 64;
-const MAX_TURN_ERROR_MESSAGE_LENGTH = 200;
-
 /**
  * Codex's verdict on a turn that ended badly: `task_complete.error` carries
  * a stable `codex_error_info` code (`usage_limit_exceeded`,
@@ -260,16 +333,7 @@ function parseTurnError(raw: unknown): TurnActivity['lastTurnError'] {
   // adding a new error shape must never generate a completion notification.
   if (raw == null) return undefined;
   if (!isRecord(raw)) return { code: 'unknown' };
-  const code =
-    typeof raw.codex_error_info === 'string'
-      ? sanitizeDisplayText(raw.codex_error_info, MAX_TURN_ERROR_CODE_LENGTH)
-      : undefined;
-  const message =
-    typeof raw.message === 'string'
-      ? sanitizeDisplayText(raw.message, MAX_TURN_ERROR_MESSAGE_LENGTH)
-      : undefined;
-  if (!code && !message) return { code: 'unknown' };
-  return { ...(code ? { code } : {}), ...(message ? { message } : {}) };
+  return sanitizeTurnError(raw.codex_error_info, raw.message);
 }
 
 function matchesActiveTurn(
@@ -399,6 +463,7 @@ const HISTORY_STATE_MARKERS = [
 const HISTORY_WITH_TOKENS = [...HISTORY_STATE_MARKERS, Buffer.from('"token_count"'), Buffer.from('"rate_limit"')];
 const HISTORY_WAIT = Buffer.from('"wait"');
 const HISTORY_COMMAND = Buffer.from('"CommandExecution"');
+const HISTORY_MCP_END = Buffer.from('"mcp_tool_call_end"');
 const HISTORY_REQUESTS = ['"function_call"', '"custom_tool_call"', '"tool_search_call"', '"mcp_tool_call_begin"']
   .map(marker => Buffer.from(marker));
 const HISTORY_OUTPUTS = ['"function_call_output"', '"custom_tool_call_output"', '"tool_search_output"', '"mcp_tool_call_end"']
@@ -409,8 +474,10 @@ const PLAN_ID_PROBE_BYTES = 32;
 const historyQuestion = Symbol('question');
 const historyPlan = Symbol('plan');
 const historyCommand = Symbol('command');
+const historyTools = Symbol('tools');
 type BatchRecord = RolloutLine | { [historyQuestion]: QuestionEvent }
   | { [historyCommand]: CommandEvidence; id: string }
+  | { [historyTools]: ToolLedger }
   | { [historyPlan]: PlanEvent; turnId?: string; timestamp: string };
 
 interface RolloutBatch {
@@ -462,6 +529,44 @@ function commandEvidence(item: Record<string, unknown>): CommandEvidence {
   };
 }
 
+function recordCommandExecution(commandFailures: ExecutionState['commandFailures'], item: CommandEvidence, call: ToolCall): void {
+  const exitCode = item.exitCode;
+  if (commandFailures.get(call.id) !== undefined) return;
+  const sawCommand = commandFailures.has(call.id);
+  const firstFailure = exitCode !== undefined && exitCode !== 0;
+  commandFailures.set(call.id, firstFailure ? exitCode : undefined);
+  // A wait may observe the failure of a command without itself running it.
+  if (!runsShellCommand(call.name)) {
+    return;
+  }
+
+  const rawCommand = item.command;
+  // A script may run several commands. Its first failure is more useful
+  // than the first successful command or the wrapper's invocation count.
+  if (firstFailure && sawCommand) {
+    // Do not attribute the new exit code to a preceding successful command
+    // if this command has no reliable text or working directory.
+    call.target = call.summary = call.workdir = undefined;
+  }
+  if (rawCommand && (firstFailure || !call.summary)) {
+    call.summary = sanitizeDisplayText(rawCommand, MAX_TOOL_SUMMARY_LENGTH);
+  }
+  if (rawCommand && (firstFailure || !call.target)) {
+    const head = extractCommandHead(rawCommand);
+    call.target = head ? sanitizeDisplayText(head, MAX_TOOL_TARGET_LENGTH) : undefined;
+  }
+  if (firstFailure || !call.workdir) {
+    // `cwd` arrives as a file URL.
+    const cwd = item.cwd;
+    const decoded = cwd?.startsWith('file://')
+      ? decodeFileUrlPath(cwd)
+      : cwd;
+    if (decoded) {
+      call.workdir = sanitizeDisplayText(decoded, MAX_WORKDIR_LENGTH);
+    }
+  }
+}
+
 function canObserveCommand(name: string): boolean {
   return isExecutionTool(name) || name.toLowerCase() === 'wait';
 }
@@ -492,35 +597,82 @@ interface HistoricalCall {
   request: RolloutLine;
   first?: CommandEvidence;
   failure?: CommandEvidence;
+  stateOnly?: boolean;
 }
 
-interface HistoricalReadings {
+interface HistoricalReadings extends ToolLedger {
   planCalls: Map<string, Buffer>;
   planCells: Set<string>;
-  firstTailStart?: TurnClock;
   lastTurn?: TurnClock;
   maxRecentCalls: number;
-  openTurn?: { id: string; calls: Map<string, HistoricalCall>; recent: { id: string }[] };
+  openTurn?: { id?: string; calls: Map<string, HistoricalCall>; recent: { id: string }[] };
   usage?: { info: TokenUsageInfo | null; timestamp: string };
   quota?: { limits: RateLimitSnapshot | null; timestamp: string };
 }
 
-/** Track only a turn which can still be live at the start of the tail. */
-function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings): void {
+function closeToolCall(call: ToolCall, endedAtMs: number, completion: ReturnType<typeof parseToolCompletion>,
+    exitCode: number | undefined): void {
+  call.status = completion.failed || exitCode !== undefined ? 'error' : 'completed';
+  call.duration = Math.max(0, endedAtMs - call.timestamp.getTime());
+  call.result = exitCode === undefined ? completion.result : { ...completion.result, kind: 'exited', exitCode };
+}
+
+/** Keep bounded failure summaries and time intervals, not completed calls
+ * or output bodies. Only failures need their request arguments decoded. */
+function closeHistoricalCall(readings: HistoricalReadings, id: string, record: RolloutLine): void {
+  const turn = readings.openTurn!;
+  const request = turn.calls.get(id);
+  turn.calls.delete(id);
+  const item = record.type === 'response_item' ? record.payload as ResponseItemPayload : undefined;
+  const event = record.type === 'event_msg' ? record.payload as EventMsgPayload : undefined;
+  const mcp = event?.type === 'mcp_tool_call_end' ? event : undefined;
+  const terminal = !!event && !mcp;
+  if (!request && !mcp) return;
+  const enriched = mcp && !request && turn.recent.some(call => call.id === id);
+  const end = turnTimestampMs(event?.completed_at) ?? Date.parse(record.timestamp);
+  const duration = mcp && getMcpDurationMs(mcp);
+  const start = request ? Date.parse(request.request.timestamp) : end - (duration ?? 0);
+  if (readings.timeline && !enriched) {
+    if (terminal || (!request && duration === undefined)) readings.timeline.partial = true;
+    else readings.timeline.add(start, end);
+  }
+  const raw = request?.request.type === 'response_item'
+    ? request.request.payload as ResponseItemPayload : undefined;
+  const name = mcp ? getMcpToolName(mcp)
+    : raw?.name ?? (request && getMcpToolName(request.request.payload as EventMsgPayload)) ?? 'unknown';
+  if (!name) return;
+  const completion = item ? parseToolCompletion(name, item.output, item.status)
+    : { failed: !!mcp && getMcpToolStatus(mcp) === 'error' };
+  if (!completion.failed && !request?.failure && !request?.first?.exitCode) return;
+  const tool = raw && !mcp ? analyzeToolCall(raw) : undefined;
+  const call: ToolCall = {
+    id, name: tool?.name ?? name, timestamp: new Date(start), status: 'running',
+    target: tool?.details.target, summary: tool?.details.summary, workdir: tool?.details.workdir,
+  };
+  const commands = new Map<string, number | undefined>();
+  if (canObserveCommand(call.name)) {
+    if (request?.first) recordCommandExecution(commands, request.first, call);
+    if (request?.failure) recordCommandExecution(commands, request.failure, call);
+  }
+  const result = item && call.name !== name ? parseToolCompletion(call.name, item.output, item.status) : completion;
+  closeToolCall(call, end, result, commands.get(id));
+  if (call.status === 'error') rememberFailure(readings, turn.id, call, end);
+}
+
+function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings, stateOnly = false): void {
   const turn = readings.openTurn;
   if (record.type === 'event_msg') {
     const event = record.payload as EventMsgPayload;
     if (isTurnStart(event.type)) {
       const id = event.turn_id;
-      if (id !== turn?.id) {
-        const tail = readings.firstTailStart;
-        readings.openTurn = id && (!tail?.turnId || tail.turnId === id ||
-          (tail.startedAtMs != null && tail.startedAtMs < (readings.lastTurn?.startedAtMs ?? 0)))
-          ? { id, calls: new Map(), recent: [] } : undefined;
+      if (!turn || !id || id !== turn.id) {
+        readings.openTurn = { id, calls: new Map(), recent: [] };
+        readings.turn = { calls: 0, partial: true };
+        readings.timeline = new ToolTimeline(turnTimestampMs(event.started_at) ?? Date.parse(record.timestamp));
       }
       return;
     }
-    if (!turn || (event.turn_id && event.turn_id !== turn.id)) return;
+    if (!turn || (event.turn_id && turn.id && event.turn_id !== turn.id)) return;
     if (event.type === 'item_completed' && turn.calls.size) {
       const item = (event as { item?: unknown }).item;
       if (!isRecord(item) || item.type !== 'CommandExecution') return;
@@ -538,11 +690,13 @@ function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings):
         call.first.command ??= evidence.command;
         call.first.cwd ??= evidence.cwd;
       }
-    } else if (event.type === 'turn_aborted' || (event.type === 'task_complete' && event.turn_id)) {
+    } else if (event.type === 'turn_aborted' || (event.type === 'task_complete' && (event.turn_id || !turn.id))) {
+      for (const id of turn.calls.keys()) closeHistoricalCall(readings, id, record);
+      if (readings.timeline) readings.timeline.endedAtMs = turnTimestampMs(event.completed_at) ?? Date.parse(record.timestamp);
       readings.openTurn = undefined;
-    } else if (event.type === 'mcp_tool_call_end' && event.call_id) {
-      turn.calls.delete(event.call_id);
-    } else if (event.type === 'mcp_tool_call_begin' && event.call_id && !turn.calls.has(event.call_id)) {
+    } else if (event.type === 'mcp_tool_call_end' && event.call_id && getMcpToolName(event)) {
+      closeHistoricalCall(readings, event.call_id, record);
+    } else if (event.type === 'mcp_tool_call_begin' && event.call_id && getMcpToolName(event) && !turn.calls.has(event.call_id)) {
       turn.calls.set(event.call_id, { id: event.call_id, request: record });
     }
     return;
@@ -550,12 +704,12 @@ function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings):
   if (!turn || record.type !== 'response_item') return;
   const item = record.payload as ResponseItemPayload;
   const turnId = responseTurnId(item);
-  if (turnId && turnId !== turn.id) return;
+  if (turnId && turn.id && turnId !== turn.id) return;
   const id = item.call_id ?? item.id;
   if (!id) return;
-  if (isToolCallOutputPayload(item)) turn.calls.delete(id);
+  if (isToolCallOutputPayload(item)) closeHistoricalCall(readings, id, record);
   else if (isToolCallPayload(item) && !turn.calls.has(id)) {
-    turn.calls.set(id, { id, request: record });
+    turn.calls.set(id, { id, request: record, stateOnly });
     turn.recent.push({ id });
     if (turn.recent.length > readings.maxRecentCalls) turn.recent.shift();
   }
@@ -608,9 +762,8 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
       }
     } else if (readings.lastTurn && (payload.type === 'task_complete' || payload.type === 'turn_aborted') &&
       (payload.turn_id === readings.lastTurn.turnId || (payload.type === 'turn_aborted' && !payload.turn_id))) {
-      readings.lastTurn.endedAtMs = payload.type === 'task_complete'
-        ? turnTimestampMs(payload.completed_at) ?? Date.parse(record.timestamp)
-        : Date.parse(record.timestamp);
+      if (isReplayedEnd(readings.lastTurn.startedAtMs, payload.completed_at, Date.parse(record.timestamp))) return;
+      readings.lastTurn.endedAtMs = turnTimestampMs(payload.completed_at) ?? Date.parse(record.timestamp);
     }
     trackHistoricalCall(record, readings);
     const update = readings.usage && tokenUsageUpdate(payload);
@@ -656,7 +809,7 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
         } };
       }
       case 'turn_aborted':
-        return { ...record, payload: { type: payload.type, turn_id: payload.turn_id } };
+        return { ...record, payload: { type: payload.type, turn_id: payload.turn_id, completed_at: payload.completed_at } };
       case 'user_message': {
         const question = questionEvent(record);
         if (question) history.push({ [historyQuestion]: question });
@@ -673,7 +826,10 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
   if (question) {
     history.push({ [historyQuestion]: question });
     // A quoted answer may also be the first substantive prompt in a resumed session.
-    if (question.kind !== 'quotedReply' && question.kind !== 'receipt') return;
+    if (question.kind !== 'quotedReply' && question.kind !== 'receipt') {
+      if (question.kind === 'request') trackHistoricalCall(record, readings, true);
+      return;
+    }
   }
   const payload = record.payload as ResponseItemPayload;
   if (payload.type === 'configuration_update') {
@@ -713,6 +869,7 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
     // tool output. Probe just a prefix that fits across stream boundaries.
     const probe = /^[a-zA-Z0-9_.:-]+$/.test(call) ? JSON.stringify(call).slice(0, PLAN_ID_PROBE_BYTES) : '"call_id"';
     readings.planCalls.set(call, Buffer.from(probe));
+    trackHistoricalCall(record, readings, true);
   } else if (isToolCallOutputPayload(payload)) {
     trackHistoricalCall(record, readings);
     if (!readings.planCalls.delete(call)) return;
@@ -759,7 +916,7 @@ async function readSkippedHistoryState(
     const turn = readings.openTurn;
     if (turn?.calls.size && (prefix.includes(HISTORY_COMMAND) || HISTORY_OUTPUTS.some(marker => prefix.includes(marker)))) return true;
     if (markers.some(marker => prefix.includes(marker))) return true;
-    if (turn && HISTORY_REQUESTS.some(marker => prefix.includes(marker))) return true;
+    if (turn && (prefix.includes(HISTORY_MCP_END) || HISTORY_REQUESTS.some(marker => prefix.includes(marker)))) return true;
     if (readings.planCells.size && prefix.includes(HISTORY_WAIT)) return true;
     for (const probe of readings.planCalls.values()) {
       if (prefix.includes(probe)) return true;
@@ -767,24 +924,51 @@ async function readSkippedHistoryState(
     return false;
   };
 
-  // Large string outputs can sit before call_id or turn_id. Elide the
-  // string only, retaining both sides of the envelope. Plans, questions
-  // and structured receipts still need the complete payload.
+  // Preserve complete metadata lines. A cut inside an escaped string, a
+  // status line, or user stdout must never manufacture an exit code.
+  const headerEnd = (line: Buffer, start: number, end: number): number => {
+    if (end - start <= 2048) return end;
+    let cut = start;
+    for (let i = start; i < start + 2048; i++) {
+      if (line[i] !== 0x5c) continue;
+      const escape = line[++i];
+      if (escape === 0x6e || escape === 0x72) cut = i + 1;
+      if (escape === 0x75) i += 4;
+    }
+    if (cut === start) {
+      // A script failure can be a single long line with no newline.
+      const status = /^\s*Script (?:failed\b|error:)/i.exec(line.toString('latin1', start, start + 128));
+      if (status) cut += status[0].length;
+    }
+    return cut;
+  };
+
+  // A large output can precede call_id, turn_id and exit_code. Keep both
+  // sides of the envelope, plus the small trusted process/script header.
   const readRecord = (line: Buffer): RolloutLine => {
     const calls = readings.openTurn?.calls;
-    if (calls?.size && line.length > probeBytes) {
+    if (calls?.size && line.length > 4096) {
       const head = line.toString('latin1', 0, 4096);
-      const output = /,\s*"output"\s*:\s*"/.exec(head);
+      const output = /[,{]\s*"output"\s*:\s*/.exec(head);
       if (output && /"(?:function_call_output|custom_tool_call_output)"/.test(head)) {
-        const start = output.index + output[0].length;
+        let value = output.index + output[0].length;
+        // Structured process receipts and arrays of text blocks put their
+        // status and body in separate fields. Keep the entire status.
+        if (head[value] === '{' || head[value] === '[') {
+          const content = /[,{]\s*"(?:content|text)"\s*:\s*"/.exec(head.slice(value));
+          if (content) value += content.index + content[0].length - 1;
+        }
+        if (head[value] !== '"') return JSON.parse(line.toString('utf8'));
+        const start = value + 1;
         for (let end = line.indexOf('"', start); end >= 0; end = line.indexOf('"', end + 1)) {
           let slash = end;
           while (slash > start && line[slash - 1] === 0x5c) slash--;
           if ((end - slash) % 2) continue; // escaped quote
-          const record = JSON.parse(line.toString('utf8', 0, start) + line.toString('utf8', end));
+          const cut = headerEnd(line, start, end);
+          const record = JSON.parse(line.toString('utf8', 0, cut) + line.toString('utf8', end));
           const item = record.payload;
           if (record.type === 'response_item' && item && isToolCallOutputPayload(item) &&
-              item.output === '' && calls.has(item.call_id) && !readings.planCalls.has(item.call_id)) return record;
+              !calls.get(item.call_id)?.stateOnly && !readings.planCalls.has(item.call_id)) return record;
           break;
         }
       }
@@ -809,6 +993,11 @@ async function readSkippedHistoryState(
   let bytes = 0;
   let keep: boolean | undefined;
   const consume = (fragment: Buffer, complete: boolean): void => {
+    // The common case needs neither a new fragments array nor another Buffer view.
+    if (complete && keep === undefined && bytes === 0 && fragment.length <= probeBytes) {
+      if (needsRecord(fragment)) recover(fragment);
+      return;
+    }
     if (keep !== false) {
       if (fragment.length) fragments.push(fragment);
       bytes += fragment.length;
@@ -830,7 +1019,9 @@ async function readSkippedHistoryState(
     }
   };
 
-  const input = fs.createReadStream(rolloutPath, {
+  const { handle } = await openRegularFile(rolloutPath);
+  const input = handle.createReadStream({
+    highWaterMark: 512 * 1024,
     start: fromOffset,
     end: toOffset - 1,
   });
@@ -873,8 +1064,8 @@ async function readSkippedHistoryState(
  * and first entry into the overview, once per session. The first pass over a
  * large file therefore reads a bounded head and tail instead.
  *
- * State and still-open calls from the current turn cross the boundary.
- * Completed tools in the skipped middle stay out of the visible history.
+ * Carry state, open calls, failure evidence and measured intervals across
+ * the boundary without publishing every completed tool in the middle.
  */
 async function readRolloutBatch(
   rolloutPath: string,
@@ -940,18 +1131,11 @@ async function readRolloutBatch(
 
   // Usage and quota can arrive on separate events. Recover only the readings
   // the tail cannot supply, including windows preceding a credit-only event.
-  const firstStart = tail.records.find(record =>
-    record.type === 'event_msg' && isTurnStart((record.payload as EventMsgPayload).type)
-  );
-  const startPayload = firstStart?.payload as EventMsgPayload | undefined;
   const readings: HistoricalReadings = {
     maxRecentCalls,
+    failures: [],
     planCalls: new Map(),
     planCells: new Set(),
-    firstTailStart: firstStart && {
-      turnId: startPayload?.turn_id,
-      startedAtMs: turnTimestampMs(startPayload?.started_at) ?? Date.parse(firstStart.timestamp),
-    },
     usage: tailHasUsage ? undefined : { info: null, timestamp: '' },
     quota: tailHasBothWindows ? undefined : { limits: null, timestamp: '' },
   };
@@ -969,12 +1153,19 @@ async function readRolloutBatch(
     readings
   );
   if (readings.openTurn) {
-    for (const { request, id, first, failure } of readings.openTurn.calls.values()) {
+    for (const { request, id, first, failure, stateOnly } of readings.openTurn.calls.values()) {
+      if (stateOnly) {
+        if (readings.timeline) readings.timeline.partial = true;
+        continue;
+      }
       middleState.records.push(request);
       if (first) middleState.records.push({ [historyCommand]: first, id });
       if (failure) middleState.records.push({ [historyCommand]: failure, id });
     }
   }
+  middleState.records.push({ [historyTools]: {
+    turn: readings.turn, timeline: readings.timeline, failures: readings.failures,
+  } });
   if (readings.usage?.info) {
     middleState.records.push({ timestamp: readings.usage.timestamp, type: 'event_msg',
       payload: { type: 'token_count', info: readings.usage.info } });
@@ -1053,7 +1244,15 @@ export async function parseRolloutFile(
   const buildResult = (): RolloutParseResult => ({
     pendingQuestionCount: reconcilePendingQuestions(executionState.questions, session),
     session,
-    toolActivity: { ...toolActivity, turn: executionState.turn, runningCalls: [...runningCalls.values()] },
+    toolActivity: {
+      ...toolActivity,
+      turn: executionState.turn && {
+        ...executionState.turn,
+        timing: executionState.timeline?.snapshot(runningCalls.values()),
+      },
+      runningCalls: [...runningCalls.values()],
+      recentFailures: executionState.failures.map(entry => ({ ...entry.value })),
+    },
     planProgress,
     tokenUsage,
     rateLimits,
@@ -1121,44 +1320,7 @@ export async function parseRolloutFile(
   // the wrapper reports "Script completed". Track each script separately.
   const { commandFailures } = executionState;
   if (executionState.turn && batch.malformedLines) executionState.turn.partial = true;
-
-  const recordCommandExecution = (item: CommandEvidence, call: ToolCall): void => {
-    const exitCode = item.exitCode;
-    if (commandFailures.get(call.id) !== undefined) return;
-    const sawCommand = commandFailures.has(call.id);
-    const firstFailure = exitCode !== undefined && exitCode !== 0;
-    commandFailures.set(call.id, firstFailure ? exitCode : undefined);
-    // A wait may observe the failure of a command without itself running it.
-    if (!runsShellCommand(call.name)) {
-      return;
-    }
-
-    const rawCommand = item.command;
-    // A script may run several commands. Its first failure is more useful
-    // than the first successful command or the wrapper's invocation count.
-    if (firstFailure && sawCommand) {
-      // Do not attribute the new exit code to a preceding successful command
-      // if this command has no reliable text or working directory.
-      call.target = call.summary = call.workdir = undefined;
-    }
-    if (rawCommand && (firstFailure || !call.summary)) {
-      call.summary = sanitizeDisplayText(rawCommand, MAX_TOOL_SUMMARY_LENGTH);
-    }
-    if (rawCommand && (firstFailure || !call.target)) {
-      const head = extractCommandHead(rawCommand);
-      call.target = head ? sanitizeDisplayText(head, MAX_TOOL_TARGET_LENGTH) : undefined;
-    }
-    if (firstFailure || !call.workdir) {
-      // `cwd` arrives as a file URL.
-      const cwd = item.cwd;
-      const decoded = cwd?.startsWith('file://')
-        ? decodeFileUrlPath(cwd)
-        : cwd;
-      if (decoded) {
-        call.workdir = sanitizeDisplayText(decoded, MAX_WORKDIR_LENGTH);
-      }
-    }
-  };
+  if (executionState.timeline && batch.malformedLines) executionState.timeline.partial = true;
 
   const recordWebSearch = (item: Record<string, unknown>, call: ToolCall): void => {
     const action = isRecord(item.action) ? item.action : undefined;
@@ -1179,18 +1341,20 @@ export async function parseRolloutFile(
     call.target = sanitizeDisplayText(query, MAX_TOOL_TARGET_LENGTH);
   };
 
-  const rememberCall = (call: ToolCall, event: 'new' | 'output' | 'turn-end', at = call.timestamp): void => {
+  const rememberCall = (call: ToolCall, event: 'new' | 'output' | 'update' | 'turn-end', at = call.timestamp): void => {
     const isNew = event === 'new';
     if (isNew) {
       toolActivity.totalCalls++;
       incrementCounter(toolActivity.callsByType, call.name);
       if (executionState.turn) executionState.turn.calls++;
     }
+    if (event === 'output') executionState.timeline?.add(call.timestamp.getTime(), at.getTime());
+    if (event === 'turn-end' && executionState.timeline) executionState.timeline.partial = true;
     // A failed/aborted turn closes outstanding calls, but alone cannot
     // prove that a particular command failed.
-    if (call.status === 'error' && executionState.turn &&
+    if (call.status === 'error' &&
         (event !== 'turn-end' || call.result?.exitCode !== undefined)) {
-      executionState.turn.lastFailure = { ...call, endedAtMs: at.getTime() };
+      rememberFailure(executionState, turnActivity?.turnId, call, at.getTime());
     }
     const index = isNew ? -1 : toolActivity.recentCalls.findIndex(previous => previous.id === call.id);
     if (index >= 0) {
@@ -1243,22 +1407,14 @@ export async function parseRolloutFile(
     const failed = completion.failed || execExitCode !== undefined;
     if (confirmsPlan) applyPlan({ kind: 'output', call: callId, failed, result: completion.result }, timestamp);
     if (!runningCall) return;
-    runningCall.status = failed ? 'error' : 'completed';
-    runningCall.duration = timestamp.getTime() - runningCall.timestamp.getTime();
-    runningCall.result =
-      execExitCode !== undefined
-        ? {
-            ...completion.result,
-            kind: 'exited',
-            exitCode: execExitCode,
-          }
-        : completion.result;
+    closeToolCall(runningCall, timestamp.getTime(), completion, execExitCode);
     runningCalls.delete(callId);
 
     rememberCall(runningCall, 'output', timestamp);
   };
 
   const finishRunningCalls = (timestamp: Date, status: 'completed' | 'error'): void => {
+    if (executionState.timeline) executionState.timeline.endedAtMs = timestamp.getTime();
     executionState.plans.clear();
     for (const [callId, runningCall] of runningCalls) {
       const exitCode = commandFailures.get(callId);
@@ -1288,7 +1444,19 @@ export async function parseRolloutFile(
     if (historyQuestion in raw) { applyQuestion(raw[historyQuestion]); continue; }
     if (historyCommand in raw) {
       const call = runningCalls.get(raw.id);
-      if (call && canObserveCommand(call.name)) recordCommandExecution(raw[historyCommand], call);
+      if (call && canObserveCommand(call.name)) recordCommandExecution(commandFailures, raw[historyCommand], call);
+      continue;
+    }
+    if (historyTools in raw) {
+      const recovered = raw[historyTools];
+      const last = recovered.turn?.lastFailure;
+      if (last && executionState.turn) {
+        const { endedAtMs, ...call } = last;
+        rememberCall(call, 'new', new Date(endedAtMs));
+      }
+      executionState.failures = recovered.failures;
+      executionState.timeline = recovered.timeline;
+      if (executionState.timeline && batch.malformedLines) executionState.timeline.partial = true;
       continue;
     }
     if (historyPlan in raw) {
@@ -1303,6 +1471,9 @@ export async function parseRolloutFile(
     }
 
     const event = entry.type === 'event_msg' ? entry.payload as EventMsgPayload : undefined;
+    if ((event?.type === 'task_complete' || event?.type === 'turn_aborted') &&
+        matchesActiveTurn(turnActivity, event.turn_id, event.type === 'turn_aborted') &&
+        isReplayedEnd(turnActivity?.turnStartedAtMs, event.completed_at, timestamp.getTime())) continue;
     if (event?.type === 'turn_aborted') {
       // A delayed abort still settles its own questions. An untagged one can
       // only refer to the currently active turn, never a completed turn.
@@ -1495,7 +1666,7 @@ export async function parseRolloutFile(
         if (item.type === 'CommandExecution') {
           const call = resolveActiveCall(runningCalls, toolActivity.recentCalls, callId, item.id,
             candidate => canObserveCommand(candidate.name));
-          if (call) recordCommandExecution(commandEvidence(item), call);
+          if (call) recordCommandExecution(commandFailures, commandEvidence(item), call);
         } else if (item.type === 'Extension' && item.kind === 'web.search') {
           const call = resolveActiveCall(runningCalls, toolActivity.recentCalls, callId, item.id,
             candidate => candidate.name.toLowerCase() === 'web__run');
@@ -1522,6 +1693,8 @@ export async function parseRolloutFile(
           calls: 0,
           partial: recordIndex < (batch.historyRecords ?? 0) || batch.malformedLines > 0,
         };
+        executionState.timeline = new ToolTimeline(startedAt.getTime());
+        executionState.timeline.partial = batch.malformedLines > 0;
       }
       if (runningCalls.size > 0) {
         if (payload.turn_id && payload.turn_id === turnActivity?.turnId) continue;
@@ -1561,15 +1734,16 @@ export async function parseRolloutFile(
       );
       finishRunningCalls(completedAt, turnError ? 'error' : 'completed');
     } else if (payload.type === 'turn_aborted') {
+      const abortedAt = new Date(turnTimestampMs(payload.completed_at) ?? timestamp.getTime());
       turnActivity = transitionTurn(
         turnActivity,
         'aborted',
-        timestamp,
+        abortedAt,
         { turnId: payload.turn_id }
       );
       // Tools do not survive an aborted turn: without this, interrupted
       // calls would spin as "running" forever and hold the current-tool slot.
-      finishRunningCalls(timestamp, 'error');
+      finishRunningCalls(abortedAt, 'error');
     } else if (payload.type === 'agent_reasoning' || payload.type === 'agent_message') {
       const responding = payload.type === 'agent_message';
       if (responding) lastAssistantMessageTime = timestamp;
@@ -1657,6 +1831,7 @@ export async function parseRolloutFile(
       const duration = getMcpDurationMs(payload);
       if (existingCall) {
         const previousName = existingCall.name;
+        const wasOpen = existingCall.status === 'running';
         existingCall.name = mcpName;
         if (previousName !== mcpName) {
           const previousCount =
@@ -1673,7 +1848,7 @@ export async function parseRolloutFile(
         existingCall.duration = duration ?? existingCall.duration;
         runningCalls.delete(callId);
         commandFailures.delete(callId);
-        rememberCall(existingCall, 'output', timestamp);
+        rememberCall(existingCall, wasOpen ? 'output' : 'update', timestamp);
       } else {
         const toolCall: ToolCall = {
           id: callId,
@@ -1682,6 +1857,8 @@ export async function parseRolloutFile(
           status,
           duration,
         };
+        if (duration !== undefined) executionState.timeline?.add(timestamp.getTime() - duration, timestamp.getTime());
+        else if (executionState.timeline) executionState.timeline.partial = true;
         rememberCall(toolCall, 'new');
       }
       if (
@@ -1810,6 +1987,8 @@ export class RolloutParser {
       this.cachedResult,
       { ...this.executionState, commandFailures: new Map(this.executionState.commandFailures),
         turn: this.executionState.turn && { ...this.executionState.turn },
+        timeline: this.executionState.timeline && new ToolTimeline(this.executionState.timeline.startedAtMs, this.executionState.timeline),
+        failures: [...this.executionState.failures],
         plans: new PendingPlans(this.executionState.plans),
         questions: new PendingQuestions(this.executionState.questions) }
     );

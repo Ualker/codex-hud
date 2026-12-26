@@ -42,6 +42,18 @@ export function isReplayedStart(turnId: string | undefined, startedAtMs: number,
     (previous.endedAtMs != null && startedAtMs < previous.endedAtMs));
 }
 
+/** A later start can legitimately reuse a turn ID. Once IDs match, the
+ * terminal must still belong to this instance. Integer completed_at has
+ * only second precision; use the envelope to disambiguate that second. */
+export function isReplayedEnd(startedAtMs: number | undefined, completedAt: unknown, timestampMs: number): boolean {
+  if (startedAtMs === undefined) return false;
+  const end = turnTimestampMs(completedAt);
+  if (end === undefined || (typeof completedAt === 'number' && end === Math.floor(startedAtMs / 1000) * 1000)) {
+    return timestampMs < startedAtMs;
+  }
+  return end < startedAtMs;
+}
+
 export function asRecord(value: unknown): JsonRecord | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as JsonRecord : null;
@@ -50,6 +62,29 @@ export function asRecord(value: unknown): JsonRecord | null {
 export function responseTurnId(item: ResponseItemPayload | JsonRecord): string | undefined {
   const id = asRecord(item)?.turn_id ?? asRecord(item.internal_chat_message_metadata_passthrough)?.turn_id;
   return typeof id === 'string' ? id : undefined;
+}
+
+/** Shared by live agent replay and the worker's compact activity projection. */
+export function agentActionKind(type: unknown, payload: JsonRecord | null) {
+  if (type === 'event_msg') {
+    switch (payload?.type) {
+      case 'agent_reasoning': return 'thinking';
+      case 'agent_message': return 'responding';
+      case 'mcp_tool_call_begin': return 'tool-call';
+      case 'mcp_tool_call_end': return 'tool-result';
+    }
+  } else if (type === 'response_item') {
+    switch (payload?.type) {
+      case 'reasoning': return 'thinking';
+      case 'message': return payload.role === 'assistant' ? 'responding' : undefined;
+      case 'function_call':
+      case 'custom_tool_call':
+      case 'tool_search_call': return 'tool-call';
+      case 'function_call_output':
+      case 'custom_tool_call_output':
+      case 'tool_search_output': return 'tool-result';
+    }
+  }
 }
 
 /** Keep text blocks separate so a quoted answer cannot join unrelated attachments. */

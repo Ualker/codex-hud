@@ -166,7 +166,7 @@ process.env.CODEX_HUD_DETAILS = 'full';
 for (const width of [32, 36]) {
   const { lines } = paint(brief, width, 5);
   assert.match(lines[1], /> .*Target.*Failed.*hud-two/);
-  assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: 'hud-two' });
+  assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: 'hud-two', tmuxPane: '%66' });
   assert.equal(displayedOverviewRowAt(1), undefined);
   assert.deepEqual(displayedOverviewRowAt(2), displayedOverviewRow());
   assert.deepEqual(displayedOverviewRowAt(3), { id: history.id, tmuxSession: undefined });
@@ -181,7 +181,7 @@ assert.doesNotMatch(narrow.slice(1).join('\n'), /hidden|Current HUD:/);
 assert.match(narrow[3], /> .*\*\+.*同步D.*Thinking.*66%.*%68/);
 assert.match(narrow[4], /\[me\].*同步H.*Thinking.*66%.*%72/);
 assert.equal(new Set(narrow.slice(1).map(line => visualLength(line.split('Thinking')[0]))).size, 1);
-assert.deepEqual(displayedOverviewRowAt(5), { id: 'H', tmuxSession: 'hud-H' });
+assert.deepEqual(displayedOverviewRowAt(5), { id: 'H', tmuxSession: 'hud-H', tmuxPane: '%72' });
 invalidateRenderedFrame();
 assert.equal(displayedOverviewRowAt(5), undefined);
 for (const width of [32, 40, 60, 80]) {
@@ -205,7 +205,7 @@ for (const width of [32, 48, 80]) {
   assert.match(lines[0], /\/Task\|/);
   assert.match(lines[1], /5h 0%.*1 (?:session log )?unavailable/);
   assert.match(lines[2], /> .*Task A/);
-  assert.deepEqual(displayedOverviewRow(), { id: 'A', tmuxSession: 'hud-A' });
+  assert.deepEqual(displayedOverviewRow(), { id: 'A', tmuxSession: 'hud-A', tmuxPane: '%65' });
   assert.deepEqual(displayedOverviewRowAt(3), displayedOverviewRow());
   assert.ok(wantedRows >= sessions.length + 2);
 }
@@ -213,7 +213,7 @@ assert.match(paint({ ...draft, overviewSearch: '不可用' }, 32, 1).lines[0], /
 assert.equal(displayedOverviewRow(), undefined);
 const preview = paint(draft, 80, 5).lines;
 assert.ok(preview.some(row => row.startsWith('> ') && row.includes('Task A')), 'Enter will apply the first match');
-assert.deepEqual(displayedOverviewRowAt(4), { id: 'A', tmuxSession: 'hud-A' });
+assert.deepEqual(displayedOverviewRowAt(4), { id: 'A', tmuxSession: 'hud-A', tmuxPane: '%65' });
 assert.equal(headerControlAt(72, 1), null, 'editing the search consumes mouse input');
 for (const filter of ['running', 'waiting', 'completed']) {
   const { lines } = paint({ ...brief, overviewFilter: filter }, 48, 5);
@@ -223,7 +223,7 @@ for (const width of [40, 80, 110]) {
   for (const height of [1, 2]) {
     const { lines, wantedRows } = paint(fleet, width, height);
     assert.match(lines.join('\n'), /> Task B/);
-    assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: 'hud-B' });
+    assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: 'hud-B', tmuxPane: '%66' });
     assert.match(lines.join('\n'), /5h 0%/);
     if (height > 1 || width >= 80) assert.match(lines.join('\n'), /1 unavailable/);
     assert.ok(wantedRows >= sessions.length + 2, 'the height fitter still sees the full list and global alerts');
@@ -263,7 +263,7 @@ assert.equal(displayedOverviewRow()?.id, 'B');
 const mixed = sessions.map(row => row.id === 'H' ? row : { ...row, tmuxSession: undefined, tmuxPane: undefined });
 const initial = { ...input, overviewSelfSessionId: undefined, overview: { ...input.overview, sessions: mixed } };
 assert.match(paint(initial, 80, 4).lines.join('\n'), /> .*Task H/, 'the default live target scrolls into view past old logs');
-assert.deepEqual(displayedOverviewRow(), { id: 'H', tmuxSession: 'hud-H' });
+assert.deepEqual(displayedOverviewRow(), { id: 'H', tmuxSession: 'hud-H', tmuxPane: '%72' });
 paint({ ...initial, overviewSelectionId: 'B' }, 80, 5);
 assert.deepEqual(displayedOverviewRow(), { id: 'B', tmuxSession: undefined });
 paint({ ...initial, helpVisible: true }, 80, 5);

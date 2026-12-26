@@ -57,7 +57,15 @@ parentPort!.on('message', (message: { type?: string; idle?: boolean; id: number;
   }
   if (message.type === 'resources') {
     const memory = process.memoryUsage();
+    // Older supported Node versions cannot separate thread CPU from process CPU.
+    const current = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
+    let cpuMs: number | undefined;
+    try {
+      const cpu = current.threadCpuUsage?.();
+      if (cpu) cpuMs = (cpu.user + cpu.system) / 1000;
+    } catch { /* No thread accounting on this platform. */ }
     parentPort!.postMessage({ type: 'resources', resources: {
+      cpuMs,
       sampledAt: Date.now(), heapUsedMiB: memory.heapUsed / 1048576,
       heapTotalMiB: memory.heapTotal / 1048576, externalMiB: memory.external / 1048576,
       arrayBuffersMiB: memory.arrayBuffers / 1048576, handles: handles.size,

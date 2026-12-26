@@ -7,6 +7,7 @@
 import type { HudData, GitStatus } from '../../types.js';
 import { theme, icons, colors, sanitizeTerminalText, truncateAnsi, visualLength, truncate } from '../colors.js';
 import { osc8Link, fileUrl } from '../../utils/hyperlinks.js';
+import { text } from '../locale.js';
 
 /**
  * Render git sync status (ahead/behind)
@@ -64,7 +65,7 @@ export function renderProjectLine(data: HudData, options: ProjectLineOptions = {
   // A task title takes visual priority; project-only headers stay bold.
   const styleName = options.emphasizeName === false ? colors.dim : theme.projectName;
   const projectName =
-    sanitizeTerminalText(data.project.projectName) || 'project';
+    sanitizeTerminalText(data.project.projectName) || text('project', '项目');
   const projectCwd = data.project.cwd;
   const linkProject = (label: string): string =>
     projectCwd ? osc8Link(label, fileUrl(projectCwd)) : label;

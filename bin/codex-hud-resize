@@ -70,7 +70,11 @@ apply_resize() {
 }
 
 if is_positive_int "$collapsed"; then
-    if [[ "$current" != 1 || "$height" != 1 ]]; then
+    if [[ "$reason" == pane-resized && "$height" == 1 && "$current" != 1 ]]; then
+        # An explicit drag releases the temporary one-row lock. A client
+        # resize alone should keep the HUD folded across terminal changes.
+        apply_resize "set-option -qu -t $pane @codex_hud_collapsed; set-option -q -t $pane @codex_hud_manual_height $current; set-option -q -t $pane @codex_hud_height $current"
+    elif [[ "$current" != 1 || "$height" != 1 ]]; then
         apply_resize "set-option -q -t $pane @codex_hud_height 1; resize-pane -t $pane -y 1"
     fi
     exit 0

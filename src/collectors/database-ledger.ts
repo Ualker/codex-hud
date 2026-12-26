@@ -145,7 +145,10 @@ async function mergeSharedDaemonLedger(
           if (!legacy && ledger.scope === 'daemon' && prior && prior.processUuid !== ledger.processUuid &&
             prior.lastRowId <= watermark && ledger.ownerStartedAt !== undefined && prior.connections.length &&
             prior.connections.every(([, c]) => c.lastMs < ledger.ownerStartedAt!) &&
-            prior.lastRowId >= (ledger.predecessor?.lastRowId ?? 0)) ledger.predecessor = prior;
+            prior.lastRowId >= (ledger.predecessor?.lastRowId ?? 0)) {
+            prior.connectedAtMs = prior.connectedAtMs.filter(([, at]) => at < ledger.ownerStartedAt!);
+            ledger.predecessor = prior;
+          }
           return current ? { snapshot, legacy } : null;
         },
         nowMs
@@ -242,6 +245,10 @@ export async function refreshDaemonLedger(
   ledger.revision = null;
 
   const sinceSeconds = Math.max(0, Math.floor(sinceMs / 1000));
+  // The time index covers whole seconds. Split a daemon's birth second at
+  // the same instant as file connects and the predecessor's history scan.
+  const birth = scope === 'daemon' && ownerStartedAt !== undefined && ownerStartedAt % 1000
+    ? `AND ts * 1000 + COALESCE(ts_nanos, 0) / 1000000.0 >= ${ownerStartedAt}` : '';
   // Advance across unrelated rows too. Otherwise a quiet TUI rereads all
   // traffic from busy neighbours on every poll. Bound the scan to this
   // watermark so writes during the read are picked up next time.
@@ -266,7 +273,7 @@ export async function refreshDaemonLedger(
     const sql = `${LEDGER_SELECT}
 WHERE id > ${cursor}
   AND id <= ${watermark}
-  AND ts >= ${sinceSeconds}
+  AND ts >= ${sinceSeconds} ${birth}
   AND ${ledgerPredicate(daemonPid, scope === 'daemon')}
 ORDER BY id
 LIMIT ${DAEMON_LEDGER_BATCH}
@@ -372,8 +379,8 @@ export async function readReconnectHistory(
   now: number,
   fileConnects: ReadonlyMap<string, number>
 ): Promise<ReconnectHistory | 'catching-up' | null> {
-  const { dbPath, daemonPid, ownerStartedAt: daemonStartedAtMs, predecessor } = ledger;
-  if (daemonStartedAtMs === undefined) return null;
+  const { dbPath, processUuid, ownerStartedAt: daemonStartedAtMs, predecessor } = ledger;
+  if (daemonStartedAtMs === undefined || !processUuid) return null;
   const oldClients = clients.filter(c => c.startMs < daemonStartedAtMs - START_SLACK_MS)
     .sort((a, b) => Number(a.pid) - Number(b.pid));
   if (oldClients.length === 0) return null;
@@ -400,7 +407,7 @@ export async function readReconnectHistory(
     const output = await querySqlite(dbPath, [`${LEDGER_SELECT}
       WHERE id > ${scan.cursor} AND id <= ${scan.watermark}
         AND ts >= ${since} AND ts <= ${Math.floor(daemonStartedAtMs / 1000)}
-        AND process_uuid NOT LIKE 'pid:${daemonPid}:%'
+        AND process_uuid <> '${processUuid.replaceAll("'", "''")}'
         AND (${ledgerPredicateForHistory}
           OR (thread_id IS NOT NULL AND target IN ('codex_tui::app::recap', 'codex_tui::app::history_pagination')))
       ORDER BY id LIMIT ${DAEMON_LEDGER_BATCH}`]);

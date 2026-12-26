@@ -151,15 +151,17 @@ try {
   // Exercise Linux generation checks on macOS too. The command name can
   // include spaces and parentheses and an unrelated process may have exited.
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-  const read = fs.readFileSync;
+  const open = fs.openSync;
   const seen = [];
+  fs.mkdirSync(path.join(root, 'proc/42'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'proc/stat'), 'cpu 1 2 3\nbtime 1700000000\n');
+  fs.writeFileSync(path.join(root, 'proc/42/stat'), '42 (test ) tool) S ' + '0 '.repeat(18) + '1234 0');
   try {
     Object.defineProperty(process, 'platform', { value: 'linux' });
-    fs.readFileSync = file => {
+    fs.openSync = (file, ...args) => {
+      if (typeof file !== 'string' || !file.startsWith('/proc/')) return open(file, ...args);
       seen.push(file);
-      if (file === '/proc/stat') return 'cpu 1 2 3\nbtime 1700000000\n';
-      if (file === '/proc/42/stat') return '42 (test ) tool) S ' + '0 '.repeat(18) + '1234 0';
-      throw new Error('exited');
+      return open(path.join(root, file), ...args);
     };
     syncBuiltinESMExports();
     const expected = new Map([['42', 1_700_000_012_340]]);
@@ -167,7 +169,7 @@ try {
     assert.deepEqual(seen, ['/proc/stat', '/proc/42/stat', '/proc/43/stat']);
     assert.deepEqual(await getProcessStartTimesMs(['42', '43']), expected, 'renderer and doctor use identical births');
   } finally {
-    fs.readFileSync = read;
+    fs.openSync = open;
     syncBuiltinESMExports();
     Object.defineProperty(process, 'platform', platform);
   }
