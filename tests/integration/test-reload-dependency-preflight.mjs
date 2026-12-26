@@ -20,6 +20,9 @@ const run = (program, ...args) => execFileSync(program, args, opts).trim();
 const wrapper = path.join(checkout, 'bin/codex-hud');
 const tmux = (...args) => run('tmux', ...args);
 let client;
+let stage = 'bootstrap';
+let evidence = () => ({});
+
 try {
   for (const name of ['bin', 'scripts', 'src', 'dist', 'install.sh', 'node_modules',
     'package.json', 'package-lock.json', 'tsconfig.json', '.npmrc']) {
@@ -48,14 +51,35 @@ setTimeout(() => {}, 120000);
   assert.ok(name && fs.existsSync(ready) && option('diagnostics'), 'missing live HUD or main pane: ' + stderr);
   recordTuiStart(path.join(env.HOME, '.codex'), Number(fs.readFileSync(ready)));
   const owner = () => JSON.parse(Buffer.from(option('diagnostics'), 'base64').toString()).pid;
+  // The first diagnostic can precede the first binding. A transition from
+  // unbound to a ready prompt must still abort a concurrent inspection.
+  const isReady = () => {
+    const encoded = option('bound');
+    if (!encoded) return false;
+    const binding = JSON.parse(Buffer.from(encoded, 'base64').toString());
+    return binding.freshPrompt === true && binding.ownerPid === owner();
+  };
+  for (let attempt = 0; attempt < 200 && !isReady(); attempt++) await delay(50);
+  assert.ok(isReady(), 'preflight fixture did not publish a ready prompt');
   const panes = () => tmux('list-panes', '-t', name, '-F', '#{pane_id}:#{pane_pid}:#{pane_dead}');
   const original = [panes(), owner()];
+  evidence = () => {
+    const layout = tmux('list-panes', '-t', name, '-F',
+      '#{pane_width}x#{pane_height}+#{pane_left}+#{pane_top}:#{pane_dead}').split('\n');
+    return {
+      layout: layout.filter(row => /^\d+x\d+\+\d+\+\d+:[01]$/.test(row)),
+      sameProcesses: panes() === original[0], sameRenderer: owner() === original[1], ready: isReady(),
+    };
+  };
   const rejected = (expected, overrides = {}) => {
     for (const flags of [[], ['--dry-run']]) {
       const result = spawnSync(wrapper, ['--reload', '--target', name, ...flags],
         { ...opts, env: { ...env, ...overrides } });
-      assert.equal(result.status, 1, result.stdout + result.stderr);
-      assert.match(result.stderr, expected);
+      stage = (flags.length ? 'preview' : 'reload') + ' preflight (' +
+        (Object.keys(overrides)[0] ?? 'launcher') + ')';
+      const diagnostic = result.stderr.replaceAll(root, '<fixture>').slice(-600);
+      assert.equal(result.status, 1, stage + ': ' + diagnostic);
+      assert.match(result.stderr, expected, stage + ': ' + diagnostic);
       assert.deepEqual([panes(), owner()], original, 'preflight keeps the healthy renderer running');
     }
   };
@@ -73,6 +97,7 @@ setTimeout(() => {}, 120000);
   assert.ok(fs.realpathSync(internal).startsWith(checkout + path.sep));
   fs.renameSync(internal, internal + '.saved');
   run('bash', '-c', 'source scripts/build-lock.sh && runtime_dependencies_present "$PWD"');
+  stage = 'dependency checks';
   const launch = spawnSync(process.execPath, ['scripts/build.mjs', 'check', checkout, '--namespace'], opts);
   assert.equal(launch.status, 1, 'normal startup must request repair before splitting a new session');
   assert.match(launch.stderr, /Cannot load HUD runtime/);
@@ -90,6 +115,7 @@ setTimeout(() => {}, 120000);
   run('bash', '-c', 'source scripts/build-lock.sh && verify_renderer_imports "$PWD"');
   // A server started under a different Node installation must not switch
   // the renderer away from the Node that successfully checked the checkout.
+  stage = 'replacement node and identity';
   const stale = dir('stale-node');
   fs.writeFileSync(path.join(stale, 'node'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
   tmux('set-environment', '-t', name, 'PATH', stale + path.delimiter + env.PATH);
@@ -99,6 +125,13 @@ setTimeout(() => {}, 120000);
   const updated = JSON.parse(run(process.execPath, 'dist/doctor.js', '--json'));
   assert.notEqual(updated.hud.buildId, doctor.hud.buildId, 'launcher-only changes invalidate the resident build');
   console.log('test-reload-dependency-preflight: PASS');
+} catch (error) {
+  let snapshot;
+  try { snapshot = evidence(); } catch { snapshot = { unavailable: true }; }
+  const summary = JSON.stringify({ stage, ...snapshot });
+  console.error('Preflight fixture', summary);
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\nPreflight `' + summary + '`\n\n');
+  throw error;
 } finally {
   spawnSync('tmux', ['kill-server'], opts);
   client?.stdin.end();

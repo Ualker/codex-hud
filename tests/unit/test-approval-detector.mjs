@@ -216,4 +216,21 @@ assert.deepEqual(observe(now + 8), ['approval-needed'], 'a different call can no
 identityDetector.reset();
 assert.equal(identityDetector.getApprovalId(), undefined, 'rebind discards the previous session identity');
 
+// Count only observed waits. A reused turn ID has a new start timestamp.
+const timed = new ApprovalDetector({ mainPane: '%10', stallMs: 0, probeIntervalMs: 0,
+  capturePane: async () => commandApproval });
+const turn = { ...stalled.turnActivity, turnId: 'again', turnStartedAtMs: now - 20_000 };
+assert.equal(timed.observedWaitMs(turn, now), undefined);
+await timed.refresh({ ...stalled, turnActivity: turn }, now);
+assert.equal(timed.observedWaitMs(turn, now + 500), 500);
+const done = { ...turn, phase: 'idle', lastActivityAt: new Date(now + 800) };
+await timed.refresh({ ...stalled, turnActivity: done }, now + 1500);
+assert.equal(timed.observedWaitMs(done, now + 2000), 800, 'never count past the end of the turn');
+const again = { ...turn, turnStartedAtMs: now + 3000 };
+assert.equal(timed.observedWaitMs(again, now + 4000), undefined);
+await timed.refresh({ ...stalled, turnActivity: again }, now + 5000);
+assert.equal(timed.observedWaitMs(again, now + 5100), 100);
+timed.reset();
+assert.equal(timed.observedWaitMs(again, now + 5200), undefined);
+
 console.log('test-approval-detector: PASS');

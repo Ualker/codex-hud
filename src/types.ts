@@ -126,6 +126,7 @@ export interface SessionOverviewItem {
   /** Viewer-local decorations, never published in shared snapshots. */
   pinned?: boolean;
   unread?: boolean;
+  attentionSince?: Date;
   pendingQuestionCount?: number;
   id: string;
   rolloutPath?: string;
@@ -447,6 +448,8 @@ export interface RateLimitSnapshot {
    * reading so the reset time survives the exhaustion.
    */
   windowsRetained?: boolean;
+  /** Original time of a reached flag retained across a later partial reading. */
+  reachedObservedAtMs?: number;
   // Older protocol compatibility.
   requests_remaining?: number;
   tokens_remaining?: number;
@@ -580,7 +583,14 @@ export interface ToolCall {
 
 export interface ToolActivity {
   /** Calls observed in this turn. A partial history is a lower bound. */
-  turn?: { calls: number; partial: boolean; lastFailure?: ToolCall & { endedAtMs: number } };
+  turn?: {
+    calls: number;
+    partial: boolean;
+    lastFailure?: ToolCall & { endedAtMs: number };
+    /** Closed tool intervals are counted once, including overlapping calls. */
+    timing?: { startedAtMs: number; endedAtMs?: number; toolMs: number; toolStartedAtMs?: number; partial: boolean };
+  };
+  recentFailures?: { endedAtMs: number; turnId?: string; name: string; summary?: string; exitCode?: number }[];
   recentCalls: ToolCall[];
   /** Live calls are independent of the bounded completed-call history. */
   runningCalls?: ToolCall[];
@@ -608,6 +618,17 @@ export interface AgentActivityRow {
 
 export interface AgentActivity {
   rows: AgentActivityRow[];
+  tree?: {
+    threadId: string;
+    parentThreadId: string;
+    depth: number;
+    label: string;
+    status: AgentDisplayStatus | 'idle';
+    elapsedStartedAt?: Date;
+    lastActivityAt?: Date;
+    toolName?: string;
+    lastAction?: 'started' | 'thinking' | 'responding' | 'tool-call' | 'tool-result' | 'completed';
+  }[];
   visibleAgentCount: number;
   rootTrackingError: boolean;
   updatedAt: Date;
@@ -673,7 +694,23 @@ export interface SessionInfo {
 // Complete HUD Data
 // ============================================================================
 
+export interface BindingHistoryEntry {
+  at: number;
+  from: string;
+  to: string;
+  reason: string;
+}
+
 export interface HudData {
+  focusMode?: boolean;
+  sessionHistory?: {
+    entries: { tmuxSession: string; tmuxPane: string; at: number }[];
+    selected: number;
+    loading?: boolean;
+  };
+  configSources?: readonly { key: string; source: string; value?: string }[];
+  /** Observed locally from the bound pane. May overlap tool time. */
+  approvalWaitMs?: number;
   pendingQuestionCount?: number;
   layoutPreset?: 'standard' | 'coexist';
   sessionLabel?: string;
@@ -689,6 +726,7 @@ export interface HudData {
   planPage?: number;
   hudSession?: string;
   bindingInfo?: {
+    history?: readonly BindingHistoryEntry[];
     source: string;
     evidence?: 'connect-line' | 'reconnect' | 'startup-timing' | 'unverified-start';
     reliability?: 'verified' | 'inferred' | 'pending';
@@ -828,7 +866,9 @@ export interface RenderOptions {
     peerSummaryWidth?: number;
     /** Lower-priority heading that can temporarily carry keyboard feedback. */
     overviewSummaryRow?: number;
-    overviewRows?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession'>; line: number; selected: boolean }[];
+    overviewNoticeHandled?: boolean;
+    historyRows?: { line: number; index: number }[];
+    overviewRows?: { session: Pick<SessionOverviewItem, 'id' | 'tmuxSession' | 'tmuxPane'>; line: number; selected: boolean }[];
   };
   width: number;
   showDetails: boolean;

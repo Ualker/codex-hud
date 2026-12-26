@@ -8,12 +8,15 @@ import * as path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { getCodexHome, getSessionsDir } from '../utils/codex-path.js';
+import { readTextSync } from '../utils/regular-file.js';
 import { tmuxServer } from '../utils/tmux-server.js';
 import { getPaneProcessId, readProcessTable } from './process-probes.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
 import { refreshDaemonLedger, shareDaemonLedger, readReconnectHistory, type DatabaseLedger } from './database-ledger.js';
-import { findInProcessTuis, findThreadlessLogs, logHistory, needsInProcessTuiRecheck } from './in-process-tuis.js';
+import {
+  findInProcessTuis, findThreadlessLogs, hasConflictingTuiProcesses, logHistory, needsInProcessTuiRecheck,
+} from './in-process-tuis.js';
 import { ledgerWindow } from './ledger-tail.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { readTuiConnectTimes } from './tui-connect-logs.js';
@@ -29,10 +32,11 @@ import {
   isRecoveredOwner,
   mapConnectionsToClients,
   mapReconnectedClients,
+  START_SLACK_MS,
   type DaemonClient,
   type ThreadEvent,
 } from './codex-daemon.js';
-import type { SessionInfo } from '../types.js';
+import type { BindingHistoryEntry, SessionInfo } from '../types.js';
 import {
   DEFAULT_LOOKBACK_DAYS, customSessionsRoot, findActiveRollouts, findMostRecentRollout, findRolloutBySessionId,
   findRolloutsInDays, isSubagentSessionSource, normalizePath, parseRolloutFilename, peekRolloutCwd,
@@ -73,6 +77,7 @@ const THREAD_CANDIDATE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const THREAD_SWITCH_MARGIN_MS = 10 * 1000;
 const MAX_THREAD_CANDIDATES = 8;
 const CATCHING_UP = 'Catching up on connection history';
+const WAITING_FOR_TUI_BIRTH = 'Waiting for TUI start time to verify connection ownership';
 // How long a "nothing known yet" verdict for a thread is trusted before
 // re-querying. Kept short so a /new session is promoted quickly once its
 // rollout file / state row lands; noteRolloutAppeared() bypasses it entirely.
@@ -118,7 +123,7 @@ function snapshotVersion(stat: fs.BigIntStats): string {
 function readSnapshotOwner(file: string, version: string, cache: Map<string, CachedSnapshot>): SnapshotOwner | null {
   const cached = cache.get(file);
   if (cached?.version === version) return cached.owner;
-  const body = fs.readFileSync(file, 'utf8');
+  const body = readTextSync(file);
   if (snapshotVersion(fs.statSync(file, { bigint: true })) !== version) return null;
   const assignments = /^(?:(?:export|(?:declare|typeset)\s+-[a-zA-Z]*x[a-zA-Z]*)\s+)?(TMUX|TMUX_PANE)=(?:'([^'\n]*)'|"([^"\n]*)"|([^\n]*))/gm;
   let pane = '', serverValue: string | undefined;
@@ -834,6 +839,8 @@ export class SessionFinder {
   private pendingOwnership?: PendingOwnership;
   private lastCheckAt = 0;
   private currentSession: SessionFile | null = null;
+  private publishedBinding: string | null = null;
+  private bindingHistory: readonly BindingHistoryEntry[] = [];
   private checkInterval: NodeJS.Timeout | null = null;
   private checkInFlight: Promise<SessionFile | null> | null = null;
   private checkQueuedForce = false;
@@ -859,6 +866,7 @@ export class SessionFinder {
   private singleCandidate?: { revision: string; pids: string; sinceMs: number; row: ThreadCandidate };
   private deepIdle = false;
   private daemonLink: DaemonLink | null = null;
+  private readonly pagedLedgers = new Map<string, DatabaseLedger>();
   private otherLogsRevision: string | null = null;
   private observedLogs: string[] = [];
   private freshSessionKey: string | null = null;
@@ -1012,6 +1020,7 @@ export class SessionFinder {
         !ledger.connections.get(link.connectionId)?.owner) {
         // A second resume of the same root disproves this connection.
         // Do not show a subsequent /new from it while discovery catches up.
+        this.bindingWaitReason = 'Multiple connections match this pane';
         this.clearSelection();
         currentExists = false;
         force = true;
@@ -1021,12 +1030,13 @@ export class SessionFinder {
         currentExists = false;
         force = true;
       } else if (ledger && link.inferred &&
-        (ledger.revision === null || ledger.lastEvidenceRowId > (link.selection?.rowId ?? 0))) {
+        (ledger.revision === null || ledger.lastEvidenceRowId > (link.selection?.rowId ?? 0) ||
+          (link.tuiStartedAt === undefined && link.ownershipRevision !== ledger.revision))) {
         // Fresh evidence may settle an inferred connection for another TUI.
         // Check ownership before reading this connection's next selection.
         force = true;
       } else if (ledger && !force) {
-        if (this.deepIdle && current && currentExists && !isLogBackedSession(current) &&
+        if (this.deepIdle && link.tuiStartedAt !== undefined && current && currentExists && !isLogBackedSession(current) &&
           link.ownershipRevision !== null && link.ownershipRevision === ledger.revision &&
           !threadWasUnloaded(ledger, current.sessionId)) {
           if (now - this.lastFullResolveAt < this.fullResolveIntervalMs) return current;
@@ -1071,6 +1081,7 @@ export class SessionFinder {
 
     const binding = await this.resolvePaneThreadBinding(mainPaneId, now);
     this.catchingUp = binding.catchingUp === true;
+    if (!this.catchingUp) this.pagedLedgers.clear();
     const previousWait = this.pendingOwnership;
     this.pendingOwnership = binding.pendingOwnership;
     if (binding.pendingOwnership) {
@@ -1252,6 +1263,7 @@ export class SessionFinder {
     this.currentPaneServer = server;
     this.bindingWaitReason = undefined;
     this.catchingUp = false;
+    this.pagedLedgers.clear();
     this.pendingOwnership = undefined;
     this.acceptedScopedSnapshot = false;
     this.currentThreadId = null;
@@ -1511,7 +1523,7 @@ export class SessionFinder {
     this.currentSession = null;
     this.currentThreadId = null;
     this.freshSessionKey = null;
-    if (changed) this.onSessionChange?.(null);
+    if (changed) this.publishSessionChange();
     return null;
   }
 
@@ -1540,6 +1552,7 @@ export class SessionFinder {
         pendingOwnership: logs.size === databases.length ? { logs, pids: [tui, ...tree.daemonPids] } : undefined };
     };
     let unpaired = false, unavailable = false;
+    let checkedTuiProcesses = false;
     const matches: DaemonLink[] = [];
     // Only a shared daemon needs to classify other panes. Use the same
     // process generations for mode detection and pairing in every database.
@@ -1556,6 +1569,13 @@ export class SessionFinder {
       if (previous?.ledger.dbPath === file && previous.ledger.historyReplaced()) {
         this.retireConnection();
         previous = null;
+      }
+      if (inProcess.has(tui) && !starts.has(tui) && !checkedTuiProcesses) {
+        const since = Math.min(this.targetStartTime?.getTime() ?? now, now - THREAD_CANDIDATE_WINDOW_MS);
+        const conflict = await hasConflictingTuiProcesses(paths, tui, since - START_SLACK_MS);
+        if (conflict === null) return waiting('Connection logs unavailable', true);
+        if (conflict) return waiting(WAITING_FOR_TUI_BIRTH, true);
+        checkedTuiProcesses = true;
       }
       if (!tree.daemonPids.length && !inProcess.has(tui)) {
         // The connect line can land after ps, before the next app-server
@@ -1594,7 +1614,7 @@ export class SessionFinder {
       if (matches.length || unpaired || unavailable) {
         const waitingReason = matches.length ? 'Multiple log databases match this pane'
           : unavailable ? 'Connection logs unavailable'
-          : !starts.has(tui) ? 'Waiting for TUI start time to verify connection ownership'
+          : !starts.has(tui) ? WAITING_FOR_TUI_BIRTH
           : 'Waiting for confirmed connection ownership';
         return waiting(waitingReason, unavailable);
       }
@@ -1606,6 +1626,19 @@ export class SessionFinder {
     const binding = await this.connectionBinding(link);
     // A native TUI can emit its own thread rows before its first request span.
     return link.ledger.scope === 'daemon' || binding.threadId || binding.freshKey ? binding : null;
+  }
+
+  // Keep scans that crossed a page budget until discovery completes. An
+  // earlier schema can otherwise evict the writer from the four-entry cache
+  // on every pass. refreshDaemonLedger still validates identity and history.
+  private continueScan(ledger: DatabaseLedger): 'catching-up' {
+    this.pagedLedgers.set(`${ledger.dbPath}\n${ledger.daemonPid}`, ledger);
+    return 'catching-up';
+  }
+
+  private pendingScan(dbPath: string, pid: string, birth: number | undefined): DatabaseLedger | undefined {
+    const ledger = this.pagedLedgers.get(`${dbPath}\n${pid}`);
+    return ledger?.ownerStartedAt === birth ? ledger : undefined;
   }
 
   private async findDaemonConnection(
@@ -1622,12 +1655,12 @@ export class SessionFinder {
       const daemonStartedAtMs = starts.get(daemonPid);
       const sinceMs = daemonStartedAtMs ?? now - DEFAULT_LOOKBACK_DAYS * THREAD_CANDIDATE_WINDOW_MS;
       const ledger = await refreshDaemonLedger(dbPath, daemonPid, sinceMs, now, 'daemon',
-        this.daemonLink?.ledger, clients, daemonStartedAtMs);
+        this.pendingScan(dbPath, daemonPid, daemonStartedAtMs) ?? this.daemonLink?.ledger, clients, daemonStartedAtMs);
       if (!ledger) {
         incomplete = true;
         continue;
       }
-      if (ledger.catchingUp) return 'catching-up';
+      if (ledger.catchingUp) return this.continueScan(ledger);
       // ps is machine-wide. A daemon in another home has no request spans here.
       if (!ledger.processUuid) continue;
       // A surviving TUI's startup belongs to the previous daemon. It
@@ -1644,7 +1677,7 @@ export class SessionFinder {
         fixed = new Map([[tuiPid, previous.connectionId]]);
       } else if (daemonStartedAtMs !== undefined) {
         const history = await readReconnectHistory(ledger, clients, now, fileConnects);
-        if (history === 'catching-up') return history;
+        if (history === 'catching-up') return this.continueScan(ledger);
         if (history) {
           fixed = await mapReconnectedClients(clients, ledger.connections, [...history.previous.values()], daemonStartedAtMs,
             events => this.selectConnectionEvent(events), history.transcripts);
@@ -1677,11 +1710,12 @@ export class SessionFinder {
   ): Promise<DaemonLink | 'ambiguous' | 'unavailable' | 'catching-up' | null> {
     const previous = this.daemonLink?.tuiPid === tuiPid && this.daemonLink.ledger.daemonPid === tuiPid &&
       this.daemonLink.tuiStartedAt === tuiStartedAt && this.daemonLink.ledger.dbPath === dbPath ? this.daemonLink : null;
-    const sinceMs = tuiStartedAt ?? ((this.targetStartTime?.getTime() ?? now - THREAD_CANDIDATE_WINDOW_MS) - 2000);
+    const sinceMs = tuiStartedAt ?? ((this.targetStartTime?.getTime() ?? now - THREAD_CANDIDATE_WINDOW_MS) - START_SLACK_MS);
     const scope = `in-process-${tuiPid}`;
-    const ledger = await refreshDaemonLedger(dbPath, tuiPid, sinceMs, now, scope, previous?.ledger, undefined, tuiStartedAt);
+    const ledger = await refreshDaemonLedger(dbPath, tuiPid, sinceMs, now, scope,
+      this.pendingScan(dbPath, tuiPid, tuiStartedAt) ?? previous?.ledger, undefined, tuiStartedAt);
     if (!ledger) return previous ? 'unavailable' : null;
-    if (ledger.catchingUp) return 'catching-up';
+    if (ledger.catchingUp) return this.continueScan(ledger);
     // The native TUI has one in-process client. Ambiguity cannot authorize a
     // clear: keep the existing binding until ownership can be proved.
     const connections = [...ledger.connections].filter(([, connection]) => connection.client === 'codex-tui');
@@ -1689,6 +1723,7 @@ export class SessionFinder {
     const connectionId = connections[0][0];
     const threadId = previous?.ledger === ledger && previous.processUuid === ledger.processUuid ? previous.threadId : null;
     return { tuiPid, tuiStartedAt, connectionId, threadId, sinceMs, processUuid: ledger.processUuid,
+      ...(tuiStartedAt === undefined ? { inferred: true, evidence: 'unverified-start' as const } : {}),
       ledger, tree, ownershipRevision: ledger.revision, retainedConnections: new Set([connectionId]) };
   }
 
@@ -1700,7 +1735,7 @@ export class SessionFinder {
       this.currentThreadId = null;
       this.boundViaProcess = true;
       // Also invalidates asynchronous parser results in the owner callback.
-      this.onSessionChange?.(null);
+      this.publishSessionChange();
     }
     return null;
   }
@@ -1920,6 +1955,22 @@ export class SessionFinder {
     return bound.threadId;
   }
 
+  /** Record only published selections. A log-only thread gaining a rollout
+   * changes the parser's input, but is still the same thread. Never expose
+   * a raw fresh-session key, file path or unvalidated ID to the inspector. */
+  private publishSessionChange(): void {
+    const key = this.currentSession?.sessionId ?? this.freshSessionKey;
+    if (key !== this.publishedBinding) {
+      const { sessionId, source, evidence, waitingReason } = this.getDiagnostics();
+      const from = this.bindingHistory[0]?.to ?? 'unbound';
+      const to = sessionId?.length === 36 && isThreadId(sessionId) ? sessionId.slice(-8) : source;
+      const reason = waitingReason ?? evidence ?? source;
+      this.bindingHistory = [{ at: Date.now(), from, to, reason }, ...this.bindingHistory.slice(0, 3)];
+      this.publishedBinding = key;
+    }
+    this.onSessionChange?.(this.currentSession);
+  }
+
   getDiagnostics() {
     const sessionId = this.currentSession?.sessionId ?? null;
     const selected = this.daemonLink?.selection;
@@ -1930,7 +1981,7 @@ export class SessionFinder {
       this.catchingUp || this.lastCheckError || (!sessionId && !this.freshSessionKey) ? 'pending'
         : (link && !link.inferred) || (snapshot && this.acceptedScopedSnapshot) ? 'verified' : 'inferred';
     return {
-      sessionId, paneId: this.currentPaneId, reliability,
+      sessionId, paneId: this.currentPaneId, reliability, history: this.bindingHistory,
       awaitingSessionId: this.isAwaitingSessionId(),
       waitingReason: this.catchingUp ? CATCHING_UP : sessionId || this.freshSessionKey ? undefined : this.bindingWaitReason,
       source: this.freshSessionKey ? 'session-ready' : !sessionId ? 'unbound' : link
@@ -1956,7 +2007,7 @@ export class SessionFinder {
     if (next) {
       if (!this.currentSession || this.currentSession.path !== next.path || this.currentSession.sessionId !== next.sessionId) {
         this.currentSession = next;
-        this.onSessionChange?.(next);
+        this.publishSessionChange();
         return next;
       }
 
@@ -1970,7 +2021,7 @@ export class SessionFinder {
 
     if (this.currentSession || this.currentThreadId) {
       this.currentSession = null;
-      this.onSessionChange?.(null);
+      this.publishSessionChange();
     }
 
     return null;

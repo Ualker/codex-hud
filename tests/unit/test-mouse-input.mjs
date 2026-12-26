@@ -59,7 +59,7 @@ for (const packet of [press(0, view, 1), press(0, help, 1)]) {
   }
 }
 const click = press(0, 1, row) + release(0, 1, row);
-const target = { id: 'demo', tmuxSession: 'hud-one' };
+const target = { id: 'demo', tmuxSession: 'hud-one', tmuxPane: '%3' };
 for (let i = 0; i <= click.length * 2; i++) {
   const burst = click.repeat(2);
   assert.deepEqual(consume(burst.slice(0, i), burst.slice(i)), [target, target]);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { renderToStdout, invalidateRenderedFrame } from '../../dist/render/index.js';
+import { getRenderStats, renderToStdout, invalidateRenderedFrame } from '../../dist/render/index.js';
 import { stripAnsi } from '../../dist/render/colors.js';
 
 const now = Date.now();
@@ -31,10 +31,12 @@ try {
   assert.ok(!initial.includes('\n') && initial.includes('\x1b[1;1H'));
   assert.ok(rowCount(initial) >= 2);
   assert.equal(draw(), '', 'an unchanged frame issues no write');
+  assert.deepEqual(getRenderStats(), { skippedFrames: 1, paintedRows: rowCount(initial) });
   data.session.title = 'updated task';
   const changed = draw();
   assert.ok(rowCount(changed) > 0 && rowCount(changed) < rowCount(initial), JSON.stringify(changed));
   assert.match(stripAnsi(changed), /updated task/);
+  assert.equal(getRenderStats().paintedRows, rowCount(initial) + rowCount(changed));
   assert.ok(!changed.includes('\x1b[2J'));
   data.helpVisible = true;
   const help = draw();
@@ -49,7 +51,9 @@ try {
   stdout.isTTY = false;
   assert.equal(rowCount(draw()), 6);
   data.session.title = 'independent frame';
+  const painted = getRenderStats().paintedRows;
   const pipe = draw();
+  assert.equal(getRenderStats().paintedRows, painted + 6);
   assert.equal(rowCount(pipe), 6);
   assert.equal(pipe.split('\n').length, 6);
   assert.ok(!pipe.includes('\x1b[?7l'));

@@ -75,12 +75,26 @@ if out=$("$wrapper" --kill 2>&1); then exit 1; fi
 [[ "$out" == *"No codex-hud session"* ]]
 assert_sessions "$other"
 
+registered_hud() {
+  new_session "$old"
+  hud=$(tmux split-window -d -t "=$old:" -P -F '#{pane_id}' bash "$TEST_ROOT/bin/codex-hud-renderer")
+  tmux set-option -t "=$old:" @codex_hud_pane "$hud"
+}
+cp "$wrapper" "$TEST_ROOT/bin/codex-hud"
+printf 'exec sleep 120\n' > "$TEST_ROOT/bin/codex-hud-renderer"
+registered_hud
+"$wrapper" --kill --target "$old"
+assert_sessions "$other"
+
 # Interleave an exit or name reuse immediately before the wrapper's kill.
 # The real tmux server still decides what the submitted command targets.
 cat > "$TEST_ROOT/bin/tmux" <<'RACE'
 #!/usr/bin/env bash
 set -eu
-if [[ "$1" == kill-session || ( "$1" == if-shell && "$*" == *kill-session* ) ]]; then
+if [[ "$1" == if-shell && "$*" == *kill-session* && "$CHANGE" == pane ]]; then
+  "$REAL_TMUX" respawn-pane -k -t "$HUD" 'exec sleep 120'
+  "$REAL_TMUX" display-message -pt "$HUD" '#{pane_pid}' > "$HOME/reused"
+elif [[ "$1" == kill-session || ( "$1" == if-shell && "$*" == *kill-session* ) ]]; then
   "$REAL_TMUX" kill-session -t =codex-hud-t1
   if [[ "$CHANGE" == reuse ]]; then
     "$REAL_TMUX" new-session -d -s codex-hud-t1 'exec sleep 120'
@@ -90,6 +104,14 @@ fi
 exec "$REAL_TMUX" "$@"
 RACE
 chmod +x "$TEST_ROOT/bin/tmux"
+registered_hud
+if PATH="$TEST_ROOT/bin:$PATH" CHANGE=pane HUD="$hud" "$wrapper" --kill --target "$old" 2>/dev/null; then
+  echo "a repurposed HUD pane must survive a concurrent kill" >&2
+  exit 1
+fi
+[[ "$(tmux display-message -pt "$hud" '#{pane_pid}')" == "$(cat "$HOME/reused")" ]]
+assert_sessions "$old" "$other"
+tmux kill-session -t "=$old"
 new_session codex-hud-t10 "$HOME"
 for change in exit reuse; do
   new_session codex-hud-t1

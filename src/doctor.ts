@@ -75,7 +75,7 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
     sqlite = { backend: 'unavailable', message: 'Install sqlite3 CLI or use Node.js 22.13+ with node:sqlite enabled.' };
     errors.push(`sqlite: ${sqlite.message}`);
   }
-  const live = await inspectRuntime(namespace, strict);
+  const live = await inspectRuntime(namespace, strict, !strict);
   if (live.error) errors.push(live.error);
   const report = { schemaVersion: 1, generatedAt: new Date().toISOString(), node: process.version, namespace,
     sqlite,
@@ -99,7 +99,10 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
       errorCount: errors.length,
       sessions: { total, fresh, ready, bound, bindingErrors, builds, deepIdle },
       collectors: live.summary.collectors,
-      resources: { memorySamples, rssBytes, cpu, pendingBytes, longestBacklogMs },
+      resources: { memorySamples, rssBytes, cpu, pendingBytes, longestBacklogMs,
+        groups: live.summary.groups, cpuTotals: live.summary.cpuTotals,
+        sqliteWorkers: live.summary.sqliteWorkers, workerSamples: live.summary.workerSamples,
+        refresh: live.summary.refresh, tickDelay: live.summary.tickDelay },
       sqlite: { samples: sqliteSamples, ...sql }, probes,
     };
     process.stdout.write(JSON.stringify(safe, null, 2) + '\n');
@@ -122,7 +125,24 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
   }
 }
 
-async function inspectRuntime(namespace: string, strict = false) {
+// One optional external sample for the entire fleet, only in resource reports.
+// Unavailable accounting or a disappearing process is not a zero CPU sample.
+async function sampleChildren(panes: { diagnosticsFresh: boolean; runtime: Record<string, unknown> | null; childCpuMs?: number }[]) {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return;
+  const fresh = panes.filter(p => p.diagnosticsFresh && Number.isSafeInteger(p.runtime?.pid));
+  if (!fresh.length) return;
+  try {
+    const { stdout } = await exec('python3', ['-I', path.join(root, 'scripts/benchmark-child-cpu.py'),
+      '--available', ...fresh.map(p => String(p.runtime!.pid))], { timeout: 2000 });
+    const times: unknown = JSON.parse(stdout);
+    if (!Array.isArray(times) || times.length !== fresh.length) return;
+    times.forEach((value, i) => {
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) fresh[i].childCpuMs = value;
+    });
+  } catch { /* Optional platform counters. */ }
+}
+
+async function inspectRuntime(namespace: string, strict = false, children = false) {
   const mtime = attempt(() => fs.statSync(path.join(root, 'dist/index.js')).mtimeMs);
   const buildId = currentBuildId(root);
   const panes = [];
@@ -187,6 +207,7 @@ async function inspectRuntime(namespace: string, strict = false) {
     const noServer = /(?:no server running|(?:error connecting to|connect failed).*\((?:No such file or directory|Connection refused)\))/.test(stderr ?? '');
     if (!noServer) errorMessage = `tmux: ${error instanceof Error ? error.message : String(error)}`;
   }
+  if (children) await sampleChildren(panes);
   return { mtime, buildId, panes, sessions: [...sessions.values()], summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
 }
 
@@ -196,7 +217,7 @@ async function watchRuntime(seconds: number) {
   const until = performance.now() + seconds * 1000;
   let first = true;
   for (;;) {
-    const live = await inspectRuntime(namespace);
+    const live = await inspectRuntime(namespace, false, true);
     if (live.error || errors.length) {
       for (const message of [...errors, live.error]) if (message) console.error(message);
       process.exitCode = 1;

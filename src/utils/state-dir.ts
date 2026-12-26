@@ -1,3 +1,4 @@
+import { openInputSync, readTextSync } from './regular-file.js';
 /**
  * Per-user state files (small persisted values, not diagnostics).
  *
@@ -25,7 +26,7 @@ export function ensurePrivateDirectory(dir: string): void {
 /** Reads also repair permissions on caches created by earlier HUD versions. */
 export function readPrivateState(file: string): string {
   // Check the actual descriptor. A FIFO can block open() before fstat runs.
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  const fd = openInputSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('HUD state path is not a regular file');
@@ -33,7 +34,7 @@ export function readPrivateState(file: string): string {
       throw new Error('HUD state file is not owned by the current user');
     }
     if ((stat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
-    return fs.readFileSync(fd, 'utf8');
+    return readTextSync(fd);
   } finally {
     fs.closeSync(fd);
   }

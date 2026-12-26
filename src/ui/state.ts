@@ -12,7 +12,8 @@ import { editorGraphemes } from './line-editor.js';
 import { attentionKind } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { bindingIssues, DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
-import { hudBindingRowId, isHudBindingOwnerAlive } from '../collectors/open-huds.js';
+import { hudBindingRowId, isHudBindingOwnerAlive, listOpenHudBindings } from '../collectors/open-huds.js';
+import { historyKey, historyOption, readHistory, recordVisit, type HistoryAddress, type HistoryEntry } from './session-history.js';
 const exec = promisify(execFile);
 export async function saveWorkingDirectory(session: string | undefined, cwd: string): Promise<void> {
   if (!session) return;
@@ -28,6 +29,7 @@ export interface UiPreferences {
   group: 'status' | 'project';
   pinned: string[];
 }
+export type PreferenceSources = Record<keyof UiPreferences, 'env' | 'preferences' | 'default'>;
 const option = '@codex_hud_ui';
 const keys = { mode: 'CODEX_HUD_MODE', details: 'CODEX_HUD_DETAILS', tools: 'CODEX_HUD_TOOL_DETAILS', layout: 'CODEX_HUD_LAYOUT', label: 'CODEX_HUD_LABEL' } as const;
 const choices = {
@@ -95,7 +97,7 @@ export function writeUiState(session: string | undefined, name: UiOption, state:
 }
 
 /** A single startup snapshot. Both options are base64 so an empty field stays unambiguous. */
-export async function loadUiState(session?: string): Promise<{ preferences: UiPreferences; receipts: unknown }> {
+export async function loadUiState(session?: string): Promise<{ preferences: UiPreferences; receipts: unknown; sources: PreferenceSources }> {
   let preferences: unknown;
   let receipts: unknown;
   if (session) {
@@ -115,12 +117,23 @@ export async function loadUiState(session?: string): Promise<{ preferences: UiPr
     preferences?: unknown;
     seeds?: Record<string, string>;
   } | undefined;
-  const values = { ...normalizePreferences(saved?.preferences) };
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined && (!saved?.seeds || saved.seeds[key] !== value))
-      Object.assign(values, { [key]: value });
+  const prior = saved?.preferences as Partial<UiPreferences> | undefined;
+  const values = normalizePreferences(prior);
+  const sources = {} as PreferenceSources;
+  for (const key of [...Object.keys(choices), 'label', 'pinned'] as (keyof UiPreferences)[]) {
+    const value = prior?.[key];
+    const valid = key === 'pinned' ? Array.isArray(value) : key === 'label' ? typeof value === 'string' :
+      (choices[key] as readonly unknown[]).includes(value);
+    sources[key] = valid ? 'preferences' : 'default';
   }
-  return { preferences: normalizePreferences(values), receipts };
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && ((key === 'tools' && value === 'off') || !saved?.seeds || saved.seeds[key] !== value)) {
+      Object.assign(values, { [key]: value });
+      const field = key as keyof typeof keys;
+      sources[field] = field === 'label' || (choices[field] as readonly string[]).includes(value) ? 'env' : 'default';
+    }
+  }
+  return { preferences: normalizePreferences(values), receipts, sources };
 }
 export function savePreferences(session: string | undefined, preferences: UiPreferences): Promise<boolean> {
   return writeUiState(session, option, { version: 1, preferences, seeds: seeds() });
@@ -297,7 +310,7 @@ async function resolveCmuxExecEnv(targetPane: string): Promise<NodeJS.ProcessEnv
   return childEnv;
 }
 
-async function execCmux(args: string[], env: NodeJS.ProcessEnv, maxBuffer?: number) {
+async function execCmux(args: string[], env: NodeJS.ProcessEnv, maxBuffer?: number, signal?: AbortSignal) {
   const explicit = process.env.CMUX_LIVE_TMUX_CONTEXT_REAL_CLI;
   const candidates = explicit ? [explicit] : ['cmux', path.join(os.homedir(), '.local', 'bin', 'cmux')];
   if (!explicit && process.env.CMUX_BUNDLED_CLI_PATH) {
@@ -306,7 +319,7 @@ async function execCmux(args: string[], env: NodeJS.ProcessEnv, maxBuffer?: numb
   let lastError: unknown;
   for (const bin of candidates) {
     try {
-      return await exec(bin, args, { timeout: 2000, env, ...(maxBuffer ? { maxBuffer } : {}) });
+      return await exec(bin, args, { timeout: 2000, env, signal, ...(maxBuffer ? { maxBuffer } : {}) });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         lastError = error;
@@ -340,11 +353,11 @@ async function readClientSurfaceId(pid: string): Promise<string | undefined> {
 }
 
 /** A tmux client belongs to the outer terminal's TTY, not the HUD pane's PTY. */
-async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promise<boolean>): Promise<boolean> {
-  const clientArgs = ['-u', 'list-clients', '-t', pane, '-F', '#{client_pid}\t#{client_tty}\t#{CMUX_SURFACE_ID}'];
+async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promise<boolean>, signal: AbortSignal) {
+  const clientArgs = ['-u', 'list-clients', '-t', pane, '-F', '#{client_pid}\t#{client_tty}\t#{CMUX_SURFACE_ID}\t#{client_created}'];
   const client = await exec('tmux', clientArgs, { timeout: 1500 });
   const clients = client.stdout.trimEnd().split('\n');
-  const [pid, tty, surface] = clients[0].split('\t');
+  const [pid, tty, surface, created] = clients[0].split('\t');
   if (clients.length !== 1 || !pid || !tty?.startsWith('/dev/')) return false;
 
   const cmuxEnv = await resolveCmuxExecEnv(pane);
@@ -370,19 +383,21 @@ async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promis
   if (!target || !target.workspace_id) return false;
   // The RPC may overlap a detach, TTY reuse, /resume or a HUD restart.
   const [latestClient, sameBinding] = await Promise.all([exec('tmux', clientArgs, { timeout: 1500 }), bindingStillCurrent()]);
-  if (latestClient.stdout !== client.stdout || !sameBinding) return false;
+  if (latestClient.stdout !== client.stdout || !sameBinding || signal.aborted) return false;
   const args = ['focus-panel', '--panel', target.surface_id, '--workspace', target.workspace_id];
   if (target.window_id) args.push('--window', target.window_id);
-  await execCmux(args, cmuxEnv);
-  return true;
+  await execCmux(args, cmuxEnv, undefined, signal);
+  return { key: clientKey(pid, created) };
 }
 
 async function readFocusTarget(pane: string, tmuxSession: string, expected?: string) {
   // One tmux observation ties the advertised owner, main pane and outer tab together.
   const format = ['#{session_name}', '#{session_id}', '#{@codex_hud_main_pane}', '#{pane_dead}', '#{window_active}',
-    '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}', `#{${DIAGNOSTICS_OPTION}}`].join('\t');
+    '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}', `#{${DIAGNOSTICS_OPTION}}`,
+    '#{@codex_hud_pane}', `#{${historyOption}}`].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
-  const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = ''] = stdout.trimEnd().split('\t');
+  const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = '', hud = '', history = ''] =
+    stdout.trimEnd().split('\t');
   if (name !== tmuxSession || !/^\$\d+$/.test(session) || main !== pane || dead !== '0') return null;
   let ownerPid: number | undefined, ownerStartedAt: number | undefined;
   if (expected) {
@@ -403,64 +418,146 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
           bindingIssues({ session: tmuxSession, main: pane, namespace: value.namespace }, runtime, value).length) return null;
     }
   }
-  return { session, active, workspace, surface, ownerPid, ownerStartedAt, encoded: expected ? encoded : '',
+  return { session, active, workspace, surface, ownerPid, ownerStartedAt, hud, history, encoded: expected ? encoded : '',
     diagnostics: expected && ownerPid !== undefined ? diagnostics : '' };
 }
 
-const previousOption = '@codex_hud_previous';
+function clientKey(pid: string, created: string): string | undefined {
+  return /^\d+$/.test(pid) && /^\d+$/.test(created) ? pid + ':' + created : undefined;
+}
 
-/** A return address travels with the destination HUD, including cmux jumps.
- * Only the original pane in this namespace can satisfy the saved thread ID. */
-export async function focusPreviousSession(currentId: string | undefined): Promise<boolean> {
-  const session = process.env.CODEX_HUD_TMUX_SESSION;
-  if (!session || !currentId) return false;
+function every(checks: string[]): string {
+  return checks.reduce((a, b) => `#{&&:${a},${b}}`);
+}
+
+/** Capture the sender afresh for every command. A session with two clients
+ * gives the renderer no reliable way to identify which one sent the key. */
+async function readSender() {
+  const source = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
+  const format = ['#{client_name}', '#{CMUX_SURFACE_ID}', '#{CMUX_WORKSPACE_ID}', '#{client_pid}',
+    '#{client_created}', '#{session_id}', '#{session_name}', '#{@codex_hud_main_pane}', '#{@codex_hud_pane}',
+    `#{${historyOption}}`, '#{session_attached_list}', '#{L:1}', '#{@codex_hud_bound}'].join('\t');
+  const { stdout } = await exec('tmux', ['-u', 'list-clients', ...(source ? ['-t', source] : []), '-F', format], { timeout: 1500 });
+  const clients = stdout.trimEnd().split('\n');
+  if (clients.length !== 1 || !clients[0]) return;
+  const [client, surface, workspace, pid, created, session, name, main, hud, history = '', attached, loop, bound = ''] =
+    clients[0].split('\t');
+  const key = clientKey(pid, created);
+  if (!key || !/^[\w./-]+$/.test(client) || !/^\$\d+$/.test(session) ||
+      (process.env.CODEX_HUD_TMUX_SESSION && name !== process.env.CODEX_HUD_TMUX_SESSION) ||
+      (process.env.CODEX_HUD_MAIN_PANE && main !== process.env.CODEX_HUD_MAIN_PANE) ||
+      (process.env.TMUX_PANE && hud && hud !== process.env.TMUX_PANE)) return;
+  // Re-evaluate the sender inside the same tmux command that activates the
+  // destination. A preflight alone leaves a race with a manual switch-client.
+  const sessionChecks = [`#{==:#{session_id},${session}}`, '#{==:#{session_attached},1}'];
+  if (attached) sessionChecks.push(`#{==:#{session_attached_list},${client}}`);
+  if (/^%\d+$/.test(hud)) sessionChecks.push(`#{==:#{@codex_hud_pane},${hud}}`);
+  if (/^%\d+$/.test(main)) sessionChecks.push(`#{==:#{@codex_hud_main_pane},${main}}`);
+  if (/^[A-Za-z0-9+/]+=*$/.test(bound)) sessionChecks.push(`#{==:#{@codex_hud_bound},${bound}}`);
+  const checks = [`#{m:*1*,#{S:${every(sessionChecks)}}}`];
+  if (loop) checks.push(`#{m:*1*,#{L:${every([
+    `#{==:#{client_name},${client}}`, `#{==:#{client_pid},${pid}}`, `#{==:#{client_created},${created}}`,
+  ])}}}`);
+  const binding = decodeOption(bound) as { namespace: string; tmuxSession: string; sessionId: string | null } | undefined;
+  const address = (id?: string): HistoryAddress | undefined => id && binding?.tmuxSession === name &&
+    binding.namespace === getCodexDataNamespace() && hudBindingRowId(binding) === id && main === process.env.CODEX_HUD_MAIN_PANE &&
+    hud === process.env.TMUX_PANE && /^%\d+$/.test(main) && /^%\d+$/.test(hud)
+    ? { id, tmuxSession: name, tmuxPane: hud, main } : undefined;
+  return { client, surface, workspace, key, session, history, address, checks };
+}
+
+function trail(sender: NonNullable<Awaited<ReturnType<typeof readSender>>>, id?: string): HistoryEntry[] {
+  const from = sender.address(id);
+  return from ? readHistory(sender.history, historyKey(getCodexDataNamespace(), sender.key, from)) : [];
+}
+
+export async function recentSessions(currentId?: string): Promise<HistoryEntry[]> {
+  if (!currentId) return [];
   try {
-    const { stdout } = await exec('tmux', ['show-option', '-qv', '-t', exactSession(session), previousOption],
-      { timeout: 1500, maxBuffer: 16384 });
-    const saved = decodeOption(stdout.trim()) as Record<string, unknown> | undefined;
-    if (!saved || saved.namespace !== getCodexDataNamespace() || saved.to !== currentId ||
-        typeof saved.session !== 'string' || saved.session === session || typeof saved.id !== 'string' || !saved.id ||
-        typeof saved.pane !== 'string' || !/^%\d+$/.test(saved.pane)) return false;
-    return focusSession(saved.session, saved.id, currentId, saved.pane);
+    const sender = await readSender();
+    const entries = sender ? trail(sender, currentId) : [];
+    if (!entries.length) return [];
+    // One inventory for the entire list. Activation checks the exact
+    // destination again, including diagnostics and the main pane.
+    const live = await listOpenHudBindings();
+    return entries.filter(item => live.some(binding => !binding.codexExited && binding.tmuxSession === item.tmuxSession &&
+      binding.tmuxPane === item.tmuxPane && hudBindingRowId(binding) === item.id));
   } catch {
-    return false;
+    return [];
   }
+}
+
+let navigation: AbortController | undefined;
+export function cancelNavigation(): void {
+  navigation?.abort();
+  navigation = undefined;
+}
+
+function beginNavigation(): AbortSignal {
+  cancelNavigation();
+  navigation = new AbortController();
+  return navigation.signal;
+}
+
+/** A displayed history item may expire, or the client may have changed
+ * between opening the list and pressing Enter. Validate its exact trail. */
+export async function focusPreviousSession(currentId: string | undefined, selected?: HistoryEntry): Promise<boolean> {
+  const signal = beginNavigation();
+  if (!currentId) return false;
+  const sender = await readSender().catch(() => undefined);
+  if (!sender || signal.aborted) return false;
+  // Quick return must never silently skip a stale entry and open the next
+  // one. Only the picker lets the user explicitly choose an older target.
+  const entries = trail(sender, currentId);
+  const row = selected ? entries.find(item => item.origin === selected.origin && item.at === selected.at &&
+    item.tmuxSession === selected.tmuxSession && item.id === selected.id && item.tmuxPane === selected.tmuxPane &&
+    item.main === selected.main) : entries[0];
+  if (!row || signal.aborted) return false;
+  return focusSession(row.tmuxSession, row.id, currentId, row.tmuxPane, row);
 }
 
 /** Validate the advertised binding again at activation time; never jump on a stale row. */
 export async function focusSession(
-  tmuxSession: string | undefined, expectedSessionId?: string, fromId?: string, expectedPane?: string
+  tmuxSession: string | undefined, expectedSessionId?: string, fromId?: string, expectedHud?: string,
+  previous?: HistoryEntry
 ): Promise<boolean> {
-  if (!tmuxSession)
-    return false;
+  const signal = beginNavigation();
+  if (!tmuxSession) return false;
   try {
-    const { stdout } = await exec('tmux', ['show-option', '-qv', '-t', exactSession(tmuxSession), '@codex_hud_main_pane'], { timeout: 1500 });
+    const { stdout } = await exec('tmux', ['show-option', '-qv', '-t', exactSession(tmuxSession), '@codex_hud_main_pane'],
+      { timeout: 1500, signal });
     const pane = stdout.trim();
-    if (!/^%\d+$/.test(pane) || (expectedPane && pane !== expectedPane))
-      return false;
+    if (!/^%\d+$/.test(pane) || (previous && pane !== previous.main)) return false;
     const initial = await readFocusTarget(pane, tmuxSession, expectedSessionId);
-    if (!initial) return false;
-    const verify = async () => {
-      const current = await readFocusTarget(pane, tmuxSession, expectedSessionId);
-      return current && current.session === initial.session && current.ownerPid === initial.ownerPid &&
-        current.ownerStartedAt === initial.ownerStartedAt ? current : null;
-    };
+    if (!initial || signal.aborted || (expectedHud && initial.hud !== expectedHud)) return false;
     const commands: string[] = [];
+    const checks = [`#{==:#{session_id},${initial.session}}`, `#{==:#{@codex_hud_main_pane},${pane}}`, '#{==:#{pane_dead},0}'];
     let target = initial;
+    let destinationClient: string | undefined;
+    let sender: Awaited<ReturnType<typeof readSender>>;
     if (tmuxSession !== process.env.CODEX_HUD_TMUX_SESSION) {
-      // A renderer can outlive a reattach. Read the current client of its own
-      // pane before considering a tmux switch, even when it started outside cmux.
-      const source = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
-      const sourceTarget = source ? ['-t', source] : [];
-      const listing = await exec('tmux', ['-u', 'list-clients', ...sourceTarget, '-F', '#{client_name}\t#{CMUX_SURFACE_ID}\t#{CMUX_WORKSPACE_ID}'], { timeout: 1500 });
-      const clients = listing.stdout.trimEnd().split('\n');
-      if (clients.length !== 1 || !clients[0]) return false;
-      const [client, sourceSurface, sourceWorkspace] = clients[0].split('\t');
-      if (initial.surface || initial.workspace || sourceSurface || sourceWorkspace) {
-        if (!await focusCmuxTerminal(pane, async () => (await verify()) !== null)) return false;
+      const source = await readSender();
+      if (!source || signal.aborted || (fromId && process.env.CODEX_HUD_MAIN_PANE && !source.address(fromId)) ||
+          (previous && !trail(source, fromId).some(row =>
+        row.origin === previous.origin && row.at === previous.at && row.id === previous.id &&
+        row.tmuxPane === previous.tmuxPane && row.main === previous.main))) return false;
+      sender = source;
+      checks.push(...source.checks);
+      const verify = async () => {
+        const [current, live] = await Promise.all([readFocusTarget(pane, tmuxSession, expectedSessionId), readSender()]);
+        if (signal.aborted || !current || !live || live.session !== source.session || live.key !== source.key ||
+            live.client !== source.client || live.surface !== source.surface || live.workspace !== source.workspace ||
+            current.session !== initial.session || current.ownerPid !== initial.ownerPid ||
+            current.ownerStartedAt !== initial.ownerStartedAt || current.hud !== initial.hud) return;
+        return current;
+      };
+      if (initial.surface || initial.workspace || source.surface || source.workspace) {
+        const cmux = await focusCmuxTerminal(pane, async () => !!await verify(), signal);
+        if (!cmux) return false;
+        destinationClient = cmux.key;
       } else {
-        const quotedClient = "'" + client.replaceAll("'", "'\\''") + "'";
-        commands.push(`switch-client -c ${quotedClient} -t ${pane}`);
+        commands.push(`switch-client -c '${source.client}' -t ${pane}`);
+        destinationClient = source.key;
       }
       const current = await verify();
       if (!current) return false;
@@ -468,30 +565,24 @@ export async function focusSession(
     }
     if (target.active === '0') commands.push(`select-window -t ${pane}`);
     commands.push(`select-pane -t ${pane}`);
-    const from = process.env.CODEX_HUD_TMUX_SESSION;
-    const fromPane = process.env.CODEX_HUD_MAIN_PANE;
-    if (from && from !== tmuxSession && expectedSessionId && fromPane && /^%\d+$/.test(fromPane)) {
-      // Keep this inside the guarded switch. A failed jump must not replace
-      // an earlier return address. No title, label or path is stored.
-      if (fromId) {
-        const address = Buffer.from(JSON.stringify({ namespace: getCodexDataNamespace(), session: from,
-          id: fromId, pane: fromPane, to: expectedSessionId })).toString('base64');
-        commands.push(`set-option -t ${pane} ${previousOption} ${address}`);
-      } else {
-        commands.push(`set-option -qu -t ${pane} ${previousOption}`);
+    if (sender && destinationClient && expectedSessionId && /^%\d+$/.test(target.hud)) {
+      const to = { id: expectedSessionId, tmuxSession, tmuxPane: target.hud, main: pane };
+      const key = historyKey(getCodexDataNamespace(), destinationClient, to);
+      const next = recordVisit(target.history, key, tmuxSession, sender.address(fromId), trail(sender, fromId));
+      if (next !== target.history) {
+        // Another client may have visited the same destination since our read.
+        if (/^[A-Za-z0-9+/]*=*$/.test(target.history))
+          checks.push(`#{==:#{${historyOption}},${target.history}}`);
+        commands.push(next ? `set-option -t ${pane} ${historyOption} ${next}` : `set-option -qu -t ${pane} ${historyOption}`);
       }
     }
-    // Check the exact latest publication inside the server before switching
-    // a client or handing its keyboard to this pane.
-    const checks = [`#{==:#{session_id},${target.session}}`, `#{==:#{@codex_hud_main_pane},${pane}}`, '#{==:#{pane_dead},0}'];
+    if (/^%\d+$/.test(target.hud)) checks.push(`#{==:#{@codex_hud_pane},${target.hud}}`);
     if (target.encoded) checks.push(`#{==:#{@codex_hud_bound},${target.encoded}}`);
     if (target.diagnostics) checks.push(`#{==:#{${DIAGNOSTICS_OPTION}},${target.diagnostics}}`);
-    const guard = checks.reduce((a, b) => `#{&&:${a},${b}}`);
-    const result = await exec('tmux', ['if-shell', '-F', '-t', pane, guard, commands.join(' ; '),
-      'display-message -p unavailable'], { timeout: 1500 });
-    return result.stdout.trim() !== 'unavailable';
-  }
-  catch {
+    const result = await exec('tmux', ['if-shell', '-F', '-t', pane, every(checks), commands.join(' ; '),
+      'display-message -p unavailable'], { timeout: 1500, signal });
+    return !signal.aborted && result.stdout.trim() !== 'unavailable';
+  } catch {
     return false;
   }
 }

@@ -6,7 +6,7 @@ import { colors, icons, inlineSeparator, theme, truncateAnsi, visualLength } fro
 
 export function formatRateWindow(windowMinutes: number | undefined): string {
   if (!windowMinutes || windowMinutes <= 0) {
-    return 'limit';
+    return text('limit', '额度');
   }
   if (windowMinutes % 1440 === 0) {
     return `${windowMinutes / 1440}d`;
@@ -103,16 +103,23 @@ export function hasQuotaStop(limits: HudData['rateLimits'], now: number): boolea
 
 /** A single-row pane needs the action and exhausted quota before optional detail. */
 export function renderCompactAlerts(
-  data: Pick<HudData, 'rateLimits' | 'turnActivity' | 'paneFreshSession' | 'pendingQuestionCount'>,
+  data: Pick<HudData, 'rateLimits' | 'turnActivity' | 'paneFreshSession' | 'pendingQuestionCount' | 'codexExited'>,
   width: number, now = Date.now()
 ): string | null {
   const cells: Array<[string, string, string?]> = [];
-  const phase = data.paneFreshSession ? undefined : data.turnActivity?.phase;
+  const phase = data.codexExited ? 'exited' : data.paneFreshSession ? undefined : data.turnActivity?.phase;
+  if (phase === 'exited') {
+    cells.push([theme.warning(text('Codex exited · run codex to restart', 'Codex 已退出 · 运行 codex 重启')),
+      theme.warning(text('Codex exited', 'Codex 已退出')), theme.warning(text('Exit', '退出'))]);
+  }
   if (phase === 'awaiting-approval') cells.push([theme.warning(text('Approval needed', '等待审批')), theme.warning(text('Approval', '审批')), theme.warning(text('Ask', '批'))]);
   if (phase === 'failed' || phase === 'interrupted' || phase === 'aborted') {
-    cells.push([theme.error(text(`Turn ${phase}`, phase === 'failed' ? '回合失败' : '回合中止')), theme.error(phase)]);
+    const [short, brief] = phase === 'failed' ? [text('Failed', '失败'), text('Fail', '失败')]
+      : phase === 'aborted' ? [text('Aborted', '已取消'), text('Abort', '取消')]
+      : [text('Interrupted', '已中断'), text('Halt', '中断')];
+    cells.push([theme.error(text(`Turn ${phase}`, '回合' + short)), theme.error(short), theme.error(brief)]);
   }
-  const count = data.paneFreshSession ? 0 : data.pendingQuestionCount ?? 0;
+  const count = data.paneFreshSession || phase === 'exited' ? 0 : data.pendingQuestionCount ?? 0;
   if (count) cells.push([theme.warning(text(`${count} to answer`, `待答 ${count}`)), theme.warning(`Q${count}`)]);
 
   const limits = data.rateLimits;
@@ -125,7 +132,7 @@ export function renderCompactAlerts(
   const kind = rateLimitAlertKind(limits, now);
   if (limits?.spend_control_reached) cells.push([theme.error(text('spend limit reached', '已达消费上限')), theme.error(text('spend limit', '消费上限'))]);
   else if (kind === 'credits-exhausted') cells.push([theme.error(text('credits: 0', '余额 0')), theme.error(text('credits: 0', '余额 0'))]);
-  else if (kind && !exhausted.length) cells.push([theme.error(text('limit reached', '额度耗尽')), theme.error('limit')]);
+  else if (kind && !exhausted.length) cells.push([theme.error(text('limit reached', '额度耗尽')), theme.error(text('limit', '限额'))]);
 
   if (!cells.length) return null;
   const full = cells.map(([long]) => long).join(inlineSeparator());
@@ -136,9 +143,14 @@ export function renderCompactAlerts(
   if (exhausted.length > 1 && visualLength(tiny.join(' ')) > width) {
     const labels = exhausted.map(window => formatRateWindow(window.window_minutes));
     tiny.splice(windowIndex, exhausted.length, theme.error(labels.join('/') + ' 0%'));
-    if (visualLength(tiny.join(' ')) > width && phase === 'awaiting-approval') {
-      tiny[0] = theme.warning(icons.pause);
-    }
+  }
+  if (visualLength(tiny.join(' ')) > width && phase === 'awaiting-approval') {
+    tiny[0] = theme.warning(icons.pause);
+  }
+  // A tiny pane may fit only the marker next to pending questions and
+  // exhausted windows. Never trade the last 0% for a longer status label.
+  if (visualLength(tiny.join(' ')) > width && (phase === 'failed' || phase === 'aborted' || phase === 'interrupted')) {
+    tiny[0] = theme.error(icons.cross);
   }
   return truncateAnsi(tiny.join(' '), width);
 }

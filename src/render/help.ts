@@ -1,5 +1,5 @@
 import type { HudData } from '../types.js';
-import { text } from './locale.js';
+import { settingWord, text } from './locale.js';
 import { colors, padEnd, sanitizeTerminalText, visualLength } from './colors.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { toolDetailsMode } from './lines/activity-line.js';
@@ -53,7 +53,9 @@ function helpRows(groups: KeyGroup[], width: number): string[] {
 
 export function renderHelp(data: HudData, width: number, maxLines = 5): string[] {
   const toggle = sanitizeTerminalText(process.env.CODEX_HUD_TOGGLE_KEY ?? '') || 'Ctrl+T';
-  const details = hudDetailsExpanded() ? 'full' : 'compact';
+  const details = settingWord(hudDetailsExpanded() ? 'full' : 'compact');
+  const toolMode = settingWord(toolDetailsMode());
+  const layout = settingWord(data.layoutPreset ?? 'standard');
   const overview = data.displayMode === 'overview';
   const issues = data.overviewPeersOnly ? text('f: return to single view', 'f: 返回单会话')
     : overview ? text('f: all issues / show all', 'f: 待处理 / 全部') : text('f: issues in live peers', 'f: 其他会话待处理');
@@ -66,9 +68,9 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   ];
   const display: KeyGroup = [
     text('Display', '显示'),
-    text(`t: tool text (${toolDetailsMode()})`, `t: 工具 (${toolDetailsMode()})`),
+    text(`t: tool text (${toolMode})`, `t: 工具 (${toolMode})`),
     text(`d: history/info (${details})`, `d: 历史和详情 (${details})`),
-    text(`c: layout (${data.layoutPreset ?? 'standard'})`, `c: 布局 (${data.layoutPreset ?? 'standard'})`),
+    text(`c: layout (${layout})`, `c: 布局 (${layout})`),
   ];
   const browse: KeyGroup = [
     text('Overview', '总览'),
@@ -78,7 +80,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   ];
   const sessions: KeyGroup = [
     text('Sessions', '会话'),
-    text('Arrows, 2x click, wheel', '方向键、双击、滚轮'),
+    text('B: history · wheel / 2x click', 'B: 最近会话 · 方向键、双击、滚轮'),
     text('p: pin (*) · [me] current', 'p: 置顶 (*) · [me] 当前'),
     text('u unread (+) · m toggle read', 'u 未读 (+) · m 标记已读/未读'),
   ];
@@ -89,13 +91,15 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
     text('0 all · g project/status', '0 全部 · g 项目/状态'),
   ];
   const edit: KeyGroup = [
-    text('Edit', '编辑'),
+    text('Keys', '其他'),
     text('r: rename this HUD · v: fold', 'r: 改名 · v: 收起/恢复'),
     text('Enter: save · Ctrl+U: clear', 'Enter: 保存 · Ctrl+U: 清空'),
-    text('Esc: close · q: overlay', 'Esc: 关闭 · q: 退出浮层'),
+    text('Esc: close (q) · z: focus', 'Esc: 关闭 (q) · z: 专注'),
   ];
   const groups = overview ? [browse, sessions, filters, hud, display, edit] : [hud, display, browse, sessions, filters, edit];
   return renderPagedRows(text('HUD help', 'HUD 帮助'), '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
-    inlineNavigation: true, context: data.overviewPeersOnly ? text('Live peers', '其他在线会话') : overview ? text('Overview', '总览') : text('Single view', '单会话'),
+    inlineNavigation: true, shortTitle: text('Help', '帮助'),
+    context: data.overviewPeersOnly ? text('Live peers', '其他在线会话') : overview ? text('Overview', '总览')
+      : data.focusMode ? text('Focus', '专注') : text('Single view', '单会话'),
   });
 }

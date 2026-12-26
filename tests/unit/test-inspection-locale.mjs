@@ -35,20 +35,59 @@ for (const value of ['exit 7', 'turn-3', 'local title', 'npm test', '--doctor --
   assert.ok(first.includes(value), value + '\n' + first);
 }
 assert.doesNotMatch(first, /verbose/);
+const diagnostics = { ...data,
+  configSources: [
+    { key: 'tools', source: 'env', value: 'targets' }, { key: 'layout', source: 'default', value: 'standard' },
+    { key: 'pinned', source: 'preferences', value: 'private-ids' }, { key: 'label', source: 'preferences', value: 'private-label' },
+  ],
+  bindingInfo: { ...data.bindingInfo, history: [
+    { at: now - 12_000, from: 'unbound', to: 'feed1337', reason: 'connect-line' },
+    { at: now - 38_000, from: 'face1337', to: 'unbound', reason: 'Connection logs unavailable' },
+  ] },
+  approvalWaitMs: 2500,
+  toolActivity: { ...data.toolActivity, turn: { ...data.toolActivity.turn, timing: {
+    startedAtMs: now - 20_000, toolMs: 4000, toolStartedAtMs: now - 7000, partial: true,
+  } }, recentFailures: [
+    { name: 'exec', summary: 'npm test', turnId: turn.turnId, endedAtMs: failure.endedAtMs, exitCode: 7 },
+    { name: 'exec', summary: 'cargo build', turnId: 'turn-2', endedAtMs: now - 67_000, exitCode: 22 },
+  ] },
+};
+const realNow = Date.now;
+try {
+  Date.now = () => now;
+  const screen = inspect(diagnostics);
+  assert.match(screen, zh ? /估计回合耗时 20s · 工具 11s · 其他 9.0s/ : /Estimated turn 20s · tools 11s · other 9.0s/);
+  assert.match(screen, zh ? /等待审批 2.5s.*重叠/ : /approval wait 2.5s.*overlap/);
+  assert.match(screen, zh ? /归属变更.*未绑定.*feed1337.*终端连接记录.*face1337.*连接日志不可用/s
+    : /Binding changes.*unbound.*feed1337.*TUI connection log.*face1337.*Connection logs unavailable/s);
+  assert.equal(screen.match(/exit 7\b/g)?.length, 1, 'current failure should appear only once');
+  assert.match(screen, /cargo build · exit 22 · turn-2/);
+  assert.match(screen, zh ? /工具文字=目标 \(环境变量\).*布局=标准 \(默认\).*置顶 \(偏好设置\)/s
+    : /tools=targets \(env\).*layout=standard \(default\).*pinned \(preferences\)/s);
+  assert.doesNotMatch(screen, /private-label|private-ids/);
+  const completed = inspect({ ...diagnostics, toolActivity: { turn: { timing: {
+    startedAtMs: now - 60_000, endedAtMs: now - 25_000, toolMs: 13_000, partial: false,
+  } } } });
+  assert.match(completed, zh ? /回合耗时 35s · 工具 13s · 其他 22s/ : /Turn time 35s · tools 13s · other 22s/);
+} finally {
+  Date.now = realNow;
+}
 setToolDetailsMode('full');
 assert.match(inspect(data), /npm test --verbose/);
 setToolDetailsMode('off');
 assert.doesNotMatch(inspect(data), /npm test/);
 assert.match(inspect(data), /exit 7/);
+assert.doesNotMatch(inspect(diagnostics), /cargo build/);
+assert.match(inspect(diagnostics), /exit 22/);
 process.env.CODEX_HUD_HIDE_TITLES = '1';
 assert.doesNotMatch(inspect(data), /local title/);
 delete process.env.CODEX_HUD_HIDE_TITLES;
-const peer = inspect({ ...data, displayMode: 'overview', overviewSelectionId: 'peer', overview: {
+const peer = inspect({ ...diagnostics, displayMode: 'overview', overviewSelectionId: 'peer', overview: {
   sessions: [{ id: 'peer', tmuxSession: 'remote-target', tmuxPane: '%8', title: 'other title', cwd: '/remote' }],
 } });
 assert.match(peer, /remote-target/);
-assert.doesNotMatch(peer, /local title|local-id|exit 7|turn-3|daemon-connection/);
-assert.doesNotMatch(inspect({ ...data, paneFreshSession: true }), /local title|exit 7/);
+assert.doesNotMatch(peer, /local title|local-id|exit 7|turn-3|daemon-connection|feed1337|exit 22|审批 2.5s|wait 2.5s/);
+assert.doesNotMatch(inspect({ ...diagnostics, paneFreshSession: true }), /local title|exit 7|exit 22|审批 2.5s|wait 2.5s/);
 const help = stripAnsi(renderHelp(data, 140, 16).join('\n'));
 assert.match(help, zh ? /b: 返回/ : /b: back/);
 assert.match(help, zh ? /v: 收起/ : /v: fold/);

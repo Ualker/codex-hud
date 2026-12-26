@@ -15,7 +15,8 @@ export function overviewKey(namespace: string): string {
   // the per-session index, so only valid navigation targets are shared.
   const server = tmuxServer(process.env.TMUX) ?? process.env.TMUX ?? process.env.TMUX_TMPDIR ?? 'default';
   const privacy = process.env.CODEX_HUD_HIDE_TITLES === '1' ? '-private' : '';
-  return `overview-v8-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
+  // Never adopt titles or failure messages written with older redaction rules.
+  return `overview-v9-${namespace}-${createHash('sha256').update(server).digest('hex').slice(0, 12)}${privacy}`;
 }
 
 export function overviewRevision(file: FileVersion): string {

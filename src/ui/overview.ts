@@ -3,6 +3,7 @@ import { compareOverviewSessions, phaseRank } from '../collectors/overview-order
 import { filteredSessions, isLiveOverviewTarget, moveSelection, needsAttention, nextAttention,
   receiptsOption, resolveOverviewSelection, selectedSession, writeUiState, type UiPreferences } from './state.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { attentionKind } from '../utils/detector-phases.js';
 import { CompletionHistory } from './completions.js';
 import type { LineEditor } from './line-editor.js';
 
@@ -33,12 +34,32 @@ function withLocalActivity(rows: SessionOverviewItem[], self?: string, local?: L
     .sort(compareOverviewSessions);
 }
 
+type Address = Pick<SessionOverviewItem, 'id' | 'tmuxSession' | 'tmuxPane'>;
+type Cursor = Address & { provisional?: boolean };
+
+function address(row: Address): Address {
+  return { id: row.id, tmuxSession: row.tmuxSession, tmuxPane: row.tmuxPane };
+}
+
+function sameTarget(left: Address, right: Address): boolean {
+  return left.id === right.id && left.tmuxSession === right.tmuxSession && left.tmuxPane === right.tmuxPane;
+}
+
+function priority(row: SessionOverviewItem): number {
+  switch (attentionKind(row.turnActivity?.phase, row.pendingQuestionCount, row.unavailable)) {
+    case 'approvals': return 0;
+    case 'questions': return 1;
+    case 'issues': return 2;
+    default: return 3;
+  }
+}
+
 /** Everything here belongs to one viewer. Never modify the collector's shared rows. */
 export class OverviewView {
-  selectedId?: string;
+  private cursor?: Cursor;
   search = '';
   private searchEditor?: LineEditor;
-  private searchPick?: { query: string; id: string; tmuxSession?: string; tmuxPane?: string };
+  private searchPick?: Address & { query: string };
   private rows: SessionOverviewItem[] = [];
   private order?: { scope: string; anchor?: string; localAt?: number };
   private observed?: SessionOverview;
@@ -48,7 +69,13 @@ export class OverviewView {
   private readonly history = new CompletionHistory();
   private pendingSave = Promise.resolve();
   constructor(private readonly onSaveError?: () => void) {}
-  private peers?: { search: string; selectedId?: string; signals: Set<string> };
+  private peers?: { search: string; cursor?: Cursor; signals: Set<string> };
+
+  get selectedId(): string | undefined { return this.cursor?.id; }
+  set selectedId(id: string | undefined) {
+    const row = this.rows.find(item => item.id === id);
+    this.cursor = id === undefined ? undefined : row ? address(row) : { id, provisional: true };
+  }
 
   get editor(): LineEditor | undefined { return this.searchEditor; }
   set editor(next: LineEditor | undefined) {
@@ -66,14 +93,14 @@ export class OverviewView {
    * leaves the saved overview filter untouched. */
   openPeers(signals: Iterable<string>): void {
     this.order = undefined;
-    this.peers = { selectedId: this.selectedId, search: this.search, signals: new Set(signals) };
+    this.peers = { cursor: this.cursor, search: this.search, signals: new Set(signals) };
     this.clearSearch();
   }
 
   closePeers(): void {
     if (!this.peers) return;
     this.search = this.peers.search;
-    this.selectedId = this.peers.selectedId;
+    this.cursor = this.peers.cursor;
     this.peers = undefined;
     this.editor = undefined;
   }
@@ -136,6 +163,21 @@ export class OverviewView {
     return task.id;
   }
 
+  /** Keep a waiting item's age stable while unrelated activity scrolls by.
+   * A different question, turn or destination starts its own observation. */
+  private orderAttention(previous: SessionOverviewItem[], now: Date): void {
+    const before = new Map(previous.map(row => [row.id, row]));
+    this.rows = this.rows.map(row => {
+      if (!needsAttention(row)) return row;
+      const old = before.get(row.id);
+      const since = old && sameTarget(old, row) && priority(old) === priority(row) &&
+        old.turnActivity?.turnId === row.turnActivity?.turnId ? old.attentionSince : undefined;
+      const started = row.pendingQuestionCount ? row.lastActivityAt : row.turnActivity?.since;
+      return { ...row, attentionSince: since ?? started ?? row.lastActivityAt ?? now };
+    }).sort((a, b) => priority(a) - priority(b) ||
+      (a.attentionSince?.getTime() ?? 0) - (b.attentionSince?.getTime() ?? 0));
+  }
+
   snapshot(snapshot: SessionOverview, pinned: string[], self?: string, local?: LocalActivity,
     group: UiPreferences['group'] = 'status', filter: OverviewFilter = 'all'): SessionOverview {
     const previous = this.rows;
@@ -161,17 +203,29 @@ export class OverviewView {
         return (a.projectName ?? '').localeCompare(b.projectName ?? '') || (a.cwd ?? '').localeCompare(b.cwd ?? '');
       });
     }
+    const cursorRow = this.cursor && this.rows.find(row => row.id === this.cursor?.id);
+    // Compare with the address captured by the user's last action, not
+    // merely with the same new snapshot used by the renderer.
+    if (this.cursor?.provisional && cursorRow) this.cursor = address(cursorRow);
+    else if (this.cursor && cursorRow && !sameTarget(this.cursor, cursorRow)) this.selectedId = '';
+    const settled = filter === 'attention' && !this.editor && this.selectedId && cursorRow &&
+      !cursorRow.refreshing && !needsAttention(cursorRow) && previous.some(row => row.id === cursorRow.id && needsAttention(row));
     if (this.peers) {
       const { signals } = this.peers;
       this.rows = this.rows.filter(row => row.id !== self && row.tmuxSession !== this.viewer &&
         !row.freshPrompt && !row.neverStarted && isLiveOverviewTarget(row) && needsAttention(row));
-      // Refresh can find a new issue while an older feed is on screen.
-      // Keep the advertised tasks first, but never synthesize stale rows.
+      // Prefer advertised tasks when priority and waiting time tie.
       if (signals.size) this.rows.sort((a, b) => Number(signals.has(b.id)) - Number(signals.has(a.id)));
+    }
+    if (filter === 'attention') {
+      this.orderAttention(previous, snapshot.updatedAt);
+      if (!this.editor && (settled || this.selectedId === undefined)) {
+        this.selectedId = filteredSessions(this.rows, filter, this.query)[0]?.id;
+      }
     }
     const scope = JSON.stringify([this.namespace, self, this.peersOnly, group, filter, this.query, pinned]);
     const cursor = sameData ? this.order?.anchor ?? this.selectedId : this.selectedId;
-    const anchor = !this.editor && this.order?.scope === scope && previous !== this.rows
+    const anchor = !this.editor && filter !== 'attention' && this.order?.scope === scope && previous !== this.rows
       ? this.keepCursor(previous, cursor, self, group, filter) : undefined;
     this.order = this.editor ? undefined : { scope, anchor, localAt };
     // Hold the first preview across refreshes as well as explicit arrow picks.
@@ -211,7 +265,7 @@ export class OverviewView {
 
   private rememberPreview(row?: SessionOverviewItem): void {
     this.searchPick = this.editor && row
-      ? { query: this.query, id: row.id, tmuxSession: row.tmuxSession, tmuxPane: row.tmuxPane } : undefined;
+      ? { query: this.query, ...address(row) } : undefined;
   }
 
   selection(filter: OverviewFilter, self?: string): SessionOverviewItem | undefined {
@@ -237,8 +291,7 @@ export class OverviewView {
     let changed = false;
     if (save && this.editor) {
       const selected = this.selection(filter, self);
-      changed = !!this.searchPickedId && (!selected || selected.tmuxSession !== this.searchPick?.tmuxSession ||
-        selected.tmuxPane !== this.searchPick?.tmuxPane);
+      changed = !!this.searchPickedId && (!selected || !this.searchPick || !sameTarget(selected, this.searchPick));
       this.search = this.editor.value.trim();
       // Empty is an explicit missing cursor. Undefined enables automatic
       // selection and could silently enter the replacement on another Enter.

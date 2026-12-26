@@ -61,9 +61,37 @@ exec "$REAL_TMUX" "$@"
   assert.equal(pane(hud, '@codex_hud_collapsed'), '7');
   await delay(350);
   assert.equal(pane(hud, 'pane_height'), '1', 'auto-fit must stay paused while folded');
+  const side = tmux('split-window', '-h', '-d', '-t', main, '-P', '-F', '#{pane_id}', 'sleep 60');
   tmux('send-keys', '-t', hud, 'V');
-  await until(() => pane(hud, 'pane_height') === '7', 'V did not restore the original height');
+  await until(() => pane(hud, 'pane_height') === '7', 'V must restore across a shared horizontal border');
+  assert.equal(pane(main, 'pane_height'), pane(side, 'pane_height'));
   assert.equal(pane(hud, '@codex_hud_collapsed'), '');
+  // tmux changes pane_height before the renderer receives its command
+  // response and SIGWINCH. Exercise independent gestures, not key repeats.
+  await delay(350);
+  tmux('send-keys', '-t', hud, 'v');
+  await until(() => pane(hud, 'pane_height') === '1', 'fold after splitting');
+  await delay(350);
+  tmux('resize-pane', '-t', hud, '-y', '5');
+  execFileSync('bin/codex-hud-resize', [session, 'pane-resized'], { env });
+  assert.equal(pane(hud, '@codex_hud_collapsed'), '');
+  assert.equal(pane(hud, '@codex_hud_manual_height'), '5');
+  assert.equal(pane(hud, 'pane_height'), '5', 'drag must end the one-row lock');
+  await delay(350);
+  tmux('send-keys', '-t', hud, 'v');
+  await until(() => pane(hud, '@codex_hud_collapsed') === '5', 'fold after a manual drag');
+  await delay(350);
+  const nested = tmux('split-window', '-v', '-d', '-t', side, '-P', '-F', '#{pane_id}', 'sleep 60');
+  const heightsBefore = [main, side, nested].map(id => pane(id, 'pane_height'));
+  tmux('send-keys', '-t', hud, 'v');
+  await until(() => pane(hud, '@codex_hud_collapsed') === '', 'unfold must release an unsafe layout');
+  assert.deepEqual([main, side, nested].map(id => pane(id, 'pane_height')), heightsBefore);
+  assert.equal(pane(hud, 'pane_height'), '1');
+  tmux('resize-pane', '-t', hud, '-y', '6');
+  execFileSync('bin/codex-hud-resize', [session, 'pane-resized'], { env });
+  assert.equal(pane(hud, '@codex_hud_manual_height'), '6');
+  tmux('kill-pane', '-t', nested);
+  tmux('kill-pane', '-t', side);
   assert.equal(pane(main, 'pane_active'), '1');
   assert.equal(pane(main, 'pane_pid'), mainPid);
   tmux('send-keys', '-t', hud, 'C-c');

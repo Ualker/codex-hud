@@ -248,11 +248,16 @@ try {
     const t = snapshotNonce();
     for (const sessionId of [a, b]) writeRollout(home, { sessionId, cwd });
     const dir = path.join(fs.realpathSync(home), 'shell_snapshots');
-    const originalRead = fs.readFileSync;
+    const originalOpen = fs.openSync;
     let reads = 0;
-    fs.readFileSync = function(file, ...args) {
-      if (typeof file === 'string' && file.startsWith(dir + path.sep)) reads++;
-      return originalRead.call(this, file, ...args);
+    const flagsSeen = new Set();
+    fs.openSync = function(file, flags, ...args) {
+      if (typeof file === 'string' && file.startsWith(dir + path.sep) &&
+        (flags === 'r' || (typeof flags === 'number' && !(flags & fs.constants.O_WRONLY)))) {
+        reads++;
+        flagsSeen.add(flags);
+      }
+      return originalOpen.call(this, file, flags, ...args);
     };
     syncBuiltinESMExports();
     try {
@@ -265,6 +270,8 @@ try {
       const finder = new SessionFinder(cwd);
       assert.equal((await finder.check(true))?.sessionId, a, 'the original server owns its pane even after a session move');
       const initial = reads;
+      assert.ok(initial >= 2 && [...flagsSeen].every(flags => flags & fs.constants.O_NONBLOCK),
+        'a FIFO replacing a snapshot after stat cannot block the HUD at open');
       finder.setDeepIdle(true);
       await finder.check(true);
       assert.equal(reads, initial, 'unchanged files are not reread on a full deep-idle check');
@@ -283,7 +290,7 @@ try {
       try { assert.equal(await new SessionFinder(cwd).check(true), null, 'two live servers cannot attribute one legacy %0 snapshot'); }
       finally { many(); }
     } finally {
-      fs.readFileSync = originalRead;
+      fs.openSync = originalOpen;
       syncBuiltinESMExports();
       if (savedTmux === undefined) delete process.env.TMUX;
       else process.env.TMUX = savedTmux;

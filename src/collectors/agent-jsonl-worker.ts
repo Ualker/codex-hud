@@ -1,6 +1,6 @@
 import { parentPort } from 'node:worker_threads';
 import {
-  asRecord, isTurnStart, parseRfc3339Ms, responseTurnId, type JsonRecord,
+  agentActionKind, asRecord, isTurnStart, parseRfc3339Ms, responseTurnId, type JsonRecord,
 } from '../protocol/rollout-record.js';
 import {
   InvalidJsonlRecord, jsonlLineIdentity, scanCompleteJsonl, type JsonlLineIdentity,
@@ -9,6 +9,7 @@ import {
 export interface AgentScanRequest {
   file: string;
   offset: number;
+  size: number;
   role: 'root' | 'source' | 'child';
 }
 
@@ -25,10 +26,10 @@ export interface AgentScanResult {
 
 /** Read and validate every line here. The HUD only needs the canonical
  * header, physical turn boundaries, spawns and child activity clocks. */
-async function scan({ file, offset, role }: AgentScanRequest): Promise<AgentScanResult> {
+async function scan({ file, offset, role, size }: AgentScanRequest): Promise<AgentScanResult> {
   const records: AgentRecord[] = [];
   let first = offset === 0;
-  let activity: { turn: unknown; time: number; record: JsonRecord } | undefined;
+  let activity: { turn: unknown; kind: ReturnType<typeof agentActionKind>; time: number; record: JsonRecord } | undefined;
   try {
     const nextOffset = await scanCompleteJsonl(file, offset, (value, position, bytes) => {
       const entry = asRecord(value);
@@ -71,8 +72,8 @@ async function scan({ file, offset, role }: AgentScanRequest): Promise<AgentScan
         return;
       }
 
-      // A child's ordinary records can only advance its clock. Fold consecutive
-      // valid observations of the same turn, never across lifecycle transitions.
+      // Fold repeated clocks and like actions only within a single physical
+      // turn. Tool IDs can match parallel calls, so keep these individually.
       const time = parseRfc3339Ms(timestamp);
       if (!entry || time === undefined || (event && !payload)) {
         activity = undefined;
@@ -80,14 +81,27 @@ async function scan({ file, offset, role }: AgentScanRequest): Promise<AgentScan
         return;
       }
       const turn = entry.type === 'response_item' && payload ? responseTurnId(payload) : payload?.turn_id;
-      if (activity && activity.turn === turn) {
+      const kind = agentActionKind(entry.type, payload);
+      if (payload && (kind === 'tool-call' || kind === 'tool-result')) {
+        const invocation = asRecord(payload.invocation);
+        const field = (value: unknown, limit = 80) => typeof value === 'string' && value.length <= limit ? value : undefined;
+        records.push({ record: { type: entry.type, timestamp, payload: {
+          type: payload.type, turn_id: turn, name: field(payload.name), call_id: field(payload.call_id ?? payload.id, 512),
+          invocation: invocation && { server: field(invocation.server), tool: field(invocation.tool) },
+        } } });
+        activity = undefined;
+        return;
+      }
+      if (activity && activity.turn === turn && activity.kind === kind) {
         if (time > activity.time) { activity.time = time; activity.record.timestamp = timestamp; }
         return;
       }
-      const record = { timestamp, payload: { turn_id: turn } };
+      const record = kind
+        ? { timestamp, type: entry.type, payload: { type: payload?.type, role: payload?.role === 'assistant' ? 'assistant' : undefined, turn_id: turn } }
+        : { timestamp, payload: { turn_id: turn } };
       records.push({ record });
-      activity = { turn, time, record };
-    });
+      activity = { turn, time, record, kind };
+    }, undefined, size);
     return { records, nextOffset };
   } catch (error) {
     // Deliver the prefix first so an earlier semantic failure wins over a

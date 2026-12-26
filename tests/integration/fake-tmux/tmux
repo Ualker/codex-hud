@@ -155,7 +155,7 @@ case "$cmd" in
   if-shell)
     append_log "if-shell $*"
     if [[ "${5:-}" == *'; respawn-pane '* ]]; then
-      respawn="${5#*; }"
+      respawn="respawn-pane ${5#*; respawn-pane }"
       if [[ "$respawn" == *' bash -c '* ]]; then
         source "$TMUX_HUD_ROOT/bin/lib/tmux-session.sh"
         respawn="${respawn%% bash -c *} bash -c $(hud_command_text "${respawn#* bash -c }")"

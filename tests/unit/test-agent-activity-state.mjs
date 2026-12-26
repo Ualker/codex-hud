@@ -544,6 +544,26 @@ check('direct rows preserve successful seed order and omit inactive subtrees', (
   assert.equal(activity.visibleAgentCount, 2);
 });
 
+check('tree retains only visible nodes and their connecting ancestors in preorder', () => {
+  const agent = (threadId, parentThreadId, idle = false) => makeState({
+    threadId, parentThreadId, ...(idle && { lifecycle: 'idle', startedAtMs: null, activeTurnId: null }),
+  });
+  const view = deriveAgentActivity({
+    rootThreadId: 'root',
+    nodes: [
+      agent('a', 'root', true), agent('b', 'root'), agent('c', 'a', true), agent('d', 'a'),
+      agent('e', 'c'), agent('unused', 'a', true), agent('orphan', 'missing'),
+    ],
+    nowMs: 30_000, inactivityTimeoutMs: 900_000,
+  });
+  assert.deepEqual(view.tree.map(row => [row.threadId, row.parentThreadId, row.depth, row.status]), [
+    ['a', 'root', 0, 'idle'], ['c', 'a', 1, 'idle'], ['e', 'c', 2, 'starting'],
+    ['d', 'a', 1, 'starting'], ['b', 'root', 0, 'starting'],
+  ]);
+  assert.equal(view.visibleAgentCount, 3);
+  assert.equal(view.rows[0].activeDescendantCount, 2);
+});
+
 check('root tracking error suppresses untrusted rows and numeric count', () => {
   const direct = makeState({ threadId: 'direct', parentThreadId: 'root' });
   const activity = deriveAgentActivity({

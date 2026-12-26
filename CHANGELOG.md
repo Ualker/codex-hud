@@ -2,6 +2,13 @@
 
 ## 2026-12-26
 
+- Separate daemon generations, keep per-database recovery progress and reject conflicting PID evidence. / 区分同秒重启的进程，分别保留日志库分页进度，PID 复用且证据冲突时等待复核。
+- Isolate navigation history per client (`B`), verify search targets, add temporary focus (`z`) and order attention items by urgency and wait time. / 按客户端保留跳转历史，核对搜索目标，新增临时专注，待办按优先级和等待时间排列。
+- Recover large failures and guard replayed turn endings. Add five recent failures, timing, agent hierarchy, settings and binding history. / 修复长回执与过期终态，补充最近失败、耗时、子代理树、配置来源和归属历史。
+- Honor explicit tool privacy and mask more credential forms. Reject non-regular inputs without blocking. / 显式隐藏工具详情优先，扩充凭据脱敏，防止特殊文件阻塞。
+- Preserve renderer PATH on bulk reload, protect reused panes, recover from split changes and ignore activity-only updates during identity checks. / 批量重载保留 PATH，保护复用窗格，支持分屏后恢复，避免实时状态变化干扰身份检查。
+- Correct quota resets, align tail reads and deduplicate notifications. Reuse inactive quota scans and expose rendering and CPU metrics. / 按额度窗口判断重置，修正尾读边界和通知去重，复用冷日志核验，增加绘制及 CPU 统计。
+
 - Recheck inferred connection ownership after a daemon restart. Page through older logs and busy subagent histories. / 服务重启后重新验证推导的归属，分页处理长历史和大量子代理。
 - Guard reload and uninstall operations with pane identity and data scope. / 重载前复核进程与数据范围，卸载后保留主窗格并撤销管理登记。
 - Keep failure evidence and question state across log replay. Withdraw stale agent activity on tracking errors. / 重放日志时保留失败证据与问题状态，跟踪失败时撤销旧的子代理计时。

@@ -1,4 +1,5 @@
-import { open, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
+import { openRegularFile } from './regular-file.js';
 import { asRecord } from '../protocol/rollout-record.js';
 
 const INITIAL_READ_BYTES = 64 * 1024;
@@ -10,7 +11,7 @@ export async function isRootRolloutForCwd(filePath: string, cwd: string): Promis
     return false;
   let handle;
   try {
-    handle = await open(filePath, 'r');
+    ({ handle } = await openRegularFile(filePath));
     const chunks: Buffer[] = [];
     let total = 0;
     let newlineAt = -1;

@@ -91,6 +91,10 @@ for (const [packet, expected] of [
   ['r\x1b[200~j\nk\x1b[201~\r\n', [['save', 'j k']]],
   ['r\x1b[200~j\nk\x03', [['shutdown', '']]],
   ['/输入\r\n', [['save', '输入']]],
+  ['/Target\r\r', [['save', 'Target'], '\r']],
+  ['/demo\rj\r', [['save', 'demo'], 'j', '\r']],
+  ['uj\r', ['u', 'j', '\r']],
+  ['zZ', ['z', 'Z']],
   ['\x1b]8;;ignored\x07\x1b[1;7R\x1b[<65;2;0mk', ['k']],
   ['bBVv', ['b', 'B', 'V', 'v']],
 ]) {

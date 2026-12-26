@@ -147,7 +147,11 @@ esac
   assert.equal(diagnostics({ ...legacy, build: { ...legacy.build, id: healthy.hud.buildId } }).buildStatus, 'current');
   const runtime = diagnostics({
     pid: panePid, build: { root: healthy.hud.root, id: '0'.repeat(64) }, binding: { sessionId: 'self' },
-    resources: { rssBytes: 1024 * 1024 }, probes: {
+    cadence: { idleReason: 'deep-idle' },
+    resources: { rssBytes: 1024 * 1024, sqliteWorker: { active: true, cpuMs: 18 },
+      refresh: { cadence: 12, collector: 1, resize: 0, interaction: 1, binding: 0, detector: 0,
+        coalesced: 7, skippedFrames: 4, paintedRows: 30, syncOpens: 10, syncReadBytes: 128,
+        maxTickDelayMs: 12, PRIVATE_REASON: 42 } }, probes: {
       psStart: { count: 2, totalMs: 1200, maxMs: 900 }, PRIVATE_PROBE: { count: 1, totalMs: 999 },
     },
     collectors: { PRIVATE_NAME: { status: 'error', errorSummary: 'PRIVATE_DETAIL' }, git: { status: 'fresh' } },
@@ -164,6 +168,11 @@ esac
   const compact = JSON.parse(shared.stdout);
   assert.equal(compact.sessions.bound, 1);
   assert.equal(compact.resources.rssBytes, 1024 * 1024);
+  assert.equal(compact.resources.sqliteWorkers, 1);
+  assert.equal(compact.resources.cpuTotals.workerMs, 18);
+  assert.equal(compact.resources.groups['deep-idle'].count, 1);
+  assert.equal(compact.resources.refresh.skippedFrames, 4);
+  assert.equal(compact.resources.tickDelay.maxMs, 12);
   assert.equal(compact.probes.psStart.count, 2);
   assert.equal(compact.sqlite.failures, 1);
   assert.deepEqual(compact.collectors, { fresh: 1, pending: 0, stale: 0, error: 1 });

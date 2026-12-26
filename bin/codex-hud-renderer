@@ -32,6 +32,10 @@ if [[ -n "${CODEX_HUD_TMUX_SESSION:-}" ]]; then
     # command on a long-lived tmux server with a different PATH.
     selected=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session_target" @codex_hud_node) || exit 1
     if [[ -n "$selected" ]]; then node_bin="$selected"; fi
+    # respawn-pane can replace even a session's explicit PATH with its
+    # caller's. Keep Git, hooks and other child tools in this project.
+    saved_path=$(LC_ALL=C.UTF-8 tmux show-option -qv -t "$session_target" @codex_hud_path) || exit 1
+    if [[ -n "$saved_path" ]]; then export PATH="$saved_path"; fi
     if [[ -n "${TMUX_PANE:-}" ]]; then
         # Pane user options require tmux 3.0+. Ignore failure only if unsupported.
         tmux set-option -pq -t "$TMUX_PANE" @codex_hud_supervisor "$$" || {

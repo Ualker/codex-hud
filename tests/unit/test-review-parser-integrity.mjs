@@ -6,6 +6,8 @@ import test from 'node:test';
 import { RolloutParser } from '../../dist/collectors/rollout.js';
 import { renderHud } from '../../dist/render/header.js';
 import { stripAnsi } from '../../dist/render/colors.js';
+import { sanitizeDisplayText } from '../../dist/utils/display-text.js';
+import { HudNotifier } from '../../dist/notify.js';
 import { canonicalSessionMeta, taskStarted, taskComplete } from '../helpers/agent-rollout-fixture.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-parser-integrity-'));
@@ -61,6 +63,19 @@ try {
       'URL="https://user:SYNTH1@example.test/?x=ok&access_token=SYNTH2"',
       'curl -u bob:SYNTH1 --proxy-user="alice:SYNTH2" https://example.test',
       'curl -u"bob:SYNTH1 with spaces" https://example.test',
+      'curl -ubob:SYNTH1 -Uproxy:SYNTH2 https://example.test',
+      'curl --oauth2-bearer SYNTH1 https://example.test',
+      'curl -b "session=SYNTH1; id=SYNTH2" https://example.test',
+      'curl -d "password=first SYNTH1" https://example.test',
+      "curl -d'password=first SYNTH1' https://example.test",
+      'curl -d \\"password=first SYNTH1\\" https://example.test',
+      'curl -H "API Key: first SYNTH1" https://example.test',
+      'curl --data-urlencode "password=first;SYNTH1" https://example.test',
+      'curl "https://example.test?key=SYNTH1&other=ok"',
+      'curl "https://example.test?region=uk&key=SYNTH1"',
+      '请检查 API Key: SYNTH1 和 API_KEY：SYNTH2',
+      '请检查密码：SYNTH1 和令牌：SYNTH2',
+      'Bearer: SYNTH1',
       'curl --user bob:SYNTH1 https://example.test',
       'CONFIG={"secret_key":"SYNTH1","nested":{"api-key":"SYNTH2"}}',
       'curl -H "Cookie: session=SYNTH1; sid=SYNTH2; uid=SYNTH3" https://example.test',
@@ -98,6 +113,55 @@ try {
     } finally {
       if (previous === undefined) delete process.env.CODEX_HUD_TOOL_DETAILS;
       else process.env.CODEX_HUD_TOOL_DETAILS = previous;
+    }
+  });
+
+  await test('ordinary model options and prose keep their meaning', () => {
+    for (const text of [
+      'python train.py --max-tokens 2048 --tokenizer xxx',
+      'Basic usage 介绍',
+      'git config key=value',
+      'python -u train.py -b 12',
+      'git switch -b feature/demo',
+    ]) assert.equal(sanitizeDisplayText(text, 240), text);
+    assert.equal(sanitizeDisplayText('curl "https://example.test?key=SYNTH1" && npm test', 240),
+      'curl "https://example.test?key=***" && npm test');
+    const empty = 'token=;'.repeat(500);
+    assert.equal(sanitizeDisplayText(empty + 'password=SYNTH1', 4096), empty + 'password=***');
+  });
+
+  await test('private failure frames and notifications never receive unmasked error values', async () => {
+    const failed = taskComplete();
+    failed.payload.error = { codex_error_info: 'other', message: 'API_KEY：SYNTH1 无效. Invalid API Key: SYNTH2' };
+    const { parser } = parserFor('failed.jsonl', [canonicalSessionMeta(), taskStarted(), failed]);
+    const data = await parser.parse();
+    assert.equal(data.turnActivity.phase, 'failed');
+    const error = data.turnActivity.lastTurnError;
+    assert.match(error.message, /API_KEY：\*\*\* 无效.*API Key: \*\*\*/);
+    assert.doesNotMatch(JSON.stringify(parser.getCached()), /SYNTH/);
+    const previous = { ...process.env };
+    try {
+      process.env.CODEX_HUD_HIDE_TITLES = '1';
+      process.env.CODEX_HUD_TOOL_DETAILS = 'off';
+      for (const inspectionVisible of [false, true]) {
+        const frame = renderHud({
+          ...data, inspectionVisible, project: { cwd: root, projectName: 'demo' },
+          config: {}, git: { isGitRepo: false },
+        }, { width: 160, maxLines: 16 }).map(stripAnsi).join('\n');
+        assert.match(frame, /API_KEY：\*\*\*/);
+        assert.doesNotMatch(frame, /SYNTH/);
+      }
+      const sent = [];
+      const notifier = new HudNotifier({ command: 'test', runCommand: async (_, payload) => { sent.push(JSON.parse(payload)); } });
+      notifier.observe({ 'turn-failed': false }, { cwd: root });
+      notifier.observe({ 'turn-failed': true }, { cwd: root,
+        lastTurnError: { code: 'other', message: failed.payload.error.message, extra: 'SYNTH3' } });
+      assert.deepEqual(sent.map(event => event.error), [error]);
+    } finally {
+      for (const key of ['CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_TOOL_DETAILS']) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
     }
   });
 

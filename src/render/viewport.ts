@@ -107,8 +107,9 @@ export function renderPagedRows(
   // Only the heading shares its width with the permanent view/help controls.
   const headingWidth = headingContentWidth(width, compactHeaderControls(width).length + 1);
   const position = `${page + 1}/${pages}`;
-  const label = options.shortTitle && visualLength(title + ' ' + position) > headingWidth ? options.shortTitle : title;
-  const heading = visualLength(label + ' ' + position) <= headingWidth ? label + ' ' + position : position;
+  const titleRoom = headingWidth - (!footer && pages > 1 ? ' j/k'.length : 0);
+  const label = options.shortTitle && visualLength(title + ' ' + position) > titleRoom ? options.shortTitle : title;
+  const heading = visualLength(label + ' ' + position) <= titleRoom ? label + ' ' + position : position;
   const paging = !footer && pages > 1 ? text(' · j/k or wheel: pages', ' · j/k 或滚轮翻页') : '';
   const closeAction = text('close', '关闭');
   const close = footer ? ` · ${closeKey} ${closeAction}` : ` · ${closeKey} / Esc: ${closeAction}`;

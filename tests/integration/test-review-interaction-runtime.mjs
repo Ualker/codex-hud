@@ -26,6 +26,20 @@ try {
  tmux(['set-option','-t','hud-one','@codex_hud_main_pane',main]);tmux(['set-option','-t','hud-one','@codex_hud_pane',hud]);
  const capture=()=>tmux(['capture-pane','-p','-t',hud]);
  await waitFor(()=>capture().includes('Runtime label'),'real renderer paints label');
+ tmux(['send-keys', '-t', hud, 'B']);
+ await waitFor(() => capture().includes('No recent live sessions'), 'empty history does not jump to another client');
+ tmux(['send-keys', '-t', hud, 'B']);
+ await waitFor(() => capture().includes('Runtime label'), 'B closes history');
+ const persisted = () => JSON.parse(Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_ui']), 'base64')).preferences;
+ tmux(['send-keys', '-t', hud, 'z']);
+ await waitFor(() => capture().includes('Focus on'), 'z enables focus mode');
+ assert.ok(!('focusMode' in persisted()), 'focus is private to the current renderer');
+ tmux(['send-keys', '-t', hud, 'z']);
+ await waitFor(() => capture().includes('Focus off'), 'z restores the regular HUD');
+ tmux(['send-keys', '-t', hud, 'z', 'C-t', 'C-t', 'z']);
+ await waitFor(() => capture().includes('Focus on'), 'switching views clears temporary focus');
+ tmux(['send-keys', '-t', hud, 'z']);
+ await waitFor(() => capture().includes('Focus off'), 'return from temporary focus');
  tmux(['resize-window', '-t', 'hud-one', '-x', '60', '-y', '35']);
  await waitFor(() => capture().split('\n')[0].includes('Runtime label'), 'title visible in a narrow HUD');
  tmux(['send-keys', '-t', hud, '-H', '1b', '5b', '49']);
@@ -275,8 +289,9 @@ try {
  tmux(['resize-window','-t','hud-one','-x','32','-y','35']);
  tmux(['resize-pane','-t',hud,'-y','5']);
  await waitFor(() => selected('hud-two') && capture().includes('Failed'), '32x5 still shows the selected target');
- tmux(['send-keys','-t',hud,'Enter']);
- await waitFor(()=>tmux(['list-clients','-F','#{session_name}']).includes(second),'Enter switches the real client at 32 columns');
+ tmux(['send-keys','-H','-t',hud,...Buffer.from('/Target\r\r').toString('hex').match(/../g)]);
+ await waitFor(()=>tmux(['list-clients','-F','#{session_name}']).includes(second),
+   'coalesced search, confirm and Enter switch the real client at 32 columns');
  assert.equal(tmux(['display-message','-p','-t',second,'#{pane_id}']),secondMain);
  const doctor=JSON.parse(execFileSync(path.join(repo,'bin/codex-hud'),['--doctor','--json'],{env,encoding:'utf8',timeout:8000}));
  const diagnostic=doctor.panes.find(p=>p.pane===hud);

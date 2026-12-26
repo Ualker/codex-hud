@@ -361,10 +361,20 @@ export function reviveLedgerSnapshot(raw: unknown, daemonStartedAt?: number): Le
         ? temporaryThreadIds.filter(id => typeof id === 'string' && id !== '') : undefined });
     connections.push([id as number, connection]);
   }
-  const connectedAtMs = (value.connectedAtMs as unknown[]).filter(
+  let connectedAtMs = (value.connectedAtMs as unknown[]).filter(
     (entry): entry is [string, number] =>
       Array.isArray(entry) && /^\d+$/.test(String(entry[0])) && isFiniteNumber(entry[1])
   );
+  if (daemonStartedAt !== undefined && connectedAtMs.some(([, at]) => at < daemonStartedAt)) {
+    // Older writers rounded the SQL cutoff down to a second. Their cached
+    // owner can carry the very same pre-restart claim as their connect line.
+    const lines = new Map(connectedAtMs);
+    for (const [, connection] of connections) {
+      const at = connection.owner && lines.get(connection.owner.pid);
+      if (at != null && at < daemonStartedAt && matchesConnectLine(connection, at)) delete connection.owner;
+    }
+    connectedAtMs = connectedAtMs.filter(([, at]) => at >= daemonStartedAt);
+  }
   if (value.confirmedOwners !== true) {
     // An old HUD can still write a timing guess into the shared file. Keep
     // its pruned history and owners backed by a connect line or reconnect,

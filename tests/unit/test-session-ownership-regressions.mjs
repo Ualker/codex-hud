@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SessionFinder } from '../../dist/collectors/session-finder.js';
-import { releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
+import { readSqliteRevision, releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
+import { DatabaseLedger } from '../../dist/collectors/database-ledger.js';
 import { getSqliteDiagnostics } from '../../dist/utils/sqlite-probe.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
 import { readSharedSnapshot, writeSharedSnapshot } from '../../dist/utils/shared-snapshot.js';
@@ -16,8 +17,13 @@ const side = '019fffff-0000-7000-8000-000000000002';
 const child = '019fffff-0000-7000-8000-000000000003';
 const pid = String(process.pid);
 const daemon = String(process.ppid);
-const stamp = Math.floor(Date.now() / 1000);
+// Synthetic whole-second requests must not predate a fractional /proc birth.
+const stamp = Math.ceil(Date.now() / 1000);
 const quote = s => "'" + s.replaceAll("'", "''") + "'";
+const schema = `CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER,
+    level TEXT, target TEXT, feedback_log_body TEXT, thread_id TEXT, process_uuid TEXT);
+    CREATE INDEX idx_logs_ts ON logs(ts);
+    CREATE INDEX idx_logs_process_uuid_threadless_ts ON logs(process_uuid, ts) WHERE thread_id IS NULL;`;
 
 function fixture(name, managed = false) {
   // Keep each CODEX_HOME separate from the Linux HUD cache in XDG_STATE_HOME.
@@ -25,10 +31,7 @@ function fixture(name, managed = false) {
   fs.mkdirSync(home);
   process.env.CODEX_HOME = home;
   const db = path.join(home, 'logs_2.sqlite');
-  executeSql(db, `CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER,
-    level TEXT, target TEXT, feedback_log_body TEXT, thread_id TEXT, process_uuid TEXT);
-    CREATE INDEX idx_logs_ts ON logs(ts);
-    CREATE INDEX idx_logs_process_uuid_threadless_ts ON logs(process_uuid, ts) WHERE thread_id IS NULL;`);
+  executeSql(db, schema);
   const changes = [];
   const finder = () => {
     const value = new SessionFinder(root, session => changes.push(session?.sessionId ?? null), new Date());
@@ -121,10 +124,55 @@ try {
     assert.equal((await client.check())?.path, file);
     assert.equal(client.getDiagnostics().reliability, 'verified');
     assert.equal(client.getDiagnostics().evidence, 'connect-line');
+    assert.deepEqual(client.getDiagnostics().history.map(({ from, to, reason }) => [from, to, reason]), [
+      ['unbound', main.slice(-8), 'connect-line'],
+      ['session-ready', 'unbound', 'Waiting for confirmed connection ownership'],
+      ['unbound', 'session-ready', 'startup-timing'],
+    ]);
   }
 
   // Feed OS birth observations explicitly to exercise the same generations
   // on /proc and ps. Ledger reads, rollout discovery and selection are real.
+  for (const kind of ['local', 'shared', 'same-pid', 'at-birth']) {
+    const { db, request, connect, finder, rollout } = fixture('same-second-' + kind, true);
+    const client = finder();
+    const t = stamp - 5, restart = t * 1000 + 900, birth = (t - 10) * 1000;
+    const starts = new Map([[pid, birth], [daemon, restart]]);
+    const discover = client.findDaemonConnection.bind(client);
+    client.findDaemonConnection = (tree, pid, modes, file, now) => discover(tree, pid, modes, file, now, starts);
+    rollout(main);
+    rollout(side);
+    connect(1, t);
+    request(2, 'thread/start', main, 5, t, kind === 'same-pid' ? daemon : '2147483647');
+    request(3, 'thread/resume', side, 2, t + 1);
+    request(4, 'thread/resume', main, 3, t + 2);
+    executeSql(db, `UPDATE logs SET process_uuid=replace(process_uuid, ':fixture', ':old') WHERE id=2;
+      UPDATE logs SET ts_nanos=CASE id WHEN 1 THEN 800000000 WHEN 2 THEN 820000000
+        WHEN 3 THEN 100000000 ELSE 200000000 END;`);
+    if (kind === 'at-birth') {
+      connect(5, t);
+      executeSql(db, 'UPDATE logs SET ts_nanos=900000000 WHERE id=5;');
+    }
+    if (kind === 'shared') {
+      // A peer running an older HUD already treated the old connect line as
+      // proof for #2. Neither the line nor its cached owner can survive.
+      const dbIdentity = readSqliteRevision(db).identity;
+      const { sharedName } = new DatabaseLedger(daemon, db, dbIdentity, 'daemon', restart);
+      const firstMs = t * 1000 + 1100;
+      writeSharedSnapshot(sharedName, { dbPath: db, dbIdentity, ledger: {
+        processUuid: `pid:${daemon}:fixture`, confirmedOwners: true, lastRowId: 4,
+        connectedAtMs: [[pid, t * 1000 + 800]],
+        connections: [[2, { firstMs, lastMs: firstMs, client: 'codex-tui', owner: { pid, startMs: birth },
+          events: [{ method: 'thread/resume', threadId: side, atMs: firstMs }] }]],
+      } });
+    }
+    const atBirth = kind === 'at-birth';
+    assert.equal((await client.check(true))?.sessionId, atBirth ? side : main, kind);
+    assert.equal(client.getDiagnostics().evidence, atBirth ? 'connect-line' : 'reconnect', kind);
+    assert.equal(client.daemonLink.ledger.connectedAtMs.get(pid), atBirth ? restart : undefined);
+    assert.equal(client.daemonLink.ledger.connections.get(2).owner?.pid, atBirth ? pid : undefined);
+  }
+
   for (const kind of ['delayed-resume', 'side', 'persisted-fork']) {
     const { db, request, connect, finder, rollout } = fixture('restart-' + kind, true);
     const client = finder();
@@ -183,6 +231,7 @@ try {
     assert.equal(await client.check(), null, 'a late competing resume invalidates the owner before the full check');
     assert.deepEqual(changes, [main, null], 'the ambiguous /new must not reach the renderer');
     assert.equal(client.getDiagnostics().reliability, 'pending');
+    assert.equal(client.getDiagnostics().history[0].reason, 'Multiple connections match this pane');
     assert.equal(link.ledger.connections.get(2).owner, undefined, 'do not republish the disputed owner');
     assert.equal(new Map(snapshot().ledger.connections).get(2).owner, undefined,
       'withdraw the shared pairing without waiting for a successful bind or the next 30s publication');
@@ -192,8 +241,8 @@ try {
       'merging an older peer must not reintroduce the disputed owner');
   }
 
-  {
-    const { db, request, connect, finder, rollout } = fixture('long-reconnect', true);
+  for (const copies of [0, 5]) {
+    const { home, db, request, connect, finder, rollout } = fixture('long-reconnect-' + copies, true);
     const client = finder();
     const tree = await client.getProcessTree();
     const birth = stamp - 100, restart = stamp - 5;
@@ -207,6 +256,28 @@ try {
         'app_server.request{rpc.method="thread/read" rpc.request_id=' || i || ' app_server.connection_id=2 app_server.client_name="codex-tui"}: handled',
         printf('019fffff-0000-7000-8000-%012d', 100+(i%24)), 'pid:2147483601:noise' FROM n;`);
     request(10002, 'thread/resume', main, 2, restart + 1);
+    if (copies) {
+      // Newer, valid schema copies carry only initialize for this daemon.
+      // They exceed the normal ledger cache before we revisit the writer.
+      for (let i = 0; i < copies; i++) {
+        const copy = path.join(home, 'logs_' + (3 + i) + '.sqlite');
+        executeSql(copy, schema + `INSERT INTO logs VALUES (1, ${restart + 1}, 1, 'INFO',
+          'codex_app_server::outgoing_message',
+          'app_server.request{rpc.method="initialize" rpc.request_id=1 app_server.connection_id=2 app_server.client_name="codex-tui"}',
+          NULL, 'pid:${daemon}:fixture');`);
+        fs.utimesSync(copy, new Date(), new Date(Date.now() + 5000));
+      }
+      const discover = client.findDaemonConnection.bind(client);
+      client.findDaemonConnection = (tree, pid, modes, file, now) => discover(tree, pid, modes, file, now, starts);
+      assert.equal(await client.check(true), null);
+      assert.match(client.getDiagnostics().waitingReason, /catching up/i);
+      assert.equal((await client.check())?.sessionId, main, 'schema churn must not restart a pending scan');
+      assert.equal(client.getDiagnostics().evidence, 'reconnect');
+      // Retire this group of fixture homes before the worker reaches its
+      // descriptor budget and intentionally disables revision caching.
+      await releaseIdleSqliteWorker();
+      continue;
+    }
     assert.equal(await lookup(), 'catching-up', 'do not authorize a unique match from a partial historical prefix');
     assert.equal((await lookup()).connectionId, 2, 'continue after the first 10,000 historical rows');
     const before = getProbeDiagnostics().sqlite.count;
@@ -246,6 +317,44 @@ try {
     const tree = await busy.getProcessTree();
     tree.processIds = [...Array.from({ length: 32 }, (_, i) => String(1000000000 + i)), pid];
     assert.equal((await busy.check(true))?.path, file, 'background jobs cannot crowd the owner out of the process query');
+  }
+
+  for (const kind of ['conflict', 'conflict-cross-schema', 'unconfirmed', 'known']) {
+    const { home, db, request, connect, finder, rollout, changes } = fixture('in-process-birth-' + kind, true);
+    // The synthetic PID has no /proc entry or ps observation on either OS.
+    const tui = kind === 'known' ? pid : '2147483646';
+    const client = finder();
+    client.targetStartTime = new Date((stamp - 200) * 1000);
+    const tree = await client.getProcessTree();
+    tree.tuiPids = tree.codexPids = tree.processIds = [tui];
+    client.getPanePid = async () => tui;
+    rollout(main);
+    rollout(side);
+    request(1, 'thread/start', main, 0, stamp - 100, tui);
+    connect(2, kind === 'unconfirmed' ? stamp - 100 : stamp + 1);
+    executeSql(db, `UPDATE logs SET process_uuid='pid:${tui}:${kind === 'unconfirmed' ? 'fixture' : 'new'}' WHERE id=2;`);
+    if (kind !== 'unconfirmed') request(3, 'thread/start', side, 2, stamp + 1);
+    if (kind === 'conflict-cross-schema') {
+      const other = path.join(home, 'logs_3.sqlite');
+      fs.copyFileSync(db, other);
+      executeSql(other, 'DELETE FROM logs WHERE id=1;');
+      executeSql(db, 'DELETE FROM logs WHERE id<>1;');
+    }
+    const session = await client.check(true);
+    if (kind.startsWith('conflict')) {
+      assert.equal(session, null, 'a retired in-process server cannot override a different TUI incarnation');
+      assert.equal(client.getDiagnostics().reliability, 'pending');
+      assert.match(client.getDiagnostics().waitingReason, /TUI start time/);
+      assert.deepEqual(changes, [], 'do not publish the old session even provisionally');
+    } else if (kind === 'unconfirmed') {
+      assert.equal(session?.sessionId, main, 'keep a sole uncontradicted in-process candidate');
+      assert.equal(client.getDiagnostics().reliability, 'inferred');
+      assert.equal(client.getDiagnostics().evidence, 'unverified-start');
+    } else {
+      assert.equal(session?.sessionId, side);
+      assert.equal(client.getDiagnostics().evidence, 'connect-line');
+      assert.equal(client.getDiagnostics().reliability, 'verified');
+    }
   }
 
   {
@@ -290,6 +399,33 @@ try {
     fs.writeFileSync(writer, '');
     assert.equal((await owner.check())?.path, file, 'a loaded root can be selected again without new log rows');
     assert.equal(owner.getDiagnostics().waitingReason, undefined);
+  }
+
+  {
+    const { request, finder, rollout } = fixture('binding-history');
+    rollout(main);
+    rollout(side);
+    const client = finder();
+    assert.deepEqual(client.getDiagnostics().history, []);
+    const start = Date.now();
+    for (let i = 1; i <= 6; i++) {
+      const thread = i % 2 ? main : side;
+      request(i, 'thread/resume', thread);
+      assert.equal((await client.check())?.sessionId, thread);
+      const { history } = client.getDiagnostics();
+      assert.equal(history.length, Math.min(i, 4));
+      assert.equal(history[0].from, i === 1 ? 'unbound' : (i % 2 ? side : main).slice(-8));
+      assert.equal(history[0].to, thread.slice(-8));
+      assert.equal(history[0].reason, 'in-process-connection');
+      assert.ok(history[0].at >= start && history[0].at <= Date.now());
+      await client.check(true);
+      assert.deepEqual(client.getDiagnostics().history, history, 'stable probes do not duplicate transitions');
+      assert.ok(!JSON.stringify(history).includes(thread));
+    }
+    request(7, 'thread/start', null);
+    assert.equal(await client.check(), null);
+    assert.equal(client.getDiagnostics().history[0].to, 'session-ready');
+    assert.equal(client.getDiagnostics().history[1].to, side.slice(-8));
   }
 
   {

@@ -29,6 +29,15 @@ try {
   const dated = { primary: { resets_at: 100000 } };
   assert.equal(rateLimitNotificationScope('account-a', dated, 0), rateLimitNotificationScope('account-a', dated, 86400000), 'known windows retain their scope across days');
 
+  const jitter = second => rateLimitNotificationScope('account-a', {
+    limit_id: 'codex', rate_limit_reached_type: 'five_hour',
+    primary: { used_percent: 100, window_minutes: 300, resets_at: 2_000_000_040 + second },
+  });
+  const race = await Promise.all(Array.from({ length: 8 }, (_, i) => run(jitter(29 + i % 2))));
+  assert.equal(race.filter(Boolean).length, 1, 'one delivery even across a rounding boundary');
+  assert.equal(await run(jitter(31)), '', 'two seconds of reset jitter survive restart');
+  assert.equal(await run(jitter(29 + 18000)), 'sent', 'the next block is independent');
+
   // Verify stale quota-notify-*.json files older than 7 days are pruned while
   // recent files and unrelated state files are preserved.
   const stateDir = process.platform === 'darwin'

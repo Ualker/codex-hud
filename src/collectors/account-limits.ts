@@ -136,7 +136,8 @@ async function readTailSnapshot(
 
 interface QuotaCandidate {
   file: string;
-  mtimeMs: number;
+  stat: FileVersion;
+  active: boolean;
 }
 
 type RolloutMetadata = NonNullable<ReturnType<typeof peekRolloutMetadata>>;
@@ -179,12 +180,16 @@ async function quotaCandidates(activePaths: readonly string[], now: number) {
     Promise.all(days),
   ]);
   // A resumed thread can still live in its original, much older directory.
-  const extra = new Set([...activePaths, ...bindings.map(b => b.rolloutPath), ...(indexed ?? [])]);
+  const active = new Set([...activePaths, ...bindings.map(b => b.rolloutPath)]);
+  const extra = new Set([...active, ...(indexed ?? [])]);
   await Promise.all([...extra].slice(0, 192).map(async file => {
     if (!file || paths.has(file)) return;
     try {
       const canonical = await fs.realpath(file);
-      if (canonical.startsWith(rootPrefix)) paths.add(canonical);
+      if (canonical.startsWith(rootPrefix)) {
+        paths.add(canonical);
+        if (active.has(file)) active.add(canonical);
+      }
     } catch (error) { recordError(error); }
   }));
 
@@ -194,11 +199,11 @@ async function quotaCandidates(activePaths: readonly string[], now: number) {
     await Promise.all(files.slice(start, start + 32).map(async file => {
       try {
         const stat = await fs.lstat(file);
-        if (stat.isFile() && stat.mtimeMs >= since) candidates.push({ file, mtimeMs: stat.mtimeMs });
+        if (stat.isFile() && stat.mtimeMs >= since) candidates.push({ file, stat, active: active.has(file) });
       } catch (error) { recordError(error); }
     }));
   }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file));
+  candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || a.file.localeCompare(b.file));
   return { candidates, complete };
 }
 
@@ -225,15 +230,15 @@ export async function findLatestAccountRateLimits(
     // file holds the newest reading and the scan still stops after one batch.
     if (
       newest &&
-      candidates[start].mtimeMs <= scanCutoff(newest, pool)
+      candidates[start].stat.mtimeMs <= scanCutoff(newest, pool)
     ) {
       break;
     }
     const batch = candidates.slice(start, start + Math.min(SCAN_BATCH_FILES, budget - opened));
     start += batch.length;
     const reads = [];
-    for (const { file } of batch) {
-      const metadata = peekRolloutMetadata(file);
+    for (const { file, stat, active } of batch) {
+      const metadata = peekRolloutMetadata(file, active || start <= SCAN_BATCH_FILES ? undefined : stat);
       const expected = parseRolloutFilename(path.basename(file))?.sessionId;
       if (!metadata) complete = false;
       if (metadata?.sessionId && (!expected || expected === metadata.sessionId)) {
@@ -249,7 +254,7 @@ export async function findLatestAccountRateLimits(
       }
       newest = mergeReadings(newest, snapshot);
     }
-    // Even a fully cached batch samples small synchronous version guards.
+    // Yield between batches even when most reads are cached.
     if (start < candidates.length) await yieldToEventLoop();
   }
   return newest ?? (complete ? null : undefined);

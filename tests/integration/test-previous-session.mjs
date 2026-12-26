@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { focusPreviousSession, focusSession } from '../../dist/ui/state.js';
+import { focusPreviousSession, focusSession, recentSessions } from '../../dist/ui/state.js';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
 
 // One real control-mode client switches between two managed panes without
@@ -35,7 +35,7 @@ function view(session) {
     CODEX_HUD_TMUX_SESSION: session.name, CODEX_HUD_MAIN_PANE: session.main, TMUX_PANE: session.hud,
   });
 }
-let client;
+let client, other;
 try {
   const a = launch('hud-a'), b = launch('hud-b');
   client = spawn('tmux', ['-C', 'attach-session', '-t', a.name], { env, stdio: ['pipe', 'ignore', 'ignore'] });
@@ -43,6 +43,7 @@ try {
   assert.equal(clients(), a.name);
   view(a);
   assert.equal(await focusPreviousSession(a.id), false);
+  assert.equal(await focusSession(b.name, b.id, a.id, a.hud), false, 'the painted HUD pane changed');
   assert.equal(await focusSession(b.name, 'stale', a.id), false);
   assert.equal(previous(b.name), '', 'a failed jump writes no return address');
   assert.ok(await focusSession(b.name, b.id, a.id));
@@ -52,6 +53,9 @@ try {
   assert.doesNotMatch(Buffer.from(saved, 'base64').toString(), /Not persisted/);
   view(b);
   assert.equal(await focusPreviousSession('other'), false, 'a different task cannot inherit a shortcut');
+  bind(b, 'new-task');
+  assert.equal(await focusPreviousSession(b.id), false, 'the old sender cannot reuse a shortcut during a rebind');
+  bind(b, b.id);
   bind(a, 'changed');
   assert.equal(await focusPreviousSession(b.id), false, 'the original thread moved');
   bind(a, a.id, 'other-scope');
@@ -77,18 +81,79 @@ try {
   assert.ok(await focusPreviousSession(a.id), 'another return toggles to the most recent destination');
   assert.equal(clients(), b.name);
   view(b);
+  const c = launch('hud-c');
+  other = spawn('tmux', ['-C', 'attach-session', '-t', c.name], { env, stdio: ['pipe', 'ignore', 'ignore'] });
+  for (let i = 0; i < 100 && !clients().includes(c.name); i++) await delay(20);
+  assert.ok(clients().includes(c.name));
+  view(c);
+  assert.ok(await focusSession(b.name, b.id, c.id));
+  view(b);
+  assert.equal(await focusPreviousSession(b.id), false, 'ambiguous sender');
+  other.kill();
+  for (let i = 0; i < 100 && clients() !== b.name; i++) await delay(20);
+  assert.equal(clients(), b.name);
+  assert.ok(await focusPreviousSession(b.id));
+  assert.equal(clients(), a.name, 'another client visiting B cannot replace my return address');
+  view(a);
+  assert.ok(await focusSession(c.name, c.id, a.id));
+  view(c);
+  const history = await recentSessions(c.id);
+  assert.deepEqual(history.map(item => item.tmuxSession), [a.name, b.name]);
+  assert.ok(await focusPreviousSession(c.id, history[1]));
+  assert.equal(clients(), b.name);
+  view(b);
+  assert.equal(await focusPreviousSession(b.id, history[0]), false, 'stale visible history is bound to the originating pane');
+  assert.ok(await focusSession(a.name, a.id, b.id));
+  view(a);
+  // Simulate slow dispatch between the final JS verification and the tmux
+  // server. A manual switch or cancellation must still take precedence.
+  const real = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim();
+  const gate = path.join(root, 'atguard');
+  const wrapper = path.join(root, 'tmux');
+  fs.writeFileSync(wrapper, `#!/bin/sh
+if [ "$1" = if-shell ]; then
+  touch "${gate}"
+  sleep .25
+fi
+exec "${real}" "$@"
+`, { mode: 0o755 });
+  process.env.PATH = root + ':' + env.PATH;
+  async function atGuard() {
+    for (let i = 0; i < 200 && !fs.existsSync(gate); i++) await delay(10);
+    assert.ok(fs.existsSync(gate));
+  }
+  const superseded = focusSession(b.name, b.id, a.id);
+  await atGuard();
+  assert.ok(await focusSession(c.name, c.id, a.id));
+  assert.equal(await superseded, false, 'a superseded navigation cannot update selection or receipts');
+  assert.equal(clients(), c.name);
+  tmux('switch-client', '-c', tmux('list-clients', '-F', '#{client_name}'), '-t', a.name);
+  fs.unlinkSync(gate);
+  const pending = focusSession(b.name, b.id, a.id);
+  await atGuard();
+  tmux('switch-client', '-c', tmux('list-clients', '-F', '#{client_name}'), '-t', c.name);
+  assert.equal(await pending, false);
+  assert.equal(clients(), c.name, 'a delayed request cannot move the client again');
+  process.env.PATH = env.PATH;
+  view(c);
+  assert.ok(await focusSession(a.name, a.id, c.id));
+  view(a);
+  assert.ok(await focusSession(b.name, b.id, a.id));
+  view(b);
   tmux('kill-session', '-t', a.name);
   launch(a.name);
+  assert.ok(!(await recentSessions(b.id)).some(item => item.tmuxSession === a.name), 'a reused pane disappears from the picker');
   assert.equal(await focusPreviousSession(b.id), false, 'a reused session name cannot inherit the original pane');
   assert.equal(clients(), b.name);
-  const c = launch('hud-c');
   assert.ok(await focusSession(c.name, c.id, b.id));
   view(c);
   assert.ok(await focusSession(b.name, b.id));
   assert.equal(clients(), b.name);
-  assert.equal(previous(b.name), '', 'an unbound source clears the older return address');
+  view(b);
+  assert.equal(await focusPreviousSession(b.id), false, 'an unbound source clears the older return address');
   console.log('test-previous-session: PASS');
 } finally {
   client?.kill();
+  other?.kill();
   try { tmux('kill-server'); } finally { fs.rmSync(root, { recursive: true }); }
 }

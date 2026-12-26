@@ -1,6 +1,8 @@
 import { runtimePermissions } from '../utils/runtime-permissions.js';
 import { renderOverviewLayout } from './overview.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
+import { renderRemainingContext } from './lines/identity-line.js';
+import { fullAccessBadge } from './lines/environment-line.js';
 import { renderPlanPage, renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
 import { text } from './locale.js';
 /**
@@ -52,6 +54,7 @@ import { compactSessionTitle, fitSessionTitle } from './session-title.js';
 import { renderPeerBadge, renderPeerSummary } from './lines/peer-summary.js';
 import { renderHelp } from './help.js';
 import { renderInspection } from './inspection.js';
+import { renderSessionHistory } from './history.js';
 import { renderLabelEditor } from './label-editor.js';
 import { headingContentWidth, hiddenRowContentWidth, renderBuildNotice, renderPagedRows } from './viewport.js';
 
@@ -80,6 +83,12 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   const title = taskTitle(data);
   const alerts = renderCompactAlerts(data, width);
   if (alerts) {
+    if (data.codexExited || data.turnActivity?.phase === 'exited') {
+      const context = data.contextUsage ? renderRemainingContext(data.contextUsage.percent) : '';
+      const status = context && visualLength(alerts + '  ' + context) <= width ? alerts + '  ' + context : alerts;
+      const available = width - visualLength(status) - 2;
+      return [title && available >= 8 ? colors.bold(fitSessionTitle(title, available)) + '  ' + status : status];
+    }
     const budget = width - visualLength(alerts) - 2;
     return [title && budget >= 8 ? `${alerts}  ${colors.bold(fitSessionTitle(title, budget))}` : alerts];
   }
@@ -100,7 +109,7 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   // Quick stats (just MCP count)
   const mcpCount = data.project.mcpCount;
   if (mcpCount > 0) {
-    parts.push(theme.info(`${mcpCount}`) + colors.dim(' MCPs'));
+    parts.push(theme.info(`${mcpCount}`) + colors.dim(text(' MCPs', ' 个 MCP')));
   }
   
   // Duration
@@ -209,8 +218,8 @@ function taskTitle(data: HudData): string {
 /** Keep an exact sandbox name ahead of static project metadata. Never
  * abbreviate a permission value just to fit it into the heading. */
 function permissionBadge(sandbox: string | undefined, width: number): string | null {
-  if (sandbox === 'danger-full-access') return theme.info('[FULL ACCESS]');
-  if (sandbox === undefined) return colors.dim('[ACCESS ?]');
+  if (sandbox === 'danger-full-access') return fullAccessBadge();
+  if (sandbox === undefined) return colors.dim(text('[ACCESS ?]', '[权限未知]'));
   const badge = `[${sanitizeTerminalText(sandbox)}]`;
   return visualLength(badge) <= width ? theme.info(badge) : null;
 }
@@ -218,11 +227,12 @@ function permissionBadge(sandbox: string | undefined, width: number): string | n
 function renderCurrentPlan(data: HudData, width: number): string | null {
   const plan = data.planProgress;
   if (!plan) return null;
+  if (data.focusMode && !plan.steps.some(step => step.status === 'in_progress')) return null;
   const complete = plan.totalSteps > 0 && plan.completedSteps === plan.totalSteps;
   const started = data.turnActivity?.turnStartedAtMs;
   const earlierTurn = started !== undefined && plan.lastUpdate?.getTime() < started;
   if (complete && (data.turnActivity?.phase === 'idle' || earlierTurn) && !hudDetailsExpanded()) return null;
-  return renderTodosLine(plan, width);
+  return renderTodosLine(plan, width, !data.focusMode);
 }
 
 /** Measure the peer action only once we know which rows survived compression. */
@@ -652,22 +662,26 @@ function renderExpandedLayout(
 function renderCoexistLayout(data: HudData, width: number, maxLines: number, reservedRow1Width: number, measure?: RenderOptions['measure']): string[] {
   const title = taskTitle(data) || sanitizeTerminalText(data.project.projectName);
   const headingWidth = headingContentWidth(width, reservedRow1Width);
-  const fullDetails = hudDetailsExpanded();
+  const focus = Boolean(data.focusMode);
+  const fullDetails = !focus && hudDetailsExpanded();
   const labelBudget = Math.min(visualLength(title), Math.floor(width * .5));
   const badge = permissionBadge(runtimePermissions(data).sandboxMode, headingWidth - Math.min(8, labelBudget) - 2);
   const compact = renderEnvironmentLine(data, Infinity, { compact: true });
   let environment = compact && visualLength(compact) + 2 + labelBudget <= headingWidth ? compact : badge;
   const heading = (): string => {
     const available = headingWidth - (environment ? visualLength(environment) + 2 : 0);
-    const label = available > 0 ? colors.bold(fitSessionTitle(title, available)) : '';
-    return [label, environment].filter(Boolean).join('  ');
+    const focusLabel = text('[z] Focus', '[z] 专注');
+    const showFocus = focus && available >= visualLength(focusLabel) + Math.min(8, visualLength(title)) + 2;
+    const labelWidth = available - (showFocus ? visualLength(focusLabel) + 2 : 0);
+    const label = labelWidth > 0 ? colors.bold(fitSessionTitle(title, labelWidth)) : '';
+    return [showFocus && theme.info(focusLabel), label, environment].filter(Boolean).join('  ');
   };
   const phase = data.turnActivity?.phase;
   const now = Date.now();
   const liveTools = visibleToolActivity(data, now);
   const hasRunningTool = Boolean(liveTools?.runningCalls?.length);
   const toolCwd = data.session?.cwd ?? data.project.cwd;
-  const combine = !fullDetails && phase === 'running-tool' && width >= 72 && maxLines <= 4 && !data.pendingQuestionCount;
+  const combine = !fullDetails && phase === 'running-tool' && width >= 72 && (focus || maxLines <= 4) && !data.pendingQuestionCount;
   const combinedWork = combine ? renderTurnWithTool(data.turnActivity, liveTools, width, now, toolCwd) : null;
   // Actionable state and capacity precede expandable agent/history rows.
   const state = combinedWork && maxLines > 1 ? null : data.paneFreshSession
@@ -690,8 +704,10 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   rows.push(tokenLine);
   if (!showFailure) rows.push(tools);
   const peers = renderPeerSummary(data, width);
-  const agents = renderAgentLines(data.agentActivity, width);
-  const tail = [renderCurrentPlan(data, width), renderBuildNotice(data.hudBuildUpdated, width)];
+  const summary = focus && renderAgentSummaryLine(data.agentActivity, width, now);
+  const agents = summary ? [summary] : renderAgentLines(data.agentActivity, width, now);
+  const plan = renderCurrentPlan(data, width);
+  const tail = [plan, renderBuildNotice(data.hudBuildUpdated, width)];
   let envLines = fullDetails ? renderEnvironmentRows(data, width) : [];
   const details = fullDetails ? [renderSessionDetailLine(data, width), renderNoteLine(data, width)]
     .filter((line): line is string => Boolean(line)) : [];
@@ -742,6 +758,10 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
     delete options.measure.peerSummaryRow;
     delete options.measure.peerSummaryColumn;
     delete options.measure.peerSummaryWidth;
+    delete options.measure.overviewSummaryRow;
+    delete options.measure.overviewNoticeHandled;
+    delete options.measure.overviewRows;
+    delete options.measure.historyRows;
   }
   if (process.env.CODEX_HUD_HIDE_TITLES === '1') {
     data = { ...data,
@@ -773,10 +793,14 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
     rows = renderHelp(data, pageWidth, options.maxLines);
   } else if (data.inspectionVisible) {
     rows = renderInspection(data, pageWidth, options.maxLines);
+  } else if (data.sessionHistory) {
+    if (options.measure) options.measure.historyRows = [];
+    rows = renderSessionHistory(data.sessionHistory, width, height, headingWidth, options.measure);
   } else if (data.agentPage !== undefined) {
     const agents = renderAgentLines(data.agentActivity, pageWidth, Date.now(), true);
     if (!agents.length) agents.push(text('No active agents', '暂无活跃子代理'));
-    rows = renderPagedRows(text('Active agents', '活跃子代理'), 'a', agents, data.agentPage, pageWidth, height, {
+    const title = data.agentActivity?.tree?.length ? text('Agent tree', '子代理树') : text('Active agents', '活跃子代理');
+    rows = renderPagedRows(title, 'a', agents, data.agentPage, pageWidth, height, {
       shortTitle: text('Agents', '子代理'),
     });
   } else if (data.planPage !== undefined) {
@@ -785,7 +809,7 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
     rows = renderOverviewLayout(data, layout, width, height, headingWidth, options.measure);
     if (rows.length && headingWidth < width) rows[0] = truncateAnsi(rows[0], headingWidth);
     return rows;
-  } else if (data.layoutPreset === 'coexist') {
+  } else if (data.focusMode || data.layoutPreset === 'coexist') {
     return renderCoexistLayout(data, width, height, options.reservedRow1Width ?? 0, options.measure);
   } else if (layout.mode === 'compact' || (!options.layout && height === 1)) {
     rows = renderCompactLayout(data, layout, headingWidth);

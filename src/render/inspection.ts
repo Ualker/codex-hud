@@ -1,10 +1,10 @@
-import type { HudData } from '../types.js';
-import { text } from './locale.js';
+import type { HudData, ToolActivity } from '../types.js';
+import { settingWord, text } from './locale.js';
 import { sessionTitle } from '../utils/privacy.js';
-import { toolDisplayDetail, toolDetailsMode } from './lines/activity-line.js';
+import { COLLECTOR_ERROR_HINTS, COLLECTOR_LABELS, formatToolDuration, toolDisplayDetail, toolDetailsMode } from './lines/activity-line.js';
 import { isExpiredWindow, liveWindows } from '../collectors/rate-limit-windows.js';
 import { resolveOverviewSelection, isLiveOverviewTarget } from '../ui/state.js';
-import { colors, sanitizeTerminalText, theme, truncate, visualLength } from './colors.js';
+import { colors, icons, sanitizeTerminalText, theme, truncate, visualLength } from './colors.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderPagedRows, wrapOverlayText } from './viewport.js';
 import { formatRateWindow, quotaFreshness } from './lines/quota-line.js';
@@ -16,6 +16,9 @@ const phaseNames = {
 const collectorStatus = { fresh: '正常', pending: '等待中', error: '异常', stale: '已过期' };
 
 const bindingReasons = new Map([
+  ['unbound', '未绑定'], ['session-ready', '会话就绪'], ['daemon-connection', '后台服务连接'],
+  ['in-process-connection', '进程内连接'], ['process', '进程'], ['pane-snapshot', '窗格快照'],
+  ['cwd-fallback', '工作目录回退'], ['verified', '已核实'], ['inferred', '推断'], ['pending', '待确认'],
   ['Multiple connections match this pane', '有多个连接与该窗格匹配'],
   ['Multiple log databases match this pane', '有多个日志库与该窗格匹配'],
   ['Connection logs unavailable', '连接日志不可用'],
@@ -24,6 +27,31 @@ const bindingReasons = new Map([
   ['Waiting for a loaded session on this connection', '等待此连接加载会话'],
   ['Catching up on connection history', '正在读取连接历史'],
 ]);
+
+const evidence = new Map([
+  ['connect-line', text('TUI connection log', '终端连接记录')],
+  ['reconnect', text('Unique resume after daemon restart', '服务重启后的唯一恢复记录')],
+  ['startup-timing', text('Inferred from process start time', '根据进程启动时间推断')],
+  ['unverified-start', text('Process start time unavailable', '暂时无法确认进程启动时间')],
+]);
+
+function bindingLabel(value: string): string {
+  return evidence.get(value) ?? text(value, bindingReasons.get(value) ?? value);
+}
+
+/** Tool intervals are already merged by the collector. Add the open interval
+ * once. The remainder includes waiting and cannot be labelled model time. */
+function turnTiming(timing: NonNullable<NonNullable<ToolActivity['turn']>['timing']>, now: number): string {
+  const end = timing.endedAtMs ?? now;
+  const elapsed = Math.max(0, end - timing.startedAtMs);
+  const live = timing.toolStartedAtMs === undefined ? 0 : Math.max(0, end - timing.toolStartedAtMs);
+  const tools = Math.min(elapsed, Math.max(0, timing.toolMs) + live);
+  return [
+    (timing.partial ? text('Estimated turn ', '估计回合耗时 ') : text('Turn time ', '回合耗时 ')) + formatToolDuration(elapsed),
+    text('tools ', '工具 ') + formatToolDuration(tools),
+    text('other ', '其他 ') + formatToolDuration(elapsed - tools),
+  ].join(' · ');
+}
 
 /** Keep the selected target separate from the local HUD's collector state. */
 export function renderInspection(data: HudData, width: number, maxLines = 5): string[] {
@@ -92,7 +120,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   if (selected?.refreshing) add(text('Updating session log', '正在更新会话日志'), theme.dim, true);
   if (selected && isLiveOverviewTarget(selected)) add(text('Enter in overview: open this target', '在总览中按 Enter 打开该会话'), theme.dim, true);
   if (binding?.error) add(text(`Binding error: ${binding.error}`, `归属检查失败 ${binding.error}`), theme.error, true);
-  if (binding?.waitingReason) add(text(`Reason: ${binding.waitingReason}`, `原因 ${bindingReasons.get(binding.waitingReason) ?? binding.waitingReason}`), theme.warning, true);
+  if (binding?.waitingReason) add(text('Reason: ', '原因 ') + bindingLabel(binding.waitingReason), theme.warning, true);
   const now = Date.now();
   // Keep the command at the same privacy level as its activity row. Neither
   // the previous turn nor this HUD's own command belongs to a peer row.
@@ -105,6 +133,14 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
       .filter(Boolean).join(' · '), theme.error);
     add([text(`${age} ago`, `${age}前`), turn?.turnId && text(`Turn ${turn.turnId}`, `回合 ${turn.turnId}`)]
       .filter(Boolean).join(' · '), theme.dim, true);
+  }
+  if (!inOverview && !awaitingFirst) {
+    const timing = data.toolActivity?.turn?.timing;
+    if (timing) add(turnTiming(timing, now));
+    if (data.approvalWaitMs !== undefined && data.approvalWaitMs > 0) {
+      const wait = formatToolDuration(data.approvalWaitMs);
+      add(text(`Observed approval wait ${wait} · may overlap tool time`, `观测到等待审批 ${wait}，可能与工具耗时重叠`), theme.dim);
+    }
   }
   if (binding) {
     const checking = Boolean(binding.error || binding.waitingReason);
@@ -119,8 +155,8 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
 
   const age = (at?: Date) => at ? text(` · ${formatCompactAge(now - at.getTime())} old`, ` · ${formatCompactAge(now - at.getTime())}前`) : '';
   for (const [name, health] of problems) {
-    const reason = health.errorSummary ?? health.errorKind;
-    add(text(`This HUD · ${name}: ${health.status}${age(health.lastSuccessAt)}`, `本机 HUD · ${name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`),
+    const reason = health.errorSummary ?? (health.errorKind && text(health.errorKind, COLLECTOR_ERROR_HINTS[health.errorKind]));
+    add(text(`This HUD · ${name}: ${health.status}${age(health.lastSuccessAt)}`, `本机 HUD · ${COLLECTOR_LABELS[name] ?? name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`),
       health.status === 'error' ? theme.error : theme.warning, true);
     if (reason) add(text(`Reason: ${reason}`, `原因 ${reason}`), theme.value, true);
   }
@@ -145,20 +181,31 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
     }
     if (!inOverview) {
       const reliability = binding?.reliability;
-      add(text('Binding: ', '归属 ') + (binding?.source ?? text('unknown', '未知')) + (reliability ? ' · ' + reliability : ''),
+      add(text('Binding: ', '归属 ') + (binding?.source ? bindingLabel(binding.source) : text('unknown', '未知')) +
+        (reliability ? ' · ' + bindingLabel(reliability) : ''),
         reliability && reliability !== 'verified' ? theme.warning : theme.value, true);
-      if (binding?.evidence) {
-        const evidence = {
-          'connect-line': text('TUI connection log', '终端连接记录'),
-          'reconnect': text('Unique resume after daemon restart', '服务重启后的唯一恢复记录'),
-          'startup-timing': text('Inferred from process start time', '根据进程启动时间推断'),
-          'unverified-start': text('Process start time unavailable', '暂时无法确认进程启动时间'),
-        };
-        add(evidence[binding.evidence], theme.dim, true);
-      }
+      if (binding?.evidence) add(bindingLabel(binding.evidence), theme.dim, true);
       if (binding?.paneId) add(text(`Main pane: ${binding.paneId}`, `主窗格 ${binding.paneId}`), theme.value, true);
       if (binding?.tuiPid) add(`Codex PID: ${binding.tuiPid}`, theme.value, true);
       if (binding?.daemonConnectionId !== undefined) add(text(`Connection: ${binding.daemonConnectionId}`, `连接 ${binding.daemonConnectionId}`), theme.value, true);
+      if (binding?.history?.length) {
+        add(text('Binding changes', '归属变更'), theme.info);
+        for (const item of binding.history) {
+          const age = formatCompactAge(now - item.at) + text(' ago', '前');
+          add(`${age} · ${bindingLabel(item.from)} ${icons.arrow} ${bindingLabel(item.to)} · ${bindingLabel(item.reason)}`);
+        }
+      }
+      const failures = !awaitingFirst && data.toolActivity?.recentFailures?.filter(item =>
+        !failure || item.name !== failure.name || item.endedAtMs !== failure.endedAtMs || item.turnId !== turn?.turnId);
+      if (failures && failures.length) {
+        add(text('Recent failures', '近期失败记录'), theme.info);
+        for (const item of failures) {
+          const age = formatCompactAge(now - item.endedAtMs) + text(' ago', '前');
+          const code = item.exitCode === undefined ? '' : `exit ${item.exitCode}`;
+          const summary = toolDetailsMode() === 'off' ? '' : item.summary;
+          add([age, item.name, summary, code, item.turnId].filter(Boolean).join(' · '), theme.error);
+        }
+      }
       if (data.session?.forkedFromId) add(text(`Forked from: ${data.session.forkedFromId}`, `派生自 ${data.session.forkedFromId}`), theme.dim);
       if (data.contextUsage?.compactCount) {
         const lastCompact = data.contextUsage.lastCompactTime
@@ -201,7 +248,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   if (collectors.length > problems.length) add(text('Collectors on this HUD', '本 HUD 的采集器'), theme.dim);
   for (const [name, health] of collectors) {
     if (health.status === 'error' || health.status === 'stale') continue;
-    add(text(`${name}: ${health.status}${age(health.lastSuccessAt)}`, `${name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`));
+    add(text(`${name}: ${health.status}${age(health.lastSuccessAt)}`, `${COLLECTOR_LABELS[name] ?? name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`));
     if (health.errorSummary) add(text(`Reason: ${health.errorSummary}`, `原因 ${health.errorSummary}`), theme.value, true);
   }
   if (!collectors.length) add(text('Collectors on this HUD: unavailable', '暂无采集器状态'), theme.dim);
@@ -223,8 +270,15 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
     add(text(`${label} estimate based on ${duration} of usage`, `${label} 预测依据为最近 ${duration} 的用量`), theme.dim);
   }
   if (!needsDoctor) add(doctor, theme.info);
+  if (data.configSources?.length) {
+    add(text('Settings on this HUD · source', '本 HUD 设置及来源'), theme.info);
+    for (const { key, source, value } of data.configSources) {
+      const setting = value !== undefined && key !== 'label' && key !== 'pinned' ? '=' + settingWord(value) : '';
+      add(`${settingWord(key)}${setting} (${settingWord(source)})`, theme.value, true);
+    }
+  }
   add(text('r: rename this HUD for an easier-to-recognize title', '按 r 重命名当前 HUD，方便在总览中识别'), theme.dim);
   add(text('Share a redacted report', '导出脱敏诊断') + ' · codex-hud --doctor --share', theme.dim);
   return renderPagedRows(text('HUD info', 'HUD 信息'), 'i', lines, data.inspectionPage ?? 0, width, maxLines,
-    { inlineNavigation: maxLines <= 4 });
+    { inlineNavigation: maxLines <= 4, shortTitle: text('Info', '信息') });
 }

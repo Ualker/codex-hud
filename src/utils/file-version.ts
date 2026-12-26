@@ -1,5 +1,6 @@
 import type { Stats } from 'fs';
 import * as fs from 'node:fs';
+import { openRegularFileSync, readInputSync } from './regular-file.js';
 
 /** Identity plus revision: size alone misses atomic replacement and rewrites. */
 export type FileVersion = Pick<Stats, 'dev' | 'ino' | 'size' | 'mtimeMs' | 'ctimeMs'> & {
@@ -11,12 +12,11 @@ export type FileVersion = Pick<Stats, 'dev' | 'ino' | 'size' | 'mtimeMs' | 'ctim
 
 /** Check identity and bounded content: container timestamps may survive rewrites. */
 export function readFileVersion(file: string, previous?: FileVersion | null): FileVersion {
-  const fd = fs.openSync(file, 'r');
+  const { fd, stat: version } = openRegularFileSync(file);
   try {
-    const version: FileVersion = fs.fstatSync(fd);
     const read = (offset: number, length: number): Buffer => {
       const bytes = Buffer.alloc(length);
-      return bytes.subarray(0, fs.readSync(fd, bytes, 0, length, offset));
+      return bytes.subarray(0, readInputSync(fd, bytes, offset));
     };
     const head = read(0, Math.min(512, version.size));
     const tailOffset = Math.max(0, version.size - 512);

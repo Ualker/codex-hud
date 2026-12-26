@@ -58,7 +58,12 @@ case "$1" in
    esac
   fi;;
  if-shell)
-  [[ "$6" == *'@codex_hud_unmanaged 1; kill-pane '* ]] || exit 1
+  [[ "$6" == *'@codex_hud_unmanaged 1;'* ]] || exit 1
+  if [[ "$4" == %6 && "$6" != *kill-pane* ]]; then
+    echo 'retire only %6' >> "$TEST_ACTIONS"
+    echo stopped
+    exit 0
+  fi
   printf '%s\\n' "$6" | cut -d';' -f2 | sed "s/^ //; s/'//g" >> "$TEST_ACTIONS"
   echo stopped;;
  kill-pane|kill-session) printf '%s\\n' "$*" >> "$TEST_ACTIONS";;
@@ -66,6 +71,6 @@ esac
 `);fs.chmodSync(fake,0o755);
  const killed=spawnSync('bash',['-c',`SCRIPT_DIR=${quote(repo)}\ninfo(){ :; }\n${extract('uninstall.sh','kill_sessions')}\nkill_sessions`],{env:{...process.env,PATH:dir+path.delimiter+process.env.PATH,TEST_REPO:repo,TEST_ACTIONS:log},encoding:'utf8'});
  assert.equal(killed.status,0,killed.stderr);
- assert.equal(fs.readFileSync(log,'utf8').trim(),'kill-pane -t %2\nkill-pane -t %8');
+ assert.equal(fs.readFileSync(log,'utf8').trim(),'kill-pane -t %2\nretire only %6\nkill-pane -t %8');
  console.log('test-uninstall-ownership-and-backup: PASS');
 } finally {fs.rmSync(dir,{recursive:true,force:true});}

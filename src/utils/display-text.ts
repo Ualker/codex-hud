@@ -65,19 +65,27 @@ function jsonValueEnd(value: string, start: number): number {
   return i;
 }
 
-/** Plain HTTP headers include spaces, semicolons and folded continuation lines.
- * A quoted curl header starts its shell argument before the header name. */
-function headerEnd(value: string, name: number, start: number): [number, string] {
-  const quote = name - 1;
-  if (value[quote] === '"' || value[quote] === "'") {
+/** A form field or query can begin *inside* a quoted argument. In that case
+ * whitespace or a semicolon in the payload does not end the value. Only scan
+ * since the previous redaction so many small fields still take linear work. */
+function quotedFieldEnd(value: string, cursor: number, field: number): [number, string] | undefined {
+  for (let i = cursor; i < field; i++) {
+    if (value[i] !== '"' && value[i] !== "'") continue;
+    // Don't let a contraction consume the following task. Keep -d'...' intact.
+    if (value[i] === "'" && i + 1 < field && value[i - 2] !== '-' && /\w/.test(value[i - 1] ?? '')) continue;
     let depth = 0;
-    while (value[quote - depth - 1] === '\\') depth++;
-    const end = quotedEnd(value, quote, depth);
-    return [wordEnd(value, end), value.slice(quote - depth, name)];
+    while (value[i - depth - 1] === '\\') depth++;
+    const end = quotedEnd(value, i, depth);
+    if (end > field) return [wordEnd(value, end), value.slice(i - depth, i + 1)];
+    i = end - 1;
   }
+}
+
+/** Plain HTTP headers include spaces, semicolons and folded continuation lines. */
+function headerEnd(value: string, start: number): number {
   const stop = /(?:\r?\n|\r)(?![ \t\n])|[ \t](?=[a-z][a-z0-9+.-]*:\/\/|-{1,2}[A-Za-z])/gi;
   stop.lastIndex = start;
-  return [stop.exec(value)?.index ?? value.length, ''];
+  return stop.exec(value)?.index ?? value.length;
 }
 
 // Match keys independently of values. Skipping a whole non-secret assignment
@@ -85,26 +93,41 @@ function headerEnd(value: string, name: number, start: number): [number, string]
 function redactFields(value: string): string {
   // Start at a true field boundary. Otherwise a long run of hyphens or
   // kebab-case text retries the same suffix at every possible position.
-  const key = /(?<![\w-])(?:--([\w-]+)(?:\s*=\s*|\s+)|([\w-]+)(\\*["'])?\s*([:=])\s*|(Bearer|Basic)\s+)|(?<!\S)-u\s*/gi;
-  const sensitive = /token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|credential|authorization|cookie|^(?:x-(?:amz|goog|oss)-)?sig(?:nature)?$/i;
+  // Match curl's -uuser:pass before the generic field: form.
+  const key = /(?<!\S)-([ub])\s*|(?<![\w-])(?:--([\w-]+)(?:\s*=\s*|\s+)|((?:api|access|private)[ \t]+key|密码|密钥|口令|令牌|[\w-]+)(\\*["'])?\s*([:=：])\s*|(Bearer|Basic)\s+)/gi;
+  const sensitive = /token|secret|password|passwd|(?:api|access|private)(?:[-_]|[ \t]+)?key|credential|authorization|cookie|密码|密钥|口令|令牌|^bearer$|^(?:x-(?:amz|goog|oss)-)?sig(?:nature)?$/i;
+  const modelOption = /^(?:max[-_](?:(?:new|output|input|completion)[-_])?tokens|tokenizer(?:[-_](?:name|path|model))?|token[-_]count)$/i;
   const header = /authorization$|cookie$|api-key$|x-auth-token$/i;
   let result = '';
   let cursor = 0;
   for (let match; (match = key.exec(value));) {
-    const [, flag, field, keyQuote, separator, scheme] = match;
+    const [, short, flag, field, keyQuote, separator, scheme] = match;
     const start = key.lastIndex;
     const name = flag ?? field;
-    if (name && !sensitive.test(name) && !(flag && /^(?:proxy-)?user$/i.test(flag))) continue;
+    if (name) {
+      const queryKey = separator === '=' && /[?&]/.test(value[match.index - 1]) && /^(?:key|auth)$/i.test(field);
+      const authFlag = flag && /^(?:(?:proxy-)?user|oauth2-bearer)$/i.test(flag);
+      if (!queryKey && !authFlag && (modelOption.test(name) || !sensitive.test(name))) continue;
+    }
     let end: number;
     let closing = '';
-    if (separator === ':' && keyQuote) end = jsonValueEnd(value, start);
-    else if (separator === ':' && header.test(field)) [end, closing] = headerEnd(value, match.index, start);
+    const quoted = separator && !keyQuote && quotedFieldEnd(value, cursor, match.index);
+    if (quoted) [end, closing] = quoted;
+    else if (keyQuote && separator !== '=') end = jsonValueEnd(value, start);
+    else if (separator && separator !== '=' && header.test(field)) end = headerEnd(value, start);
     else end = wordEnd(value, start);
 
-    // -u also means unrelated things (e.g. python -u). Require user:pass.
-    if (!name && !scheme && !value.slice(start, end).includes(':')) continue;
-    if (end <= start) continue;
-    result += value.slice(cursor, start) + '***' + closing;
+    // Do not mistake python -u or git switch -b for authentication options.
+    if (short && (short === 'B' || !value.slice(start, end).includes(short === 'b' ? '=' : ':'))) continue;
+    // Ordinary prose like "Basic usage" is not an encoded user:password.
+    if (scheme?.toLowerCase() === 'basic') {
+      const argument = value.slice(start, end);
+      if (/^[A-Z]?[a-z]+$/.test(argument) && !Buffer.from(argument, 'base64').includes(0x3a)) continue;
+    }
+    // Even an empty assignment (token=;) commits the scanned prefix. Otherwise
+    // checking for enclosing quotes would rescan every earlier empty field.
+    result += value.slice(cursor, start);
+    if (end > start) result += '***' + closing;
     cursor = key.lastIndex = end;
   }
   return result + value.slice(cursor);

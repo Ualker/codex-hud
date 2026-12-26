@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 import type { AgentScanRequest, AgentScanResult } from './agent-jsonl-worker.js';
 import { parseRolloutFilename } from './rollout-discovery.js';
 import {
-  asRecord, AGENT_ACTIVITY_KINDS, isReplayedStart, isTurnStart, parseRfc3339Ms, responseTurnId, turnTimestampMs,
+  agentActionKind, asRecord, AGENT_ACTIVITY_KINDS, isReplayedEnd, isReplayedStart, isTurnStart, parseRfc3339Ms, responseTurnId, turnTimestampMs,
   type JsonRecord, type TurnClock,
 } from '../protocol/rollout-record.js';
 import type {
@@ -19,6 +19,7 @@ import {
   InvalidJsonlRecord, JsonlReadError, JsonlRecordValidationError, scanCompleteJsonl,
 } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
+import { sanitizeDisplayText } from '../utils/display-text.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
 
 export const AGENT_INACTIVITY_TIMEOUT_ENV =
@@ -33,6 +34,7 @@ export interface AgentSpawnSeed {
 }
 
 export type AgentLifecycle = 'starting' | 'running' | 'idle';
+type AgentTreeEntry = NonNullable<AgentActivity['tree']>[number];
 
 export interface AgentState {
   threadId: string;
@@ -43,6 +45,9 @@ export interface AgentState {
   activeTurnId: string | null;
   startedAtMs: number | null;
   terminalTurn?: TurnClock;
+  lastAction?: AgentTreeEntry['lastAction'];
+  toolName?: string;
+  pendingTools?: ReadonlyMap<string, string>;
   lastCompleteLocalRecordAtMs: number | null;
   trackingError: string | null;
 }
@@ -165,10 +170,25 @@ function clearActiveTurn(state: AgentState, endedAtMs: number): AgentState {
     ...state,
     lifecycle: 'idle',
     terminalTurn: { turnId: state.activeTurnId ?? undefined, startedAtMs: state.startedAtMs ?? undefined, endedAtMs },
+    lastAction: 'completed', toolName: undefined, pendingTools: undefined,
     activeTurnId: null,
     startedAtMs: null,
     lastCompleteLocalRecordAtMs: null,
   };
+}
+
+function safeToolName(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,80}$/.test(value)
+    ? sanitizeDisplayText(value, 80) : undefined;
+}
+
+function agentToolName(payload: JsonRecord): string | undefined {
+  const invocation = asRecord(payload.invocation);
+  const server = safeToolName(invocation?.server);
+  const tool = safeToolName(invocation?.tool);
+  if (server && tool) return `${server}/${tool}`;
+  if (payload.type === 'tool_search_call' || payload.type === 'tool_search_output') return 'tool_search';
+  return safeToolName(payload.name);
 }
 
 export function reduceAgentLifecycleRecord(
@@ -201,6 +221,7 @@ export function reduceAgentLifecycleRecord(
       lifecycle: 'running',
       activeTurnId: turnId,
       terminalTurn: undefined,
+      lastAction: 'started', toolName: undefined, pendingTools: undefined,
       startedAtMs: start,
       lastCompleteLocalRecordAtMs: recordTimestampMs,
     };
@@ -209,14 +230,37 @@ export function reduceAgentLifecycleRecord(
     const turnId = event.type === 'turn_aborted' && event.turn_id == null
       ? null : requireTurnId(event.turn_id, event.type);
     if (state.lifecycle !== 'running' || (turnId && turnId !== state.activeTurnId)) return state;
+    if (isReplayedEnd(state.startedAtMs ?? undefined, event.completed_at, recordTimestampMs)) return state;
     return clearActiveTurn(state, turnTimestampMs(event.completed_at) ?? recordTimestampMs);
   }
 
   const recordTurnId = entry.type === 'response_item' && payload ? responseTurnId(payload) : payload?.turn_id;
   if (state.lifecycle !== 'running' ||
       (typeof recordTurnId === 'string' && recordTurnId !== state.activeTurnId) ||
-      (state.lastCompleteLocalRecordAtMs !== null && recordTimestampMs <= state.lastCompleteLocalRecordAtMs)) return state;
-  return { ...state, lastCompleteLocalRecordAtMs: recordTimestampMs };
+      (state.lastCompleteLocalRecordAtMs !== null && recordTimestampMs < state.lastCompleteLocalRecordAtMs)) return state;
+  const lastAction = agentActionKind(entry.type, payload);
+  if (!lastAction && recordTimestampMs === state.lastCompleteLocalRecordAtMs) return state;
+  const next = { ...state, lastCompleteLocalRecordAtMs: recordTimestampMs };
+  if (!lastAction || !payload) return next;
+  next.lastAction = lastAction;
+  next.toolName = undefined;
+  if (lastAction === 'tool-call' || lastAction === 'tool-result') {
+    const id = payload.call_id ?? payload.id;
+    next.toolName = agentToolName(payload);
+    if (typeof id === 'string' && id && id.length <= 512) {
+      const pending = new Map(state.pendingTools);
+      if (lastAction === 'tool-call') {
+        if (next.toolName) pending.set(id, next.toolName);
+        // Bound incomplete or dropped receipts without displaying arguments.
+        if (pending.size > 32) pending.delete(pending.keys().next().value!);
+      } else {
+        next.toolName ??= pending.get(id);
+        pending.delete(id);
+      }
+      next.pendingTools = pending.size ? pending : undefined;
+    }
+  }
+  return next;
 }
 
 export function isRunningVisible(
@@ -289,17 +333,28 @@ export function deriveAgentActivity({
   }
 
   const rows: AgentActivityRow[] = [];
+  const tree: AgentTreeEntry[] = [];
   let visibleAgentCount = 0;
   const visited = new Set([rootThreadId]);
   for (const directChild of childrenByParent.get(rootThreadId) ?? []) {
     if (visited.has(directChild.threadId)) continue;
-    const subtree = [directChild];
+    // Preorder, without recursion. The reverse pass can then mark just the
+    // idle ancestors needed to connect visible descendants to the root.
+    const subtree: { node: AgentState; depth: number; parent: number;
+      visible: VisibleAgentState | null; keep: boolean }[] = [];
+    const stack = [{ node: directChild, depth: 0, parent: -1 }];
     visited.add(directChild.threadId);
-    for (const node of subtree) {
-      for (const child of childrenByParent.get(node.threadId) ?? []) {
+    while (stack.length) {
+      const frame = stack.pop()!;
+      const visible = visibleAgentState(frame.node, nowMs, inactivityTimeoutMs);
+      const parent = subtree.length;
+      subtree.push({ ...frame, visible, keep: !!visible });
+      const children = childrenByParent.get(frame.node.threadId) ?? [];
+      for (let index = children.length - 1; index >= 0; index--) {
+        const child = children[index];
         if (visited.has(child.threadId)) continue;
         visited.add(child.threadId);
-        subtree.push(child);
+        stack.push({ node: child, depth: frame.depth + 1, parent });
       }
     }
 
@@ -310,12 +365,9 @@ export function deriveAgentActivity({
     let activeDescendantCount = 0;
     let subtreeVisibleCount = 0;
 
-    for (let index = 0; index < subtree.length; index++) {
-      const visible = visibleAgentState(
-        subtree[index],
-        nowMs,
-        inactivityTimeoutMs
-      );
+    for (let index = subtree.length - 1; index >= 0; index--) {
+      const { node, visible, keep, parent } = subtree[index];
+      if (keep && parent >= 0) subtree[parent].keep = true;
       if (!visible) {
         continue;
       }
@@ -332,7 +384,7 @@ export function deriveAgentActivity({
       if (visible.status === 'running') {
         hasRunning = true;
       }
-      latestActivityMs = Math.max(latestActivityMs, subtree[index].lastCompleteLocalRecordAtMs ?? visible.startedAtMs);
+      latestActivityMs = Math.max(latestActivityMs, node.lastCompleteLocalRecordAtMs ?? visible.startedAtMs);
       oldestStartedAtMs =
         oldestStartedAtMs === null
           ? visible.startedAtMs
@@ -341,6 +393,21 @@ export function deriveAgentActivity({
 
     if (subtreeVisibleCount === 0) {
       continue;
+    }
+
+    for (const { node, depth, visible, keep } of subtree) {
+      if (!keep) continue;
+      const status = visible?.status ?? 'idle';
+      const startedAt = visible && 'startedAtMs' in visible ? visible.startedAtMs : undefined;
+      const lastAt = node.lastCompleteLocalRecordAtMs ?? node.terminalTurn?.endedAtMs ?? startedAt;
+      tree.push({
+        threadId: node.threadId, parentThreadId: node.parentThreadId, depth, status,
+        label: sanitizeDisplayText(node.label, 80) ?? '?',
+        lastAction: node.lastAction ?? (status === 'starting' ? 'started' : undefined),
+        toolName: node.toolName,
+        elapsedStartedAt: startedAt === undefined ? undefined : new Date(startedAt),
+        lastActivityAt: lastAt == null ? undefined : new Date(lastAt),
+      });
     }
 
     visibleAgentCount += subtreeVisibleCount;
@@ -365,6 +432,7 @@ export function deriveAgentActivity({
 
   return {
     rows,
+    tree,
     visibleAgentCount,
     rootTrackingError: false,
     updatedAt,
@@ -620,6 +688,7 @@ function validateChildCanonicalMeta(
 
 function resetNode(node: TrackedAgentNode): TrackedAgentNode {
   return { ...node, lifecycle: 'starting', activeTurnId: null, terminalTurn: undefined,
+    lastAction: undefined, toolName: undefined, pendingTools: undefined,
     startedAtMs: node.spawnedAtMs,
     lastCompleteLocalRecordAtMs: null, offset: 0,
     physicalTurnIds: new Set(), canonicalValidated: false,
@@ -658,8 +727,8 @@ async function scanAgentRecords(
   role: AgentScanRequest['role'], file: string, offset: number, size: number,
   consume: (record: unknown) => void | Promise<void>
 ): Promise<number> {
-  if (size - offset < 8 * 1024 * 1024) return scanCompleteJsonl(file, offset, consume);
-  const { records, nextOffset, error } = await readLargeAgentLog({ file, offset, role });
+  if (size - offset < 8 * 1024 * 1024) return scanCompleteJsonl(file, offset, consume, undefined, size);
+  const { records, nextOffset, error } = await readLargeAgentLog({ file, offset, role, size });
   for (const { record, line } of records) {
     try {
       const pending = consume(record);
@@ -839,7 +908,7 @@ export class AgentActivityCollector {
     if (generation !== this.generation) return false;
     const forkChanged = root.pendingFork !== undefined && sourceChanged(root.pendingFork);
     if (
-      root.canonicalValidated && !forkChanged &&
+      root.canonicalValidated && !forkChanged && root.offset <= observedVersion.size &&
       !root.needsReplay &&
       root.trackingError === null &&
       root.lastObservedVersion && sameFileVersion(root.lastObservedVersion, observedVersion)
@@ -850,7 +919,7 @@ export class AgentActivityCollector {
     // Replay into a private candidate. No offsets, seeds or lifecycle state
     // become visible until every complete record in this snapshot validates.
     const replaced = root.needsReplay || root.trackingError !== null ||
-      forkChanged ||
+      forkChanged || root.offset > observedVersion.size ||
       (root.lastObservedVersion !== null && fileWasReplaced(root.lastObservedVersion, observedVersion));
     // A failed transaction leaves the old tree visible, but its file may
     // have been rewritten again before the retry. Revalidate from the start.
@@ -927,7 +996,8 @@ export class AgentActivityCollector {
     if (!candidate.canonicalValidated) {
       requireCanonicalSessionMeta([], root.session.sessionId, `Root ${root.session.sessionId}`);
     }
-    if (fileWasReplaced(observedVersion, readFileVersion(root.session.path, observedVersion))) {
+    const finalVersion = readFileVersion(root.session.path, observedVersion);
+    if (candidate.offset > finalVersion.size || fileWasReplaced(observedVersion, finalVersion)) {
       if (generation !== this.generation) return false;
       throw new Error('Root rollout changed while reading; retrying.');
     }
@@ -1049,6 +1119,7 @@ export class AgentActivityCollector {
         current.rolloutPath !== null &&
         current.trackingError === null &&
         observedVersion !== null && current.lastObservedVersion !== null &&
+        current.offset <= observedVersion.size &&
         sameFileVersion(current.lastObservedVersion, observedVersion)
       ) {
         current.nextCheckAtMs = nowMs + this.idleCheckIntervalMs;
@@ -1056,6 +1127,7 @@ export class AgentActivityCollector {
       }
 
       let replaced = current.invalidRecord !== undefined ||
+        (observedVersion !== null && current.offset > observedVersion.size) ||
         (current.trackingError !== null && !current.canonicalValidated) ||
         (current.lastObservedVersion !== null && observedVersion !== null &&
           fileWasReplaced(current.lastObservedVersion, observedVersion));
@@ -1126,7 +1198,7 @@ export class AgentActivityCollector {
       if (replaced && current.localBoundaryFound && !candidate.localBoundaryFound) {
         throw new Error('Agent rollout replacement has no local turn boundary yet.');
       }
-      if (observedVersion && fileWasReplaced(observedVersion, finalVersion)) {
+      if (candidate.offset > finalVersion.size || (observedVersion && fileWasReplaced(observedVersion, finalVersion))) {
         throw new Error('Agent rollout changed while reading; retrying.');
       }
       candidate.lastObservedVersion = observedVersion ?? finalVersion;

@@ -11,8 +11,8 @@ import { once } from 'node:events';
 if (!isMainThread) {
   // Each worker has its own module state. Exercise the non-/proc collector
   // even on Linux CI, with a private ps fixture and a shared state directory.
-  const read = fs.readFileSync;
-  fs.readFileSync = (file, ...args) => file === '/proc/stat' ? '' : read(file, ...args);
+  const open = fs.openSync;
+  fs.openSync = (file, ...args) => open(file === '/proc/stat' ? path.join(process.env.HOME, 'proc-stat') : file, ...args);
   // Pause a publisher while it owns the shared lock. Other readers should
   // join its probe even if the scheduler stalls it past a few timer ticks.
   const stall = new Int32Array(workerData);
@@ -36,6 +36,7 @@ if (!isMainThread) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-ps-share-'));
   const env = { ...process.env, HOME: root, CODEX_HOME: root, XDG_STATE_HOME: root,
     PATH: root + path.delimiter + process.env.PATH };
+  fs.writeFileSync(path.join(root, 'proc-stat'), '');
   fs.writeFileSync(path.join(root, 'ps'), `#!/bin/sh
 test "$LC_ALL" = C && test "$2" = pid=,lstart= || exit 1
 printf '%s\\n' "$4" >> "$HOME/calls"

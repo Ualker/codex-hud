@@ -190,8 +190,8 @@ try {
   assert.doesNotMatch(privacyPreview, /printf|example/);
   assert.equal(readPane(first.hud).NO_COLOR, null, 'a corrected reload clears both the old command and server color override');
 
-  const attach = () => spawn(path.join(fixture, 'bin/codex-hud'), ['--attach'],
-    { cwd: fixture, env: caller, stdio: ['pipe', 'ignore', 'pipe'] });
+  const attach = (overrides = {}) => spawn(path.join(fixture, 'bin/codex-hud'), ['--attach'],
+    { cwd: fixture, env: { ...caller, ...overrides }, stdio: ['pipe', 'ignore', 'pipe'] });
   tmux('detach-client', '-s', '=' + first.session);
   // A stale marker left by a previous attach cannot certify the visible frame.
   tmux('set-option', '-t', first.session, '@codex_hud_hide_titles', '1');
@@ -206,9 +206,29 @@ try {
   assert.equal(option(first.session, '@codex_hud_attach_owner'), '');
   assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '0');
   execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session],
-    { cwd: fixture, env: caller, stdio: 'pipe', timeout: 15_000 });
+    { cwd: fixture, env: { ...caller, CODEX_HUD_TOOL_DETAILS: 'off' }, stdio: 'pipe', timeout: 15_000 });
   assert.equal(readPane(first.hud).CODEX_HUD_HIDE_TITLES, '1');
-  children.push(attach());
+  const toolsOff = { CODEX_HUD_TOOL_DETAILS: 'off' };
+  const setSnapshot = (key, value) => tmux('set-option', '-t', first.session, '@codex_hud_' + key,
+    Buffer.from(JSON.stringify(value)).toString('base64'));
+  const diagnostic = JSON.parse(Buffer.from(option(first.session, '@codex_hud_diagnostics'), 'base64'));
+  // A t keypress can change the visible detail level between periodic
+  // diagnostics. A saved preference alone cannot prove the live frame either.
+  for (const [saved, live] of [['full', 'off'], ['off', 'targets'], ['off', 'off']]) {
+    setSnapshot('ui', { preferences: { tools: saved } });
+    setSnapshot('diagnostics', { ...diagnostic, parentPid: Number(paneValue(first.hud, '#{pane_pid}')),
+      updatedAt: new Date(), preferences: { tools: live } });
+    const attempt = attach(toolsOff);
+    children.push(attempt);
+    if (saved === live) break;
+    let failure = '';
+    attempt.stderr.on('data', data => { failure += data; });
+    await until(() => attempt.exitCode !== null, 'private attach accepted visible tool details');
+    assert.equal(attempt.exitCode, 1);
+    assert.match(failure, /CODEX_HUD_TOOL_DETAILS=off codex-hud --reload --target/);
+    assert.equal(paneValue(first.session, '#{session_attached}'), '0');
+    assert.equal(option(first.session, '@codex_hud_attach_owner'), '');
+  }
   await until(() => paneValue(first.session, '#{session_attached}') === '1', 'private renderer is safe to reattach');
 
   const noRoots = { ...caller };

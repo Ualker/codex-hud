@@ -60,6 +60,11 @@ export function rateLimitAlertKind(
     return null;
   }
   if (limits.spend_control_reached) return 'reached';
+  const spent = alertWindow(limits);
+  if (spent && isExpiredWindow(spent, nowMs)) return null;
+  // An explicit weekly (or named slot) alert can arrive without that window.
+  // An unrelated expired slot says nothing about the named reset.
+  if (limits.rate_limit_reached_type) return 'reached';
   const knownWindows = [limits.primary, limits.secondary].filter(
     (window): window is RateLimitWindow => Boolean(window)
   );
@@ -72,11 +77,6 @@ export function rateLimitAlertKind(
     datedWindows.every((window) => isExpiredWindow(window, nowMs))
   ) {
     return null;
-  }
-  const spent = alertWindow(limits);
-  if (spent && isExpiredWindow(spent, nowMs)) return null;
-  if (limits.rate_limit_reached_type) {
-    return 'reached';
   }
   const live = liveWindows(limits, nowMs);
   const credits = limits.credits;
@@ -175,12 +175,21 @@ export function retainRateLimitWindows(
       // A window borrowed from another file may predate our local sample.
       const currentMs = windowObservedAtMs(current, nowMs);
       if (priorMs == null || currentMs == null || priorMs <= currentMs) continue;
+      // A newer credit-only event may carry an older slot *and* its alert.
+      // Clear only a borrowed flag superseded by this same window.
+      if (result.reachedObservedAtMs != null && priorMs > result.reachedObservedAtMs &&
+          current === alertWindow(result)) {
+        delete result.rate_limit_reached_type;
+        delete result.reachedObservedAtMs;
+      }
     }
     result[target] = priorMs == null || prior.windowObservedAtMs === priorMs
       ? prior : { ...prior, windowObservedAtMs: priorMs };
-    if (prior === priorAlert && !incoming.rate_limit_reached_type && !incoming.spend_control_reached) {
+    if (prior === priorAlert && !result.rate_limit_reached_type && !incoming.spend_control_reached) {
       const type = previous.rate_limit_reached_type;
       result.rate_limit_reached_type = type === 'primary' || type === 'secondary' ? target : type;
+      const reachedAt = previous.reachedObservedAtMs ?? previousObservedAtMs;
+      if (reachedAt != null) result.reachedObservedAtMs = reachedAt;
     }
     changed = true;
   }

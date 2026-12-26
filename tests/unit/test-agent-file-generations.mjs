@@ -208,7 +208,7 @@ try {
     assert.equal(reads.bytes() - firstRead, Buffer.byteLength(appended));
     assert.equal(active.rows[0].status, 'running');
     assert.equal(active.rows[0].elapsedStartedAt.getTime(), now - 3000, 'turn_started respects an RFC3339 start time');
-    fs.appendFileSync(child, encode([taskComplete({ turnId: 'child-local', timestamp })]));
+    fs.appendFileSync(child, encode([taskComplete({ turnId: 'child-local', timestamp, completedAt: now / 1000 })]));
     assert.deepEqual((await fork.collect(now + 3000)).rows, []);
   } finally {
     reads.restore();

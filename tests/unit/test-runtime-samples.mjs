@@ -164,4 +164,43 @@ try {
 } finally {
   globalThis.performance = original;
 }
+
+{
+  const { RefreshMetrics, REFRESH_REASONS } = await import('../../dist/utils/refresh-metrics.js');
+  const metrics = new RefreshMetrics();
+  const base = performance.now();
+  metrics.tick(base + 1000);
+  metrics.tick(base + 2250);
+  metrics.record('resize');
+  metrics.merge();
+  assert.equal(metrics.snapshot(base + 3000).maxTickDelayMs, 250);
+  assert.equal(metrics.snapshot(base + 63_000).maxTickDelayMs, undefined);
+  const snapshots = [1, 2].map(n => {
+    const row = sample(55, n * 10, n);
+    row.childCpuMs = n * 30;
+    row.runtime.resources.refresh = { ...metrics.snapshot(), cadence: n, skippedFrames: 2 * n,
+      paintedRows: 4 * n, syncOpens: 10 * n, syncReadBytes: 2048 * n, maxTickDelayMs: 250,
+      PRIVATE_VALUE: 'forbidden' };
+    row.runtime.resources.sqliteWorker = { active: true, cpuMs: n * 2 };
+    row.runtime.cadence = { idleReason: 'recent-activity' };
+    return row;
+  });
+  const report = summarizeRuntime([snapshots[1], { ...snapshots[0], diagnosticsFresh: false }], '/fixture', null);
+  assert.equal(report.groups['recent-activity'].count, 1);
+  assert.equal(report.groups.working.count, 0);
+  assert.equal(report.tickDelay.maxMs, 250);
+  assert.equal(report.cpuTotals.childrenMs, 60);
+  assert.equal(report.cpuTotals.workerMs, 4);
+  assert.equal(report.refresh.resize, 1);
+  assert.equal(report.refresh.coalesced, 1);
+  assert.ok(REFRESH_REASONS.every(key => key in report.refresh));
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_VALUE|forbidden/);
+  const watcher = new RuntimeWatch();
+  watcher.update([snapshots[0]]);
+  const diff = watcher.update([snapshots[1]]);
+  assert.deepEqual(diff.children, { samples: 1, ms: 30 });
+  assert.equal(diff.refresh.syncOpens, 10);
+  assert.equal(diff.refresh.skippedFrames, 2);
+  assert.equal(diff.refresh.paintedRows, 4);
+}
 console.log('test-runtime-samples: PASS');

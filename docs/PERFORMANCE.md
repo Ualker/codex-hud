@@ -1,5 +1,9 @@
 # HUD 性能基准
 
+`codex-hud --doctor --share` 在本机输出固定字段的汇总，包含工作、近期活动、深度空闲三组样本，渲染器与已回收子进程累计 CPU、当前 SQLite 线程计数及 CPU、同步输入、刷新原因、跳过的帧和最近 60 秒采集定时器最大延迟。线程 CPU 已计入进程 CPU。采样数为零表示无法测量。`--doctor --watch 30` 可查看同一进程的区间变化。详见[运行机制](RUNTIME.md)。
+
+可将两次相同参数、相同 Node 版本的 `scripts/benchmark-hud.mjs` 标准输出分别保存为 JSON，执行 `node scripts/benchmark-delta.mjs before.json after.json` 查看变化。比较时固定负载并重复多轮。CI 只展示单次结果，不用墙钟时间作通过条件。
+
 运行 `npm run bench`。直接执行 `node scripts/benchmark-hud.mjs --build /absolute/path/dist --iterations 1000 --file-mib 32` 可对比独立构建。仅生成临时日志，不连接用户 tmux 或 Codex 服务；结束后删除临时文件。输出 JSON 包含每帧耗时、CPU、RSS、stdout 写入次数、子进程调用次数，以及四个长日志读取器的冷读、未变化复读和事件循环延迟。`logs` 衡量四个会话解析器并发读取的总耗时，`agents` 单独衡量一个子代理收集器对同一份根日志的冷读和复读。两项分别执行，不能直接相加当作界面延迟。
 
 2026-09-26 本机 Node v24.21.0，同一 fixture、140 列、每场景 1000 次，原提交 `c4e0697` 对比当前修复。原提交在临时目录构建，未切换或修改工作区。
