@@ -116,31 +116,51 @@ remove_alias() {
 kill_sessions() {
     command -v tmux >/dev/null 2>&1 || return 0
     source "$SCRIPT_DIR/bin/lib/tmux-session.sh"
-    local session hud main command owner actual pane_session
+    local session hud main command owner actual pane_session id state cleanup key guard result target panes
     while IFS= read -r session; do
         [[ -n "$session" ]] || continue
         hud=$(tmux show-option -t "$session" -qv @codex_hud_pane 2>/dev/null || true)
         main=$(tmux show-option -t "$session" -qv @codex_hud_main_pane 2>/dev/null || true)
         [[ "$hud" =~ ^%[0-9]+$ && "$main" =~ ^%[0-9]+$ && "$hud" != "$main" ]] || continue
+        id=$(tmux display-message -p -t "=$session:" '#{session_id}') || continue
+        [[ "$id" =~ ^\$[0-9]+$ ]] || continue
         owner=$(LC_ALL=C.UTF-8 tmux show-option -t "$session" -qv @codex_hud_root 2>/dev/null || true)
-        pane_session=$(tmux display-message -p -t "$hud" '#{session_name}' 2>/dev/null || true)
-        [[ "$pane_session" == "$session" ]] || continue
         pane_session=$(tmux display-message -p -t "$main" '#{session_name}' 2>/dev/null || true)
         [[ "$pane_session" == "$session" ]] || continue
-        command=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$hud" '#{pane_start_command}' 2>/dev/null || true)
-        # A root marker alone can be stale after a manual respawn. Require our
-        # entrypoint as well, including for legacy installations without a marker.
-        actual=$(hud_checkout_from_command "$command") || continue
-        if [[ "$actual" -ef "$SCRIPT_DIR" ]]; then
-            tmux kill-pane -t "$hud" 2>/dev/null || continue
-            remove_resize_hooks "$session" "$actual"
-            if [[ -n "$owner" && ! "$owner" -ef "$SCRIPT_DIR" ]]; then
-                remove_resize_hooks "$session" "$owner"
-            fi
-            tmux set-option -u -t "$session" @codex_hud_pane 2>/dev/null || true
-            tmux set-option -u -t "$session" @codex_hud_root 2>/dev/null || true
-            info "Stopped HUD pane $hud; preserved main pane $main"
+        # Keep the original session name and user shell. An already closed
+        # split must not be recreated automatically after uninstall, either.
+        guard="#{&&:#{==:#{session_id},$id},#{==:#{@codex_hud_main_pane},$main}}"
+        guard="#{&&:$guard,#{==:#{@codex_hud_pane},$hud}}"
+        cleanup="set-option -q -t '$id' @codex_hud_unmanaged 1"
+        pane_session=$(tmux display-message -p -t "$hud" '#{session_name}' 2>/dev/null || true)
+        if [[ -z "$pane_session" && "$owner" -ef "$SCRIPT_DIR" ]]; then
+            panes=$(tmux list-panes -a -F '#{pane_id}') || continue
+            if grep -Fxq "$hud" <<< "$panes"; then continue; fi
+            target="$main"
+            actual="$SCRIPT_DIR"
+        else
+            [[ "$pane_session" == "$session" ]] || continue
+            # A root marker alone cannot authorize killing a reused pane.
+            state=$(tmux display-message -p -t "$hud" '#{?pane_dead,dead,#{pane_pid}}') || continue
+            [[ "$state" == dead || "$state" =~ ^[1-9][0-9]*$ ]] || continue
+            command=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$hud" '#{pane_start_command}') || continue
+            actual=$(hud_checkout_from_command "$command") || continue
+            [[ "$actual" -ef "$SCRIPT_DIR" ]] || continue
+            target="$hud"
+            guard="#{&&:$guard,#{==:#{?pane_dead,dead,#{pane_pid}},$state}}"
+            cleanup+="; kill-pane -t '$hud'"
         fi
+        while read -r key _; do
+            [[ "$key" =~ ^@codex_hud_[a-z0-9_]+$ && "$key" != @codex_hud_unmanaged ]] || continue
+            cleanup+="; set-option -qu -t '$id' $key"
+        done < <(tmux show-options -t "$id")
+        result=$(tmux if-shell -F -t "$target" "$guard" "$cleanup; display-message -p stopped" '') || continue
+        [[ "$result" == stopped ]] || continue
+        remove_resize_hooks "$session" "$actual"
+        if [[ -n "$owner" && ! "$owner" -ef "$SCRIPT_DIR" ]]; then
+            remove_resize_hooks "$session" "$owner"
+        fi
+        info "Removed HUD registration for $hud; preserved main pane $main"
     done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
     # Other checkouts may still depend on the shared binding.
     if ! tmux list-panes -a -F '#{@codex_hud_pane}' 2>/dev/null | grep -q '%'; then

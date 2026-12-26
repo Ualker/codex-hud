@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { useControlClient } from '../helpers/attached-wrapper.mjs';
+import { recordTuiStart, useControlClient } from '../helpers/attached-wrapper.mjs';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-preflight-'));
@@ -29,7 +29,10 @@ try {
   run('bash', '-c', 'source scripts/build-lock.sh && record_dependency_inputs "$PWD"');
   run(process.execPath, 'scripts/build.mjs', 'check', checkout);
   const ready = path.join(env.HOME, 'codex-ready');
-  fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\ntouch "$HOME/codex-ready"\nexec sleep 120\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'codex'), `#!/usr/bin/env node
+require('node:fs').writeFileSync(process.env.HOME + '/codex-ready', String(process.pid));
+setTimeout(() => {}, 120000);
+`, { mode: 0o755 });
   useControlClient(bin);
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120');
   client = spawn(wrapper, ['--new-session'], { env, cwd: checkout, stdio: ['pipe', 'ignore', 'pipe'] });
@@ -43,6 +46,7 @@ try {
     await delay(50);
   }
   assert.ok(name && fs.existsSync(ready) && option('diagnostics'), 'missing live HUD or main pane: ' + stderr);
+  recordTuiStart(path.join(env.HOME, '.codex'), Number(fs.readFileSync(ready)));
   const owner = () => JSON.parse(Buffer.from(option('diagnostics'), 'base64').toString()).pid;
   const panes = () => tmux('list-panes', '-t', name, '-F', '#{pane_id}:#{pane_pid}:#{pane_dead}');
   const original = [panes(), owner()];
@@ -57,6 +61,7 @@ try {
   };
   rejected(/CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS/, { CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS: '0' });
   rejected(/CODEX_HUD_HIDE_TITLES/, { CODEX_HUD_HIDE_TITLES: 'invalid' });
+  rejected(/CODEX_HUD_LANG/, { CODEX_HUD_LANG: 'unsupported' });
   const launcher = path.join(checkout, 'bin/codex-hud-renderer');
   fs.renameSync(launcher, launcher + '.saved');
   rejected(/Restore a readable, valid/);
@@ -76,6 +81,7 @@ try {
   assert.match(failed.stdout + failed.stderr, /Cannot load HUD dependencies/);
   const doctor = JSON.parse(run(process.execPath, 'dist/doctor.js', '--json'));
   assert.equal(doctor.hud.buildPending, false, 'the compiled files themselves are still intact');
+  assert.ok(doctor.errors.some(message => message.includes('Cannot load HUD dependencies')));
   const report = spawnSync(wrapper, ['--doctor', '--strict', '--json'], opts);
   assert.ok(JSON.parse(report.stdout).strict.issues.some(i => i.code === 'dependencies'));
   assert.deepEqual([panes(), owner()], original, 'failed preflight must leave both panes and the renderer untouched');

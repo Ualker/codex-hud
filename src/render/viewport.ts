@@ -1,3 +1,4 @@
+import { text } from './locale.js';
 import { colors, sanitizeTerminalText, theme, truncate, truncateAnsi, visualLength } from './colors.js';
 
 /** Keep room for the task or a permission badge on very narrow terminals. */
@@ -11,20 +12,26 @@ export function headingContentWidth(width: number, reserved = 0): number {
   return Math.max(1, width - Math.min(reserved, controls ? controls.length + 1 : 0));
 }
 
+/** Prefer a complete short action over a clipped setting or a trailing hint. */
+export function fitNotice(notice: string, width: number, short?: string): string {
+  if (visualLength(notice) <= width) return notice;
+  return truncateAnsi(short ?? notice.split(' · ')[0], width);
+}
+
 /** A rebuilt checkout only affects the running pane after a reload. */
 export function renderBuildNotice(updated: boolean | undefined, width: number): string | null {
   if (!updated) return null;
-  const message = 'HUD updated on disk · codex-hud --reload';
-  const short = 'Updated · codex-hud --reload';
-  return colors.dim(truncateAnsi(width >= message.length ? message : width >= short.length ? short : 'codex-hud --reload', width));
+  const message = text('HUD updated on disk · codex-hud --reload', 'HUD 已更新 · codex-hud --reload');
+  const short = text('Updated · codex-hud --reload', '已更新 · codex-hud --reload');
+  return colors.dim(truncateAnsi(width >= visualLength(message) ? message : width >= visualLength(short) ? short : 'codex-hud --reload', width));
 }
 
 const hiddenRowsLabel = (hidden: number, width: number) =>
-  width < 32 ? `+${hidden}` : `+${hidden} hidden`;
+  width < 32 ? `+${hidden}` : `+${hidden} ${text('hidden', '已隐藏')}`;
 
 export function hiddenRowContentWidth(hidden: number, width: number): number {
   const sepWidth = width < 44 ? 1 : 3;
-  return Math.max(0, width - hiddenRowsLabel(hidden, width).length - sepWidth);
+  return Math.max(0, width - visualLength(hiddenRowsLabel(hidden, width)) - sepWidth);
 }
 
 export function markHiddenRows(line: string, hidden: number, width: number): string {
@@ -82,13 +89,14 @@ export function wrapOverlayText(text: string, width: number): string[] {
 /** At one or two rows the body has priority over the heading and footer. */
 export function renderPagedRows(
   title: string, closeKey: string, content: string[], pageNumber: number, width: number, maxLines: number,
-  options: { inlineNavigation?: boolean; context?: string } = {}
+  options: { inlineNavigation?: boolean; context?: string; focusRow?: number; shortTitle?: string } = {}
 ): string[] {
   const height = Math.max(1, Math.min(12, Number.isFinite(maxLines) ? maxLines : 5));
   const footer = height >= 3 && !options.inlineNavigation;
   const pageSize = Math.max(1, height - 1 - Number(footer));
   const pages = Math.max(1, Math.ceil(content.length / pageSize));
-  const page = ((pageNumber % pages) + pages) % pages;
+  const firstPage = Math.floor((options.focusRow ?? 0) / pageSize);
+  const page = (((firstPage + pageNumber) % pages) + pages) % pages;
   const body = content.slice(page * pageSize, (page + 1) * pageSize);
   if (height === 1) {
     const line = body[0] ?? '';
@@ -98,20 +106,28 @@ export function renderPagedRows(
   }
   // Only the heading shares its width with the permanent view/help controls.
   const headingWidth = headingContentWidth(width, compactHeaderControls(width).length + 1);
-  const heading = `${title} ${page + 1}/${pages}`;
-  const paging = !footer && pages > 1 ? ' · j/k or wheel: pages' : '';
-  const close = footer ? ` · ${closeKey} close` : ` · ${closeKey} / Esc: close`;
+  const position = `${page + 1}/${pages}`;
+  const label = options.shortTitle && visualLength(title + ' ' + position) > headingWidth ? options.shortTitle : title;
+  const heading = visualLength(label + ' ' + position) <= headingWidth ? label + ' ' + position : position;
+  const paging = !footer && pages > 1 ? text(' · j/k or wheel: pages', ' · j/k 或滚轮翻页') : '';
+  const closeAction = text('close', '关闭');
+  const close = footer ? ` · ${closeKey} ${closeAction}` : ` · ${closeKey} / Esc: ${closeAction}`;
   const hints = [
     (options.context ? ' · ' + options.context : '') + paging + close,
     paging + close,
-    (paging ? ' · j/k' : '') + ` · ${closeKey} close`,
+    (paging ? ' · j/k' : '') + ` · ${closeKey} ${closeAction}`,
     paging ? ' j/k' : ` · ${closeKey}`,
   ];
   const hint = hints.find(text => visualLength(heading + text) <= headingWidth);
+  const footerText = [
+    text('j/k or wheel: pages · Esc close', 'j/k 或滚轮翻页 · Esc 关闭'),
+    text('j/k pages · Esc close', 'j/k 翻页 · Esc 关闭'),
+    'j/k · Esc',
+  ].find(line => visualLength(line) <= width) ?? 'j/k';
   const rows = [
     theme.info(truncate(heading, headingWidth)) + (hint ? theme.dim(hint) : ''),
     ...body,
-    ...(footer ? [theme.dim('j/k or wheel: pages · Esc close')] : []),
+    ...(footer ? [theme.dim(footerText)] : []),
   ];
   return rows.map(line => truncateAnsi(line, width));
 }

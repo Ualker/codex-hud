@@ -11,6 +11,8 @@
  */
 
 export const DEEP_IDLE_AFTER_MS = 10 * 60_000;
+export const PROJECT_DEEP_IDLE_MS = 5 * 60_000;
+export const PROJECT_STALE_MS = PROJECT_DEEP_IDLE_MS + 30_000;
 
 export interface CadenceInputs {
   nowMs: number;
@@ -39,6 +41,8 @@ export interface CadencePlan {
   idleForMs: number;
   deepIdle: boolean;
   renderMs: number;
+  /** Exact files on filesystems without reliable native notifications. */
+  rolloutPollMs: number;
   gitMs: number;
   agentsMs: number;
   rolloutFallbackMs: number;
@@ -99,6 +103,7 @@ export function planCadence(inputs: CadenceInputs): CadencePlan {
     idleForMs: Math.max(0, idleForMs),
     idleReason: inputs.hasActiveWork ? 'working' : deepIdle ? 'deep-idle' : 'recent-activity',
     renderMs,
+    rolloutPollMs: inputs.hasActiveWork ? 250 : deepIdle ? 4000 : idleForMs < 30_000 ? 500 : 1500,
     gitMs,
     agentsMs: deepIdle ? AGENTS_DEEP_IDLE_MS : AGENTS_BASE_MS,
     rolloutFallbackMs: deepIdle

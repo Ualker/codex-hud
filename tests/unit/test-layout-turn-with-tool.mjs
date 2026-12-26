@@ -246,4 +246,21 @@ function render(data, maxLines) {
   }
 }
 
+// In a one-call turn the command belongs next to the live phase. Moving
+// the count after the work removes an empty band in wide panes.
+for (const layoutPreset of ['standard', 'coexist']) {
+  const offsets = [9_900, 10_000, 60_000].map(ms => {
+    const data = makeData();
+    data.layoutPreset = layoutPreset;
+    data.turnActivity.since = ago(ms);
+    const call = { ...data.toolActivity.recentCalls[0], name: 'exec', target: 'npm test', timestamp: ago(ms) };
+    data.toolActivity = { ...data.toolActivity, turn: { calls: 18 }, runningCalls: [call], recentCalls: [call] };
+    const line = render(data, 4).find(row => row.includes('Running tool'));
+    assert.match(line, /Running tool \d+[sm] {1,2}· exec: npm test .* · 18 tool calls this turn/);
+    return [line.indexOf('exec:'), line.indexOf('18 tool calls')];
+  });
+  assert.deepEqual(offsets[0], offsets[1]);
+  assert.deepEqual(offsets[1], offsets[2]);
+}
+
 console.log('test-layout-turn-with-tool: PASS');

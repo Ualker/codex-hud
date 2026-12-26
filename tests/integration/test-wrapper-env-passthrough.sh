@@ -42,6 +42,8 @@ printf 'DENSITY<%s>\n' "${CODEX_HUD_DETAILS:-}"
 printf 'DETAILS<%s>\n' "${CODEX_HUD_TOOL_DETAILS:-}"
 printf 'NOCOLOR<%s>\n' "${NO_COLOR:-}"
 printf 'LOGFILE<%s>\n' "${CODEX_HUD_LOG_FILE:-}"
+printf 'LANGUAGE<%s>\n' "${CODEX_HUD_LANG:-}"
+printf 'POLL<%s>\n' "${CHOKIDAR_INTERVAL:-}"
 exit 0
 FAKE
 
@@ -68,6 +70,7 @@ unset TMUX NO_COLOR CODEX_HUD_DETAILS CODEX_HUD_TOOL_DETAILS CODEX_HUD_LOG_FILE
 
 log_file="$FAKE_BIN_DIR/tmux.log"
 export TMUX_LOG_FILE="$log_file"
+export TMUX_HUD_ROOT="$ROOT_DIR"
 export TMUX_MAIN_PANE_ID="%1"
 export TMUX_PANE_ID="%2"
 export TMUX_PANES=$'%1\n%2'
@@ -109,6 +112,8 @@ env \
   CODEX_HUD_NOTIFY_CMD="$TRICKY_CMD" \
   CODEX_HUD_TOOL_DETAILS="full" \
   CODEX_HUD_DETAILS="full" \
+  CODEX_HUD_LANG="zh" \
+  CHOKIDAR_INTERVAL="333" \
   NO_COLOR="1" \
   "$ROOT_DIR/bin/codex-hud" >/dev/null 2>&1 || true
 
@@ -120,6 +125,8 @@ else
   [[ "$out" == *"NOTIFY<$TRICKY_CMD>"* ]] \
     || fail "NOTIFY_CMD did not round-trip: $out"
   [[ "$out" == *'DENSITY<full>'* ]] || fail "HUD density not baked: $out"
+  [[ "$out" == *'POLL<333>'* ]] || fail "poll interval not baked: $out"
+  [[ "$out" == *'LANGUAGE<zh>'* ]] || fail "HUD language not baked: $out"
   [[ "$out" == *'DETAILS<full>'* ]] || fail "TOOL_DETAILS not baked: $out"
   [[ "$out" == *'NOCOLOR<1>'* ]] || fail "NO_COLOR not baked: $out"
   # Unset in the launching shell means absent from the command: the pane must
@@ -148,6 +155,7 @@ export TMUX_PANE_START_COMMAND="bash $(printf '%q' "$ROOT_DIR/bin/codex-hud-rend
 export TMUX_PANE_PID=12345
 env \
   CODEX_HUD_NOTIFY_CMD="tmux display-message updated" \
+  CODEX_HUD_LANG="en" \
   "$ROOT_DIR/bin/codex-hud" --reload >/dev/null 2>&1 || true
 
 respawn_line="$(grep '^respawn-pane ' "$log_file" | head -n1 || true)"
@@ -162,6 +170,7 @@ else
     [[ "$out" == *'NOTIFY<tmux display-message updated>'* ]] \
       || fail "--reload kept a stale NOTIFY_CMD: $out"
     [[ "$out" == *'DENSITY<>'* ]] || fail "reload retained a stale HUD density: $out"
+    [[ "$out" == *'LANGUAGE<en>'* ]] || fail "reload failed to update HUD language: $out"
     [[ "$out" == *'NOCOLOR<>'* ]] || fail "reload retained a stale NO_COLOR: $out"
     [[ "$out" == *'DETAILS<>'* ]] \
       || fail "--reload carried a value the caller no longer sets: $out"
@@ -169,6 +178,12 @@ else
 fi
 
 echo "sessions from older wrappers keep their original command:"
+: > "$log_file"
+if CODEX_HUD_LANG=unknown "$ROOT_DIR/bin/codex-hud" --reload > "$FAKE_BIN_DIR/invalid" 2>&1 ||
+   ! grep -q 'CODEX_HUD_LANG must be en or zh' "$FAKE_BIN_DIR/invalid" ||
+   grep -q '^respawn-pane' "$log_file"; then
+  fail 'invalid HUD language must be rejected before replacement'
+fi
 : > "$log_file"
 unset TMUX_STORED_CWD TMUX_STORED_SESSION_START
 "$ROOT_DIR/bin/codex-hud" --reload >/dev/null 2>&1 || true

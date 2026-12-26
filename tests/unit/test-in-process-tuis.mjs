@@ -56,7 +56,12 @@ try {
   if (DatabaseSync) {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
-      const incremental = statements.find(sql => sql.includes('feedback_log_body'));
+      const sample = statements.find(sql => sql.includes('WHERE id IN ('));
+      assert.ok(sample);
+      const samplePlan = db.prepare('EXPLAIN QUERY PLAN ' + sample).all().map(row => row.detail).join(' ');
+      assert.match(samplePlan, /INTEGER PRIMARY KEY \(rowid=\?\)/, 'request fingerprints only read the sampled row IDs');
+      assert.doesNotMatch(samplePlan, /SCAN logs\b/);
+      const incremental = statements.find(sql => sql.includes('FROM logs NOT INDEXED'));
       assert.ok(incremental);
       const plan = db.prepare('EXPLAIN QUERY PLAN ' + incremental).all().map(row => row.detail).join(' ');
       assert.match(plan, /INTEGER PRIMARY KEY \(rowid>\? AND rowid<\?\)/,

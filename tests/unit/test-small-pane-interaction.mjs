@@ -30,11 +30,32 @@ function paint(input, width, height) {
 const alerts = { ...task, pendingQuestionCount: 2,
   turnActivity: { phase: 'awaiting-approval', since: now, lastActivityAt: now },
   rateLimits: { primary: { used_percent: 100, window_minutes: 300, resets_at: now.getTime() / 1000 + 3600 } } };
+const blocked = { ...alerts, rateLimits: { ...alerts.rateLimits,
+  secondary: { ...alerts.rateLimits.primary, window_minutes: 10080 } } };
 for (const layoutPreset of ['standard', 'coexist']) {
   const [wide] = paint({ ...alerts, layoutPreset }, 80, 1).lines;
   assert.match(wide, /Approval needed.*2 to answer.*5h 0% left/);
   const [tight] = paint({ ...alerts, layoutPreset }, 40, 1).lines;
   assert.match(tight, /Approval.*Q2.*5h 0%/);
+  for (const width of [25, 32, 60, 80]) {
+    const baseline = paint({ ...blocked, layoutPreset }, width, 1);
+    for (const [uiNotice, uiNoticeShort, result] of [
+      ['Tool text: targets · t cycle', 't targets', /(?:Tool text:|t) targets/],
+      ['History\/info: compact', 'd compact', /(?:History\/info:|d) compact/],
+      ['Layout: standard', 'c standard', /(?:Layout:|c) standard/],
+    ]) {
+      const { lines: [line], wantedRows } = paint({ ...blocked, layoutPreset, uiNotice, uiNoticeShort }, width, 1);
+      assert.match(line, result);
+      assert.match(line, /(?:Approval|Ask|▲).*(?:Q2|2 to answer).*5h.*7d 0%/);
+      assert.equal(wantedRows, baseline.wantedRows, 'four seconds of feedback must not resize the pane');
+      assert.equal(headerControlAt(width, 1), line.endsWith('[?]') ? 'help' : line.endsWith('[view]') ? 'view' : null);
+    }
+    const busy = { ...task, layoutPreset, session: { ...task.session, sandboxMode: 'danger-full-access' },
+      uiNotice: 'Tool text: full · t cycle', uiNoticeShort: 't full' };
+    const line = paint(busy, width, 1).lines[0];
+    assert.match(line, /(?:Tool text:|t) full/);
+    if (layoutPreset === 'coexist') assert.match(line, /\[FULL ACCESS\]/);
+  }
 }
 const longTitle = paint(task, 110, 5).lines[0];
 const controls = visualLength(longTitle.split('[view]')[0]) + 1;
@@ -65,9 +86,63 @@ assert.ok(agents.every(agent => large.lines.some(row => row.includes(agent.label
 const pages = [0, 1, 2].flatMap(agentPage => paint({ ...busy, agentPage }, 100, 5).lines);
 assert.ok(agents.every(agent => pages.some(line => line.includes(agent.label))), 'fixed panes can see all agents by paging');
 
+// Elapsed time cannot substitute for the time since the last agent event.
+const worker = { ...agents[0], label: 'Worker', elapsedStartedAt: new Date(now - 1_800_000),
+  lastActivityAt: new Date(now - 126_000) };
+const working = { ...task, agentActivity: { visibleAgentCount: 1, rows: [worker] } };
+const realNow = Date.now;
+try {
+  Date.now = () => now.getTime();
+  assert.match(paint(working, 80, 5).lines.join('\n'), /Worker 30m00s(?! · last activity)/);
+  assert.match(paint({ ...working, agentPage: 0 }, 80, 4).lines[1], /Worker 30m00s · last activity 2m06s ago/);
+  const smallAgent = paint({ ...working, agentPage: 0 }, 25, 3).lines;
+  assert.match(smallAgent[0], /Agents 1\/1/);
+  assert.match(smallAgent[1], /Worker 30m00s.*2m06s ago/);
+  assert.match(smallAgent[2], /j\/k.*Esc/);
+} finally { Date.now = realNow; }
+
+// Long steps need more than one physical row. Open the plan on the step
+// being worked on, then visit all pages and check every character survives.
+const steps = [
+  { status: 'completed', step: '准备'.repeat(35) },
+  { status: 'in_progress', step: '当前步骤' + '验证⚡\uFE0E进度'.repeat(11) + 'TAIL' },
+  { status: 'pending', step: '收尾' },
+];
+const plan = { ...task, planProgress: { totalSteps: steps.length, completedSteps: 1, steps } };
+for (const width of [25, 32, 70]) {
+  const read = planPage => paint({ ...plan, planPage }, width, 4).lines;
+  const first = read(0);
+  assert.ok(first.some(row => row.includes('2. 当前步骤')), first.join('\n'));
+  const [, current, total] = first[0].match(/(\d+)\/(\d+)/).map(Number);
+  assert.ok(current > 1);
+  const pages = Array.from({ length: total }, (_, i) => read(i - current + 1));
+  const contents = pages.flatMap(rows => rows.slice(1).filter(line => line && !line.includes('j/k')));
+  assert.equal(contents.map(row => row.slice(5)).join(''), steps.map(({ step }) => step).join(''));
+  assert.ok(contents.filter(row => !row.includes('. ')).every(row => row.startsWith('     ')));
+}
+
 const sessions = Array.from('ABCDEFGH', id => ({ id, title: `Task ${id}`, cwd: '/work/demo', projectName: 'demo',
   tmuxSession: `hud-${id}`, tmuxPane: `%${id.charCodeAt(0)}`, turnActivity: { phase: 'idle', since: now, lastActivityAt: now } }));
 const input = { ...task, displayMode: 'overview', overviewSelfSessionId: 'H', overview: { namespace: 'test', updatedAt: now, sessions } };
+const pending = { ...sessions[1], tmuxPane: '%106', turnActivity: alerts.turnActivity, pendingQuestionCount: 2 };
+const urgent = { ...input, overviewSelectionId: pending.id, overview: { ...input.overview, sessions: [pending] },
+  rateLimits: blocked.rateLimits, uiNotice: 'Long transient notice that cannot replace the quota' };
+for (const width of [25, 32, 40, 60, 80]) {
+  for (const height of [1, 2]) {
+    const { lines } = paint(urgent, width, height);
+    assert.match(lines[0], /5h.*7d 0%/);
+    assert.match(lines.at(-1), /(?:Appr|Ask|▲).*(?:Q2|2 to answer).*%106/);
+    assert.equal(displayedOverviewRow()?.id, pending.id);
+  }
+  const quietRow = { ...pending, turnActivity: { phase: 'idle' }, pendingQuestionCount: 0 };
+  const quiet = paint({ ...urgent, overview: { ...urgent.overview, sessions: [quietRow] } }, width, 1);
+  assert.match(quiet.lines[0], /5h.*7d 0%.*%106/);
+  const feedback = paint({ ...urgent, uiNotice: 'Tool text: targets · t cycle', uiNoticeShort: 't targets' }, width, 2);
+  assert.match(feedback.lines[0], /5h.*7d 0%.*(?:Tool text:|t) targets/);
+}
+const missing = paint({ ...input, overviewSelectionId: 'gone' }, 60, 4).lines;
+assert.match(missing.join('\n'), /Target changed.*j\/k/);
+assert.equal(displayedOverviewRow(), undefined);
 let selected = 'H';
 for (const direction of [...Array(8).fill(1), ...Array(8).fill(-1)]) {
   selected = moveSelection(sessions, selected, direction);

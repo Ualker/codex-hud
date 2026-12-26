@@ -32,6 +32,8 @@ function checkout(name) {
   }
   fs.writeFileSync(path.join(stamp, 'required'), '');
   fs.writeFileSync(path.join(dir, 'dist/namespace.js'), "console.log('0123456789abcdef')\n");
+  fs.mkdirSync(path.join(dir, 'dist/utils'));
+  fs.copyFileSync(path.join(repo, 'dist/utils/diagnostics-contract.js'), path.join(dir, 'dist/utils/diagnostics-contract.js'));
   fs.writeFileSync(path.join(dir, 'dist/index.js'), `
     import { execFileSync } from 'node:child_process';
     const session = process.env.CODEX_HUD_TMUX_SESSION;
@@ -231,6 +233,22 @@ try {
   assert.equal(option(short.name, 'base_height'), '5');
   assert.equal(option(tall.name, 'base_height'), '9', 'the first window cannot clip another session’s fixed height');
   assert.equal(pane(tall.hud, 'pane_height'), '9');
+  // Reuse the same %ID after external PID checks, immediately before the
+  // server evaluates the final guarded respawn. Never kill this occupant.
+  const realTmux = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(tools, 'tmux'), `#!/bin/sh
+if [ "$1" = if-shell ] && [ "$4" = "${tall.hud}" ]; then
+  case "$6" in *'respawn-pane -k '*)
+    "${realTmux}" respawn-pane -k -t "$4" 'exec sleep 90'
+    "${realTmux}" display-message -pt "$4" '#{pane_pid}' > "$HOME/user-pid" ;;
+  esac
+fi
+exec "${realTmux}" "$@"
+`);
+  assert.match(run(['--reload', '--target', tall.name], 1), /No pane was replaced/);
+  const replacement = fs.readFileSync(path.join(env.HOME, 'user-pid'), 'utf8').trim();
+  assert.equal(pid(tall.hud), replacement);
+  assert.equal(pid(tall.main), tall.mainPid);
   console.log('test-reload-all-dirs: PASS');
 } finally {
   spawnSync('tmux', ['kill-server'], opts);

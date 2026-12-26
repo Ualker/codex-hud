@@ -38,6 +38,26 @@ try {
   await test('nested credentials and headers are masked in titles and tool details', async () => {
     const commands = [
       '检查 URL=https://example.test/a?token=SYNTH1&next=ok',
+      String.raw`curl -d "{\"password\":\"SYNTH1\"}" https://example.test`,
+      String.raw`curl -d "{\"password\":\"start \\\"SYNTH1\\\" SYNTH2\", \"api-key\":\"SYNTH3\"}" https://example.test`,
+      String.raw`curl -d "{\"x\":\"{\\\"api_key\\\":\\\"SYNTH1\\\"}\"}" https://x.test`,
+      String.raw`curl -d "{\"password\":\"SYNTH1 ${'x'.repeat(5000)}`,
+      String.raw`export PASSWORD=ab\ SYNTH1`,
+      String.raw`API_TOKEN="abc"'SYNTH1' git status`,
+      String.raw`API_TOKEN=\"abc SYNTH1\" git status`,
+      String.raw`curl -u bob:\"abc SYNTH1\" https://example.test`,
+      String.raw`export SECRET=abc'xyz'"SYNTH1 with spaces"\ SYNTH2`,
+      String.raw`curl -H 'Authorization: Bearer abc'\''SYNTH1' https://example.test`,
+      String.raw`echo Bearer "foo"'SYNTH1'`,
+      String.raw`curl --password ab\ SYNTH1 https://example.test`,
+      String.raw`curl --password=\"ab SYNTH1\" https://example.test`,
+      String.raw`curl -u bob:abc\ SYNTH1 https://example.test`,
+      String.raw`curl -H "Authorization: test"'SYNTH1' https://example.test`,
+      String.raw`curl -H "Authorization: test"\"abc SYNTH1\" https://example.test`,
+      'curl https://x.test?x=1&X-Amz-Signature=SYNTH1',
+      'curl https://x.test?X-Goog-Signature=SYNTH2',
+      'curl https://example.test/a?sig=SYNTH1&Signature=SYNTH2',
+      'curl --token "secret"\'SYNTH1\' https://example.test',
       'URL="https://user:SYNTH1@example.test/?x=ok&access_token=SYNTH2"',
       'curl -u bob:SYNTH1 --proxy-user="alice:SYNTH2" https://example.test',
       'curl -u"bob:SYNTH1 with spaces" https://example.test',
@@ -62,6 +82,7 @@ try {
         assert.match(session.title, /\*\*\*/);
         assert.equal(toolActivity.recentCalls[0].summary, session.title);
         assert.doesNotMatch(JSON.stringify({ session, toolActivity }), /SYNTH/);
+        assert.doesNotMatch(JSON.stringify(parser.getCached()), /SYNTH/, 'a cache hit must also be safe');
         if (cmd.endsWith('https://example.test')) assert.match(session.title, /https:\/\/example\.test$/);
         for (const mode of ['targets', 'full']) {
           process.env.CODEX_HUD_TOOL_DETAILS = mode;

@@ -11,6 +11,9 @@ const outputDirectory = path.resolve(option('--output-dir', fileURLToPath(new UR
 process.env.CODEX_HUD_THEME = option('--theme', 'default');
 process.env.CODEX_HUD_HIGH_CONTRAST = option('--high-contrast', '0');
 process.env.CODEX_HUD_ASCII = '0';
+process.env.CODEX_HUD_LANG = 'en';
+// Snapshot the full frame even when the generator is run in a terminal.
+Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
 delete process.env.CODEX_HUD_HIDE_TITLES;
 
 delete process.env.NO_COLOR;

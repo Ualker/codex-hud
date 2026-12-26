@@ -115,7 +115,9 @@ export function logHudError(scope: string, error: unknown): void {
     error instanceof Error ? error.stack ?? error.message : String(error);
   let fd: number | undefined;
   try {
-    fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
+    // Never wait for a reader if a FIFO was substituted for the log.
+    fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT |
+      fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return;
     fs.fchmodSync(fd, 0o600);

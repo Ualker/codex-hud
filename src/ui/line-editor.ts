@@ -1,7 +1,6 @@
 import { sanitizeTerminalText, segmentGraphemes } from '../render/colors.js';
 
 const MAX_EDITOR_GRAPHEMES = 80;
-const PASTE_TIMEOUT_MS = 5000;
 
 /** Share the same character and storage limits with saved labels. */
 export function editorGraphemes(text: string): string[] {
@@ -14,93 +13,13 @@ export function editorGraphemes(text: string): string[] {
   return parts;
 }
 
-/** Terminals may split either paste delimiter across reads. Dispatch in input
- * order so an r immediately before a paste already owns the pasted text. */
-export function createPasteReader(onKeys: (keys: string) => void, onPaste: (text: string) => void) {
-  let prefix = '';
-  let pasted: string | undefined;
-  let pasteTimer: NodeJS.Timeout | undefined;
-  const clearPasteTimer = () => {
-    if (pasteTimer) {
-      clearTimeout(pasteTimer);
-      pasteTimer = undefined;
-    }
-  };
-  const armPasteTimer = () => {
-    clearPasteTimer();
-    pasteTimer = setTimeout(() => {
-      pasteTimer = undefined;
-      if (pasted !== undefined) {
-        const recovered = pasted;
-        pasted = undefined;
-        prefix = '';
-        if (recovered) onPaste(recovered);
-      }
-    }, PASTE_TIMEOUT_MS);
-    pasteTimer.unref();
-  };
-  const write = (chunk: string): void => {
-    let input = prefix + chunk;
-    prefix = '';
-    while (input) {
-      const marker = pasted === undefined ? '\x1b[200~' : '\x1b[201~';
-      const end = input.indexOf(marker);
-      let text = end < 0 ? input : input.slice(0, end);
-      if (end < 0) {
-        const escape = text.lastIndexOf('\x1b');
-        if (escape >= 0 && marker.startsWith(text.slice(escape))) {
-          prefix = text.slice(escape);
-          text = text.slice(0, escape);
-        }
-      }
-      if (pasted === undefined) {
-        if (text) onKeys(text);
-        if (end >= 0) {
-          pasted = '';
-          armPasteTimer();
-        }
-      } else {
-        // Never allow an unterminated bracketed paste to trap Ctrl+C.
-        const ctrlC = text.indexOf('\x03');
-        if (ctrlC >= 0) {
-          clearPasteTimer();
-          pasted = undefined;
-          prefix = '';
-          onKeys('\x03');
-          return;
-        }
-        pasted += text.slice(0, 4096 - pasted.length);
-        if (end >= 0) {
-          clearPasteTimer();
-          onPaste(pasted);
-          pasted = undefined;
-        } else {
-          armPasteTimer();
-        }
-      }
-      input = end < 0 ? '' : input.slice(end + marker.length);
-    }
-  };
-  const flushEscape = (): void => {
-    if (pasted === undefined && prefix) {
-      const pending = prefix;
-      prefix = '';
-      onKeys(pending);
-    }
-  };
-  return { write, flushEscape };
-}
-
 export type LineEditorAction = 'save' | 'cancel' | 'shutdown' | 'switch' | undefined;
 
 /** Inline editor with cursor navigation, word deletion, and safe escape handling. */
 export class LineEditor {
-  private pending = '';
   private graphemes: string[];
   private cursorIndex: number;
 
-  // Navigation stays in the draft. Only a terminal action such as Enter
-  // consumes the rest of a read, so it cannot activate a different view.
   constructor(value: string, private readonly navigate?: (delta: -1 | 1) => void) {
     this.graphemes = editorGraphemes(value);
     this.cursorIndex = this.graphemes.length;
@@ -124,77 +43,30 @@ export class LineEditor {
     this.insert(sanitizeTerminalText(text, true));
   }
 
-  input(chunk: string): LineEditorAction {
-    let input = this.pending + chunk;
-    this.pending = '';
-    while (input) {
-      if (input.startsWith('\x1b[')) {
-        const sequence = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(input);
-        if (!sequence) { this.pending = input.slice(0, 64); return; }
-        const code = sequence[0];
-        input = input.slice(code.length);
-        if (code === '\x1b[D') { this.cursorIndex = Math.max(0, this.cursorIndex - 1); continue; }
-        if (code === '\x1b[C') { this.cursorIndex = Math.min(this.graphemes.length, this.cursorIndex + 1); continue; }
-        if (code === '\x1b[A') { this.navigate?.(-1); continue; }
-        if (code === '\x1b[B') { this.navigate?.(1); continue; }
-        if (code === '\x1b[H' || code === '\x1b[1~') { this.cursorIndex = 0; continue; }
-        if (code === '\x1b[F' || code === '\x1b[4~') { this.cursorIndex = this.graphemes.length; continue; }
-        if (code === '\x1b[3~') {
-          if (this.cursorIndex < this.graphemes.length) this.graphemes.splice(this.cursorIndex, 1);
-          continue;
-        }
-        continue;
-      }
-      // SS3 sequences (application-mode arrows, Home/End on many terminals).
-      if (input.startsWith('\x1bO')) {
-        if (input.length < 3) { this.pending = input; return; }
-        const key = input[2];
-        input = input.slice(3);
-        if (key === 'D') { this.cursorIndex = Math.max(0, this.cursorIndex - 1); continue; }
-        if (key === 'C') { this.cursorIndex = Math.min(this.graphemes.length, this.cursorIndex + 1); continue; }
-        if (key === 'A') { this.navigate?.(-1); continue; }
-        if (key === 'B') { this.navigate?.(1); continue; }
-        if (key === 'H') { this.cursorIndex = 0; continue; }
-        if (key === 'F') { this.cursorIndex = this.graphemes.length; continue; }
-        continue;
-      }
-      // Alt/Option chords (ESC + key) must never trigger Esc cancel.
-      if (input[0] === '\x1b' && input.length >= 2) {
-        const next = input[1];
-        input = input.slice(2);
-        if (next === '\x7f' || next === '\b') {
-          this.deleteWordBack();
-        } else if (next === 'b' || next === 'B') {
-          this.moveWordLeft();
-        } else if (next === 'f' || next === 'F') {
-          this.moveWordRight();
-        }
-        continue;
-      }
-      const character = String.fromCodePoint(input.codePointAt(0)!);
-      input = input.slice(character.length);
-      if (character === '\x03') return 'shutdown';
-      if (character === '\x14') return 'switch';
-      if (character === '\x1b') return 'cancel';
-      if (character === '\r' || character === '\n') return 'save';
-      if (character === '\x01') { this.cursorIndex = 0; continue; }
-      if (character === '\x05') { this.cursorIndex = this.graphemes.length; continue; }
-      if (character === '\x0b') { this.graphemes.splice(this.cursorIndex); continue; }
-      if (character === '\x0e') { this.navigate?.(1); continue; }
-      if (character === '\x10') { this.navigate?.(-1); continue; }
-      if (character === '\x17') { this.deleteWordBack(); continue; }
-      if (character === '\x15') {
-        this.graphemes = [];
-        this.cursorIndex = 0;
-      } else if (character === '\x7f' || character === '\b') {
-        if (this.cursorIndex > 0) {
-          this.graphemes.splice(this.cursorIndex - 1, 1);
-          this.cursorIndex--;
-        }
-      } else if (!/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(character)) {
-        this.insert(character);
-      }
+  /** Receive one decoded key or a contiguous run of printable text. */
+  input(key: string): LineEditorAction {
+    switch (key) {
+      case '\x03': return 'shutdown';
+      case '\x14': return 'switch';
+      case '\x1b': return 'cancel';
+      case '\r': case '\n': return 'save';
+      case '\x1b[D': case '\x1bOD': this.cursorIndex = Math.max(0, this.cursorIndex - 1); return;
+      case '\x1b[C': case '\x1bOC': this.cursorIndex = Math.min(this.graphemes.length, this.cursorIndex + 1); return;
+      case '\x1b[A': case '\x1bOA': case '\x10': this.navigate?.(-1); return;
+      case '\x1b[B': case '\x1bOB': case '\x0e': this.navigate?.(1); return;
+      case '\x1b[H': case '\x1bOH': case '\x1b[1~': case '\x01': this.cursorIndex = 0; return;
+      case '\x1b[F': case '\x1bOF': case '\x1b[4~': case '\x05': this.cursorIndex = this.graphemes.length; return;
+      case '\x1b[3~': this.graphemes.splice(this.cursorIndex, 1); return;
+      case '\x1b\x7f': case '\x1b\b': case '\x17': this.deleteWordBack(); return;
+      case '\x1bb': case '\x1bB': this.moveWordLeft(); return;
+      case '\x1bf': case '\x1bF': this.moveWordRight(); return;
+      case '\x0b': this.graphemes.splice(this.cursorIndex); return;
+      case '\x15': this.graphemes = []; this.cursorIndex = 0; return;
+      case '\x7f': case '\b':
+        if (this.cursorIndex > 0) this.graphemes.splice(--this.cursorIndex, 1);
+        return;
     }
+    if (!key.startsWith('\x1b')) this.insert(key.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ''));
   }
 
   private deleteWordBack(): void {

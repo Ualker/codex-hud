@@ -32,6 +32,8 @@ function checkout(name) {
   }
   fs.writeFileSync(path.join(dir,'node_modules/.codex-hud-inputs/required'),'');
   fs.writeFileSync(path.join(dir,'dist/namespace.js'), "console.log('0123456789abcdef');\n");
+  fs.mkdirSync(path.join(dir, 'dist/utils'));
+  fs.copyFileSync(path.join(repo, 'dist/utils/diagnostics-contract.js'), path.join(dir, 'dist/utils/diagnostics-contract.js'));
   fs.writeFileSync(path.join(dir,'dist/index.js'), publishDiagnostics + 'setInterval(() => {}, 1000);\n');
   return dir;
 }
@@ -88,6 +90,11 @@ try {
   assert.match(toggle(), /codex_hud_pane/, 'a remaining HUD still uses the toggle');
   control(a,'codex-hud-uninstall');
   assert.equal(option(name,'pane'),'');
+  assert.equal(option(name,'unmanaged'),'1');
+  for (const key of ['main_pane','root','namespace','cwd','bound','diagnostics']) assert.equal(option(name,key),'');
+  assert.doesNotMatch(control(a,'codex-hud','--list'), /HUD: missing/);
+  assert.throws(() => control(a, 'codex-hud', '--kill', '--target', name), /No exact codex-hud/);
+  control(a,'codex-hud','--kill','--all');
   assert.equal(toggle(), undefined, 'removing the last HUD removes its own key');
   assert.equal(hooks(name,'client-resized').length,0);
   assert.equal(hooks(name,'after-resize-pane').length,0);
@@ -98,8 +105,9 @@ try {
   tmux('bind-key', '-T', 'prefix', 'H', 'display-message', 'my key #{@codex_hud_pane}');
   const userKey = toggle();
   assert.match(userKey, /my key/);
-  launch(a,'--new-session');
+  launch(a,'--attach');
   await waitFor(() => list().length === 2 && list().some(s => s !== name && attached(s) === 1), 'new attached session');
+  assert.equal(attached(name), 0, 'do not reclaim the retired Codex session');
   const reused = list().find(s => s !== name), pane = option(reused, 'pane');
   assert.equal(toggle(), userKey, 'auto install must not replace a custom binding that mentions the HUD');
   assert.equal(option(reused, 'toggle_key'), '', 'no misleading keyboard hint');
@@ -123,7 +131,17 @@ try {
     assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
   }
   tmux('kill-session', '-t', reused);
+  const closed = 'codex-hud-closed';
+  const kept = tmux('new-session', '-d', '-s', closed, '-P', '-F', '#{pane_id}', 'sleep 90');
+  const missing = tmux('split-window', '-d', '-t', kept, '-P', '-F', '#{pane_id}', 'sleep 90');
+  for (const [key, value] of Object.entries({ root: a, pane: missing, main_pane: kept, previous: 'old' })) {
+    tmux('set-option', '-t', closed, '@codex_hud_' + key, value);
+  }
+  tmux('kill-pane', '-t', missing);
   control(a, 'codex-hud-uninstall');
+  assert.equal(option(closed, 'unmanaged'), '1');
+  assert.equal(option(closed, 'previous'), '');
+  assert.equal(tmux('display', '-pt', kept, '#{pane_dead}'), '0');
   assert.equal(toggle(), userKey, 'uninstall must leave the custom binding intact');
   console.log('test-hud-checkout-ownership: PASS');
 } finally {

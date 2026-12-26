@@ -8,7 +8,7 @@ import { DaemonLedger, START_SLACK_MS, reviveLedgerSnapshot,
   type DaemonClient, type LedgerRow, type LedgerSnapshot } from './codex-daemon.js';
 import { pidOfProcessUuid } from './process-probes.js';
 import { invalidateInProcessTuis, logHistory, type LogHistory } from './in-process-tuis.js';
-import { ledgerPredicate, ledgerWindow } from './ledger-tail.js';
+import { ledgerPredicate, ledgerPredicateForHistory, ledgerWindow } from './ledger-tail.js';
 import { verifyLegacyDaemonLedger } from './legacy-daemon-ledger.js';
 import { DEFAULT_LOOKBACK_DAYS } from './rollout-discovery.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
@@ -75,6 +75,15 @@ export class DatabaseLedger extends DaemonLedger {
   }
 }
 const daemonLedgers = new Map<string, DatabaseLedger>();
+
+// Shared owners must be subject to exactly the same uniqueness check as
+// local ones. Overwrite a withdrawn proof even if no pane can bind yet.
+function reconcileReconnects(ledger: DatabaseLedger, now: number): void {
+  if (ledger.scope !== 'daemon' || ledger.ownerStartedAt === undefined ||
+    !ledger.revokeDuplicateReconnects(ledger.ownerStartedAt)) return;
+  ledger.sharedWriteAt = -Infinity;
+  shareDaemonLedger(ledger, now, new Set(ledger.connections.keys()));
+}
 
 // Codex keeps the newest 1000 thread-less rows per process and 1000 rows per
 // thread, so a HUD started (or reloaded) late reads a pruned history: old
@@ -151,7 +160,10 @@ async function mergeSharedDaemonLedger(
       if (!facts || (shared.legacy && readSqliteRevision(ledger.dbPath)?.identity !== ledger.dbIdentity)) continue;
       const before = ledger.snapshot();
       ledger.merge(facts);
-      if (!isDeepStrictEqual(before, ledger.snapshot())) ledger.revision = null;
+      if (!isDeepStrictEqual(before, ledger.snapshot())) {
+        ledger.revision = null;
+        reconcileReconnects(ledger, nowMs);
+      }
     }
   } catch {
     // Sharing is an aid; binding must never depend on it.
@@ -293,85 +305,118 @@ LIMIT ${DAEMON_LEDGER_BATCH}
     if (daemonLedgers.size >= 4) daemonLedgers.delete(daemonLedgers.keys().next().value!);
     daemonLedgers.set(key, ledger);
   }
+  const needsReconciliation = ledger.catchingUp || stagedPages.length > 0;
   ledger.catchingUp = ledger.lastRowId < watermark;
   if (ledger.catchingUp) return ledger;
   if (after.version === before.version) ledger.revision = after.version;
+  if (needsReconciliation) reconcileReconnects(ledger, nowMs);
   await mergeSharedDaemonLedger(ledger, watermark, nowMs, clients);
   return ledger;
 }
 
 interface ReconnectHistory {
-  previous: DaemonLedger[];
+  previous: Map<string, DaemonLedger>;
   transcripts: Map<string, Set<string>>;
 }
 
-// Only the historical query is expensive. A live daemon may log initialize
+interface ReconnectScan extends ReconnectHistory {
+  key: string;
+  atMs: number;
+  cursor: number;
+  watermark: number;
+  connects: Map<string, number>;
+}
+
+// Keep only compacted history between polls. A live daemon may log initialize
 // and its first resume on separate polls, so never cache the resulting pairs.
-const reconnectCache = new WeakMap<DatabaseLedger, { key: string; atMs: number; history: ReconnectHistory }>();
+const reconnectCache = new WeakMap<DatabaseLedger, ReconnectScan>();
+const RECONNECT_PAGES_PER_REFRESH = 5;
+
+function ingestReconnectPage(
+  scan: ReconnectScan, rows: LedgerRow[], starts: ReadonlyMap<string, number>, daemonStartedAtMs: number
+): void {
+  const byProcess = new Map<DaemonLedger, LedgerRow[]>();
+  for (const row of rows) {
+    const pid = pidOfProcessUuid(row.processUuid);
+    if (!pid || row.tsMs >= daemonStartedAtMs) continue;
+    if (row.body.startsWith('connected app-server')) {
+      scan.connects.set(pid, Math.max(scan.connects.get(pid) ?? 0, row.tsMs));
+    } else if (row.body.startsWith('app_server.request{') ||
+      row.body.startsWith('composing running thread resume response thread_id=')) {
+      let book = scan.previous.get(row.processUuid);
+      if (!book) {
+        book = new DaemonLedger(pid);
+        scan.previous.set(row.processUuid, book);
+      }
+      const page = byProcess.get(book);
+      if (page) page.push(row);
+      else byProcess.set(book, [row]);
+    } else if (row.threadId && row.tsMs >= (starts.get(pid) ?? Infinity)) {
+      const tokens = row.body.split(/\s+/);
+      const recap = row.target === 'codex_tui::app::recap' && row.body.startsWith('failed to generate thread recap ');
+      const transcript = row.target === 'codex_tui::app::history_pagination' &&
+        row.body.startsWith('loading older transcript history page ') && tokens.includes('overlay=false');
+      if ((recap || transcript) && tokens.includes(`thread_id=${row.threadId}`)) {
+        const ids = scan.transcripts.get(pid) ?? new Set<string>();
+        ids.add(row.threadId);
+        scan.transcripts.set(pid, ids);
+      }
+    }
+  }
+  for (const [book, page] of byProcess) book.ingest(page);
+}
 
 export async function readReconnectHistory(
   ledger: DatabaseLedger,
   clients: readonly DaemonClient[],
   now: number,
   fileConnects: ReadonlyMap<string, number>
-): Promise<ReconnectHistory | null> {
+): Promise<ReconnectHistory | 'catching-up' | null> {
   const { dbPath, daemonPid, ownerStartedAt: daemonStartedAtMs, predecessor } = ledger;
   if (daemonStartedAtMs === undefined) return null;
-  const oldClients = clients.filter(c => c.startMs < daemonStartedAtMs - START_SLACK_MS);
+  const oldClients = clients.filter(c => c.startMs < daemonStartedAtMs - START_SLACK_MS)
+    .sort((a, b) => Number(a.pid) - Number(b.pid));
   if (oldClients.length === 0) return null;
   const key = JSON.stringify([ledger.processUuid, predecessor?.processUuid, predecessor?.lastRowId,
     oldClients.map(c => [c.pid, c.startMs, c.resumeId, fileConnects.get(c.pid)])]);
-  const cached = reconnectCache.get(ledger);
-  if (cached?.key === key && now >= cached.atMs && now - cached.atMs < 60_000) return cached.history;
-  const since = Math.floor(Math.min(daemonStartedAtMs,
-    ...oldClients.map(c => c.startMs - START_SLACK_MS)) / 1000);
-  // Cold reloads can recover after the old daemon disappeared. Bound both
-  // the time range and rows; truncated evidence must never produce a guess.
-  const limit = 10_000;
-  const output = await querySqlite(dbPath, [`${LEDGER_SELECT}
-    WHERE ts >= ${since} AND ts <= ${Math.ceil(daemonStartedAtMs / 1000)}
-      AND process_uuid NOT LIKE 'pid:${daemonPid}:%'
-      AND (feedback_log_body LIKE 'app_server.request{%app_server.connection_id=%' OR feedback_log_body LIKE 'connected app-server%'
-        OR feedback_log_body LIKE 'composing running thread resume response thread_id=%'
-        OR (thread_id IS NOT NULL AND target IN ('codex_tui::app::recap', 'codex_tui::app::history_pagination')))
-    ORDER BY id LIMIT ${limit + 1}`]);
-  const rows = output === null ? null : parseLedgerRows(output);
-  if (!rows || rows.length > limit) return null;
-  const previous = new Map<string, DaemonLedger>();
-  const transcripts = new Map<string, Set<string>>();
+  let scan = reconnectCache.get(ledger);
+  if (!scan || scan.key !== key || now < scan.atMs || now - scan.atMs >= 60_000) {
+    // Fix the upper bound once. Activity on the new daemon cannot keep this
+    // scan chasing a moving tip. A replaced ledger gets a fresh scan.
+    scan = { key, atMs: now, cursor: 0, watermark: ledger.lastRowId,
+      previous: new Map(), transcripts: new Map(), connects: new Map() };
+    if (predecessor) {
+      const book = new DaemonLedger(pidOfProcessUuid(predecessor.processUuid)!);
+      book.processUuid = predecessor.processUuid;
+      book.merge(predecessor);
+      scan.previous.set(predecessor.processUuid, book);
+    }
+    reconnectCache.set(ledger, scan);
+  } else if (scan.cursor >= scan.watermark) return scan;
+
   const starts = new Map(oldClients.map(client => [client.pid, client.startMs]));
-  if (predecessor) {
-    const book = new DaemonLedger(pidOfProcessUuid(predecessor.processUuid)!);
-    book.processUuid = predecessor.processUuid;
-    book.merge(predecessor);
-    previous.set(predecessor.processUuid, book);
+  const since = Math.floor((Math.min(...starts.values()) - START_SLACK_MS) / 1000);
+  for (let page = 0; page < RECONNECT_PAGES_PER_REFRESH && scan.cursor < scan.watermark; page++) {
+    const output = await querySqlite(dbPath, [`${LEDGER_SELECT}
+      WHERE id > ${scan.cursor} AND id <= ${scan.watermark}
+        AND ts >= ${since} AND ts <= ${Math.floor(daemonStartedAtMs / 1000)}
+        AND process_uuid NOT LIKE 'pid:${daemonPid}:%'
+        AND (${ledgerPredicateForHistory}
+          OR (thread_id IS NOT NULL AND target IN ('codex_tui::app::recap', 'codex_tui::app::history_pagination')))
+      ORDER BY id LIMIT ${DAEMON_LEDGER_BATCH}`]);
+    const rows = output === null ? null : parseLedgerRows(output);
+    if (!rows || readSqliteRevision(dbPath)?.identity !== ledger.dbIdentity) return null;
+    ingestReconnectPage(scan, rows, starts, daemonStartedAtMs);
+    scan.cursor = rows.length < DAEMON_LEDGER_BATCH ? scan.watermark : rows[rows.length - 1].id;
+    scan.atMs = now;
   }
-  for (const row of rows) {
-    const pid = pidOfProcessUuid(row.processUuid);
-    if (pid && (row.body.startsWith('app_server.request{') || row.body.startsWith('composing running thread resume response thread_id='))) {
-      if (!previous.has(row.processUuid)) previous.set(row.processUuid, new DaemonLedger(pid));
-    }
-    const started = pid && starts.get(pid);
-    if (pid && started && row.threadId && row.tsMs >= started && row.tsMs < daemonStartedAtMs) {
-      const tokens = row.body.split(/\s+/);
-      if ((row.target === 'codex_tui::app::recap' && row.body.startsWith('failed to generate thread recap ')) ||
-        (row.target === 'codex_tui::app::history_pagination' &&
-          row.body.startsWith('loading older transcript history page ') && tokens.includes('overlay=false'))) {
-        if (tokens.includes(`thread_id=${row.threadId}`)) {
-          const ids = transcripts.get(pid) ?? new Set<string>();
-          ids.add(row.threadId);
-          transcripts.set(pid, ids);
-        }
-      }
-    }
+  if (scan.cursor < scan.watermark) return 'catching-up';
+
+  for (const [pid, at] of fileConnects) {
+    if (at < daemonStartedAtMs && starts.has(pid)) scan.connects.set(pid, Math.max(scan.connects.get(pid) ?? 0, at));
   }
-  for (const [uuid, book] of previous) {
-    book.ingest(rows.filter(row => row.processUuid === uuid || row.body.startsWith('connected app-server')));
-    for (const [pid, at] of fileConnects) {
-      if (at < daemonStartedAtMs && starts.has(pid)) book.recordConnect(pid, at);
-    }
+  for (const book of scan.previous.values()) {
+    for (const [pid, at] of scan.connects) book.recordConnect(pid, at);
   }
-  const history = { previous: [...previous.values()], transcripts };
-  reconnectCache.set(ledger, { key, atMs: now, history });
-  return history;
+  return scan;
 }

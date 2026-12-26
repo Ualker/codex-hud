@@ -1,7 +1,7 @@
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
 import { attentionFor, peerAttention, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
 import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences,
-  isWorkingPhase, isLiveOverviewTarget, focusSession } from './ui/state.js';
+  isWorkingPhase, isLiveOverviewTarget, focusSession, focusPreviousSession } from './ui/state.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
 import { setupHudInput } from './ui/input.js';
 import { LineEditor, type LineEditorAction } from './ui/line-editor.js';
@@ -63,13 +63,14 @@ import {
   readPaneHeightSettings,
 } from './collectors/pane-height.js';
 import {
-  GIT_SLOW_MS,
+  GIT_SLOW_MS, PROJECT_DEEP_IDLE_MS, PROJECT_STALE_MS,
   planCadence,
   type CadencePlan,
 } from './utils/idle-policy.js';
 import { HudFileWatcher } from './collectors/file-watcher.js';
 import {
   renderToStdout,
+  getTerminalHeight,
   cleanupRenderer,
   invalidateRenderedFrame,
   renderFallbackFrame,
@@ -81,6 +82,7 @@ import {
   toolDetailsMode,
 } from './render/lines/activity-line.js';
 import { toggleHudDetails, setHudDetails, hudDetailsExpanded } from './render/detail-level.js';
+import { text } from './render/locale.js';
 import { HudNotifier, isCompletedTurnNotifiable, rateLimitNotificationScope, stopNotifications } from './notify.js';
 import { logHudError } from './utils/hud-log.js';
 import { recordCollectorFailure } from './utils/collector-health.js';
@@ -208,9 +210,10 @@ let uiPreferences = normalizePreferences({});
 let overlay: 'help' | 'inspection' | 'agents' | 'plan' | undefined;
 let overlayPage = 0;
 let labelEditor: LineEditor | undefined;
-const overviewView = new OverviewView(() => showUiNotice('Read status not saved · this session only'));
+const overviewView = new OverviewView(() => showUiNotice(text('Read status not saved · this session only', '未能保存已读状态，仅本次有效')));
 const currentFilter = () => overviewView.peersOnly ? 'attention' : uiPreferences.filter;
 let uiNotice: string | undefined;
+let uiNoticeShort: string | undefined;
 let uiNoticeUntil = 0;
 let pendingAttention: { snapshot: SessionOverview; delta: 1 | -1; until: number } | undefined;
 let preferenceSave = Promise.resolve();
@@ -220,14 +223,15 @@ function persistUi(confirmation?: string): void {
   const snapshot = uiPreferences;
   preferenceSave = savePreferences(HUD_TMUX_SESSION, snapshot).then(saved => {
     if (confirmation && snapshot === uiPreferences) {
-      showUiNotice(saved ? confirmation : 'Label changed · this session only');
+      showUiNotice(saved ? confirmation : text('Label changed · this session only', '已修改标签，仅本次有效'));
     }
   }, () => {
-    if (snapshot === uiPreferences) showUiNotice('Save failed · this session only');
+    if (snapshot === uiPreferences) showUiNotice(text('Save failed · this session only', '保存失败，仅本次有效'));
   });
 }
-function showUiNotice(message: string): void {
+function showUiNotice(message: string, short?: string): void {
   uiNotice = message;
+  uiNoticeShort = short;
   uiNoticeUntil = Date.now() + 4000;
   renderNow();
 }
@@ -243,9 +247,9 @@ function toggleDisplayMode(): void {
   overviewView.editor = undefined;
   persistUi();
   if (overviewView.peersOnly) {
-    showUiNotice('Esc return · n/N next/prev');
+    showUiNotice(text('Esc return · n/N next/prev', 'Esc 返回 · n/N 下个/上个'));
   } else if (displayMode === 'single') {
-    showUiNotice('View: single');
+    showUiNotice(text('View: single', '单会话视图'));
   } else {
     // Switching to overview is visually obvious; avoid a transient notice that
     // crowds one session row out of the table for 4 seconds.
@@ -446,7 +450,7 @@ const slowProjectCache = new AsyncSnapshotCache<SlowProjectSnapshot>(
   },
   {
     ttlMs: PROJECT_CACHE_TTL_MS,
-    staleAfterMs: PROJECT_CACHE_TTL_MS * 2,
+    staleAfterMs: PROJECT_STALE_MS,
   }
 );
 const CODEX_DATA_NAMESPACE = getCodexDataNamespace();
@@ -589,7 +593,7 @@ async function publishCurrentHudBinding(retryMs = 300): Promise<void> {
     sessionFinder.isAwaitingSessionId() || freshPromptDetector.isPaneOnFreshSession(),
     uiPreferences.label,
     sessionFinder.getPreviousSessionId(),
-    cachedAgentActivity?.visibleAgentCount
+    cachedAgentActivity?.rootTrackingError ? undefined : cachedAgentActivity?.visibleAgentCount
   ).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
   if (isShuttingDown || revision !== publicationRevision) return;
   if (published === true) {
@@ -795,14 +799,21 @@ function refreshAgents(): Promise<void> {
       if (generation !== bindingGeneration) return;
       hudFileWatcher.setAgentRolloutPaths(agentActivityCollector.getTrackedRolloutPaths());
       const previousAgentCount = cachedAgentActivity?.visibleAgentCount ?? 0;
+      const previousTrackingError = cachedAgentActivity?.rootTrackingError ?? false;
       cachedAgentActivity = activity;
       recordCollectorSuccess('agents');
-      if (activity.visibleAgentCount !== previousAgentCount) {
+      if (activity.visibleAgentCount !== previousAgentCount || activity.rootTrackingError !== previousTrackingError) {
         void publishCurrentHudBinding();
       }
     } catch (error) {
       if (generation !== bindingGeneration) return;
       recordCollectorError('agents', error);
+      // Withdraw an unverified count from peer overviews immediately. Keep
+      // watching the same files so a repair can restore the entire tree.
+      const wasTracking = cachedAgentActivity && !cachedAgentActivity.rootTrackingError;
+      cachedAgentActivity = { rootTrackingError: true, visibleAgentCount: 0, rows: [], updatedAt: new Date() };
+      if (wasTracking) void publishCurrentHudBinding();
+      requestRender();
     }
   })().finally(() => {
     if (agentRefreshInFlight === request) {
@@ -855,6 +866,7 @@ function collectData(): HudData {
     hudSession: HUD_TMUX_SESSION,
     bindingInfo: sessionFinder.getDiagnostics(),
     uiNotice: Date.now() < uiNoticeUntil ? uiNotice : undefined,
+    uiNoticeShort: Date.now() < uiNoticeUntil ? uiNoticeShort : undefined,
     overviewFilter: currentFilter(),
     overviewPeersOnly: overviewView.peersOnly,
     overviewGroup: uiPreferences.group,
@@ -917,7 +929,7 @@ function collectData(): HudData {
       overview: overviewView.snapshot(overviewCache.get(), uiPreferences.pinned, currentOverviewRowId(),
         session && rolloutData?.session?.id === session.sessionId && rolloutData.lastEventTime &&
         turnActivity && !rolloutData.hasMore && !rolloutData.pendingBytes && !freshPromptDetector.isPaneOnFreshSession()
-          ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime, activeAgentCount: cachedAgentActivity?.visibleAgentCount }
+          ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime, activeAgentCount: cachedAgentActivity?.rootTrackingError ? undefined : cachedAgentActivity?.visibleAgentCount }
           : undefined, uiPreferences.group, currentFilter()),
       // Lets the overview mark the row this HUD is bound to.
       overviewSelfSessionId: currentOverviewRowId(),
@@ -1044,11 +1056,12 @@ function computeCadence(nowMs: number = Date.now()): CadencePlan {
 // an explicit CODEX_HUD_HEIGHT or CODEX_HUD_HEIGHT_FIT=0 leaves it null.
 let heightFit: HeightFitPolicy | null = null;
 let heightFitInFlight = false;
+let collapsedFrom: number | undefined;
 const HUD_PANE_ID = process.env.TMUX_PANE || undefined;
 
 async function setupHeightFit(retryMs = 100): Promise<void> {
   if (
-    isShuttingDown || process.env.CODEX_HUD_HEIGHT_FIT === '0' ||
+    isShuttingDown ||
     !HUD_TMUX_SESSION ||
     !HUD_PANE_ID
   ) {
@@ -1058,12 +1071,41 @@ async function setupHeightFit(retryMs = 100): Promise<void> {
   // The wrapper starts this process before registering the split. Its
   // @codex_hud_height is written after the min/max and adaptive options.
   if (!settings || (settings.adaptive && !settings.initialRows)) {
-    setTimeout(setupHeightFit, retryMs, Math.min(retryMs * 2, 30_000)).unref();
+    if (process.env.CODEX_HUD_HEIGHT_FIT !== '0' || retryMs < 1_600) {
+      setTimeout(setupHeightFit, retryMs, Math.min(retryMs * 2, 30_000)).unref();
+    }
     return;
   }
-  if (!settings.adaptive) return;
+  collapsedFrom = settings.collapsedFrom;
+  if (!settings.adaptive || process.env.CODEX_HUD_HEIGHT_FIT === '0') return;
   heightFit = new HeightFitPolicy(settings);
   requestRender();
+}
+
+/** v temporarily borrows the HUD's rows. Let a manual drag or a concurrent
+ * layout change win, and never modify the user's saved sizing policy. */
+async function toggleCollapsed(): Promise<void> {
+  if (!HUD_TMUX_SESSION || !HUD_PANE_ID || heightFitInFlight) {
+    showUiNotice(text('Resize unavailable · try again', '暂时无法调整高度，请重试'));
+    return;
+  }
+  heightFitInFlight = true;
+  try {
+    const height = getTerminalHeight();
+    const target = collapsedFrom ?? 1;
+    const collapsing = collapsedFrom === undefined;
+    const result = await applyPaneHeightMeasured(HUD_TMUX_SESSION, HUD_PANE_ID, target, height, { collapsed: collapsing });
+    if (!result.applied) {
+      showUiNotice(text('Pane changed · try again', '窗格已变化，请重试'));
+      return;
+    }
+    collapsedFrom = collapsing ? height : undefined;
+    if (!collapsing) heightFit?.resizeCompleted(target, true, Date.now(), result.actualRows);
+    uiNoticeUntil = 0;
+    requestRender();
+  } finally {
+    heightFitInFlight = false;
+  }
 }
 
 function fitPaneHeight(wantedRows: number, height: number, data: HudData): void {
@@ -1156,6 +1198,7 @@ async function mainLoop(): Promise<void> {
       overviewHiddenAt = 0;
     }
     setSqliteDeepIdle(plan.deepIdle);
+    hudFileWatcher.setRolloutPollMs(plan.rolloutPollMs);
     const binding = sessionFinder.getDiagnostics();
     publishDiagnostics(HUD_TMUX_SESSION, {
       namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START,
@@ -1244,7 +1287,7 @@ function startCollectorTimer(): void {
       lastGit = now;
       void gitCache.refresh().catch(() => { /* Health retains the last good snapshot. */ });
     }
-    if (due(lastProject, plan.deepIdle ? 300_000 : 15_000)) {
+    if (due(lastProject, plan.deepIdle ? PROJECT_DEEP_IDLE_MS : 15_000)) {
       lastProject = now;
       void refreshSlowProject();
     }
@@ -1294,20 +1337,21 @@ function paintFrame(): HudData {
     const { delta, until } = pendingAttention;
     pendingAttention = undefined;
     if (Date.now() < until) {
+      uiNoticeShort = data.uiNoticeShort = undefined;
       if (overviewView.moveAttention(currentFilter(), currentOverviewRowId(), delta)) {
         data.overviewSelectionId = overviewView.selectedId;
         uiNoticeUntil = 0;
         data.uiNotice = undefined;
       } else {
         uiNotice = data.uiNotice = data.overview.sessions.some(row => row.refreshing)
-          ? 'Still updating · n/N to retry' : 'No pending items in this view';
+          ? text('Still updating · n/N to retry', '更新中 · n/N 重试') : text('No pending items in this view', '当前视图没有待处理项');
       }
     }
   }
   const { wantedRows, height } = renderToStdout(data);
   finishRolloutPaint?.();
   finishRolloutPaint = undefined;
-  if (!data.helpVisible && !data.inspectionVisible && data.agentPage === undefined && data.labelDraft === undefined) {
+  if (!overlay && !labelEditor && !overviewView.editor && !collapsedFrom) {
     fitPaneHeight(wantedRows, height, data);
   }
   delete collectorHealth.renderer;
@@ -1329,16 +1373,19 @@ function renderNow(): void {
 function editLine(action: Exclude<LineEditorAction, 'switch'>): void {
   if (action === 'shutdown') { void shutdown(); return; }
   if (action && overviewView.editor) {
-    overviewView.finishSearch(action === 'save', currentFilter());
+    if (!overviewView.finishSearch(action === 'save', currentFilter(), currentOverviewRowId())) {
+      showUiNotice(text('Target changed · j/k to select', '目标已变化 · j/k 重新选择'));
+      return;
+    }
   } else if (action && labelEditor) {
     if (action === 'save') {
       uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor.value });
-      persistUi('Label saved');
+      persistUi(text('Label saved', '标签已保存'));
       void publishCurrentHudBinding();
     }
     labelEditor = undefined;
     if (action === 'save') { uiNoticeUntil = 0; renderNow(); }
-    else showUiNotice('Rename cancelled');
+    else showUiNotice(text('Rename cancelled', '已取消改名'));
     return;
   }
   renderNow();
@@ -1363,7 +1410,7 @@ function overviewKey(input: string, direction: number): boolean {
     overviewView.selectedId ??= displayedOverviewRow()?.id;
     uiPreferences.group = uiPreferences.group === 'project' ? 'status' : 'project';
     persistUi();
-    showUiNotice(`Group: ${uiPreferences.group}`);
+    showUiNotice(text(`Group: ${uiPreferences.group}`, `分组 · ${uiPreferences.group === 'project' ? '项目' : '状态'}`));
     return true;
   } else if (input === '/') {
     overviewView.editor = new LineEditor(overviewView.search, delta =>
@@ -1375,44 +1422,47 @@ function overviewKey(input: string, direction: number): boolean {
     if (!overviewView.moveAttention(currentFilter(), currentOverviewRowId(), delta)) {
       const snapshot = overviewCache.get();
       if (snapshot.sessions.some(row => row.refreshing)) {
-        showUiNotice('Checking for pending items…');
+        showUiNotice(text('Checking for pending items…', '正在检查待处理项…'));
         pendingAttention = { snapshot, delta, until: uiNoticeUntil };
         scheduleOverviewRefresh();
-      } else showUiNotice('No pending items in this view');
+      } else showUiNotice(text('No pending items in this view', '当前视图没有待处理项'));
       return true;
     }
   } else if (['\r', '\n', 'p', 'm'].includes(input.toLowerCase())) {
     const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
     const visible = displayedOverviewRow();
     const unavailable = () => {
-      showUiNotice('Session unavailable · refreshing overview');
+      showUiNotice(text('Session unavailable · refreshing overview', '会话不可用，正在刷新总览'));
       void overviewCache.refresh(true).then(requestRender).catch(() => undefined);
     };
     if (!selected && overviewView.selectedId !== undefined) {
       unavailable();
     } else if (!selected || !visible || visible.id !== selected.id || visible.tmuxSession !== selected.tmuxSession) {
-      showUiNotice('Select a visible session with j/k');
+      showUiNotice(text('Select a visible session with j/k', '按 j/k 选择可见会话'));
     } else if (input.toLowerCase() === 'm') {
       if (overviewView.toggleUnread(selected, currentFilter())) {
-        showUiNotice(selected.unread ? 'Marked read' : 'Marked unread');
+        showUiNotice(selected.unread ? text('Marked read', '已标为已读') : text('Marked unread', '已标为未读'));
       } else {
-        showUiNotice('Send a message before marking');
+        showUiNotice(text('Send a message before marking', '发送消息后可标记'));
       }
     } else if (input.toLowerCase() === 'p') {
       const { pinned } = uiPreferences;
       const ids = pinned.includes(selected.id) ? pinned.filter(id => id !== selected.id) : [selected.id, ...pinned];
       uiPreferences = normalizePreferences({ ...uiPreferences, pinned: ids });
       if (ids.includes(selected.id) && !uiPreferences.pinned.includes(selected.id)) {
-        showUiNotice('Send a message before pinning');
+        showUiNotice(text('Send a message before pinning', '发送消息后可置顶'));
       } else {
         overviewView.selectedId = selected.id;
         persistUi();
-        showUiNotice(selected.pinned ? 'Unpinned' : 'Pinned');
+        showUiNotice(selected.pinned ? text('Unpinned', '已取消置顶') : text('Pinned', '已置顶'));
       }
     } else if (!isLiveOverviewTarget(selected)) {
-      showUiNotice(selected.tmuxSession ? 'Codex exited · no live HUD' : 'Log only · no live HUD');
+      const inactive = selected.tmuxSession
+        ? text('Codex exited · no live HUD', 'Codex 已退出，无在线 HUD')
+        : text('Log only · no live HUD', '仅有日志，无在线 HUD');
+      showUiNotice(inactive, text('no live HUD', '无在线 HUD'));
     } else {
-      void focusSession(selected.tmuxSession, selected.id).then(ok => {
+      void focusSession(selected.tmuxSession, selected.id, currentOverviewRowId()).then(ok => {
         if (!ok) return unavailable();
         overviewView.acknowledge(selected.id, selected.turnActivity?.turnId, false);
         requestRender();
@@ -1429,7 +1479,8 @@ function cycleToolText(): void {
   noteWakeSignal();
   cycleToolDetailsMode();
   persistUi();
-  showUiNotice(`Tool text: ${toolDetailsMode()} · t cycle`);
+  const mode = toolDetailsMode();
+  showUiNotice(text(`Tool text: ${mode} · t cycle`, `工具信息 · ${mode} · t 切换`), `t ${mode}`);
 }
 
 function setupKeyListener(): void {
@@ -1489,7 +1540,7 @@ function setupKeyListener(): void {
         overviewKey('0', 0);
       } else {
         void focusSession(HUD_TMUX_SESSION).then(ok => {
-          if (!ok) showUiNotice('Main pane unavailable');
+          if (!ok) showUiNotice(text('Main pane unavailable', '主窗格不可用'));
         });
       }
       return;
@@ -1508,10 +1559,21 @@ function setupKeyListener(): void {
       }
       return;
     }
+    if (input === 'b' || input === 'B') {
+      void focusPreviousSession(currentOverviewRowId()).then(ok => {
+        if (!ok) showUiNotice(text('Previous session unavailable', '上一个会话不可用'));
+      });
+      return;
+    }
+    if (input === 'v' || input === 'V') {
+      void toggleCollapsed();
+      return;
+    }
     if (input === 'c' || input === 'C') {
       uiPreferences.layout = uiPreferences.layout === 'standard' ? 'coexist' : 'standard';
       persistUi();
-      showUiNotice(`Layout: ${uiPreferences.layout}`);
+      const layout = text(uiPreferences.layout, uiPreferences.layout === 'standard' ? '标准' : '共存');
+      showUiNotice(text(`Layout: ${layout}`, `布局 · ${layout}`), `c ${layout}`);
       return;
     }
     if (displayMode === 'single' && input.toLowerCase() === 'f') {
@@ -1525,25 +1587,28 @@ function setupKeyListener(): void {
     } else if (input === 'd' || input === 'D') {
       toggleHudDetails();
       persistUi();
-      showUiNotice(`History/info: ${hudDetailsExpanded() ? 'full' : 'compact'}`);
+      const level = hudDetailsExpanded() ? text('full', '完整') : text('compact', '紧凑');
+      showUiNotice(text(`History/info: ${level}`, `详情 · ${level}`), `d ${level}`);
     }
   };
-  let lastRowClick: { id: string; at: number } | undefined;
+  let lastRowClick: { id: string; tmuxSession?: string; at: number } | undefined;
   setupHudInput({
     wake: noteWakeSignal,
     editor: () => labelEditor ?? overviewView.editor,
     edited: editLine,
-    key: handleKey,
+    key: key => {
+      lastRowClick = undefined;
+      handleKey(key);
+    },
     mouse: ({ click, wheel }) => {
+      const previousClick = lastRowClick;
+      lastRowClick = undefined;
       pendingAttention = undefined;
       if (click === 'view') toggleDisplayMode();
       else if (click === 'help') handleKey('?');
       else if (click === 'attention') handleKey('f');
       else if (click && !overlay && displayMode === 'overview') {
         const row = overviewCache.get().sessions.find(item => item.id === click.id);
-        const now = Date.now();
-        const isDoubleClick = lastRowClick?.id === click.id && now - lastRowClick.at <= 500;
-        lastRowClick = { id: click.id, at: now };
         if (!row) {
           // Support selecting the provisional self row during initial overview scan.
           if (click.id === currentOverviewRowId()) {
@@ -1554,6 +1619,10 @@ function setupKeyListener(): void {
           return;
         }
         if (row.tmuxSession !== click.tmuxSession) return;
+        const now = Date.now();
+        const isDoubleClick = previousClick?.id === row.id && previousClick.tmuxSession === row.tmuxSession &&
+          now >= previousClick.at && now - previousClick.at <= 500;
+        lastRowClick = { id: row.id, tmuxSession: row.tmuxSession, at: now };
         const alreadySelected = overviewView.selectedId === row.id;
         overviewView.selectedId = row.id;
         overviewView.acknowledge(row.id);

@@ -392,6 +392,21 @@ async function runSingleModeFlow(testRoot, processStates, metrics) {
   );
   metrics.startingBeyondTimeoutMs = startingElapsed * 1_000;
 
+  // A committed bad line revokes previously published running rows. Repair
+  // the file in place and verify the same HUD can report the child again.
+  const goodSize = fs.statSync(rootPath).size;
+  fs.appendFileSync(rootPath, '{damaged}\n');
+  transition = await waitForFrame(processState, 'invalid root clears stale agents', cursor,
+    frame => /agent tracking error/.test(frame.plain) && rowFor(frame, 'child_e2e') === null);
+  metrics.transitions.push(['invalid root clears stale agents', transition.latencyMs]);
+  cursor = transition.frameCount;
+  fs.truncateSync(rootPath, goodSize);
+  appendRolloutRecords(rootPath, [assistantActivity(Date.now())]);
+  transition = await waitForFrame(processState, 'restored root tracks agents again', cursor,
+    frame => rowFor(frame, 'child_e2e') !== null && !/agent tracking error/.test(frame.plain));
+  metrics.transitions.push(['restored root tracks agents again', transition.latencyMs]);
+  cursor = transition.frameCount;
+
   const childStartedAtMs = Date.now();
   appendRolloutRecords(childPath, [
     taskStarted({

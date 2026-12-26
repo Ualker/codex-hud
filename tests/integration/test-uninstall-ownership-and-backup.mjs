@@ -46,7 +46,9 @@ case "$1" in
   crossed:@codex_hud_pane) echo %10;; crossed:@codex_hud_main_pane) echo %9;; crossed:@codex_hud_root) echo "$TEST_REPO";;
  esac;;
  display-message)
-  if [[ "$5" == '#{session_name}' ]]; then
+  if [[ "$5" == '#{session_id}' ]]; then echo '$0'
+  elif [[ "$5" == '#{?pane_dead,dead,#{pane_pid}}' ]]; then echo 1234
+  elif [[ "$5" == '#{session_name}' ]]; then
    case "$4" in %1|%2) echo own;; %3|%4) echo foreign;; %5|%6) echo stale;; %7|%8) echo legacy;; %9) echo crossed;; %10) echo unrelated;; esac
   else
    case "$4" in
@@ -55,6 +57,10 @@ case "$1" in
     *) echo 'node /srv/unrelated-dashboard/dist/index.js';;
    esac
   fi;;
+ if-shell)
+  [[ "$6" == *'@codex_hud_unmanaged 1; kill-pane '* ]] || exit 1
+  printf '%s\\n' "$6" | cut -d';' -f2 | sed "s/^ //; s/'//g" >> "$TEST_ACTIONS"
+  echo stopped;;
  kill-pane|kill-session) printf '%s\\n' "$*" >> "$TEST_ACTIONS";;
 esac
 `);fs.chmodSync(fake,0o755);

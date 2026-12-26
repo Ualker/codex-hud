@@ -2,7 +2,7 @@
 function stripTerminalSequences(value: string): string {
   return value
     // 7-bit and 8-bit C1 OSC sequences terminated by BEL, 7-bit ST, or 8-bit ST.
-    .replace(/(?:\u001B\]|\u009D)(?:[^\u0007\u001B\u009C]|\u001B(?!\\))*(?:\u0007|\u001B\\|\u009C)/g, '')
+    .replace(/(?:\u001B\]|\u009D)(?:[^\u0007\u001B\u009C]|\u001B(?!\\))*(?:\u0007|\u001B\\|\u009C|$)/g, '')
     // 7-bit and 8-bit C1 DCS / SOS / PM / APC strings terminated by ST.
     .replace(/(?:\u001B[PX^_]|[\u0090\u0098\u009E\u009F])(?:[^\u001B\u009C]|\u001B(?!\\))*(?:\u001B\\|\u009C|$)/g, '')
     // 7-bit and 8-bit C1 CSI sequences.
@@ -13,104 +13,108 @@ function stripTerminalSequences(value: string): string {
     .replace(/[\u202A-\u202E\u2066-\u2069]/g, '');
 }
 
-/** Spaces, commas and semicolons can all be part of the same credential. */
-function redactHeaders(value: string): string {
-  const header = /(["']?)(?:(?:proxy-)?authorization|(?:set-)?cookie|(?:x-)?api-key|x-auth-token)(["']?)[ \t]*:[ \t]*/gi;
-  let result = '';
-  let cursor = 0;
-  for (let match; (match = header.exec(value));) {
-    let start = header.lastIndex;
-    // A curl argument quotes the whole header, JSON quotes its key and
-    // value separately, and a plain HTTP header extends to the line end.
-    const [, outerQuote, keyQuote] = match;
-    const outerEscaped = Boolean(outerQuote && match.index > 0 && value[match.index - 1] === '\\');
-    let quote = outerQuote;
-    let escapedQuote = outerEscaped;
-    if (keyQuote) {
-      if (value[start] === '\\' && (value[start + 1] === '"' || value[start + 1] === "'")) {
-        quote = value[start + 1];
-        escapedQuote = true;
-        start += 2;
-      } else {
-        quote = value[start] === '"' || value[start] === "'" ? value[start] : '';
-        escapedQuote = false;
-        if (quote) start++;
-      }
-    }
-    let end = start;
-    while (end < value.length) {
-      if (quote) {
-        if (escapedQuote) {
-          if (value[end] === '\\' && value[end + 1] === quote) break;
-          if (value[end] === '\\') end++;
-        } else {
-          if (value[end] === quote) break;
-          if (value[end] === '\\') end++;
-        }
-      } else if (value[end] === '\r' || value[end] === '\n') {
-        // A folded header continues on an indented line.
-        const next = value[end + 1];
-        if (next !== ' ' && next !== '\t' && next !== '\n') break;
-      } else if ((value[end] === ' ' || value[end] === '\t') && end > start) {
-        // Unquoted CLI header arguments stop before a following URL or CLI flag.
-        const rest = value.slice(end).trimStart();
-        if (/^(?:[a-z][a-z0-9+.-]*:\/\/|-{1,2}[A-Za-z])/.test(rest)) break;
-      }
-      end++;
-    }
-    result += value.slice(cursor, start) + '***';
-    cursor = end;
-    header.lastIndex = end;
+/** A JSON string nested inside a shell word can use \" or \\\" delimiters.
+ * A more deeply escaped quote is content. If the closer was clipped, conceal
+ * everything remaining in the bounded input. */
+function quotedEnd(value: string, opening: number, depth = 0): number {
+  const quote = value[opening];
+  const literal = quote === "'" && !depth && value[opening - 1] !== '$';
+  let slashes = 0;
+  for (let i = opening + 1; i < value.length; i++) {
+    if (value[i] === quote && (literal || slashes === depth || (!depth && slashes % 2 === 0))) return i + 1;
+    slashes = value[i] === '\\' ? slashes + 1 : 0;
   }
-  return result + value.slice(cursor);
+  return value.length;
+}
+
+/** Shell quotes group fragments of one argument. A closing quote need not end
+ * the secret: adjacent fragments and backslash-escaped spaces belong to it. */
+function wordEnd(value: string, start: number): number {
+  let i = start;
+  while (i < value.length && !/[\s;&|]/.test(value[i])) {
+    if (value[i] === '"' || value[i] === "'") {
+      i = quotedEnd(value, i);
+    } else if (value[i] === '\\') {
+      let next = i + 1;
+      while (value[next] === '\\') next++;
+      const escapes = next - i;
+      // In the POSIX idiom 'a'\''b', the escaped apostrophe is literal and
+      // the next apostrophe opens a new fragment.
+      const apostrophe = value[next] === "'" && value[next + 1] === "'";
+      if (escapes % 2 === 0) i = next;
+      else if (!apostrophe && (value[next] === '"' || value[next] === "'")) i = quotedEnd(value, next, escapes);
+      else i = next + 1;
+    } else if (value[i] === '`' || (value[i] === '$' && value[i + 1] === '(')) {
+      // A command substitution can contain arbitrary whitespace and nesting.
+      return value.length;
+    } else i++;
+  }
+  return i;
+}
+
+function jsonValueEnd(value: string, start: number): number {
+  let i = start;
+  while (value[i] === '\\') i++;
+  if (value[i] === '"' || value[i] === "'") {
+    const end = quotedEnd(value, i, i - start);
+    // A shell may assemble the value out of several adjacent fragments.
+    return end < value.length && !/[\s,;}\]]/.test(value[end]) ? wordEnd(value, end) : end;
+  }
+  if (value[i] === '{' || value[i] === '[') return value.length;
+  while (i < value.length && !/[\s,;}\]"']/.test(value[i])) i++;
+  return i;
+}
+
+/** Plain HTTP headers include spaces, semicolons and folded continuation lines.
+ * A quoted curl header starts its shell argument before the header name. */
+function headerEnd(value: string, name: number, start: number): [number, string] {
+  const quote = name - 1;
+  if (value[quote] === '"' || value[quote] === "'") {
+    let depth = 0;
+    while (value[quote - depth - 1] === '\\') depth++;
+    const end = quotedEnd(value, quote, depth);
+    return [wordEnd(value, end), value.slice(quote - depth, name)];
+  }
+  const stop = /(?:\r?\n|\r)(?![ \t\n])|[ \t](?=[a-z][a-z0-9+.-]*:\/\/|-{1,2}[A-Za-z])/gi;
+  stop.lastIndex = start;
+  return [stop.exec(value)?.index ?? value.length, ''];
 }
 
 // Match keys independently of values. Skipping a whole non-secret assignment
 // would hide URL query fields and nested assignments from the scanner.
 function redactFields(value: string): string {
-  const key = /\b([A-Za-z_][A-Za-z0-9_-]*)["']?\s*[:=]\s*/g;
-  const sensitive = /token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|credential|authorization|cookie/i;
-  const quoted = /\$'(?:\\.|[^'\\])*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)/y;
-  const assignment = /[^\s;&|]+/y;
-  const jsonValue = /[^\s,;}'"]+/y;
+  // Start at a true field boundary. Otherwise a long run of hyphens or
+  // kebab-case text retries the same suffix at every possible position.
+  const key = /(?<![\w-])(?:--([\w-]+)(?:\s*=\s*|\s+)|([\w-]+)(\\*["'])?\s*([:=])\s*|(Bearer|Basic)\s+)|(?<!\S)-u\s*/gi;
+  const sensitive = /token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|credential|authorization|cookie|^(?:x-(?:amz|goog|oss)-)?sig(?:nature)?$/i;
+  const header = /authorization$|cookie$|api-key$|x-auth-token$/i;
   let result = '';
   let cursor = 0;
   for (let match; (match = key.exec(value));) {
-    if (!sensitive.test(match[1])) continue;
+    const [, flag, field, keyQuote, separator, scheme] = match;
     const start = key.lastIndex;
-    const isQuoted = value[start] === '"' || value[start] === "'" ||
-      (value[start] === '$' && value[start + 1] === "'");
-    const field = isQuoted ? quoted
-      : match[0].includes('=') ? assignment : jsonValue;
-    field.lastIndex = start;
-    if (!field.test(value)) continue;
-    result += value.slice(cursor, start) + '***';
-    cursor = key.lastIndex = field.lastIndex;
+    const name = flag ?? field;
+    if (name && !sensitive.test(name) && !(flag && /^(?:proxy-)?user$/i.test(flag))) continue;
+    let end: number;
+    let closing = '';
+    if (separator === ':' && keyQuote) end = jsonValueEnd(value, start);
+    else if (separator === ':' && header.test(field)) [end, closing] = headerEnd(value, match.index, start);
+    else end = wordEnd(value, start);
+
+    // -u also means unrelated things (e.g. python -u). Require user:pass.
+    if (!name && !scheme && !value.slice(start, end).includes(':')) continue;
+    if (end <= start) continue;
+    result += value.slice(cursor, start) + '***' + closing;
+    cursor = key.lastIndex = end;
   }
   return result + value.slice(cursor);
 }
 
 function redactSensitiveText(value: string): string {
-  let redacted = redactHeaders(value);
-
-  redacted = redacted.replace(
-    /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi,
-    '$1***:***@'
-  );
-  redacted = redacted.replace(
-    /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
-    '$1 ***'
-  );
+  // Anchor at the fixed authority delimiter. Scanning for a variable-length
+  // scheme would retry every word boundary in long, hyphenated commands.
+  let redacted = value.replace(/:\/\/[^\s/?#]+@/g, '://***:***@');
   redacted = redactFields(redacted);
-  redacted = redacted.replace(
-    /(--(?:[\w-]*?(?:api[-_]?key|access[-_]?key|private[-_]?key|token|password|passwd|secret|authorization|cookie|credential)|(?:proxy-)?user)(?:\s*=\s*|\s+))(?:\$'(?:\\.|[^'\\])*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s;&|]+)/gi,
-    '$1***'
-  );
-  // -u also means unrelated things (e.g. python -u). Require user:pass.
-  redacted = redacted.replace(
-    /((?:^|\s)-[uU]\s*)(?:"(?=[^"]*:)(?:\\.|[^"\\])*(?:"|$)|'(?=[^']*:)(?:\\.|[^'\\])*(?:'|$)|[^\s:;&|]*:[^\s;&|]+)/g,
-    '$1***'
-  );
   // Redact well-known standalone secret prefixes even under arbitrary variable names.
   redacted = redacted.replace(
     /\b(?:sk-(?:proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
@@ -131,14 +135,19 @@ function sliceCodeUnitsSafely(value: string, maxUnits: number): string {
   return value.slice(0, maxUnits);
 }
 
-export function sanitizeDisplayText(value: string, maxLength: number): string | undefined {
+/** Keep shell syntax (especially line breaks) until command-head extraction. */
+export function redactedPrefix(value: string, maxLength = 0): string {
   // Tool inputs can contain large heredocs. Only a bounded prefix can ever be
   // rendered, so bound the work before applying the redaction expressions.
   const inputLimit = Math.max(4096, maxLength * 4);
   const boundedInput = value.length > inputLimit
     ? `${sliceCodeUnitsSafely(value, inputLimit)}…`
     : value;
-  const sanitized = redactSensitiveText(stripTerminalSequences(boundedInput))
+  return redactSensitiveText(stripTerminalSequences(boundedInput));
+}
+
+export function sanitizeDisplayText(value: string, maxLength: number): string | undefined {
+  const sanitized = redactedPrefix(value, maxLength)
     .replace(/[\r\n\t]+/g, ' ↵ ')
     .replace(/\s+/g, ' ')
     .trim();

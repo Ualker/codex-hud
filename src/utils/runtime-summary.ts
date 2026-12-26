@@ -163,6 +163,7 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
     recentSqlite: { samples: 0, statements: 0, failures: 0, overBudget: 0, slowQueries: {} as Record<string, number> },
     cpu: { samples: 0, percentOfCore: 0, minWindowMs: Infinity, maxWindowMs: 0 },
     builds: { current: 0, outdated: 0, unknown: 0 },
+    collectors: { fresh: 0, pending: 0, stale: 0, error: 0 },
     sqlite: { statements: 0, failures: 0, overBudget: 0, maxMs: 0 },
     sqliteSamples: 0, sqliteMaxSamples: 0,
   };
@@ -170,6 +171,12 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
     if (!diagnosticsFresh || !runtime) continue;
     rows.push({ runtime });
     summary.fresh++;
+    for (const entry of Object.values(object(runtime.collectors))) {
+      const status = object(entry).status;
+      if (status === 'fresh' || status === 'pending' || status === 'stale' || status === 'error') {
+        summary.collectors[status]++;
+      }
+    }
     summary.builds[buildState(runtime, root, buildId)]++;
     const binding = object(runtime.binding);
     if (binding.error) summary.bindingErrors++;

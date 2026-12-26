@@ -23,6 +23,8 @@ interface FileCheck {
   at: number;
   revision?: string;
   complete: boolean;
+  /** A committed backlog must be drained even after an idle cache release. */
+  hasMore?: boolean;
   questionRevision?: symbol;
 }
 
@@ -116,6 +118,26 @@ export class OverviewCollector {
     return true;
   }
 
+  /** Only completed or blocked cursors are disposable. When every slot has
+   * work in progress, let those files advance before admitting another one.
+   * The normal per-pass time and read limits still apply. */
+  private acquireParser(file: OverviewFile, canEvict: (path: string) => boolean): RolloutParser | undefined {
+    let parser = this.parsers.get(file.path);
+    if (!parser) {
+      if (this.parsers.size >= PARSER_LIMIT) {
+        const oldest = [...this.parsers.keys()].find(canEvict);
+        if (!oldest) return;
+        this.parsers.delete(oldest);
+      }
+      parser = new RolloutParser(3);
+    } else {
+      this.parsers.delete(file.path);
+    }
+    parser.setRolloutPath(file.path, file.sessionId);
+    this.parsers.set(file.path, parser);
+    return parser;
+  }
+
   getDiagnostics(): { parserCount: number; parsedLastRefresh: number; sessionCount: number } {
     return { parserCount: this.parsers.size, parsedLastRefresh: this.lastParseCount, sessionCount: this.previous.sessions.length };
   }
@@ -158,6 +180,9 @@ export class OverviewCollector {
           }
           if (row.rolloutPath && revisions[row.rolloutPath] && !row.unavailable && !row.refreshing) {
             checks.set(row.rolloutPath, { at: snapshot.updatedAt.getTime(), complete: true, revision: revisions[row.rolloutPath] });
+          } else if (row.rolloutPath && row.refreshing) {
+            const local = this.fileChecks.get(row.rolloutPath);
+            if (local?.hasMore) checks.set(row.rolloutPath, local);
           }
         }
         this.fileChecks = checks;
@@ -261,15 +286,17 @@ export class OverviewCollector {
     const questionRevisions = fleetQuestionRevisions([...previousById.values()].flatMap(row =>
       row.rolloutPendingQuestionCount && row.rolloutPath ? [row.rolloutPath] : []));
     const priority = new Set(priorityIds);
+    const checkFor = (path: string) => reads.get(path) ?? this.fileChecks.get(path);
+    const canEvict = (path: string) => !revisions.has(path) || !checkFor(path)?.hasMore;
     const interval = (id: string): number => priority.has(id) || previousById.get(id)?.unavailable ||
       ['awaiting-approval', 'failed', 'interrupted'].includes(previousById.get(id)?.turnActivity?.phase ?? '') ? 5000 : 30_000;
     const urgency = (file: typeof files[number]): number => {
-      const check = reads.get(file.path) ?? this.fileChecks.get(file.path);
+      const check = checkFor(file.path);
       if (!check) return priority.has(file.sessionId) ? 1000 : 999;
       const previous = previousById.get(file.sessionId);
       // Fleet can settle a question without changing this rollout.
       const questionRevision = questionRevisions.get(file.path);
-      if ((!check.complete && this.parsers.get(file.path)?.getCached()?.hasMore) ||
+      if (check.hasMore ||
         !check.revision || check.revision !== revisions.get(file.path) ||
         (questionRevision !== undefined && questionRevision !== check.questionRevision)) {
         // Appends and existing backlogs share an age tier, so neither can starve peers.
@@ -283,32 +310,26 @@ export class OverviewCollector {
     const sessions: SessionOverviewItem[] = [];
     this.lastParseCount = 0;
     for (const file of files) {
-      let parser = this.parsers.get(file.path);
       const previous = previousById.get(file.sessionId);
       // Skipping a read is not evidence of recovery. Keep the last failure
       // visible until this file has actually been read successfully.
       let unavailable = previous?.unavailable ?? false;
       let deferred = urgency(file) >= 1;
-      let parsed = false;
-      if (deferred && this.lastParseCount < PARSES_PER_REFRESH &&
-        (this.lastParseCount === 0 || clock() - started < WORK_BUDGET_MS)) {
-        if (!parser) parser = new RolloutParser(3);
-        parser.setRolloutPath(file.path, file.sessionId);
-        this.parsers.delete(file.path);
-        this.parsers.set(file.path, parser);
-        while (this.parsers.size > PARSER_LIMIT) this.parsers.delete(this.parsers.keys().next().value!);
+      const parser = deferred && this.lastParseCount < PARSES_PER_REFRESH &&
+        (this.lastParseCount === 0 || clock() - started < WORK_BUDGET_MS) ? this.acquireParser(file, canEvict) : undefined;
+      let result;
+      if (parser) {
         this.lastParseCount++;
-        const read = { at: now, revision: revisions.get(file.path), complete: false, questionRevision: questionRevisions.get(file.path) };
+        const read: FileCheck = { at: now, revision: revisions.get(file.path), complete: false, questionRevision: questionRevisions.get(file.path) };
         reads.set(file.path, read);
         try {
-          const result = await parser.parse();
+          result = await parser.parse();
           read.complete = result?.session?.id === file.sessionId && !result.hasMore && !result.pendingBytes;
+          read.hasMore = result?.hasMore;
           unavailable = !result?.session;
-          parsed = true;
         } catch { unavailable = true; }
         deferred = false;
       }
-      const result = parsed ? parser?.getCached() : undefined;
       const group = byId.get(file.sessionId);
       const identityMismatch = Boolean(result?.session && result.session.id !== file.sessionId);
       // A shared row may be newer than this HUD's dormant parser. Skipping

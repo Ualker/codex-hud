@@ -1,7 +1,7 @@
 import type { ContextUsage, OverviewFilter, SessionOverview, SessionOverviewItem, TurnActivity } from '../types.js';
 import { compareOverviewSessions, phaseRank } from '../collectors/overview-order.js';
 import { filteredSessions, isLiveOverviewTarget, moveSelection, needsAttention, nextAttention,
-  receiptsOption, selectedSession, writeUiState, type UiPreferences } from './state.js';
+  receiptsOption, resolveOverviewSelection, selectedSession, writeUiState, type UiPreferences } from './state.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { CompletionHistory } from './completions.js';
 import type { LineEditor } from './line-editor.js';
@@ -37,12 +37,8 @@ function withLocalActivity(rows: SessionOverviewItem[], self?: string, local?: L
 export class OverviewView {
   selectedId?: string;
   search = '';
-  editor?: LineEditor;
-  private searchPick?: { query: string; id?: string };
-
-  get searchPickedId(): string | undefined {
-    return this.searchPick?.query === this.query ? this.searchPick.id : undefined;
-  }
+  private searchEditor?: LineEditor;
+  private searchPick?: { query: string; id: string; tmuxSession?: string; tmuxPane?: string };
   private rows: SessionOverviewItem[] = [];
   private order?: { scope: string; anchor?: string; localAt?: number };
   private observed?: SessionOverview;
@@ -54,6 +50,14 @@ export class OverviewView {
   constructor(private readonly onSaveError?: () => void) {}
   private peers?: { search: string; selectedId?: string; signals: Set<string> };
 
+  get editor(): LineEditor | undefined { return this.searchEditor; }
+  set editor(next: LineEditor | undefined) {
+    this.searchEditor = next;
+    this.searchPick = undefined;
+  }
+  get searchPickedId(): string | undefined {
+    return this.searchPick?.query === this.query ? this.searchPick.id : undefined;
+  }
   get query(): string { return this.editor?.value ?? this.search; }
   get peersOnly(): boolean { return Boolean(this.peers); }
   get peerIds(): Iterable<string> { return this.peers?.signals ?? []; }
@@ -72,7 +76,6 @@ export class OverviewView {
     this.selectedId = this.peers.selectedId;
     this.peers = undefined;
     this.editor = undefined;
-    this.searchPick = undefined;
   }
 
   restore(session: string | undefined, receipts: unknown): void {
@@ -171,6 +174,9 @@ export class OverviewView {
     const anchor = !this.editor && this.order?.scope === scope && previous !== this.rows
       ? this.keepCursor(previous, cursor, self, group, filter) : undefined;
     this.order = this.editor ? undefined : { scope, anchor, localAt };
+    // Hold the first preview across refreshes as well as explicit arrow picks.
+    // If it disappears the next Enter must not choose another matching task.
+    if (this.editor && !this.searchPickedId) this.rememberPreview(this.selection(filter, self));
     return this.rows === snapshot.sessions ? snapshot : { ...snapshot, sessions: this.rows };
   }
 
@@ -196,42 +202,50 @@ export class OverviewView {
     return true;
   }
 
+  private resolve(filter: OverviewFilter, self?: string) {
+    return resolveOverviewSelection(this.rows, {
+      overviewFilter: filter, overviewSearch: this.query, overviewSearching: !!this.editor,
+      overviewSelectionId: this.selectedId, overviewSelfSessionId: self, overviewSearchSelectionId: this.searchPickedId,
+    });
+  }
+
+  private rememberPreview(row?: SessionOverviewItem): void {
+    this.searchPick = this.editor && row
+      ? { query: this.query, id: row.id, tmuxSession: row.tmuxSession, tmuxPane: row.tmuxPane } : undefined;
+  }
+
   selection(filter: OverviewFilter, self?: string): SessionOverviewItem | undefined {
-    const rows = filteredSessions(this.rows, filter, this.query, this.editor ? undefined : this.selectedId);
-    return selectedSession(rows, this.editor ? undefined : this.selectedId, self);
+    return this.resolve(filter, self).selected;
   }
 
   move(filter: OverviewFilter, self: string | undefined, delta: number): void {
-    if (this.editor) {
-      const rows = filteredSessions(this.rows, filter, this.query);
-      const current = this.searchPickedId && rows.some(r => r.id === this.searchPickedId)
-        ? this.searchPickedId
-        : (this.query.trim() ? rows[0]?.id : selectedSession(rows, undefined, self)?.id);
-      this.searchPick = { query: this.query, id: moveSelection(rows, current, delta) };
-      return;
-    }
-    const rows = filteredSessions(this.rows, filter, this.query, this.selectedId);
-    this.selectedId = moveSelection(rows, selectedSession(rows, this.selectedId, self)?.id, delta);
+    const { rows, selected } = this.resolve(filter, self);
+    const id = moveSelection(rows, selected?.id, delta);
+    if (this.editor) this.rememberPreview(rows.find(row => row.id === id));
+    else this.selectedId = id;
   }
 
   moveAttention(filter: OverviewFilter, self: string | undefined, delta: 1 | -1): boolean {
-    const rows = filteredSessions(this.rows, filter, this.query, this.selectedId);
-    const target = nextAttention(rows, selectedSession(rows, this.selectedId, self)?.id, delta);
+    const { rows, selected } = this.resolve(filter, self);
+    const target = nextAttention(rows, selected?.id, delta);
     if (!target) return false;
     this.selectedId = target;
     return true;
   }
 
-  finishSearch(save: boolean, filter: OverviewFilter): void {
+  finishSearch(save: boolean, filter: OverviewFilter, self?: string): boolean {
+    let changed = false;
     if (save && this.editor) {
+      const selected = this.selection(filter, self);
+      changed = !!this.searchPickedId && (!selected || selected.tmuxSession !== this.searchPick?.tmuxSession ||
+        selected.tmuxPane !== this.searchPick?.tmuxPane);
       this.search = this.editor.value.trim();
-      const matches = filteredSessions(this.rows, filter, this.search);
-      this.selectedId = this.searchPickedId && matches.some(row => row.id === this.searchPickedId)
-        ? this.searchPickedId
-        : this.search ? matches[0]?.id : undefined;
+      // Empty is an explicit missing cursor. Undefined enables automatic
+      // selection and could silently enter the replacement on another Enter.
+      this.selectedId = changed ? '' : selected?.id;
     }
-    this.searchPick = undefined;
     this.editor = undefined;
+    return !changed;
   }
 
   clearSearch(): void {

@@ -8,7 +8,7 @@ import { publishDiagnostics, useControlClient } from '../helpers/attached-wrappe
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 // Exercise both the pane command and nested tmux resize hooks in a quoted path.
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "hr'-"));
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hr'-")));
 const fixture = path.join(root, 'codex-hud');
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(TMUX|CMUX_|CODEX_|XDG_)/.test(key) && !['NO_COLOR', 'FORCE_COLOR'].includes(key)));
@@ -34,6 +34,7 @@ fs.copyFileSync(path.join(repo, 'package.json'), path.join(fixture, 'package.jso
 fs.mkdirSync(path.join(fixture, 'dist/utils'), { recursive: true });
 fs.copyFileSync(path.join(repo, 'dist/namespace.js'), path.join(fixture, 'dist/namespace.js'));
 fs.copyFileSync(path.join(repo, 'dist/utils/codex-path.js'), path.join(fixture, 'dist/utils/codex-path.js'));
+fs.copyFileSync(path.join(repo, 'dist/utils/diagnostics-contract.js'), path.join(fixture, 'dist/utils/diagnostics-contract.js'));
 const recorder = `import fs from 'node:fs';
 const names = ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_DETAILS', 'NO_COLOR', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES',
   'CODEX_HUD_HYPERLINKS', 'CMUX_SURFACE_ID', 'CMUX_WORKSPACE_ID', 'CMUX_AGENT_LAUNCH_TEST'];
@@ -98,7 +99,13 @@ try {
     CMUX_SURFACE_ID: 'caller-surface', CMUX_AGENT_LAUNCH_TEST: 'caller-launch' };
   delete caller.CODEX_HUD_DETAILS;
   delete caller.NO_COLOR;
-  const first = await launch(caller);
+  const account = path.join(root, 'current-account');
+  fs.mkdirSync(caller.CODEX_HOME);
+  fs.mkdirSync(env.CODEX_HOME);
+  fs.symlinkSync(caller.CODEX_HOME, account);
+  const first = await launch({ ...caller, CODEX_HOME: account });
+  fs.unlinkSync(account);
+  fs.symlinkSync(env.CODEX_HOME, account);
   assert.equal(option(first.session, '@codex_hud_height_min'), 'auto', 'new sessions use a layout-specific floor');
   for (const pane of [first.main, first.hud]) {
     assert.equal(readPane(pane).CODEX_HOME, caller.CODEX_HOME);
@@ -116,6 +123,23 @@ try {
 
   const mainPid = paneValue(first.main, '#{pane_pid}');
   const oldHudPid = readPane(first.hud).pid;
+  // A plain tmux attach can rewrite the environment without moving the
+  // already running Codex process to the new client's account.
+  for (const key of ['CODEX_HOME', 'CODEX_SESSIONS_PATH']) {
+    tmux('set-environment', '-t', first.session, key, env[key]);
+  }
+  assert.equal(option(first.session, '@codex_hud_data_home'), caller.CODEX_HOME);
+  assert.equal(option(first.session, '@codex_hud_sessions_path'), caller.CODEX_SESSIONS_PATH);
+  // A legacy session without a pinned root must refuse both preview and
+  // replacement when the remaining environment disagrees with registration.
+  tmux('set-option', '-u', '-t', first.session, '@codex_hud_data_home');
+  for (const flags of [[], ['--dry-run']]) {
+    assert.throws(() => execFileSync(path.join(fixture, 'bin/codex-hud'), ['--reload', '--target', first.session, ...flags],
+      { cwd: fixture, env: caller, stdio: 'pipe', timeout: 15_000 }), /Saved Codex data roots changed/);
+    assert.equal(readPane(first.hud).pid, oldHudPid);
+    assert.equal(paneValue(first.main, '#{pane_pid}'), mainPid);
+  }
+  tmux('set-option', '-t', first.session, '@codex_hud_data_home', caller.CODEX_HOME);
   // The command remains authoritative if an older session lost its marker.
   tmux('set-option', '-u', '-t', first.session, '@codex_hud_hide_titles');
   for (const hook of resizeHooks) tmux('set-hook', '-t', first.session, hook + '[42]', 'set-option -q @user_local_hook yes');

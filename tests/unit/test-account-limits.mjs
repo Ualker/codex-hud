@@ -166,6 +166,22 @@ function scan(codexHome) {
 
 try {
   {
+    // A malformed quota event cannot recover through the account path after
+    // the session parser has rejected it.
+    const codexHome = path.join(tempRoot, 'invalid');
+    const file = writeRollout(codexHome, '019f1111-a111-7111-8111-111111111111', 2, 13);
+    for (const [timestamp, info] of [
+      ['2030-02-30T00:00:00Z', {}],
+      [new Date().toISOString(), { last_token_usage: { input_tokens: -1 } }],
+    ]) {
+      fs.appendFileSync(file, JSON.stringify({ timestamp, type: 'event_msg', payload: {
+        type: 'token_count', info, rate_limits: { limit_id: 'codex', primary: window(100) },
+      } }) + '\n');
+    }
+    assert.equal(scan(codexHome).limits.primary.used_percent, 13);
+  }
+
+  {
     // Rate limits are account state. Measured live, two open sessions on one
     // account reported 9% and 84% while the newest snapshot on the machine
     // said 27% — all three naming the same window. The newest one is the

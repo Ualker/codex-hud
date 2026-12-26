@@ -19,7 +19,7 @@ for (const file of ['install.sh', 'package-lock.json', 'scripts/build-lock.sh', 
 }
 fs.symlinkSync(path.join(source, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
 fs.copyFileSync(path.join(source, 'package.json'), path.join(fixture, 'package.json'));
-for (const file of ['namespace.js', 'utils/codex-path.js']) fs.copyFileSync(path.join(source, 'dist', file), path.join(fixture, 'dist', file));
+for (const file of ['namespace.js', 'utils/codex-path.js', 'utils/diagnostics-contract.js']) fs.copyFileSync(path.join(source, 'dist', file), path.join(fixture, 'dist', file));
 // The parent polls these files while the fixture processes are running.
 const reportWriter = `import fs from 'node:fs';
 function writeReport(name, value) {

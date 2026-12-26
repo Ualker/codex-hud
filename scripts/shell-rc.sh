@@ -116,15 +116,25 @@ alias_literal() {
     printf "%s'" "$value"
 }
 
+# The doctor compares this exact line without sourcing a user's RC file.
+managed_alias_line() {
+    local name="$1" target="$2" shell_name="$3" marker="$4" separator="=" body="$2"
+    [[ "$shell_name" != "fish" ]] || separator=" "
+    if [[ "$target" == *[!a-zA-Z0-9_./-]* ]]; then
+        body=$(alias_literal "$target" "$shell_name") || return 1
+    fi
+    [[ "$name" != "codex-resume" ]] || body+=" resume"
+    printf 'alias %s%s%s  %s\n' "$name" "$separator" "$(alias_literal "$body" "$shell_name")" "$marker"
+}
+
 write_aliases() {
     local rc_file="$1" shell_name="$2"
-    local separator="=" name target body owner
+    local name target owner
     printf '%s\n' '# >>> codex-hud managed aliases >>>' >> "$rc_file" || return 1
     if [[ "$shell_name" == bash-login ]]; then
         printf -v owner '%q' "$WRAPPER_PATH"
         printf 'if [ -n "${BASH_VERSION:-}" ] && ! alias codex-hud >/dev/null 2>&1; then  %s login %s\n' "$MARKER" "$owner" >> "$rc_file" || return 1
     fi
-    [[ "$shell_name" != "fish" ]] || separator=" "
     for name in codex-hud codex cx codex-resume codex-hud-install codex-hud-sync codex-hud-upgrade codex-hud-uninstall; do
         case "$name" in
             codex-hud-install) target="$INSTALL_CMD_PATH" ;;
@@ -133,12 +143,7 @@ write_aliases() {
             codex-hud-uninstall) target="$UNINSTALL_CMD_PATH" ;;
             *) target="$WRAPPER_PATH" ;;
         esac
-        body="$target"
-        if [[ "$target" == *[!a-zA-Z0-9_./-]* ]]; then
-            body=$(alias_literal "$target" "$shell_name") || return 1
-        fi
-        [[ "$name" != "codex-resume" ]] || body+=" resume"
-        printf 'alias %s%s%s  %s\n' "$name" "$separator" "$(alias_literal "$body" "$shell_name")" "$MARKER" >> "$rc_file" || return 1
+        managed_alias_line "$name" "$target" "$shell_name" "$MARKER" >> "$rc_file" || return 1
     done
     if [[ "$shell_name" == bash-login ]]; then
         printf 'fi  %s login %s\n' "$MARKER" "$owner" >> "$rc_file" || return 1

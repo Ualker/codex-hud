@@ -23,7 +23,7 @@ import { addDirectoryFiles, dateDirectory, parseRolloutFilename, peekRolloutMeta
 import { recentIndexedRolloutPaths } from './state-databases.js';
 import { listOpenHudBindings } from './open-huds.js';
 import { getSessionsDir } from '../utils/codex-path.js';
-import { validRateLimits } from '../protocol/rollout-record.js';
+import { normalizeRolloutRecord } from '../protocol/rollout-record.js';
 import {
   differentQuotaPools, hasRateLimitSignal, retainRateLimitWindows, windowObservedAtMs,
 } from './rate-limit-windows.js';
@@ -70,20 +70,11 @@ export interface AccountRateLimits {
 }
 
 interface RolloutRecord {
-  timestamp?: string;
   type?: string;
   payload?: {
     type?: string;
     rate_limits?: RateLimitSnapshot;
   };
-}
-
-function parseTimestamp(raw: string | undefined): Date | null {
-  if (typeof raw !== 'string' || !raw) {
-    return null;
-  }
-  const parsed = new Date(raw);
-  return Number.isFinite(parsed.getTime()) ? parsed : null;
 }
 
 /** Merge independent window updates without changing the latest event time. */
@@ -133,10 +124,12 @@ async function readTailSnapshot(
     const payload = record?.payload;
     if (record?.type !== 'event_msg' || (payload?.type !== 'token_count' && payload?.type !== 'rate_limit')) continue;
     const limits = payload.rate_limits;
-    if (!limits || !validRateLimits(limits)) continue;
+    // An account scan must not reintroduce a malformed event discarded by the bound parser.
+    if (!limits) continue;
+    const entry = normalizeRolloutRecord(record);
+    if (!entry) continue;
     if (pool !== undefined && limits.limit_id != null && limits.limit_id !== pool && hasRateLimitSignal(limits)) continue;
-    const observedAt = parseTimestamp(record.timestamp);
-    if (observedAt) newest = mergeReadings(newest, { limits, observedAt });
+    newest = mergeReadings(newest, { limits, observedAt: new Date(entry.timestamp) });
   }
   return newest;
 }

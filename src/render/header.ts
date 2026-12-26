@@ -1,7 +1,8 @@
 import { runtimePermissions } from '../utils/runtime-permissions.js';
 import { renderOverviewLayout } from './overview.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
-import { renderPlanLines, renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
+import { renderPlanPage, renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
+import { text } from './locale.js';
 /**
  * Header line renderer
  * 
@@ -59,12 +60,16 @@ export function renderCompactAgentSummary(agentActivity: AgentActivity | undefin
     return null;
   }
   if (agentActivity.rootTrackingError) {
-    return theme.error('Agents: tracking error');
+    return theme.error(text('Agents: tracking error', '子代理跟踪异常'));
   }
   if (agentActivity.visibleAgentCount > 0) {
-    return theme.agentType(`Agents: ${agentActivity.visibleAgentCount}`);
+    return theme.agentType(`${text('Agents:', '子代理')} ${agentActivity.visibleAgentCount}`);
   }
   return null;
+}
+
+function readyLine(): string {
+  return colors.dim(`${icons.pending} ${text('Session ready · no turns yet', '会话就绪 · 等待首条消息')}`);
 }
 
 /**
@@ -85,7 +90,7 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   
   // Project + git
   parts.push(renderProjectLine(data));
-  if (data.paneFreshSession) parts.push(colors.dim(`${icons.pending} Session ready · no turns yet`));
+  if (data.paneFreshSession) parts.push(readyLine());
 
   const agentSummary = renderCompactAgentSummary(data.agentActivity);
   if (agentSummary) {
@@ -198,7 +203,7 @@ const SESSION_TITLE_WIDTH = 64;
  * first row to go.
  */
 function taskTitle(data: HudData): string {
-  return compactSessionTitle(data.sessionLabel || data.session?.title, data.session?.cwd ?? data.project.cwd);
+  return compactSessionTitle(data.session?.title, data.session?.cwd ?? data.project.cwd, data.sessionLabel);
 }
 
 /** Keep an exact sandbox name ahead of static project metadata. Never
@@ -414,15 +419,7 @@ function renderExpandedLayout(
 
   // A successful thread/start can precede the new ID and rollout. The same
   // presentation also serves the conservative footer fallback for old CLIs.
-  const paneFreshLine =
-    data.paneFreshSession === true
-      ? truncateAnsi(
-          colors.dim(
-            `${icons.pending} Session ready · no turns yet`
-          ),
-          width
-        )
-      : null;
+  const paneFreshLine = data.paneFreshSession ? truncateAnsi(readyLine(), width) : null;
 
   // Context capacity is actionable and remains ahead of activity history.
   const tokenLine = renderTokenLine(data, width);
@@ -484,15 +481,14 @@ function renderExpandedLayout(
   const capacityPressure = (data.contextUsage?.percent ?? 0) >= 70 || Boolean(rateLimitAlertLine);
   const visibleTools = visibleToolActivity(data, nowMs);
   const hasRunningTool = Boolean(visibleTools?.runningCalls?.length);
-  const turnLine = renderTurnActivityLine(data.turnActivity, width, nowMs, data.pendingQuestionCount,
-    visibleTools?.turn, data.agentActivity?.visibleAgentCount);
-  const turnLineShown = paneFreshLine ?? turnLine;
+  const combine = (wide || (!narrow && maxLines <= 4)) && !fullDetails && !data.pendingQuestionCount;
+  const combinedWork = combine
+    ? renderTurnWithTool(data.turnActivity, visibleTools, width, nowMs, data.session?.cwd ?? data.project.cwd) : null;
+  const turnLineShown = paneFreshLine ?? (combinedWork ? null : renderTurnActivityLine(
+    data.turnActivity, width, nowMs, data.pendingQuestionCount, visibleTools?.turn, data.agentActivity?.visibleAgentCount));
   const urgentTurn = Boolean(turnLineShown &&
     ((data.pendingQuestionCount ?? 0) > 0 || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(data.turnActivity?.phase ?? '')) &&
     !paneFreshLine);
-  const combine = wide || (!narrow && maxLines <= 4);
-  const combinedWork = combine && !fullDetails && !urgentTurn && data.turnActivity?.phase === 'running-tool'
-    ? renderTurnWithTool(turnLine, visibleTools, width, nowMs, data.session?.cwd ?? data.project.cwd) : null;
   const toolsLine = combinedWork ?? renderToolsLine(
     visibleTools, width, nowMs, data.partialHistory,
     data.turnActivity?.phase === 'awaiting-approval',
@@ -670,15 +666,15 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   const now = Date.now();
   const liveTools = visibleToolActivity(data, now);
   const hasRunningTool = Boolean(liveTools?.runningCalls?.length);
+  const toolCwd = data.session?.cwd ?? data.project.cwd;
+  const combine = !fullDetails && phase === 'running-tool' && width >= 72 && maxLines <= 4 && !data.pendingQuestionCount;
+  const combinedWork = combine ? renderTurnWithTool(data.turnActivity, liveTools, width, now, toolCwd) : null;
   // Actionable state and capacity precede expandable agent/history rows.
-  const state = data.paneFreshSession
-    ? colors.dim(`${icons.pending} Session ready · no turns yet`)
+  const state = combinedWork && maxLines > 1 ? null : data.paneFreshSession
+    ? readyLine()
     : renderTurnActivityLine(data.turnActivity, width, now, data.pendingQuestionCount, liveTools?.turn,
       data.agentActivity?.visibleAgentCount) ?? renderBindingHintLine(data, width);
   const urgentQuota = hasQuotaStop(data.rateLimits, now) ? renderRateLimitLine(data, width, now) : null;
-  const toolCwd = data.session?.cwd ?? data.project.cwd;
-  const combine = !fullDetails && phase === 'running-tool' && width >= 72 && maxLines <= 4 && !data.pendingQuestionCount;
-  const combinedWork = combine ? renderTurnWithTool(state, liveTools, width, now, toolCwd) : null;
   const tools = combinedWork ?? renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', toolCwd);
   const showFailure = phase === 'failed' && liveTools?.turn?.lastFailure && !hasRunningTool;
   const rows = [
@@ -715,8 +711,9 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     remaining--;
   }
   if (agents.length > remaining && remaining > 0) {
+    const count = data.agentActivity?.visibleAgentCount ?? agents.length;
     rows.push(...agents.slice(0, remaining - 1),
-      colors.dim(`Agents: ${data.agentActivity?.visibleAgentCount ?? agents.length} active · a list`));
+      colors.dim(text(`Agents: ${count} active · a list`, `${count} 个活跃子代理 · a 列表`)));
   } else {
     rows.push(...agents);
   }
@@ -777,11 +774,13 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
   } else if (data.inspectionVisible) {
     rows = renderInspection(data, pageWidth, options.maxLines);
   } else if (data.agentPage !== undefined) {
-    const agents = renderAgentLines(data.agentActivity, pageWidth);
-    rows = renderPagedRows('Active agents', 'a', agents.length ? agents : ['No active agents'], data.agentPage, pageWidth, height);
+    const agents = renderAgentLines(data.agentActivity, pageWidth, Date.now(), true);
+    if (!agents.length) agents.push(text('No active agents', '暂无活跃子代理'));
+    rows = renderPagedRows(text('Active agents', '活跃子代理'), 'a', agents, data.agentPage, pageWidth, height, {
+      shortTitle: text('Agents', '子代理'),
+    });
   } else if (data.planPage !== undefined) {
-    const steps = renderPlanLines(data.planProgress, pageWidth);
-    rows = renderPagedRows('Plan steps', 'P', steps.length ? steps : ['No active plan'], data.planPage, pageWidth, height);
+    rows = renderPlanPage(data.planProgress, data.planPage, pageWidth, height);
   } else if (data.displayMode === 'overview') {
     rows = renderOverviewLayout(data, layout, width, height, headingWidth, options.measure);
     if (rows.length && headingWidth < width) rows[0] = truncateAnsi(rows[0], headingWidth);

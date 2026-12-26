@@ -10,10 +10,11 @@ const root = path.dirname(path.dirname(process.argv[1]));
 const runtime = {
   pid: process.pid, updatedAt: new Date(), namespace, mainPane,
   build: { root, id: currentBuildId(root), mtimeMs: fs.statSync(process.argv[1]).mtimeMs, updated: false },
-  binding: { paneId: mainPane, sessionId, lastCheckAt: Date.now(), error: null },
+  binding: { paneId: mainPane, sessionId, lastCheckAt: Date.now(), error: null,
+    source: sessionId ? 'session-log' : 'session-ready', awaitingSessionId: !sessionId },
 };
 function publish(key, data) {
   execFileSync('tmux', ['set-option', '-q', '-t', session, key, Buffer.from(JSON.stringify(data)).toString('base64')]);
 }
-if (sessionId) publish('@codex_hud_bound', { ownerPid: process.pid, tmuxSession: session, namespace, sessionId });
+publish('@codex_hud_bound', { ownerPid: process.pid, tmuxSession: session, namespace, sessionId, freshPrompt: !sessionId });
 publish('@codex_hud_diagnostics', runtime);

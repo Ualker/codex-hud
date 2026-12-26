@@ -63,7 +63,8 @@ self_check() {
         failures=$((failures + 1))
     fi
 
-    local rc_file
+    local rc_file expected_alias
+    source "$HUD_DIR/scripts/shell-rc.sh"
     rc_file=$(get_shell_rc_file)
     if [[ -z "$rc_file" ]]; then
         warn "Unable to determine shell rc file for: $SHELL"
@@ -71,10 +72,11 @@ self_check() {
     elif [[ ! -f "$rc_file" ]]; then
         warn "RC file not found: $rc_file"
         failures=$((failures + 1))
-    elif grep -q "$ALIAS_MARKER" "$rc_file" 2>/dev/null; then
-        info "Alias marker found in $rc_file"
+    elif expected_alias=$(managed_alias_line codex-hud "$SCRIPT_DIR/codex-hud" "${SHELL##*/}" "$ALIAS_MARKER") &&
+         grep -Fxq -- "$expected_alias" "$rc_file"; then
+        info "Managed codex-hud alias points to this checkout in $rc_file"
     else
-        warn "Alias marker not found in $rc_file"
+        warn "Managed codex-hud alias is missing or targets another checkout in $rc_file. Run codex-hud-sync from this checkout."
         failures=$((failures + 1))
     fi
 

@@ -49,6 +49,8 @@ const cases = [
     'MY_TOKEN=abc curl -H "Authorization: Bearer xyz" https://internal.example',
     'curl',
   ],
+  [String.raw`API_TOKEN=\"test masked\" git status`, 'git status'],
+  [`cat <<END\n${'content'.repeat(4096)}\nEND\ngit status`, 'cat ; git status'],
   // Empty input has no head.
   ['', undefined],
   ['   ', undefined],

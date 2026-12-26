@@ -28,12 +28,26 @@ export function turnTimestampMs(value: unknown): number | undefined {
   return Number.isFinite(new Date(ms).getTime()) ? ms : undefined;
 }
 
+export interface TurnClock {
+  turnId?: string;
+  startedAtMs?: number;
+  endedAtMs?: number;
+}
+
+/** A replay cannot displace a newer turn. A later start may legitimately reuse its ID. */
+export function isReplayedStart(turnId: string | undefined, startedAtMs: number, previous?: TurnClock): boolean {
+  if (!turnId || !previous) return false;
+  if (previous.startedAtMs != null && startedAtMs < previous.startedAtMs) return true;
+  return turnId === previous.turnId && (startedAtMs === previous.startedAtMs ||
+    (previous.endedAtMs != null && startedAtMs < previous.endedAtMs));
+}
+
 export function asRecord(value: unknown): JsonRecord | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as JsonRecord : null;
 }
 
-export function responseTurnId(item: ResponseItemPayload): string | undefined {
+export function responseTurnId(item: ResponseItemPayload | JsonRecord): string | undefined {
   const id = asRecord(item)?.turn_id ?? asRecord(item.internal_chat_message_metadata_passthrough)?.turn_id;
   return typeof id === 'string' ? id : undefined;
 }

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
+import { ledgerEvidence } from './ledger-tail.js';
 
 // A TUI hosting its own app-server must never take a managed daemon's
 // connection. Only the server emits these spans/targets, even after Codex
@@ -55,7 +56,8 @@ export function getInProcessTuiDiagnostics() {
   return { ...diagnostics, reasons: { ...reasons } };
 }
 
-interface Tail { id: number; anchors: Map<number, string> }
+interface Anchor { identity: string; selection: string }
+interface Tail { id: number; anchors: Map<number, Anchor> }
 interface TailCheck extends Tail { interruption?: Interruption; resumeFrom?: number }
 export interface LogHistory {
   generation: number;
@@ -108,19 +110,23 @@ const sample = ['(SELECT MIN(id) FROM logs)', ...SAMPLE_OFFSETS.map(offset =>
 async function readTail(dbPath: string, previous?: Scan): Promise<TailCheck | null> {
   const ids = [...sample, ...(previous?.anchors.keys() ?? [])].join(',');
   const output = await querySqlite(dbPath, [
-    `SELECT id, ts, ts_nanos, hex(process_uuid), hex(thread_id), thread_id IS NULL
+    `SELECT id, ts, ts_nanos, hex(process_uuid), hex(thread_id), thread_id IS NULL,
+       CASE WHEN ${ledgerEvidence} THEN hex(target) || ':' || hex(substr(feedback_log_body, 1, 1500)) ELSE '' END
      FROM logs WHERE id IN (${ids}) ORDER BY id DESC`,
   ]);
   if (output === null) return null;
-  const rows = new Map<number, string>();
+  const rows = new Map<number, Anchor>();
   for (const row of output ? output.split('\n') : []) {
     const id = Number(row.split('\x1f', 1)[0]);
     if (!Number.isSafeInteger(id) || id < 0) return null;
-    rows.set(id, row);
+    // Corrections can replace a preview with a successful resume without
+    // changing the PID, timestamp or thread. Retain only bounded digests.
+    const end = row.lastIndexOf('\x1f');
+    rows.set(id, { identity: digest(row.slice(0, end)), selection: digest(row.slice(end + 1)) });
   }
   const keys = [...rows.keys()];
   const id = keys[0] ?? 0;
-  const anchors = new Map<number, string>();
+  const anchors = new Map<number, Anchor>();
   // Keep only the current points. Old survivors must not accumulate.
   const current = SAMPLE_OFFSETS.map(offset => keys.find(key => key <= id - offset));
   for (const key of [...current, keys.at(-1)]) {
@@ -131,8 +137,11 @@ async function readTail(dbPath: string, previous?: Scan): Promise<TailCheck | nu
   if (id < previous.id) return { ...tail, interruption: 'rewind' };
   const survivors: number[] = [];
   for (const [key, row] of previous.anchors) {
-    if (!rows.has(key)) continue;
-    if (rows.get(key) !== row) return { ...tail, interruption: 'anchorChanged' };
+    const current = rows.get(key);
+    if (!current) continue;
+    if (current.identity !== row.identity || current.selection !== row.selection) {
+      return { ...tail, interruption: 'anchorChanged' };
+    }
     survivors.push(key);
   }
   if (rows.has(previous.id)) return tail;
@@ -248,7 +257,10 @@ export async function findInProcessTuis(
     const history = unchanged ? sameFile.history : {
       generation: restored ? ++nextGeneration : sameFile?.history.generation ?? 0,
       watermark: tail.id,
-      fingerprints: Object.fromEntries([...tail.anchors].map(([id, row]) => [id, digest(row)])),
+      // Old ledgers can still prove row identity. A newer one additionally
+      // proves the selection when the sampled row contains a request.
+      fingerprints: Object.fromEntries([...tail.anchors].flatMap(([id, row]) =>
+        [[id, row.identity], ['selection:' + id, row.selection]])),
     };
     scans.set(dbPath, {
       identity: before.identity, version, history,
@@ -292,7 +304,7 @@ function historySince(ctx: Lookup, pids: string[]): number {
 
 async function search(
   ctx: Lookup, pids: string[], kind: 'recent' | 'history' | 'delta', lower: number, upper: number,
-  oldPoints?: ReadonlyMap<number, string>
+  oldPoints?: ReadonlyMap<number, Anchor>
 ): Promise<string[] | null> {
   const cold = kind === 'history';
   const marker = kind === 'recent' ? '/* processRecent */ ' : '';

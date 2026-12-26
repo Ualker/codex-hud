@@ -23,12 +23,12 @@ is_positive_int() {
 
 # A moved pane keeps its global ID. Read the current layout, registration
 # and height policy together, scoped to this hook's original session.
-geometry='#{pane_id}|#{pane_pid}|#{@codex_hud_supervisor}|#{pane_height}|#{window_height}|#{pane_width}|#{pane_in_mode}|#{pane_dead}'
+geometry='#{pane_id}|#{pane_pid}|#{@codex_hud_supervisor}|#{pane_height}|#{window_height}|#{pane_width}|#{pane_in_mode}|#{pane_dead}|#{window_id}|#{pane_top}|#{pane_left}'
 owner='#{@codex_hud_pane}|#{@codex_hud_main_pane}|#{session_id}'
-policy='#{@codex_hud_base_height}|#{@codex_hud_height}|#{@codex_hud_auto}|#{@codex_hud_height_adaptive}|#{@codex_hud_height_max}|#{@codex_hud_height_min}|#{@codex_hud_fit_height}|#{@codex_hud_manual_height}'
+policy='#{@codex_hud_base_height}|#{@codex_hud_height}|#{@codex_hud_auto}|#{@codex_hud_height_adaptive}|#{@codex_hud_height_max}|#{@codex_hud_height_min}|#{@codex_hud_fit_height}|#{@codex_hud_manual_height}|#{@codex_hud_collapsed}'
 panes=$(tmux list-panes -s -t "$session_target" -F "$geometry|$owner|$policy" 2>/dev/null) || exit 0
-pane="" main_in_mode="" fallback_in_mode=""
-while IFS='|' read -r id pid supervisor rows window cols in_mode dead hud main session settings; do
+pane="" main_box="" main_in_mode="" fallback_in_mode=""
+while IFS='|' read -r id pid supervisor rows window cols in_mode dead win top left hud main session settings; do
     if [[ "$id" == "$hud" ]]; then
         [[ "$dead" == 0 && "$pid" =~ ^[1-9][0-9]*$ ]] || exit 0
         # Earlier releases and a renderer starting up may not yet have a marker.
@@ -39,9 +39,11 @@ while IFS='|' read -r id pid supervisor rows window cols in_mode dead hud main s
         current="$rows"
         window_height="$window"
         pane_width="$cols"
-        IFS='|' read -r base_height height auto adaptive max_height min_height fit_height manual_height <<< "$settings"
+        pane_win="$win" pane_top="$top" pane_left="$left"
+        IFS='|' read -r base_height height auto adaptive max_height min_height fit_height manual_height collapsed <<< "$settings"
     elif [[ "$id" == "$main" ]]; then
         main_in_mode="$in_mode"
+        main_win="$win" main_top="$top" main_left="$left" main_width="$cols" main_rows="$rows"
     elif [[ -z "$fallback_in_mode" ]]; then
         fallback_in_mode="$in_mode"
     fi
@@ -56,11 +58,23 @@ apply_resize() {
     guard="#{&&:$guard,#{==:#{pane_pid},$pane_pid}}"
     guard="#{&&:$guard,#{==:#{pane_height},$current}}"
     guard="#{&&:$guard,#{==:#{window_height},$window_height}}"
+    guard="#{&&:$guard,#{==:#{@codex_hud_collapsed},$collapsed}}"
+    if [[ -n "${main_box:-}" ]]; then
+        local live='#{P:#{?#{==:#{@codex_hud_main_pane},#{pane_id}},#{pane_height}/#{pane_top}/#{pane_left}/#{pane_width},}}'
+        guard="#{&&:$guard,#{==:$live,$main_box}}"
+    fi
     if is_positive_int "$height"; then
         guard="#{&&:$guard,#{==:#{@codex_hud_height},$height}}"
     fi
     tmux if-shell -F -t "$pane" "$guard" "$1" ''
 }
+
+if is_positive_int "$collapsed"; then
+    if [[ "$current" != 1 || "$height" != 1 ]]; then
+        apply_resize "set-option -q -t $pane @codex_hud_height 1; resize-pane -t $pane -y 1"
+    fi
+    exit 0
+fi
 
 if [[ "$reason" == "pane-resized" ]]; then
     # Both this helper and the HUD publish @codex_hud_height before resizing.
@@ -157,6 +171,17 @@ elif [[ "$adaptive" != 1 ]]; then
     explicit=1
 fi
 limit=$(hud_height_limit "$window_height" "$explicit")
+if [[ "$explicit" == 0 ]]; then
+    # In a stacked layout the rest of the window can belong to other panes.
+    # Only borrow from the directly adjacent, matching Codex split.
+    if [[ "$pane_win" == "${main_win:-}" && "$pane_left" == "$main_left" && "$pane_width" == "$main_width" ]] &&
+       is_positive_int "$main_rows" && (( pane_top == main_top + main_rows + 1 || main_top == pane_top + current + 1 )); then
+        main_box="$main_rows/$main_top/$main_left/$main_width"
+        limit=$(hud_height_limit "$((main_rows + current + 1))" 0)
+    elif (( limit > current )); then
+        limit="$current"
+    fi
+fi
 if (( target > limit )); then target="$limit"; fi
 
 command=""

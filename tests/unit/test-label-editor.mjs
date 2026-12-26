@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createPasteReader, LineEditor } from '../../dist/ui/line-editor.js';
+import { LineEditor } from '../../dist/ui/line-editor.js';
+import { createTerminalReader } from '../../dist/ui/terminal-input.js';
 import { renderLabelEditor } from '../../dist/render/label-editor.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
 import { normalizePreferences } from '../../dist/ui/state.js';
@@ -10,7 +11,7 @@ editor.input('\x15');
 editor.input('任务 👨‍👩‍👧‍👦');
 editor.input('\x7f');
 assert.equal(editor.value, '任务 ', 'backspace removes one whole grapheme');
-const paste = createPasteReader(keys => editor.input(keys), text => editor.paste(text));
+const paste = createTerminalReader(keys => editor.input(keys), text => editor.paste(text));
 paste.write('\x1b[20');
 paste.write('0~jkt\n\x1b[31m新名称\x1b[0m\x1b[20');
 assert.equal(editor.value, '任务 ', 'partial paste is not a command');
@@ -55,4 +56,58 @@ for (const prefix of ['\x1b[I', '\x1b[A', '\x1b[1;5D']) {
     assert.deepEqual(actions, ['\x14', '\r'], 'a later intentional Enter still works');
   }
 }
+function play(chunks) {
+  const events = [];
+  let draft;
+  const reader = createHudInput({
+    editor: () => draft,
+    key(key) {
+      if (key === 'r' || key === '/') draft = new LineEditor('');
+      else { events.push(key); draft = undefined; }
+    },
+    edited(action) {
+      if (action) { events.push([action, draft.value]); draft = undefined; }
+    },
+    mouse() { assert.fail('unexpected mouse event'); },
+  });
+  for (const chunk of chunks) {
+    if (chunk === null) reader.flush();
+    else reader.write(chunk);
+  }
+  reader.flush();
+  return events;
+}
+for (const [packet, expected] of [
+  ['\x1b[5~\x1b[6~', ['\x1b[5~', '\x1b[6~']],
+  ['\x1bOA\x1bOB', ['\x1b[A', '\x1b[B']],
+  ['\x14\r', ['\x14']],
+  ['\x14j\r', ['\x14', 'j', '\r']],
+  ['rabc\x1b[3\x03', [['shutdown', 'abc']]],
+  ['rabc\x1b[3\x14\r', ['\x14']],
+  ['rabc\x1b[3\x1b', [['cancel', 'abc']]],
+  ['rabc\x1b[3\x1b[D!\r', [['save', 'ab!c']]],
+  ['rabc\x1b[3' + '0'.repeat(200) + 'D!\r', [['save', 'abc!']]],
+  ['rabc\x1b[3' + '0'.repeat(200) + '\x03', [['shutdown', 'abc']]],
+  ['r\x1b[200~j\nk\x1b[201~\r\n', [['save', 'j k']]],
+  ['r\x1b[200~j\nk\x03', [['shutdown', '']]],
+  ['/输入\r\n', [['save', '输入']]],
+  ['\x1b]8;;ignored\x07\x1b[1;7R\x1b[<65;2;0mk', ['k']],
+  ['bBVv', ['b', 'B', 'V', 'v']],
+]) {
+  for (let i = 0; i <= packet.length; i++) {
+    assert.deepEqual(play([packet.slice(0, i), packet.slice(i)]), expected, 'split at ' + i);
+  }
+  assert.deepEqual(play([...packet]), expected, 'one character at a time');
+}
+assert.deepEqual(play(['r测试\r', null, '\n']), [['save', '测试']], 'CRLF across timeout commits once');
+assert.deepEqual(play(['r测试\x1b[3', null, 'ok\r']), [['save', '测试ok']], 'timeout expires an incomplete CSI');
+assert.deepEqual(play(['r\x1b[3', null, '\x1b']), [['cancel', '']], 'Esc still cancels the editor');
+assert.deepEqual(play(['\x1b[<0;2;', null, 'k']), ['k'], 'a partial mouse report cannot lock commands');
+assert.deepEqual(play(['\x1b[200~rtest\n\x1b[201~j']), ['j'], 'paste outside an editor is inert');
+const chunks = [];
+const boundedReader = createTerminalReader(text => chunks.push(text), text => chunks.push(text));
+boundedReader.write('a'.repeat(4095) + '😀'.repeat(5000) + '\x1b[200~' + 'b'.repeat(20_000) + '\x1b[201~');
+assert.ok(chunks.every(chunk => chunk.length <= 4096));
+assert.equal(chunks.pop(), 'b'.repeat(4096), 'oversized paste is truncated as a single event');
+assert.equal(chunks.join(''), 'a'.repeat(4095) + '😀'.repeat(5000));
 console.log('test-label-editor: PASS');

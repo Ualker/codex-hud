@@ -40,7 +40,9 @@ for file in "${files[@]}"; do
     echo "==> $file"
     case "$file" in
         *.mjs)
-            node "$file"
+            # Snapshot fixtures expect complete pipe frames. Real terminal tests
+            # allocate their own tmux panes or explicitly emulate a TTY.
+            node "$file" | cat
             ;;
         *.sh)
             bash "$file"

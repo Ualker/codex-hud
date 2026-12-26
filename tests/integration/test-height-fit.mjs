@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyPaneHeightMeasured } from '../../dist/collectors/pane-height.js';
+import { applyPaneHeightMeasured, readPaneHeightSettings } from '../../dist/collectors/pane-height.js';
 
 // Exercise the real renderer and tmux while the user is typing in Codex.
 // A late policy write and one failed resize must both recover without focus.
@@ -55,6 +55,17 @@ exec "$REAL_TMUX" "$@"
   await until(() => pane(hud, 'pane_height') === '7', 'failed resize was mistaken for a user drag');
   assert.equal(pane(hud, '@codex_hud_fit_height'), '7');
   assert.equal(pane(main, 'pane_active'), '1');
+  const mainPid = pane(main, 'pane_pid');
+  tmux('send-keys', '-t', hud, 'v');
+  await until(() => pane(hud, 'pane_height') === '1', 'v did not fold the HUD');
+  assert.equal(pane(hud, '@codex_hud_collapsed'), '7');
+  await delay(350);
+  assert.equal(pane(hud, 'pane_height'), '1', 'auto-fit must stay paused while folded');
+  tmux('send-keys', '-t', hud, 'V');
+  await until(() => pane(hud, 'pane_height') === '7', 'V did not restore the original height');
+  assert.equal(pane(hud, '@codex_hud_collapsed'), '');
+  assert.equal(pane(main, 'pane_active'), '1');
+  assert.equal(pane(main, 'pane_pid'), mainPid);
   tmux('send-keys', '-t', hud, 'C-c');
   await until(() => tmux('list-panes', '-t', session, '-F', '#{pane_id}') === main, 'renderer did not exit');
   tmux('resize-window', '-t', session, '-y', '9');
@@ -66,6 +77,29 @@ exec "$REAL_TMUX" "$@"
   assert.equal(pane(main, 'pane_height'), '4', 'automatic growth leaves room for typing');
   assert.equal(pane(small, '@codex_hud_height'), '4');
   assert.equal(pane(small, '@codex_hud_fit_height'), '12', 'remember the target for a taller window');
+  tmux('resize-window', '-t', session, '-y', '24');
+  tmux('resize-pane', '-t', small, '-y', '5');
+  const other = tmux('split-window', '-v', '-b', '-d', '-t', main, '-l', '11', '-P', '-F', '#{pane_id}', 'sleep 30');
+  const heights = () => [other, main, small].map(id => Number(pane(id, 'pane_height')));
+  assert.deepEqual(heights(), [11, 6, 5]);
+  assert.deepEqual(await applyPaneHeightMeasured(session, small, 12, 5), { applied: true, actualRows: 7 });
+  assert.deepEqual(heights(), [11, 4, 7], 'fit uses only the rows available beside the main pane');
+  const hook = () => execFileSync('bin/codex-hud-resize', [session, 'client-resized'], { env });
+  tmux('resize-pane', '-t', small, '-y', '5');
+  hook();
+  assert.deepEqual(heights(), [11, 4, 7], 'the hook uses the same limit');
+  set('height_adaptive', '0');
+  set('manual_height', '7');
+  assert.deepEqual(await applyPaneHeightMeasured(session, small, 1, 7, { collapsed: true }), { applied: true, actualRows: 1 });
+  assert.equal((await readPaneHeightSettings(session)).collapsedFrom, 7);
+  assert.equal(pane(small, '@codex_hud_manual_height'), '7');
+  hook();
+  assert.deepEqual(heights(), [11, 10, 1]);
+  assert.deepEqual(await applyPaneHeightMeasured(session, small, 7, 1), { applied: false });
+  assert.deepEqual(await applyPaneHeightMeasured(session, small, 7, 1, { collapsed: false }), { applied: true, actualRows: 7 });
+  assert.equal((await readPaneHeightSettings(session)).collapsedFrom, undefined);
+  assert.equal(pane(small, '@codex_hud_manual_height'), '7');
+  assert.deepEqual(heights(), [11, 4, 7]);
   console.log('test-height-fit: PASS (main focused, delayed registration, retry after failed resize)');
 } finally {
   try { tmux('kill-server'); } finally { fs.rmSync(root, { recursive: true, force: true }); }

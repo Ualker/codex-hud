@@ -1,52 +1,75 @@
 import assert from 'node:assert/strict';
-
-import { interpretMouseInput, createMouseInputParser } from '../../dist/utils/mouse-input.js';
+import { createHudInput } from '../../dist/ui/input.js';
+import { displayedOverviewRowAt, headerControlAt, renderToStdout } from '../../dist/render/index.js';
 import { cycleToolDetailsMode } from '../../dist/render/lines/activity-line.js';
 
-// With mouse reporting on, tmux hands wheel and click events to the pane
-// instead of entering copy-mode. Only visible header controls react to clicks.
+const press = (button, x = 10, y = 3) => '\x1b[<' + [button, x, y].join(';') + 'M';
+const release = (button, x, y) => press(button, x, y).slice(0, -1) + 'm';
 
-const press = (button, x = 10, y = 3) => `\x1b[<${button};${x};${y}M`;
-const hitTest = (x, y) => y === 1 && x >= 20 && x <= 25 ? 'view'
-  : y === 1 && x >= 27 && x <= 29 ? 'help' : null;
-const release = (button, x = 10, y = 3) => `\x1b[<${button};${x};${y}m`;
-
-assert.deepEqual(interpretMouseInput('t', hitTest), { handled: false, click: null, wheel: 0 }, 'keys are not mouse input');
-assert.deepEqual(interpretMouseInput(press(0, 21, 1), hitTest), { handled: true, click: 'view', wheel: 0 }, 'left press is a click');
-assert.deepEqual(interpretMouseInput(release(0), hitTest), { handled: true, click: null, wheel: 0 }, 'a release does nothing');
-assert.deepEqual(interpretMouseInput(press(2), hitTest), { handled: true, click: null, wheel: 0 }, 'right button is ignored');
-assert.deepEqual(interpretMouseInput(press(65), hitTest), { handled: true, click: null, wheel: 1 }, 'wheel down');
-assert.deepEqual(interpretMouseInput(press(64), hitTest), { handled: true, click: null, wheel: -1 }, 'wheel up');
-assert.deepEqual(
-  interpretMouseInput(press(65) + press(65) + press(65), hitTest),
-  { handled: true, click: null, wheel: 1 },
-  'a scaled notch counts once'
-);
-assert.deepEqual(interpretMouseInput(press(32), hitTest), { handled: true, click: null, wheel: 0 }, 'drag motion is ignored');
-assert.deepEqual(
-  interpretMouseInput(press(0, 21, 1) + release(0, 21, 1), hitTest),
-  { handled: true, click: 'view', wheel: 0 },
-  'press and release in one read is one click'
-);
+// Test the real decoder against painted cells. Packet boundaries never turn
+// a partial report into a key or merge two independent presses.
+const { columns, rows, write } = process.stdout;
+try {
+  process.stdout.columns = 80;
+  process.stdout.rows = 5;
+  process.stdout.write = () => true;
+  renderToStdout({
+    displayMode: 'overview', overview: { updatedAt: new Date(), namespace: 'fixture',
+      sessions: [{ id: 'demo', title: 'Input test', tmuxSession: 'hud-one', tmuxPane: '%3' }] },
+    config: {}, project: { cwd: '/work/prj', projectName: 'prj' }, git: { isGitRepo: false },
+  });
+} finally { Object.assign(process.stdout, { columns, rows, write }); }
+const cells = Array.from({ length: 80 }, (_, i) => i + 1);
+const view = cells.find(x => headerControlAt(x, 1) === 'view');
+const help = cells.find(x => headerControlAt(x, 1) === 'help');
+const row = cells.find(y => displayedOverviewRowAt(y)?.id === 'demo');
+assert.ok(view && help && row && row > 1);
+const events = [];
+const input = createHudInput({
+  editor: () => undefined,
+  key: key => events.push(key),
+  mouse: ({ click, wheel }) => events.push(click || wheel),
+});
+const consume = (...chunks) => {
+  for (const chunk of chunks) input.write(chunk);
+  input.flush();
+  return events.splice(0);
+};
+assert.deepEqual(consume('t'), ['t']);
+assert.deepEqual(consume('\x14', '\r'), ['\x14'], 'adjacent Enter cannot open the newly switched view');
+assert.deepEqual(consume('\x14\x14', '4', '5', '0', press(65), '\r'), ['\x14', '\x14', '4', '5', '0', 1, '\r'],
+  'fast filtering and scrolling after a view switch must not consume the next deliberate Enter');
+assert.deepEqual(consume('\x14', 'j', '\r'), ['\x14', 'j', '\r']);
+assert.deepEqual(consume(press(0, view, 1)), ['view']);
+assert.deepEqual(consume(release(0, view, 1)), []);
+assert.deepEqual(consume(press(2, view, 1)), [], 'right button is ignored');
+assert.deepEqual(consume(press(65)), [1]);
+assert.deepEqual(consume(press(64)), [-1]);
+assert.deepEqual(consume(press(65).repeat(3)), [1], 'a scaled notch counts once');
+assert.deepEqual(consume(press(65) + press(64)), [1, -1], 'direction changes are distinct');
+assert.deepEqual(consume(press(32, view, 1)), [], 'drag motion is ignored');
+assert.deepEqual(consume(press(0, view, 1) + release(0, view, 1)), ['view']);
+assert.deepEqual(consume(press(0, view - 1, 1)), [], 'clicking text does not toggle');
+assert.deepEqual(consume(press(0, help, 1)), ['help']);
+for (const packet of [press(0, view, 1), press(0, help, 1)]) {
+  for (let split = 1; split < packet.length; split++) {
+    input.write(packet.slice(0, split));
+    assert.deepEqual(events, [], 'partial mouse bytes never become keyboard input');
+    assert.deepEqual(consume(packet.slice(split)), [packet === press(0, view, 1) ? 'view' : 'help']);
+  }
+}
+const click = press(0, 1, row) + release(0, 1, row);
+const target = { id: 'demo', tmuxSession: 'hud-one' };
+for (let i = 0; i <= click.length * 2; i++) {
+  const burst = click.repeat(2);
+  assert.deepEqual(consume(burst.slice(0, i), burst.slice(i)), [target, target]);
+}
+assert.deepEqual(consume('j' + click + 'k' + press(65) + click + '\r'), ['j', target, 'k', 1, target],
+  'mouse and keys preserve their order and trailing Enter never double-activates a target');
 
 // The focused tool-detail control can also walk its cycle backwards.
 assert.equal(cycleToolDetailsMode(1), 'full');
 assert.equal(cycleToolDetailsMode(-1), 'targets');
 assert.equal(cycleToolDetailsMode(-1), 'off');
 assert.equal(cycleToolDetailsMode(1), 'targets');
-
-assert.equal(interpretMouseInput(press(0, 10, 1), hitTest).click, null, 'clicking text does not toggle');
-assert.equal(interpretMouseInput(press(0, 20, 1), hitTest).click, 'view', 'only the displayed button toggles');
-assert.equal(interpretMouseInput(press(0, 28, 1), hitTest).click, 'help');
-for (let split = 1; split < press(0, 20, 1).length; split++) {
-  const parse = createMouseInputParser(hitTest);
-  const event = press(0, 20, 1);
-  const first = parse(event.slice(0, split));
-  assert.equal(first.mouse.click, null);
-  assert.equal(first.keys, '', 'partial mouse bytes never become keyboard input');
-  const second = parse(event.slice(split));
-  assert.equal(second.mouse.click, 'view', `mouse split at byte ${split}`);
-  assert.equal(second.keys, '');
-}
-assert.equal(createMouseInputParser(hitTest)('t').keys, 't');
 console.log('test-mouse-input: PASS');

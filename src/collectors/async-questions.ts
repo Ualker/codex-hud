@@ -4,9 +4,9 @@ import { asRecord, isTurnStart, messageTexts, responseTurnId } from '../protocol
 
 type QuestionId = { call: string; index: number };
 export type QuestionEvent =
-  | { kind: 'turn' | 'abort'; turn?: string }
+  | { kind: 'turn'; turn?: string }
   | { kind: 'request'; call: string; turn?: string; askedAtMs: number; quoteKeys: string[] }
-  | { kind: 'receipt'; call: string; accepted: boolean }
+  | { kind: 'receipt'; call: string; turn?: string; accepted: boolean }
   | { kind: 'reply'; items: QuestionId[] }
   | { kind: 'quotedReply'; quoteKey: string; repliedAtMs: number };
 
@@ -69,7 +69,6 @@ export function questionEvent(record: RolloutLine, awaitingReceipt?: (call: stri
   if (record.type === 'event_msg') {
     const event = record.payload as EventMsgPayload;
     if (isTurnStart(event.type)) return { kind: 'turn', turn: event.turn_id };
-    if (event.type === 'turn_aborted' && event.turn_id) return { kind: 'abort', turn: event.turn_id };
     if (event.type === 'user_message') {
       const text = asRecord(event)?.message;
       if (typeof text === 'string') return userReply([text], record.timestamp);
@@ -92,10 +91,12 @@ export function questionEvent(record: RolloutLine, awaitingReceipt?: (call: stri
     // A cold scan does not know which calls appeared in the head window.
     // Only decode outputs containing the receipt field in that case.
     if (typeof item.output === 'string' && !item.output.includes('"accepted"')) {
-      return known ? { kind: 'receipt', call, accepted: false } : undefined;
+      return known ? { kind: 'receipt', call, turn: responseTurnId(item), accepted: false } : undefined;
     }
     const receipt = asRecord(decoded(item.output));
-    if (known || typeof receipt?.accepted === 'boolean') return { kind: 'receipt', call, accepted: receipt?.accepted === true };
+    if (known || typeof receipt?.accepted === 'boolean') {
+      return { kind: 'receipt', call, turn: responseTurnId(item), accepted: receipt?.accepted === true };
+    }
     return;
   }
   if (item.type !== 'message' || item.role !== 'user') return;
@@ -153,13 +154,14 @@ export class PendingQuestions {
     return match;
   }
 
+  abort(turn: string): void {
+    for (const [call, request] of this.requests) if (request.turn === turn) this.requests.delete(call);
+  }
+
   apply(event: QuestionEvent): void {
     switch (event.kind) {
       case 'turn':
         this.turn = event.turn;
-        return;
-      case 'abort':
-        for (const [call, request] of this.requests) if (request.turn === event.turn) this.requests.delete(call);
         return;
       case 'request':
         if (!this.requests.has(event.call)) this.requests.set(event.call, {

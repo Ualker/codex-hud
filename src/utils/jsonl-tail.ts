@@ -13,31 +13,35 @@ export class JsonlReadError extends Error {
 /** A consumer rejected the fields of this particular record. */
 export class JsonlRecordValidationError extends Error {}
 
-/** A complete invalid line can prove the same failure without replaying the history before it. */
-export class InvalidJsonlRecord extends JsonlReadError {
-  private readonly start: number;
-  private readonly end: number;
-  private readonly digest: string;
+/** An invalid line can be retried by its byte range and digest, even when
+ * its original bytes were validated in a worker. */
+export interface JsonlLineIdentity {
+  offset: number;
+  length: number;
+  digest: string;
+}
 
-  constructor(private readonly file: string, offset: number, bytes: Buffer, cause: unknown) {
+export function jsonlLineIdentity(offset: number, bytes: Buffer): JsonlLineIdentity {
+  const hash = createHash('sha256');
+  if (offset > 0) hash.update('\n');
+  return { offset, length: bytes.length, digest: hash.update(bytes).update('\n').digest('hex') };
+}
+
+export class InvalidJsonlRecord extends JsonlReadError {
+  constructor(private readonly file: string, readonly line: JsonlLineIdentity, cause: unknown) {
     const reason = cause instanceof JsonlRecordValidationError ? cause.message.replace(/\.$/, '') : 'Invalid JSONL record';
-    super('JSONL_INVALID', `${reason} at byte ${offset}: ${file}`, { cause });
-    this.start = Math.max(0, offset - 1);
-    this.end = offset + bytes.length;
-    const hash = createHash('sha256');
-    if (offset > 0) hash.update('\n');
-    this.digest = hash.update(bytes).update('\n').digest('hex');
+    super('JSONL_INVALID', `${reason} at byte ${line.offset}: ${file}`, { cause });
   }
 
   async stillPresent(): Promise<boolean> {
-    // Include both line boundaries so a repaired or joined line cannot
-    // inherit the old error, even if the filesystem timestamps are unchanged.
+    // Include both line boundaries so an edited or joined line cannot inherit the old error.
+    const { offset, length, digest } = this.line;
     const hash = createHash('sha256');
     const handle = await open(this.file, 'r');
-    for await (const chunk of handle.createReadStream({ start: this.start, end: this.end })) {
+    for await (const chunk of handle.createReadStream({ start: Math.max(0, offset - 1), end: offset + length })) {
       hash.update(chunk);
     }
-    return hash.digest('hex') === this.digest;
+    return hash.digest('hex') === digest;
   }
 }
 
@@ -47,7 +51,12 @@ export class InvalidJsonlRecord extends JsonlReadError {
  * their state and commit it only after this function succeeds; a partial last
  * line is retried from its beginning on the next scan.
  */
-export async function scanCompleteJsonl(filePath: string, fromOffset: number, consume: (record: unknown) => void | Promise<void>, maxLineBytes: number = MAX_JSONL_RECORD_BYTES): Promise<number> {
+export async function scanCompleteJsonl(
+  filePath: string,
+  fromOffset: number,
+  consume: (record: unknown, offset: number, line: Buffer) => void | Promise<void>,
+  maxLineBytes: number = MAX_JSONL_RECORD_BYTES
+): Promise<number> {
   if (!Number.isSafeInteger(fromOffset) || fromOffset < 0) {
     throw new RangeError('JSONL offset must be a non-negative safe integer.');
   }
@@ -62,6 +71,7 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
     }
     let position = fromOffset;
     let nextOffset = fromOffset;
+    const chunkBytes = size - fromOffset >= 8 * 1024 * 1024 ? 512 * 1024 : 64 * 1024;
     const fragments: Buffer[] = [];
     let lineBytes = 0;
     const append = (fragment: Buffer): void => {
@@ -69,11 +79,10 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
       if (lineBytes > maxLineBytes) {
         throw new JsonlReadError('JSONL_RECORD_TOO_LARGE', `JSONL record at byte ${nextOffset} exceeds the ${maxLineBytes}-byte limit: ${filePath}`);
       }
-      if (fragment.length > 0)
-        fragments.push(fragment);
+      if (fragment.length > 0) fragments.push(fragment);
     };
     while (position < size) {
-      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, size - position));
+      const chunk = Buffer.allocUnsafe(Math.min(chunkBytes, size - position));
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
       if (bytesRead === 0) {
         throw new JsonlReadError('JSONL_TRUNCATED', `Unexpected end of JSONL file at offset ${position}: ${filePath}`);
@@ -86,27 +95,32 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
           append(bytes.subarray(start));
           break;
         }
-        append(bytes.subarray(start, newline));
-        const lineBuffer = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, lineBytes);
+        // Most lines fit in one chunk. Keep the fragment array for records
+        // spanning reads, where decoding each half would split UTF-8 text.
+        let lineBuffer: Buffer = bytes.subarray(start, newline);
+        if (lineBytes || lineBuffer.length > maxLineBytes) {
+          append(lineBuffer);
+          lineBuffer = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, lineBytes);
+          fragments.length = 0;
+          lineBytes = 0;
+        }
         const line = lineBuffer.toString('utf8');
-        fragments.length = 0;
-        lineBytes = 0;
         if (line.trim().length > 0) {
           let record: unknown;
           try {
             record = JSON.parse(line);
           }
           catch (error) {
-            throw new InvalidJsonlRecord(filePath, nextOffset, lineBuffer, error);
+            throw new InvalidJsonlRecord(filePath, jsonlLineIdentity(nextOffset, lineBuffer), error);
           }
           try {
             // Most records are synchronous. Only a fork-source lookup
             // needs to suspend this scan and wait for another file.
-            const pending = consume(record);
+            const pending = consume(record, nextOffset, lineBuffer);
             if (pending) await pending;
           } catch (error) {
             if (error instanceof JsonlRecordValidationError) {
-              throw new InvalidJsonlRecord(filePath, nextOffset, lineBuffer, error);
+              throw new InvalidJsonlRecord(filePath, jsonlLineIdentity(nextOffset, lineBuffer), error);
             }
             throw error;
           }
@@ -124,6 +138,7 @@ export async function scanCompleteJsonl(filePath: string, fromOffset: number, co
     await handle.close();
   }
 }
+
 export interface JsonlTailBatch<T> {
   records: T[];
   /** Absolute offset of the first record returned after optional alignment. */

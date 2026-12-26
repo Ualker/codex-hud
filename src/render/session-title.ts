@@ -33,6 +33,14 @@ export function fitSessionTitle(title: string, width: number): string {
     const aligned = '…' + body.slice(wordStart);
     if (visualLength(aligned) >= 4) tail = aligned;
   }
+  // For a clipped Chinese sentence, prefer the last complete clause over
+  // dangling punctuation or a fragment of a parenthetical aside.
+  if (/\p{Script=Han}/u.test(title) && /[，。；！？、（）]/u.test(body)) {
+    const clause = /[，。；！？、（]\s*([^，。；！？、（）]+)[。！？）]*$/u.exec(body)?.[1];
+    if (clause && visualLength(clause) >= 6 && !/[\w.-]{2}/.test(body.slice(0, body.indexOf(clause)))) {
+      tail = '…' + clause;
+    }
+  }
   return head + tail;
 }
 
@@ -62,8 +70,28 @@ export function fitOverviewTitles(titles: string[], width: number): string[] {
   return fitted;
 }
 
+/** Only condense recognisable requests. Keep the original, redacted prompt
+ * on the session for search and inspection. */
+function requestTitle(text: string): string {
+  if (!/\p{Script=Han}/u.test(text)) return text;
+  const task = text
+    .replace(/^(?:(?:请|麻烦|劳烦|能否)?你?(?:帮我|帮忙)|(?:请|麻烦|劳烦)你?(?=全面|整体|仔细|review|审查|检查|分析|优化|修复|重构))\s*/iu, '')
+    .replace(/[，,。！!\s]*(?:谢谢|感谢)你?[了啦]?[！!。]*$/u, '')
+    .trim() || text;
+  const action = /^(全面|整体|仔细)?\s*(review|审查|检查|分析|优化|修复|重构)\s*(?:一下|下)?\s*(?:这个|该)?\s*([\w.-]+)\s*(?:仓库|项目|文件|模块)(?:[，,。！!：:]\s*(.*))?$/iu.exec(task);
+  if (!action) return task;
+  const [, scope, verb, name, rest] = action;
+  const heading = name + ' · ' + (scope ?? '') + (verb.toLowerCase() === 'review' ? '审查' : verb);
+  if (!rest) return heading;
+  // A generic follow-up adds no identifier. Keep explicit filenames,
+  // error codes and constraints even when they follow a broad prompt.
+  const generic = /^(?:看看|看一下|看下)?有哪些(?:能(?:够)?|可以)?(?:改进|优化)(?:的点|的地方|空间)?[！!？?。]*(?:[（(]比如[^#./\d]*[）)])?$/u;
+  return generic.test(rest) ? heading : heading + ' · ' + rest;
+}
+
 /** Keep task/file identity instead of spending the heading on parent paths. */
-export function compactSessionTitle(title: string | undefined, cwd?: string): string {
+export function compactSessionTitle(title: string | undefined, cwd?: string, label?: string): string {
+  if (label) return sanitizeTerminalText(label);
   if (!title) return '';
   const directory = sanitizeTerminalText(cwd ?? '').replace(/\/+$/, '');
   let clean = sanitizeTerminalText(title);
@@ -79,5 +107,5 @@ export function compactSessionTitle(title: string | undefined, cwd?: string): st
     (_match, _quote: string, value: string) => shorten(value));
   clean = clean.replace(/(?<![\w/:])(?:~\/|\/)[^\s"'`<>，。；：！？、,;:!?()[\]{}]+/gu,
     (value) => shorten(value));
-  return clean.replace(/^[\s,，:：]+/, '').replace(/\s+/g, ' ').trim();
+  return requestTitle(clean.replace(/^[\s,，:：]+/, '').replace(/\s+/g, ' ').trim());
 }
