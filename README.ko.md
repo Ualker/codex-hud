@@ -163,7 +163,7 @@ codex-hud --self-check       # 환경 진단 실행
 |------|--------|------|
 | `CODEX_HUD_HEIGHT_AUTO` | 자동 높이: `1`, 명시 높이: `0` | 좁은 pane에서 최대 3행 추가 |
 | `CODEX_HUD_HEIGHT_MIN` | `auto` | 레이아웃별 하한 또는 지정한 행 수 |
-| `CODEX_HUD_HEIGHT_MAX` | `12` | 자동 모드 최대 높이 |
+| `CODEX_HUD_HEIGHT_MAX` | `12` | 자동 모드 최대 높이. 가능한 경우 Codex에 4줄, 구분선에 1줄을 남깁니다 |
 | `CODEX_HUD_AUTO_ATTACH` | `0` | Codex 인수가 있어도 같은 디렉토리에서 가장 오래된 연결 해제 세션부터 재사용 (연결 중이거나 예약된 세션 제외) |
 | `CODEX_HUD_ALTERNATE_SCREEN` | `0` | codex 패인의 tmux alternate-screen |
 | `CODEX_HUD_BIND_TOGGLE` | `auto` | 기존 tmux `Prefix+H` 키 설정을 유지합니다. `1`은 덮어쓰기를 허용하고 `0`은 설치를 건너뜁니다 |

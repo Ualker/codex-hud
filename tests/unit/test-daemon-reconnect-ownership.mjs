@@ -35,17 +35,30 @@ for (const [i, cid] of order.entries()) {
 selection(current, order[2], next + 50_000, 'thread/start', 'new-root', 8);
 
 const witness = new Map([[clients[0].pid, new Set([roots[0]])]]);
+const selector = new SessionFinder();
+selector.annotateCandidates = async ([{ threadId }]) => [{
+  isSubagent: threadId === 'child', rank: threadId === 'side' ? 0 : 2,
+}];
 const pair = (previous, book = current, items = clients, at = next, evidence = witness) =>
-  mapReconnectedClients(items, book.connections, previous, at, evidence);
+  mapReconnectedClients(items, book.connections, previous, at, events => selector.selectConnectionEvent(events), evidence);
 const expected = new Map(clients.map((client, i) => [client.pid, order[i]]));
-assert.equal(pair([cold(first)], current, clients, next, new Map()).size, 6,
+assert.equal((await pair([cold(first)], current, clients, next, new Map())).size, 6,
   'a missing connect line cannot claim the last remaining connection');
-assert.deepEqual(pair([cold(first)]), expected, 'seven reordered, simultaneous resumes with one legacy TUI transcript');
+assert.deepEqual(await pair([cold(first)]), expected, 'seven reordered, simultaneous resumes with one legacy TUI transcript');
+const withSide = cold(first);
+selection(withSide, 80, start + 10_000, 'thread/fork', 'side', 2);
+selection(withSide, 80, start + 11_000, 'turn/start', 'side', 3);
+selection(withSide, 81, start + 15_000, 'thread/fork', 'child', 2);
+assert.deepEqual(await pair([cold(withSide)]), expected,
+  'both transcript and exact reconnects follow the same root after a transient side turn or child');
+selection(withSide, 80, start + 12_000, 'thread/fork', 'saved-fork', 4);
+assert.equal((await pair([cold(withSide)])).has(clients[0].pid), false,
+  'a persisted fork supersedes the old root even when an old transcript mentions it');
 assert.equal(cold(current).connections.get(order[2]).initial.threadId, roots[2],
   'the reconnect anchor survives a turn that compacts its resume and a later /new');
 assert.equal(current.connections.get(order[2]).events.at(-1).threadId, 'new-root');
 const reused = [{ ...clients[0], startMs: clients[0].startMs + 1000 }, ...clients.slice(1)];
-assert.equal(pair([first], current, reused).has(clients[0].pid), false, 'old selection predates reused PID');
+assert.equal((await pair([first], current, reused)).has(clients[0].pid), false, 'old selection predates reused PID');
 
 current.pairOwners(clients, expected, new Set());
 const restored = cold(current);
@@ -55,14 +68,14 @@ const third = new DaemonLedger('202');
 const again = next + 120_000;
 for (const [i, cid] of order.entries()) selection(third, 10 + i, again + 2000, 'thread/resume',
   current.connections.get(cid).events.at(-1).threadId, 5);
-const latest = pair([first, restored], third, clients, again);
+const latest = await pair([first, restored], third, clients, again);
 assert.deepEqual(latest, new Map(clients.map((client, i) => [client.pid, 10 + i])),
   'a later generation carries its proved /new through a second daemon restart');
 selection(third, 99, again + 2000, 'thread/resume', roots[0], 5);
-assert.equal(pair([restored], third, clients, again).has(clients[0].pid), false, 'duplicate resume is ambiguous');
+assert.equal((await pair([restored], third, clients, again)).has(clients[0].pid), false, 'duplicate resume is ambiguous');
 const manual = new DaemonLedger('203');
 selection(manual, 3, again + 600_000, 'thread/resume', roots[0], 9);
-assert.equal(pair([restored], manual, clients, again).size, 0, 'late first request is a manual resume');
+assert.equal((await pair([restored], manual, clients, again)).size, 0, 'late first request is a manual resume');
 
 // Ingestion can advance during an async metadata lookup. Only the cursor
 // paired with the events that actually selected the visible root may escape.

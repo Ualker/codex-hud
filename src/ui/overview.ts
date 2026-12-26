@@ -38,7 +38,11 @@ export class OverviewView {
   selectedId?: string;
   search = '';
   editor?: LineEditor;
-  searchPickedId?: string;
+  private searchPick?: { query: string; id?: string };
+
+  get searchPickedId(): string | undefined {
+    return this.searchPick?.query === this.query ? this.searchPick.id : undefined;
+  }
   private rows: SessionOverviewItem[] = [];
   private order?: { scope: string; anchor?: string; localAt?: number };
   private observed?: SessionOverview;
@@ -68,7 +72,7 @@ export class OverviewView {
     this.selectedId = this.peers.selectedId;
     this.peers = undefined;
     this.editor = undefined;
-    this.searchPickedId = undefined;
+    this.searchPick = undefined;
   }
 
   restore(session: string | undefined, receipts: unknown): void {
@@ -203,7 +207,7 @@ export class OverviewView {
       const current = this.searchPickedId && rows.some(r => r.id === this.searchPickedId)
         ? this.searchPickedId
         : (this.query.trim() ? rows[0]?.id : selectedSession(rows, undefined, self)?.id);
-      this.searchPickedId = moveSelection(rows, current, delta);
+      this.searchPick = { query: this.query, id: moveSelection(rows, current, delta) };
       return;
     }
     const rows = filteredSessions(this.rows, filter, this.query, this.selectedId);
@@ -221,16 +225,12 @@ export class OverviewView {
   finishSearch(save: boolean, filter: OverviewFilter): void {
     if (save && this.editor) {
       this.search = this.editor.value.trim();
-      const matches = this.search ? filteredSessions(this.rows, filter, this.search) : [];
-      if (!this.search) {
-        this.selectedId = undefined;
-      } else if (this.searchPickedId && matches.some(row => row.id === this.searchPickedId)) {
-        this.selectedId = this.searchPickedId;
-      } else {
-        this.selectedId = matches[0]?.id;
-      }
+      const matches = filteredSessions(this.rows, filter, this.search);
+      this.selectedId = this.searchPickedId && matches.some(row => row.id === this.searchPickedId)
+        ? this.searchPickedId
+        : this.search ? matches[0]?.id : undefined;
     }
-    this.searchPickedId = undefined;
+    this.searchPick = undefined;
     this.editor = undefined;
   }
 

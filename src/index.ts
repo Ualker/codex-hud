@@ -212,6 +212,7 @@ const overviewView = new OverviewView(() => showUiNotice('Read status not saved 
 const currentFilter = () => overviewView.peersOnly ? 'attention' : uiPreferences.filter;
 let uiNotice: string | undefined;
 let uiNoticeUntil = 0;
+let pendingAttention: { snapshot: SessionOverview; delta: 1 | -1; until: number } | undefined;
 let preferenceSave = Promise.resolve();
 function persistUi(confirmation?: string): void {
   uiPreferences = { ...uiPreferences, mode: overviewView.peersOnly ? 'single' : displayMode,
@@ -232,6 +233,7 @@ function showUiNotice(message: string): void {
 }
 
 function toggleDisplayMode(): void {
+  pendingAttention = undefined;
   noteWakeSignal();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
   overviewHiddenAt = displayMode === 'single' ? Date.now() : 0;
@@ -1091,7 +1093,8 @@ function observeNotifications(data: HudData): void {
     {
       'approval-needed': data.turnActivity?.phase === 'awaiting-approval',
       'turn-interrupted': data.turnActivity?.phase === 'interrupted',
-      'limit-reached': rateLimitAlertKind(data.rateLimits, Date.now()) !== null,
+      'limit-reached': accountQuota.hasAttempted()
+        ? rateLimitAlertKind(data.rateLimits, Date.now()) !== null : undefined,
       'turn-completed': isCompletedTurnNotifiable(
         data.turnActivity?.phase,
         lastTurnMs
@@ -1285,6 +1288,22 @@ function paintFrame(): HudData {
   if (renderTimer) clearTimeout(renderTimer);
   renderTimer = undefined;
   const data = collectData();
+  // A row can acquire a title one pass before its status. Retry n/N once
+  // after the view has ordered the new rows, before painting the selection.
+  if (pendingAttention && data.overview && overviewCache.get() !== pendingAttention.snapshot) {
+    const { delta, until } = pendingAttention;
+    pendingAttention = undefined;
+    if (Date.now() < until) {
+      if (overviewView.moveAttention(currentFilter(), currentOverviewRowId(), delta)) {
+        data.overviewSelectionId = overviewView.selectedId;
+        uiNoticeUntil = 0;
+        data.uiNotice = undefined;
+      } else {
+        uiNotice = data.uiNotice = data.overview.sessions.some(row => row.refreshing)
+          ? 'Still updating · n/N to retry' : 'No pending items in this view';
+      }
+    }
+  }
   const { wantedRows, height } = renderToStdout(data);
   finishRolloutPaint?.();
   finishRolloutPaint = undefined;
@@ -1309,16 +1328,9 @@ function renderNow(): void {
 
 function editLine(action: Exclude<LineEditorAction, 'switch'>): void {
   if (action === 'shutdown') { void shutdown(); return; }
-  if ((action === 'up' || action === 'down') && overviewView.editor) {
-    overviewView.move(currentFilter(), currentOverviewRowId(), action === 'down' ? 1 : -1);
-    renderNow();
-    return;
-  }
-  if (action && action !== 'up' && action !== 'down' && overviewView.editor) {
+  if (action && overviewView.editor) {
     overviewView.finishSearch(action === 'save', currentFilter());
-  } else if (!action && overviewView.editor) {
-    overviewView.searchPickedId = undefined;
-  } else if (action && action !== 'up' && action !== 'down' && labelEditor) {
+  } else if (action && labelEditor) {
     if (action === 'save') {
       uiPreferences = normalizePreferences({ ...uiPreferences, label: labelEditor.value });
       persistUi('Label saved');
@@ -1354,13 +1366,19 @@ function overviewKey(input: string, direction: number): boolean {
     showUiNotice(`Group: ${uiPreferences.group}`);
     return true;
   } else if (input === '/') {
-    overviewView.searchPickedId = undefined;
-    overviewView.editor = new LineEditor(overviewView.search, { verticalNav: true });
+    overviewView.editor = new LineEditor(overviewView.search, delta =>
+      overviewView.move(currentFilter(), currentOverviewRowId(), delta));
   } else if (direction) {
     overviewView.move(currentFilter(), currentOverviewRowId(), direction);
   } else if (input === 'n' || input === 'N') {
-    if (!overviewView.moveAttention(currentFilter(), currentOverviewRowId(), input === 'n' ? 1 : -1)) {
-      showUiNotice('No pending items in this view');
+    const delta = input === 'n' ? 1 : -1;
+    if (!overviewView.moveAttention(currentFilter(), currentOverviewRowId(), delta)) {
+      const snapshot = overviewCache.get();
+      if (snapshot.sessions.some(row => row.refreshing)) {
+        showUiNotice('Checking for pending items…');
+        pendingAttention = { snapshot, delta, until: uiNoticeUntil };
+        scheduleOverviewRefresh();
+      } else showUiNotice('No pending items in this view');
       return true;
     }
   } else if (['\r', '\n', 'p', 'm'].includes(input.toLowerCase())) {
@@ -1416,6 +1434,7 @@ function cycleToolText(): void {
 
 function setupKeyListener(): void {
   const handleKey = (input: string): void => {
+    pendingAttention = undefined;
     // Raw mode suppresses the terminal's SIGINT; handle Ctrl+C explicitly so
     // the pane stays killable and the cursor is restored on the way out.
     if (input.includes('\u0003')) {
@@ -1516,6 +1535,7 @@ function setupKeyListener(): void {
     edited: editLine,
     key: handleKey,
     mouse: ({ click, wheel }) => {
+      pendingAttention = undefined;
       if (click === 'view') toggleDisplayMode();
       else if (click === 'help') handleKey('?');
       else if (click === 'attention') handleKey('f');

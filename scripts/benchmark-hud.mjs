@@ -23,6 +23,7 @@ for(const key of Object.keys(process.env))if(key.startsWith('CODEX_HUD_'))delete
 process.env.NO_COLOR='1';
 const {renderToStdout,invalidateRenderedFrame}=await import(pathToFileURL(path.join(build,'render/index.js')));
 const {RolloutParser}=await import(pathToFileURL(path.join(build,'collectors/rollout.js')));
+const {AgentActivityCollector}=await import(pathToFileURL(path.join(build,'collectors/agent-activity.js')));
 const now=Date.parse('2026-09-26T00:00:00Z'),at=new Date(now);
 const calls=Array.from({length:6},(_,i)=>({id:`call-${i}`,name:'exec_command',status:'running',timestamp:at,summary:'npm test -- workspace',workdir:'/work/hud'}));
 const data={config:{model:'gpt-6-astra',sandbox_mode:'danger-full-access'},git:{isGitRepo:true,branch:'review',isDirty:true},
@@ -69,6 +70,16 @@ try {
  report.logs={readers:4,bytes:fs.statSync(file).size,coldMs:Math.round(coldMs),unchangedMs:Number(warmMs.toFixed(2)),cpuMs:(used.user+used.system)/1000,
   eventLoopP95Ms:Number((delayMonitor.percentile(95)/1e6).toFixed(2)),eventLoopMaxMs:Number((delayMonitor.max/1e6).toFixed(2)),
   rssDeltaMiB:Math.round((process.memoryUsage().rss-rssBefore)/1048576),rssMiB:Math.round(process.memoryUsage().rss/1048576)};
+ // Separately measure the bound root's lifecycle validation. Overview
+ // readers do not do this second pass and their historical metric stays comparable.
+ const agent = new AgentActivityCollector({inactivityTimeoutMs:900000});
+ agent.setRootSession({path:file,sessionId:'root',timestamp:at,modifiedAt:at,size:fs.statSync(file).size});
+ const startAgent=performance.now();
+ const activity=await agent.collect();
+ if(activity.rootTrackingError)throw new Error('The benchmark root did not validate');
+ const firstAgent=performance.now();
+ await agent.collect();
+ report.agents={coldMs:Number((firstAgent-startAgent).toFixed(2)),unchangedMs:Number((performance.now()-firstAgent).toFixed(2))};
 }finally{fs.rmSync(dir,{recursive:true,force:true});}
 report.subprocesses=subprocesses;
 console.log(JSON.stringify(report,null,2));

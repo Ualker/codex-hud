@@ -6,6 +6,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 FAKE_TMUX_DIR="$SCRIPT_DIR/fake-tmux"
 
 export PATH="$FAKE_TMUX_DIR:$PATH"
+TEST_ROOT=$(mktemp -d)
+trap 'rm -rf "$TEST_ROOT"' EXIT
 
 run_case() {
   local width="$1"
@@ -21,7 +23,7 @@ run_case() {
   local stored_main="${11}"
 
   local log_file
-  log_file="$(mktemp)"
+  log_file="$(mktemp "$TEST_ROOT/log.XXXXXX")"
 
   export TMUX_LOG_FILE="$log_file"
   export TMUX_MAIN_PANE_ID="%1"
@@ -49,12 +51,12 @@ run_case() {
   "$ROOT_DIR/bin/codex-hud-resize" "session-1"
 
   if [[ "$main_in_mode" == "1" ]]; then
-    if grep -q "@codex_hud_height=" "$log_file"; then
+    if grep -q 'set-option .*@codex_hud_height ' "$log_file"; then
       echo "Expected no resize/update when main pane is in copy-mode, log:" >&2
       cat "$log_file" >&2
       exit 1
     fi
-    if grep -q "@codex_hud_base_height=" "$log_file"; then
+    if grep -q 'set-option .*@codex_hud_base_height ' "$log_file"; then
       echo "Expected no adaptive base update when main pane is in copy-mode, log:" >&2
       cat "$log_file" >&2
       exit 1
@@ -68,18 +70,18 @@ run_case() {
   fi
 
   if [[ "$adaptive_setting" == "1" ]]; then
-    if ! grep -q "@codex_hud_base_height=${expected_base}" "$log_file"; then
+    if ! grep -Eq "set-option -q -t %2 @codex_hud_base_height $expected_base;" "$log_file"; then
       echo "Expected adaptive base ${expected_base} for ${window_height} rows, log:" >&2
       cat "$log_file" >&2
       exit 1
     fi
-  elif grep -q "@codex_hud_base_height=" "$log_file"; then
+  elif grep -q 'set-option .*@codex_hud_base_height ' "$log_file"; then
     echo "Did not expect a fixed-height session to rewrite its base, log:" >&2
     cat "$log_file" >&2
     exit 1
   fi
 
-  if ! grep -q "@codex_hud_height=${expected}" "$log_file"; then
+  if ! grep -Eq "set-option -q -t %2 @codex_hud_height $expected([ ;]|$)" "$log_file"; then
     echo "Expected height ${expected} for width ${width}, log:" >&2
     cat "$log_file" >&2
     exit 1
@@ -124,7 +126,8 @@ run_case 70 60 5 5 5 "0" "0" "" "0" "1" "%9"
 # (non-adaptive) ignores it.
 export TMUX_FIT_HEIGHT="9"
 run_case 50 60 5 10 9 "1" "1" "" "0" "1" "%1"
-run_case 120 10 5 5 8 "1" "1" "" "0" "1" "%1"
+run_case 120 10 5 5 5 "1" "1" "" "0" "1" "%1"
+run_case 50 5 5 5 1 "1" "1" "" "0" "1" "%1"
 export TMUX_FIT_HEIGHT="30"
 run_case 120 60 5 10 12 "1" "1" "" "0" "1" "%1"
 export TMUX_FIT_HEIGHT="2"
@@ -132,6 +135,7 @@ run_case 120 60 5 10 5 "1" "1" "" "0" "1" "%1"
 run_case 120 60 5 10 2 "1" "1" "" "0" "1" "%1" auto
 export TMUX_MANUAL_HEIGHT="8"
 run_case 120 60 5 10 8 "1" "1" "" "0" "1" "%1" auto
+run_case 120 10 5 5 8 "1" "1" "" "0" "1" "%1" auto
 unset TMUX_MANUAL_HEIGHT
 export TMUX_FIT_HEIGHT="9"
 run_case 70 60 5 5 5 "0" "0" "" "0" "1" "%1"
@@ -139,11 +143,11 @@ unset TMUX_FIT_HEIGHT
 
 # A fitted size above the physical limit is clipped by tmux. Treating
 # that clip as a drag would keep it pinned after enlarging the terminal.
-export TMUX_LOG_FILE="$(mktemp)"
+export TMUX_LOG_FILE="$TEST_ROOT/clip.log"
 export TMUX_HEIGHT=9 TMUX_PANE_HEIGHT=8 TMUX_WINDOW_HEIGHT=10
 "$ROOT_DIR/bin/codex-hud-resize" "session-1" pane-resized
-grep -q '^@codex_hud_height=8$' "$TMUX_LOG_FILE"
-if grep -q '@codex_hud_manual_height' "$TMUX_LOG_FILE"; then
+grep -Eq 'set-option -q -t %2 @codex_hud_height 8( |$)' "$TMUX_LOG_FILE"
+if grep -q 'set-option .*@codex_hud_manual_height ' "$TMUX_LOG_FILE"; then
   echo "A physical height clamp must not be recorded as a drag" >&2
   exit 1
 fi

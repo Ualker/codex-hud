@@ -130,7 +130,7 @@ function readProcessArgument(command: string, start: number): ProcessArgument | 
 const globalValueOptions = new Set([
   '-m', '--model', '-p', '--profile', '-C', '--cd', '--remote', '--remote-auth-token-env',
   '-i', '--image', '--local-provider', '--add-dir', '-a', '--ask-for-approval', '-s', '--sandbox',
-  '--output-last-message', '-c', '--config', '--enable', '--disable',
+  '--env', '--output-last-message', '-c', '--config', '--enable', '--disable',
 ]);
 const appServerValueOptions = new Set([
   '--listen', '--startup-client-info', '--cloud-skills-snapshot', '--code-mode-host',
@@ -243,6 +243,10 @@ export function readCodexInvocation(command: string): {
   for (let arg; (arg = readProcessArgument(command, position));) {
     position = arg.end;
     if (arg.value === '--') break;
+    if (subcommand === null && ['-h', '--help', '-V', '--version'].includes(arg.value)) {
+      subcommand = 'help';
+      break;
+    }
     if (!arg.value.startsWith('-')) {
       if (subcommand !== null) break;
       subcommand = arg.value;

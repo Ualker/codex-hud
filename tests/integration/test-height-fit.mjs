@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { applyPaneHeightMeasured } from '../../dist/collectors/pane-height.js';
 
 // Exercise the real renderer and tmux while the user is typing in Codex.
 // A late policy write and one failed resize must both recover without focus.
@@ -56,6 +57,15 @@ exec "$REAL_TMUX" "$@"
   assert.equal(pane(main, 'pane_active'), '1');
   tmux('send-keys', '-t', hud, 'C-c');
   await until(() => tmux('list-panes', '-t', session, '-F', '#{pane_id}') === main, 'renderer did not exit');
+  tmux('resize-window', '-t', session, '-y', '9');
+  const small = tmux('split-window', '-d', '-t', main, '-l', '2', '-P', '-F', '#{pane_id}', 'sleep 30');
+  set('pane', small);
+  process.env.TMUX_TMPDIR = root;
+  delete process.env.TMUX;
+  assert.deepEqual(await applyPaneHeightMeasured(session, small, 12, 2), { applied: true, actualRows: 4 });
+  assert.equal(pane(main, 'pane_height'), '4', 'automatic growth leaves room for typing');
+  assert.equal(pane(small, '@codex_hud_height'), '4');
+  assert.equal(pane(small, '@codex_hud_fit_height'), '12', 'remember the target for a taller window');
   console.log('test-height-fit: PASS (main focused, delayed registration, retry after failed resize)');
 } finally {
   try { tmux('kill-server'); } finally { fs.rmSync(root, { recursive: true, force: true }); }

@@ -42,10 +42,8 @@ BUILD_CANDIDATE=""
 BUILD_BACKUP_ROOT=""
 UPGRADE_ORIGINAL_HEAD=""
 BUILD_ARTIFACTS_ACTIVATED="0"
-BUILD_NEW_NODE_MODULES="0"
-BUILD_NEW_DIST="0"
-BUILD_HAD_NODE_MODULES="0"
-BUILD_HAD_DIST="0"
+BUILD_NODE_MODULES_ID=""
+BUILD_DIST_ID=""
 
 # Print functions (use printf so backslashes or leading dashes are never interpreted)
 error() { printf '%bError:%b %s\n' "$RED" "$NC" "$1" >&2; exit 1; }
@@ -308,23 +306,23 @@ build_local_checkout() {
 }
 
 restore_build_artifact() {
-    local name="$1"
-    local new_flag="$2"
-    local had_flag="$3"
+    local name="$1" staged_id="$2"
     local destination="$SCRIPT_DIR/$name"
     local backup="$BUILD_BACKUP_ROOT/$name"
+    local staged="$BUILD_CANDIDATE/$name"
 
-    if [[ "${!new_flag}" == "1" ]]; then
-        rm -rf "$destination" || return 1
-        printf -v "$new_flag" '%s' "0"
+    # A signal may run the EXIT trap immediately after any rename. Recover
+    # from the actual paths and the staged identity recorded before swapping.
+    [[ -n "$staged_id" ]] || return 0
+    if [[ ! -e "$staged" && ! -L "$staged" && ( -e "$destination" || -L "$destination" ) ]]; then
+        [[ "$(directory_identity "$destination")" == "$staged_id" ]] || return 1
+        mv "$destination" "$staged" || return 1
     fi
-    if [[ "${!had_flag}" == "1" ]]; then
+    if [[ -e "$backup" || -L "$backup" ]]; then
         # Never move a backup into an existing directory. A failed restore
         # must remain retryable, including when cleanup runs again on EXIT.
-        [[ -e "$backup" || -L "$backup" ]] || return 1
         [[ ! -e "$destination" && ! -L "$destination" ]] || return 1
         mv "$backup" "$destination" || return 1
-        printf -v "$had_flag" '%s' "0"
     fi
 }
 
@@ -333,8 +331,8 @@ rollback_build_artifacts() {
         return 0
     fi
     local status=0
-    restore_build_artifact node_modules BUILD_NEW_NODE_MODULES BUILD_HAD_NODE_MODULES || status=1
-    restore_build_artifact dist BUILD_NEW_DIST BUILD_HAD_DIST || status=1
+    restore_build_artifact node_modules "$BUILD_NODE_MODULES_ID" || status=1
+    restore_build_artifact dist "$BUILD_DIST_ID" || status=1
     return "$status"
 }
 
@@ -384,7 +382,7 @@ preserve_tracked_runtime_files() {
 }
 
 stage_build_artifacts() {
-    local target_commit="$1" dependencies="${2:-install}" deps_id dist_id
+    local target_commit="$1" dependencies="${2:-install}"
     if [[ ! -d "$BUILD_CANDIDATE/node_modules" || ! -f "$BUILD_CANDIDATE/dist/index.js" || ! -f "$BUILD_CANDIDATE/dist/namespace.js" ]]; then
         return 1
     fi
@@ -395,37 +393,24 @@ stage_build_artifacts() {
         node "$BUILD_CANDIDATE/scripts/build.mjs" check "$SCRIPT_DIR" "$BUILD_CANDIDATE" ||
             { warn "Build inputs or compiled files changed during staging. Retry the build."; return 1; }
     fi
-    deps_id=$(directory_identity "$BUILD_CANDIDATE/node_modules") || return 1
-    dist_id=$(directory_identity "$BUILD_CANDIDATE/dist") || return 1
+    BUILD_DIST_ID=$(directory_identity "$BUILD_CANDIDATE/dist") || return 1
 
     mkdir -p "$BUILD_BACKUP_ROOT" || return 1
     if [[ "$dependencies" == install ]]; then
+        BUILD_NODE_MODULES_ID=$(directory_identity "$BUILD_CANDIDATE/node_modules") || return 1
         if [[ -e "$SCRIPT_DIR/node_modules" || -L "$SCRIPT_DIR/node_modules" ]]; then
             mv "$SCRIPT_DIR/node_modules" "$BUILD_BACKUP_ROOT/node_modules" || return 1
-            BUILD_HAD_NODE_MODULES="1"
         fi
-        if ! mv "$BUILD_CANDIDATE/node_modules" "$SCRIPT_DIR/node_modules"; then
-            rollback_build_artifacts
-            return 1
-        fi
-        BUILD_NEW_NODE_MODULES="1"
+        mv "$BUILD_CANDIDATE/node_modules" "$SCRIPT_DIR/node_modules" || return 1
     fi
 
     if [[ -e "$SCRIPT_DIR/dist" || -L "$SCRIPT_DIR/dist" ]]; then
-        if ! mv "$SCRIPT_DIR/dist" "$BUILD_BACKUP_ROOT/dist"; then
-            rollback_build_artifacts
-            return 1
-        fi
-        BUILD_HAD_DIST="1"
+        mv "$SCRIPT_DIR/dist" "$BUILD_BACKUP_ROOT/dist" || return 1
     fi
-    if ! mv "$BUILD_CANDIDATE/dist" "$SCRIPT_DIR/dist"; then
-        rollback_build_artifacts
-        return 1
-    fi
-    BUILD_NEW_DIST="1"
+    mv "$BUILD_CANDIDATE/dist" "$SCRIPT_DIR/dist" || return 1
     if [[ -n "$target_commit" && "$(git -C "$SCRIPT_DIR" rev-parse HEAD)" != "$target_commit" ]]; then return 1; fi
-    if [[ "$dependencies" == install && "$(directory_identity "$SCRIPT_DIR/node_modules")" != "$deps_id" ]]; then return 1; fi
-    [[ "$(directory_identity "$SCRIPT_DIR/dist")" == "$dist_id" ]]
+    if [[ "$dependencies" == install && "$(directory_identity "$SCRIPT_DIR/node_modules")" != "$BUILD_NODE_MODULES_ID" ]]; then return 1; fi
+    [[ "$(directory_identity "$SCRIPT_DIR/dist")" == "$BUILD_DIST_ID" ]]
 }
 
 upgrade_checkout_transactionally() {

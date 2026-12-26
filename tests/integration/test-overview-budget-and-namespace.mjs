@@ -43,6 +43,15 @@ try {
   assert.equal(caughtUp.sessions[0].refreshing, false);
 
   for (let i = 0; i < 31; i++) add(`session-${i}`);
+  // The first read may finish at the deadline. No second parser may start
+  // until the next refresh, even if there are free slots in the batch.
+  let tick = now;
+  const limited = new OverviewCollector({ shared: false, now: () => (tick += 100) });
+  const deferred = await limited.refresh(['session-0']);
+  assert.equal(deferred.sessions.find(row => row.id === 'session-0').turnActivity.phase, 'thinking');
+  assert.equal(limited.getDiagnostics().parsedLastRefresh, 1);
+  assert.equal(deferred.sessions.filter(row => row.refreshing).length, 31);
+
   const observed = new Set();
   for (let i = 0; i < 8; i++) {
     now += 5001;

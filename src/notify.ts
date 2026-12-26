@@ -53,7 +53,8 @@ export interface NotifyContext {
   lastTurnError?: { code?: string; message?: string };
 }
 
-export type NotifyStates = Record<HudNotifyEvent, boolean>;
+/** Undefined means this collector has no observation yet. */
+export type NotifyStates = Record<HudNotifyEvent, boolean | undefined>;
 
 const EVENT_NAMES: readonly HudNotifyEvent[] = [
   'approval-needed',
@@ -127,14 +128,7 @@ function eventScope(event: HudNotifyEvent, context: NotifyContext): string {
 export class HudNotifier {
   private readonly command: string | undefined;
   private readonly run: (command: string, payload: string) => Promise<void>;
-  private seeded = false;
-  private lastState: NotifyStates = {
-    'approval-needed': false,
-    'turn-interrupted': false,
-    'limit-reached': false,
-    'turn-completed': false,
-    'turn-failed': false,
-  };
+  private lastState: Partial<NotifyStates> = {};
   private lastScopes: Partial<Record<HudNotifyEvent, string>> = {};
   private lastFiredScopes: Partial<Record<HudNotifyEvent, string>> = {};
   private lastFiredMs: Partial<Record<HudNotifyEvent, number>> = {};
@@ -152,17 +146,10 @@ export class HudNotifier {
    * seeds the new baseline instead of reading the switch as transitions.
    */
   reset(): void {
-    this.seeded = false;
     this.lastFiredMs = {};
     this.lastFiredScopes = {};
     this.lastScopes = {};
-    this.lastState = {
-      'approval-needed': false,
-      'turn-interrupted': false,
-      'limit-reached': false,
-      'turn-completed': false,
-      'turn-failed': false,
-    };
+    this.lastState = {};
   }
 
   /**
@@ -176,16 +163,18 @@ export class HudNotifier {
   ): HudNotifyEvent[] {
     const fired: HudNotifyEvent[] = [];
     try {
-      const previous = this.lastState;
-      const wasSeeded = this.seeded;
-      this.lastState = { ...states };
-      this.seeded = true;
       for (const event of EVENT_NAMES) {
+        // Quota can settle later than the turn. Its first read establishes
+        // only its own baseline and never delays an approval or completion.
+        const active = states[event];
+        if (active === undefined) continue;
+        const previous = this.lastState[event];
+        this.lastState[event] = active;
         const scope = eventScope(event, context);
         const scopeChanged = scope !== this.lastScopes[event];
         this.lastScopes[event] = scope;
-        if (!this.command || !wasSeeded) continue;
-        if (!states[event] || (previous[event] && !scopeChanged)) {
+        if (!this.command || previous === undefined) continue;
+        if (!active || (previous && !scopeChanged)) {
           continue;
         }
         const firedAt = this.lastFiredMs[event];

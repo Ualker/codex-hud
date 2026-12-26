@@ -1,6 +1,4 @@
-import { colors, theme, truncate, truncateAnsi, truncateStart, sanitizeTerminalText, visualLength } from './colors.js';
-
-const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+import { colors, theme, truncate, truncateAnsi, truncateStart, sanitizeTerminalText, segmentGraphemes, visualLength } from './colors.js';
 
 export function renderLabelEditor(draft: string, width: number, height = 4, cursor?: number): string[] {
   // The editable tail and caret need the full row, even in a two-line
@@ -12,7 +10,7 @@ export function renderLabelEditor(draft: string, width: number, height = 4, curs
   if (cursor === undefined) {
     renderedText = truncateStart(safe, available) + theme.info('|');
   } else {
-    const parts = [...segmenter.segment(safe)].map(part => part.segment);
+    const parts = segmentGraphemes(safe);
     const pos = Math.max(0, Math.min(cursor, parts.length));
     const before = parts.slice(0, pos).join('');
     const after = parts.slice(pos).join('');

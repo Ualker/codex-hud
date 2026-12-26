@@ -112,10 +112,16 @@ function makeData({ agentCount = 0, planSteps = 0 } = {}) {
   };
 }
 
-const render = (data, maxLines) =>
-  renderHud(data, { width: WIDTH, showDetails: true, layout, maxLines }).map(
-    stripAnsi
-  );
+function render(data, maxLines) {
+  // Use the fixture's clock even if the runner is descheduled mid-frame.
+  const realNow = Date.now;
+  Date.now = () => now;
+  try {
+    return renderHud(data, { width: WIDTH, showDetails: true, layout, maxLines }).map(stripAnsi);
+  } finally {
+    Date.now = realNow;
+  }
+}
 
 // The running-tool row used to replace the turn row at every height, including
 // heights with rows to spare: a seven-row pane rendered five rows and still
@@ -236,7 +242,7 @@ const render = (data, maxLines) =>
   const tool = lines.find((line) => line.includes('exec_command'));
   if (tool) {
     assert.match(tool, /^▲/, 'a visible suspended tool uses the fixed pause marker');
-    assert.doesNotMatch(tool, /^[●·]/, 'no spinner frame remains');
+    assert.doesNotMatch(tool, /^[●○]/, 'no spinner frame remains');
   }
 }
 

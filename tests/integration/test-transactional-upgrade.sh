@@ -141,6 +141,22 @@ if [[ "${FAKE_MV_FAIL:-}" == recovery && "$1" == */backup/node_modules ]]; then
   echo 'simulated recovery failure' >&2
   exit 44
 fi
+# Return control to Bash with a signal pending between rename and the
+# next installer statement. Only the private installer runs this stub.
+if [[ -n "${INTERRUPT_AT:-}" ]]; then
+  if [[ "$2" == */backup/* ]]; then
+    point="backup/${2##*/}"
+  elif [[ "$1" == */candidate/* ]]; then
+    point="activate/${1##*/}"
+  else
+    point=""
+  fi
+  if [[ "$point" == "$INTERRUPT_AT" ]]; then
+    /bin/mv "$@" || exit 1
+    kill -s "${INTERRUPT_SIGNAL:?}" "$PPID"
+    exit 0
+  fi
+fi
 exec /bin/mv "$@"
 EOF_MV
 chmod +x "$FAKE_BIN/mv"
@@ -164,7 +180,7 @@ run_failure_case() {
   set +e
   (
     cd "$checkout"
-    HOME="$HOME_DIR/$case_name" \
+    HOME="$HOME_DIR/$case_name" XDG_CONFIG_HOME="$HOME_DIR/$case_name/.config" \
       ZDOTDIR="$HOME_DIR/$case_name" \
       SHELL=/bin/bash \
       PATH="$FAKE_BIN:$PATH" \
@@ -223,7 +239,7 @@ for failure in activation recovery; do
   set +e
   (
     cd "$checkout"
-    HOME="$HOME_DIR/$case_name" ZDOTDIR="$HOME_DIR/$case_name" SHELL=/bin/bash \
+    HOME="$HOME_DIR/$case_name" XDG_CONFIG_HOME="$HOME_DIR/$case_name/.config" ZDOTDIR="$HOME_DIR/$case_name" SHELL=/bin/bash \
       PATH="$FAKE_BIN:$PATH" NPM_LOG="$NPM_LOG" FAKE_MV_FAIL="$failure" ./install.sh --upgrade
   ) > "$TEST_ROOT/$case_name.log" 2>&1
   status=$?
@@ -253,7 +269,7 @@ SUCCESS_CHECKOUT="$TEST_ROOT/success"
 prepare_checkout "$SUCCESS_CHECKOUT"
 (
   cd "$SUCCESS_CHECKOUT"
-  HOME="$HOME_DIR/success" \
+  HOME="$HOME_DIR/success" XDG_CONFIG_HOME="$HOME_DIR/success/.config" \
     ZDOTDIR="$HOME_DIR/success" \
     SHELL=/bin/bash \
     PATH="$FAKE_BIN:$PATH" \
@@ -286,7 +302,7 @@ fi
 # output. Force this ordering even on filesystems with coarse timestamps.
 (
   cd "$SUCCESS_CHECKOUT"
-  export HOME="$HOME_DIR/success" PATH="$FAKE_BIN:$PATH" NPM_LOG
+  export HOME="$HOME_DIR/success" XDG_CONFIG_HOME="$HOME_DIR/success/.config" PATH="$FAKE_BIN:$PATH" NPM_LOG
   touch -t 203001010000 src/index.ts
   before="$(wc -l < "$NPM_LOG")"
   ./install.sh --ensure-runtime
@@ -313,7 +329,7 @@ prepare_checkout "$TRACKED_TARGET_CHECKOUT"
 set +e
 (
   cd "$TRACKED_TARGET_CHECKOUT"
-  HOME="$HOME_DIR/tracked-target" \
+  HOME="$HOME_DIR/tracked-target" XDG_CONFIG_HOME="$HOME_DIR/tracked-target/.config" \
     ZDOTDIR="$HOME_DIR/tracked-target" \
     SHELL=/bin/bash \
     PATH="$FAKE_BIN:$PATH" \
@@ -368,7 +384,7 @@ COLLISION_ORIGINAL_HEAD="$(git -C "$COLLISION_CHECKOUT" rev-parse HEAD)"
 set +e
 (
   cd "$COLLISION_CHECKOUT"
-  HOME="$HOME_DIR/untracked-collision" \
+  HOME="$HOME_DIR/untracked-collision" XDG_CONFIG_HOME="$HOME_DIR/untracked-collision/.config" \
     ZDOTDIR="$HOME_DIR/untracked-collision" \
     SHELL=/bin/bash \
     PATH="$FAKE_BIN:$PATH" \
@@ -418,6 +434,35 @@ if [[ "$install_runs" -ne 9 || "$build_runs" -ne 8 ]]; then
   exit 1
 fi
 
+# Interrupted activation must restore both originals even if the latest
+# rename was successful. A retry must not leave a nested copy of either tree.
+for point in backup/node_modules activate/node_modules backup/dist activate/dist; do
+  case_name="interrupted-${point/\//-}"
+  checkout="$TEST_ROOT/$case_name"
+  git clone --quiet "$REMOTE" "$checkout"
+  prepare_checkout "$checkout"
+  signal=TERM expected=143
+  if [[ "$point" == activate/* ]]; then signal=HUP expected=129; fi
+  status=0
+  (
+    cd "$checkout"
+    HOME="$HOME_DIR/$case_name" XDG_CONFIG_HOME="$HOME_DIR/$case_name/.config" \
+      ZDOTDIR="$HOME_DIR/$case_name" SHELL=/bin/bash PATH="$FAKE_BIN:$PATH" \
+      NPM_LOG="$TEST_ROOT/$case_name.npm.log" INTERRUPT_AT="$point" INTERRUPT_SIGNAL="$signal" \
+      ./install.sh --upgrade
+  ) > "$TEST_ROOT/$case_name.log" 2>&1 || status=$?
+  if [[ "$status" != "$expected" ]]; then
+    echo "expected status $expected after $signal at $point, got $status" >&2
+    cat "$TEST_ROOT/$case_name.log" >&2
+    exit 1
+  fi
+  [[ "$(cat "$checkout/dist/commit")" == old-build ]]
+  [[ "$(cat "$checkout/node_modules/commit")" == old-dependencies ]]
+  [[ "$(cat "$checkout/node_modules/tracked.txt")" == tracked-dependency-v2 ]]
+  [[ ! -e "$checkout/node_modules/node_modules" && ! -e "$checkout/dist/dist" ]]
+  [[ -z "$(find "$checkout/.cache" -name '.codex-hud-update-*' -print)" ]]
+done
+
 # Pause A between swapping its dependencies and activating dist. A second
 # upgrade sees a newer upstream. A sync must also wait for that same checkout.
 checkout="$TEST_ROOT/concurrent"
@@ -427,7 +472,7 @@ gate="$TEST_ROOT/activation"
 mkdir "$gate"
 run_writer() (
   cd "$checkout"
-  export HOME="$HOME_DIR/concurrent" ZDOTDIR="$HOME_DIR/concurrent" SHELL=/bin/bash
+  export HOME="$HOME_DIR/concurrent" XDG_CONFIG_HOME="$HOME_DIR/concurrent/.config" ZDOTDIR="$HOME_DIR/concurrent" SHELL=/bin/bash
   export PATH="$FAKE_BIN:$PATH" NPM_LOG="$gate/npm.log"
   bash -x ./install.sh "$1"
 )
@@ -464,4 +509,4 @@ newest=$(git -C "$PUBLISHER" rev-parse HEAD)
 [[ "$(cat "$checkout/dist/commit")" == "$newest" && "$(cat "$checkout/node_modules/commit")" == "$newest" ]]
 [[ ! -e "$checkout/node_modules/node_modules" && ! -e "$checkout/dist/dist" ]]
 
-echo "test-transactional-upgrade: PASS tracking_branch=$TRACKING_BRANCH concurrent_writers=3 activation_rollback=1 failed_recovery_retains_backup=1 success_target=1 tracked_target=1 untracked_collision_head_unchanged=1 install_runs=$install_runs build_runs=$build_runs"
+echo "test-transactional-upgrade: PASS tracking_branch=$TRACKING_BRANCH concurrent_writers=3 interrupted_renames=4 activation_rollback=1 failed_recovery_retains_backup=1 success_target=1 tracked_target=1 untracked_collision_head_unchanged=1 install_runs=$install_runs build_runs=$build_runs"

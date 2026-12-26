@@ -57,7 +57,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   const issues = data.overviewPeersOnly ? 'f: return to single view'
     : overview ? 'f: all issues / show all' : 'f: issues in live peers';
   const jump = 'n/N: next/previous issue';
-  const hud: KeyGroup = ['HUD', `${toggle}: switch view`, overview ? jump : issues, 'i: inspect · a: agents · P: plan'];
+  const hud: KeyGroup = ['HUD', `${toggle}: switch view`, overview ? jump : issues, overview ? 'i: inspect' : 'i: inspect · a: agents · P: plan'];
   const display: KeyGroup = ['Display', `t: tool text (${toolDetailsMode()})`, `d: history/info (${details})`,
     `c: layout (${data.layoutPreset ?? 'standard'})`];
   const browse: KeyGroup = ['Overview', 'j/k: select · / search', 'Enter: open live HUD', overview ? issues : jump];

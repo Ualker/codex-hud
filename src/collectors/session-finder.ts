@@ -12,7 +12,7 @@ import { tmuxServer } from '../utils/tmux-server.js';
 import { getPaneProcessId, readProcessTable } from './process-probes.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
-import { refreshDaemonLedger, shareDaemonLedger, recoverDaemonConnections, type DatabaseLedger } from './database-ledger.js';
+import { refreshDaemonLedger, shareDaemonLedger, readReconnectHistory, type DatabaseLedger } from './database-ledger.js';
 import { findInProcessTuis, findThreadlessLogs, logHistory, needsInProcessTuiRecheck } from './in-process-tuis.js';
 import { ledgerWindow } from './ledger-tail.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
@@ -27,7 +27,9 @@ import {
   isInteractiveCodexCommand,
   isManagedDaemonCommand,
   mapConnectionsToClients,
+  mapReconnectedClients,
   type DaemonClient,
+  type ThreadEvent,
 } from './codex-daemon.js';
 import type { SessionInfo } from '../types.js';
 import {
@@ -795,6 +797,14 @@ function isTemporaryThread(link: DaemonLink | null, threadId: string): boolean {
   return link?.ledger.connections.get(link.connectionId)?.temporaryThreadIds?.includes(threadId) ?? false;
 }
 
+// A long turn can prune its thread/start while an older resume survives.
+// Native writer locks can rule out a retired root, never select its replacement.
+function threadWasUnloaded(ledger: DatabaseLedger, threadId: string): boolean {
+  if (ledger.scope !== 'daemon' || !isThreadId(threadId)) return false;
+  const locks = path.join(getCodexHome(), 'thread-writer-locks');
+  return !fs.existsSync(path.join(locks, threadId + '.lock')) && fs.existsSync(path.join(locks, '.coordination.lock'));
+}
+
 /** A /side fork can survive pruning of the main selection, including in
  * process and shell-snapshot fallback paths. A persisted fork is selectable. */
 function isUnpersistedFork(link: DaemonLink | null, threadId: string, rank: number): boolean {
@@ -1029,7 +1039,8 @@ export class SessionFinder {
         force = true;
       } else if (ledger && !force) {
         if (this.deepIdle && current && currentExists && !isLogBackedSession(current) &&
-          link.ownershipRevision !== null && link.ownershipRevision === ledger.revision) {
+          link.ownershipRevision !== null && link.ownershipRevision === ledger.revision &&
+          !threadWasUnloaded(ledger, current.sessionId)) {
           if (now - this.lastFullResolveAt < this.fullResolveIntervalMs) return current;
           if (await this.idleBindingStillCurrent(link, now)) {
             shareDaemonLedger(ledger, now, link.retainedConnections);
@@ -1038,6 +1049,10 @@ export class SessionFinder {
           }
         }
         const binding = await this.connectionBinding(link);
+        if (binding.waitingReason && (current || this.freshSessionKey)) {
+          this.bindingWaitReason = binding.waitingReason;
+          return this.clearSelection();
+        }
         if (binding.freshKey && binding.freshKey !== this.freshSessionKey) {
           return this.enterFreshSession(binding.freshKey);
         }
@@ -1583,7 +1598,9 @@ export class SessionFinder {
       this.daemonLink = null;
       if (matches.length || unpaired || unavailable) {
         const waitingReason = matches.length ? 'Multiple log databases match this pane'
-          : unavailable ? 'Connection logs unavailable' : 'Waiting for confirmed connection ownership';
+          : unavailable ? 'Connection logs unavailable'
+          : !starts.has(tui) ? 'Waiting for TUI start time to verify connection ownership'
+          : 'Waiting for confirmed connection ownership';
         return waiting(waitingReason, unavailable);
       }
       return null;
@@ -1627,10 +1644,16 @@ export class SessionFinder {
       const previous = this.daemonLink?.ledger === ledger && this.daemonLink.tuiPid === tuiPid &&
         this.daemonLink.tuiStartedAt === tuiStartedAt &&
         this.daemonLink.processUuid === ledger.processUuid ? this.daemonLink : null;
-      const fixed = previous && !previous.inferred ? new Map([[tuiPid, previous.connectionId]]) :
-        daemonStartedAtMs !== undefined
-          ? await recoverDaemonConnections(daemonPid, daemonStartedAtMs, clients, ledger, now, fileConnects)
-          : undefined;
+      let fixed: Map<string, number> | undefined;
+      if (previous && !previous.inferred) {
+        fixed = new Map([[tuiPid, previous.connectionId]]);
+      } else if (daemonStartedAtMs !== undefined) {
+        const history = await readReconnectHistory(ledger, clients, now, fileConnects);
+        if (history) {
+          fixed = await mapReconnectedClients(clients, ledger.connections, history.previous, daemonStartedAtMs,
+            events => this.selectConnectionEvent(events), history.transcripts);
+        }
+      }
       // Connection messages from a TUI that hosts its own app-server are
       // in this same database, but can never own a managed daemon's span.
       const connects = inProcess.size
@@ -1684,20 +1707,13 @@ export class SessionFinder {
     return null;
   }
 
-  private async connectionBinding(link: DaemonLink): Promise<PaneThreadBinding> {
-    const ledger = link.ledger;
-    // Take the cursor with this connection's evidence, before any async
-    // metadata lookup. Another reader may advance the shared ledger meanwhile.
-    const rowId = ledger.lastRowId;
-    const events = [...(ledger.connections.get(link.connectionId)?.events ?? [])].reverse();
-    const turnsAtRead = [...ledger.turns];
-    // A thread/fork request may create an in-memory side conversation while
-    // the main task keeps running on this connection (Codex 0.163). Only a
-    // persisted fork can replace it. Walk this connection's own history so
-    // a cold HUD also recovers instead of retaining an already-wrong thread.
-    let selection: typeof events[number] | undefined;
-    for (const event of events) {
-      if (!event.threadId) { selection = event; break; }
+  // A /side fork can be the last request on both live and retired connections.
+  // Only a persisted fork can replace the main task. An empty /new is a real
+  // selection and must stop the walk even before its ID arrives.
+  private async selectConnectionEvent(events: readonly ThreadEvent[]): Promise<ThreadEvent | undefined> {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (!event.threadId) return event;
       const [candidate] = await this.annotateCandidates([
         { threadId: event.threadId, lastTs: event.atMs },
       ]);
@@ -1705,9 +1721,18 @@ export class SessionFinder {
         ((event.method === 'thread/fork' || event.forked) && candidate.rank < THREAD_RANK_ROLLOUT)) {
         continue;
       }
-      selection = event;
-      break;
+      return event;
     }
+  }
+
+  private async connectionBinding(link: DaemonLink): Promise<PaneThreadBinding> {
+    const ledger = link.ledger;
+    // Take the cursor with this connection's evidence, before any async
+    // metadata lookup. Another reader may advance the shared ledger meanwhile.
+    const rowId = ledger.lastRowId;
+    const events = ledger.connections.get(link.connectionId)?.events ?? [];
+    const turnsAtRead = [...ledger.turns];
+    const selection = await this.selectConnectionEvent(events);
 
     // A cold HUD may see an old empty thread/start after Codex pruned the
     // later resume/turn request. A newer user turn in a persisted root of
@@ -1735,14 +1760,10 @@ export class SessionFinder {
     // Rows of a long-idle connection may have rotated out of the logs.
     let threadId = selection?.threadId ?? (events.length === 0 ? link.threadId : null);
     if (threadId && (isTemporaryThread(link, threadId) || this.threadFactsCache.get(threadId)?.isSubagent)) threadId = null;
-    // A long turn can prune its thread/start while an older resume survives
-    // in a different log bucket, even on the same daemon. A missing native
-    // writer lock can rule out a retired root, never select its replacement.
-    if (ledger.scope === 'daemon' && threadId && isThreadId(threadId)) {
-      const locks = path.join(getCodexHome(), 'thread-writer-locks');
-      if (fs.existsSync(path.join(locks, '.coordination.lock')) && !fs.existsSync(path.join(locks, threadId + '.lock'))) {
-        threadId = null;
-      }
+    if (threadId && threadWasUnloaded(ledger, threadId)) {
+      link.threadId = null;
+      link.selection = { rowId, threadId: null };
+      return { threadId: null, keepCurrent: false, daemonClient: true, waitingReason: 'Waiting for a loaded session on this connection' };
     }
     link.threadId = threadId;
     link.selection = { rowId, threadId };

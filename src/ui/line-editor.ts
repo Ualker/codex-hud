@@ -1,11 +1,17 @@
-import { sanitizeTerminalText } from '../render/colors.js';
+import { sanitizeTerminalText, segmentGraphemes } from '../render/colors.js';
 
-const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const MAX_EDITOR_GRAPHEMES = 80;
 const PASTE_TIMEOUT_MS = 5000;
 
-function splitGraphemes(text: string): string[] {
-  return [...segmenter.segment(text)].map(part => part.segment);
+/** Share the same character and storage limits with saved labels. */
+export function editorGraphemes(text: string): string[] {
+  const parts = segmentGraphemes(text).slice(0, MAX_EDITOR_GRAPHEMES);
+  let bytes = 0;
+  for (let i = 0; i < parts.length; i++) {
+    bytes += Buffer.byteLength(parts[i]);
+    if (bytes > 4096) return parts.slice(0, i);
+  }
+  return parts;
 }
 
 /** Terminals may split either paste delimiter across reads. Dispatch in input
@@ -85,19 +91,19 @@ export function createPasteReader(onKeys: (keys: string) => void, onPaste: (text
   return { write, flushEscape };
 }
 
-export type LineEditorAction = 'save' | 'cancel' | 'shutdown' | 'switch' | 'up' | 'down' | undefined;
+export type LineEditorAction = 'save' | 'cancel' | 'shutdown' | 'switch' | undefined;
 
 /** Inline editor with cursor navigation, word deletion, and safe escape handling. */
 export class LineEditor {
   private pending = '';
   private graphemes: string[];
   private cursorIndex: number;
-  private readonly verticalNav: boolean;
 
-  constructor(value: string, options: { verticalNav?: boolean } = {}) {
-    this.graphemes = splitGraphemes(value).slice(0, MAX_EDITOR_GRAPHEMES);
+  // Navigation stays in the draft. Only a terminal action such as Enter
+  // consumes the rest of a read, so it cannot activate a different view.
+  constructor(value: string, private readonly navigate?: (delta: -1 | 1) => void) {
+    this.graphemes = editorGraphemes(value);
     this.cursorIndex = this.graphemes.length;
-    this.verticalNav = options.verticalNav === true;
   }
 
   get value(): string {
@@ -105,7 +111,7 @@ export class LineEditor {
   }
 
   set value(next: string) {
-    this.graphemes = splitGraphemes(next).slice(0, MAX_EDITOR_GRAPHEMES);
+    this.graphemes = editorGraphemes(next);
     this.cursorIndex = this.graphemes.length;
   }
 
@@ -129,8 +135,8 @@ export class LineEditor {
         input = input.slice(code.length);
         if (code === '\x1b[D') { this.cursorIndex = Math.max(0, this.cursorIndex - 1); continue; }
         if (code === '\x1b[C') { this.cursorIndex = Math.min(this.graphemes.length, this.cursorIndex + 1); continue; }
-        if (code === '\x1b[A') { if (this.verticalNav) return 'up'; continue; }
-        if (code === '\x1b[B') { if (this.verticalNav) return 'down'; continue; }
+        if (code === '\x1b[A') { this.navigate?.(-1); continue; }
+        if (code === '\x1b[B') { this.navigate?.(1); continue; }
         if (code === '\x1b[H' || code === '\x1b[1~') { this.cursorIndex = 0; continue; }
         if (code === '\x1b[F' || code === '\x1b[4~') { this.cursorIndex = this.graphemes.length; continue; }
         if (code === '\x1b[3~') {
@@ -146,8 +152,8 @@ export class LineEditor {
         input = input.slice(3);
         if (key === 'D') { this.cursorIndex = Math.max(0, this.cursorIndex - 1); continue; }
         if (key === 'C') { this.cursorIndex = Math.min(this.graphemes.length, this.cursorIndex + 1); continue; }
-        if (key === 'A') { if (this.verticalNav) return 'up'; continue; }
-        if (key === 'B') { if (this.verticalNav) return 'down'; continue; }
+        if (key === 'A') { this.navigate?.(-1); continue; }
+        if (key === 'B') { this.navigate?.(1); continue; }
         if (key === 'H') { this.cursorIndex = 0; continue; }
         if (key === 'F') { this.cursorIndex = this.graphemes.length; continue; }
         continue;
@@ -174,8 +180,8 @@ export class LineEditor {
       if (character === '\x01') { this.cursorIndex = 0; continue; }
       if (character === '\x05') { this.cursorIndex = this.graphemes.length; continue; }
       if (character === '\x0b') { this.graphemes.splice(this.cursorIndex); continue; }
-      if (character === '\x0e') { if (this.verticalNav) return 'down'; continue; }
-      if (character === '\x10') { if (this.verticalNav) return 'up'; continue; }
+      if (character === '\x0e') { this.navigate?.(1); continue; }
+      if (character === '\x10') { this.navigate?.(-1); continue; }
       if (character === '\x17') { this.deleteWordBack(); continue; }
       if (character === '\x15') {
         this.graphemes = [];
@@ -217,8 +223,8 @@ export class LineEditor {
     if (!text) return;
     const before = this.graphemes.slice(0, this.cursorIndex).join('');
     const after = this.graphemes.slice(this.cursorIndex).join('');
-    const mergedBefore = splitGraphemes(before + text);
-    const mergedAll = splitGraphemes(before + text + after).slice(0, MAX_EDITOR_GRAPHEMES);
+    const mergedBefore = segmentGraphemes(before + text);
+    const mergedAll = editorGraphemes(before + text + after);
     this.graphemes = mergedAll;
     this.cursorIndex = Math.min(mergedBefore.length, this.graphemes.length);
   }

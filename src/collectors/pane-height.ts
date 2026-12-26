@@ -4,7 +4,7 @@
  * The wrapper stores the sizing policy on the tmux session (`@codex_hud_*`
  * options). Resize hooks preserve a manual height; the HUD publishes its
  * target before requesting a resize so its own changes are not mistaken for
- * a drag. Reading settings and applying a height each take one round trip.
+ * a drag. Check the window before resizing, then guard against changes in tmux.
  */
 
 import { execFile } from 'child_process';
@@ -101,22 +101,28 @@ export async function applyPaneHeightMeasured(
   // and positive integers; the session name stays in an argv value.
   if (!/^%\d+$/.test(paneId) || !Number.isSafeInteger(rows) || rows < 1 ||
       !Number.isSafeInteger(observedRows) || observedRows < 1) return { applied: false };
+  const target = `${exactSession(tmuxSession)}.${paneId}`;
+  const windowRows = Number(await tmux(['display-message', '-p', '-t', target, '#{window_height}']));
+  if (!Number.isSafeInteger(windowRows) || windowRows < 3) return { applied: false };
+  // Match hud_height_limit in bin/lib/common.sh. Keep four rows for Codex
+  // plus the border. The hook needs the unclipped goal when the window grows.
+  const fitted = Math.min(rows, Math.max(1, windowRows - 5));
   const owned = `#{&&:#{==:#{pane_id},${paneId}},#{==:#{@codex_hud_pane},${paneId}}}`;
   const adaptive = '#{==:#{@codex_hud_height_adaptive},1}';
-  const unchanged = `#{==:#{pane_height},${observedRows}}`;
+  const unchanged = `#{&&:#{==:#{pane_height},${observedRows}},#{==:#{window_height},${windowRows}}}`;
   const guard = `#{&&:${owned},#{&&:${adaptive},${unchanged}}}`;
   // A drag or fixed-height reload between paint and this command takes
   // precedence. Check the geometry and update it in one tmux command queue.
   const command = [
     `set-option -q -t ${paneId} ${FIT_HEIGHT_OPTION} ${rows}`,
-    `set-option -q -t ${paneId} @codex_hud_height ${rows}`,
+    `set-option -q -t ${paneId} @codex_hud_height ${fitted}`,
     `set-option -qu -t ${paneId} @codex_hud_manual_height`,
-    `resize-pane -t ${paneId} -y ${rows}`,
+    ...(observedRows === fitted ? [] : [`resize-pane -t ${paneId} -y ${fitted}`]),
     `display-message -p -t ${paneId} "resized #{pane_height}"`,
   ].join(' ; ');
   // The colon introduces a window, the dot a pane. With "session:%id"
   // tmux 3.7c tested the focused Codex pane instead of the HUD.
-  const output = await tmux(['if-shell', '-F', '-t', `${exactSession(tmuxSession)}.${paneId}`, guard, command]);
+  const output = await tmux(['if-shell', '-F', '-t', target, guard, command]);
   const match = /^resized(?:\s+(\d+))?$/.exec(output?.trim() ?? '');
   if (!match) return { applied: false };
   const actualRows = match[1] ? Number(match[1]) : undefined;

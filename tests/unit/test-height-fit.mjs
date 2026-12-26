@@ -26,6 +26,17 @@ const policy = () =>
   assert.equal(fit.observe(20, 11, t0 + 30_000), 12, 'never above the maximum');
 }
 
+// Short windows retain the original goal without starting tmux on every frame.
+{
+  const fit = policy();
+  assert.equal(fit.observe(12, 4, t0), 12);
+  fit.resizeCompleted(12, true, t0 + 5, 4);
+  for (const offset of [500, 1000, 3000, 130000]) assert.equal(fit.observe(12, 4, t0 + offset), null);
+  assert.equal(fit.observe(12, 12, t0 + 140000), null, 'the window hook restored the desired height');
+  assert.equal(fit.observe(7, 12, t0 + 141000), null);
+  assert.equal(fit.observe(7, 12, t0 + 261000), 7, 'a restored height is not a manual override');
+}
+
 // ---- shrinking waits for the content to stay small ----------------------------
 {
   const fit = policy();

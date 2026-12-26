@@ -35,6 +35,11 @@ try {
   fs.writeFileSync(file, rec('session_meta',{id:'019fffff-7777-7000-8000-777777777777',cwd:root,timestamp:new Date(now-300000).toISOString()},now-300000)
     +rec('event_msg',{type:'task_started',turn_id:'historical-turn'},now-250000)
     +rec('event_msg',{type:'task_complete',turn_id:'historical-turn',duration_ms:240000},now-10000));
+  const peer = '019fffff-8888-7000-8000-777777777777';
+  fs.writeFileSync(file.replace('019fffff-7777-7000-8000-777777777777', peer),
+    rec('session_meta', { id: peer, cwd: home, timestamp: new Date(now - 120000).toISOString() }, now - 120000)
+    + rec('event_msg', { type: 'token_count', rate_limits: { limit_id: 'codex', rate_limit_reached_type: 'primary',
+      primary: { used_percent: 100, window_minutes: 300, resets_at: Math.floor(now / 1000) + 3600 } } }, now - 20000));
   const preload = path.join(root,'delay-parse.mjs');
   const trace = path.join(root, 'trace.jsonl');
   fs.writeFileSync(preload, `
@@ -42,6 +47,17 @@ try {
     import { RolloutParser } from ${JSON.stringify('file://'+path.join(repo,'dist/collectors/rollout.js'))};
     import { HudNotifier } from ${JSON.stringify('file://'+path.join(repo,'dist/notify.js'))};
     const log = value => fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(value)+'\\n');
+    import { AccountQuota } from ${JSON.stringify('file://'+path.join(repo,'dist/collectors/account-quota.js'))};
+    // In the fast-log case hold quota until the turn baseline is established.
+    let releaseQuota;
+    if (process.env.REVIEW_DELAY_MS === '0') {
+      const firstObservation = new Promise(resolve => { releaseQuota = resolve; });
+      const load = AccountQuota.prototype.load;
+      AccountQuota.prototype.load = async function(...args) {
+        await firstObservation;
+        return load.apply(this, args);
+      };
+    }
     const parse = RolloutParser.prototype.parse;
     let once = true;
     RolloutParser.prototype.parse = async function(...args) {
@@ -54,6 +70,7 @@ try {
     HudNotifier.prototype.observe = function(states, context, ...args) {
       const fired = observe.call(this, states, context, ...args);
       log({states, context, fired});
+      releaseQuota?.();
       return fired;
     };
   `);
@@ -67,6 +84,12 @@ try {
     children.add(child);
     let out='',err=''; child.stdout.on('data',b=>out=(out+b).slice(-32000));child.stderr.on('data',b=>err+=b);
     await until(() => out.includes('Idle'), 'the initial authoritative snapshot must actually render');
+    if (!ms) {
+      const observed = () => fs.existsSync(trace)
+        ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).states).filter(Boolean) : [];
+      await until(() => observed().some(states => states['limit-reached'] === true), 'historical limit must eventually arrive');
+      assert.equal(observed()[0]['limit-reached'], undefined, 'the first turn snapshot has no quota yet');
+    }
     await delay(100);
     assert.equal(fs.existsSync(events), false, 'startup must not announce a historical completion');
     const turn = `live-${ms}`;

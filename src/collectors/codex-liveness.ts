@@ -12,7 +12,7 @@
  * grandchild of the pane shell, so `pane_current_command` reads "zsh" the
  * whole time (measured on the same scratch session). The probe therefore
  * resolves the pane's root pid and walks the process table with the same
- * Codex-invocation matcher the runtime-hooks collector uses.
+ * interactive-session matcher as the session finder.
  *
  * Cost control mirrors the other pane detectors: a fresh rollout event is
  * free proof of life (no spawn), and the ps walk
@@ -22,7 +22,7 @@
 
 import type { TurnActivity } from '../types.js';
 import { getPaneProcessId, readProcessTable } from './process-probes.js';
-import { isCodexProcessCommand } from './runtime-hooks.js';
+import { isInteractiveCodexCommand } from './codex-daemon.js';
 
 export const LIVENESS_PROBE_INTERVAL_MS = 60_000;
 /** A rollout event this recent proves Codex alive without any spawn. */
@@ -99,7 +99,7 @@ export function codexProcessInTree(
     }
     seen.add(pid);
     const command = commandsByPid.get(pid);
-    if (command && isCodexProcessCommand(command)) {
+    if (command && isInteractiveCodexCommand(command)) {
       return { pid, command };
     }
     queue.push(...(childrenByParent.get(pid) ?? []));

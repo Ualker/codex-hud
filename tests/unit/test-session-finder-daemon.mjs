@@ -6,7 +6,6 @@ import path from 'node:path';
 
 import {
   DaemonLedger,
-  connectionThreads,
   isInteractiveCodexCommand,
   isManagedDaemonCommand,
   mapConnectionsToClients,
@@ -103,12 +102,12 @@ for (const body of [
   const helper = row(2, 'thread/start', 'temporary-structured-16467069-21df-4b82-9528-0dc22f343c59', 'helper');
   const turn = row(3, 'turn/start', '"temporary-structured-turn-another"', 'helper');
   const ledger = new DaemonLedger('42');
-  const threads = book => connectionThreads(book.connections.get(7));
+  const threads = book => book.connections.get(7).events.map(event => event.threadId);
   ledger.ingest([root, helper]);
-  assert.deepEqual(threads(ledger), { current: 'root', before: [] },
+  assert.deepEqual(threads(ledger), ['root'],
     'an unquoted temporary request must leave the main thread selected');
   ledger.ingest([turn, row(4, 'turn/start', 2, 'helper')]);
-  assert.deepEqual(threads(ledger), { current: 'root', before: [] }, 'later helper work is still private');
+  assert.deepEqual(threads(ledger), ['root'], 'later helper work is still private');
   assert.equal(ledger.lastRowId, 4);
   assert.equal(ledger.connections.get(7).lastMs, 4000, 'the connection is still active');
 
@@ -121,7 +120,7 @@ for (const body of [
   cold.ingest([helper]);
   assert.equal(cold.connections.get(7).initial, undefined, 'a helper cannot anchor a reconnect');
   cold.merge(reviveLedgerSnapshot(stale));
-  assert.deepEqual(threads(cold), { current: 'root', before: [] }, 'old cached helper cannot reappear on reload');
+  assert.deepEqual(threads(cold), ['root'], 'old cached helper cannot reappear on reload');
   assert.equal(cold.connections.get(7).initial.threadId, 'root');
   const peer = new DaemonLedger('42');
   peer.processUuid = root.processUuid;
@@ -129,12 +128,12 @@ for (const body of [
   peer.merge(reviveLedgerSnapshot(JSON.parse(JSON.stringify(cold.snapshot()))));
   assert.deepEqual(threads(peer), threads(cold), 'a clean snapshot also corrects an older peer after log rotation');
   peer.ingest([row(5, 'thread/start', 3, 'new'), { ...root, id: 6, tsMs: 6000 }]);
-  assert.equal(threads(peer).current, 'new', 'a late bare startup request cannot reverse /new');
+  assert.equal(threads(peer).at(-1), 'new', 'a late bare startup request cannot reverse /new');
   peer.ingest([{ ...row(7, 'thread/resume', 4, 'root'), body:
     span('thread/resume', 7, 'codex-tui', 4) + ' rpc.request_id=temporary-structured-mention' }]);
-  assert.equal(threads(peer).current, 'root', 'marker text outside the request span cannot hide a real /resume');
+  assert.equal(threads(peer).at(-1), 'root', 'marker text outside the request span cannot hide a real /resume');
   peer.ingest([{ ...row(8, 'thread/start', 1, 'helper'), processUuid: 'pid:42:next' }]);
-  assert.equal(threads(peer).current, 'helper', 'a new process generation has its own evidence');
+  assert.equal(threads(peer).at(-1), 'helper', 'a new process generation has its own evidence');
 }
 
 {
@@ -143,10 +142,10 @@ for (const body of [
     processUuid: `pid:42:${uuid}`, body: span('thread/start', 0, 'codex-tui', request) });
   ledger.ingest([row(1, '"startup-thread-start-first"', 'old'), row(2, '1', 'new'),
     row(3, '"startup-thread-start-first"', 'old')]);
-  assert.equal(connectionThreads(ledger.connections.get(0)).current, 'new',
+  assert.equal(ledger.connections.get(0).events.at(-1).threadId, 'new',
     'late string-ID startup work cannot reverse the first numeric request');
   ledger.ingest([row(4, '1', 'replacement', 'two')]);
-  assert.deepEqual(connectionThreads(ledger.connections.get(0)), { current: 'replacement', before: [] },
+  assert.deepEqual(ledger.connections.get(0).events.map(event => event.threadId), ['replacement'],
     'a reused PID and connection number cannot retain another process incarnation');
 }
 
@@ -174,8 +173,7 @@ for (const body of [
     ['thread/resume', 'bbbb'],
   ]);
   assert.equal(ledger.connectedAtMs.get('49030'), 1000);
-  assert.deepEqual(connectionThreads(connection), { current: 'bbbb', before: ['aaaa'] });
-  assert.deepEqual(connectionThreads(undefined), { current: null, before: [] });
+  assert.deepEqual(connection.events.map(event => event.threadId), ['aaaa', 'bbbb']);
   assert.equal(ledger.processUuid, 'pid:49747:u');
 }
 
@@ -238,12 +236,12 @@ for (const body of [
     row(3, now - 3_599_000, 2, 'thread/start', 'aaaa'),
     row(7, now - 60_000, 2, 'account/rateLimits/read'),
   ]);
-  assert.equal(connectionThreads(fresh.connections.get(2)).current, 'aaaa', 'the pruned view is stale');
+  assert.equal(fresh.connections.get(2).events.at(-1).threadId, 'aaaa', 'the pruned view is stale');
   assert.equal(fresh.merge(saved), true);
   const merged = fresh.connections.get(2);
   assert.equal(merged.firstMs, now - 3_599_900);
   assert.equal(merged.lastMs, now - 60_000);
-  assert.equal(connectionThreads(merged).current, 'bbbb');
+  assert.equal(merged.events.at(-1).threadId, 'bbbb');
   assert.equal(fresh.lastRowId, 7);
   fresh.merge({ ...saved, lastRowId: 1000 });
   assert.equal(fresh.lastRowId, 7, 'sharing facts does not skip unread rows');
@@ -252,7 +250,7 @@ for (const body of [
   const other = new DaemonLedger('49747');
   other.ingest([{ ...row(8, now, 2, 'thread/start', 'cccc'), processUuid: 'pid:49747:v' }]);
   assert.equal(other.merge(saved), false);
-  assert.equal(connectionThreads(other.connections.get(2)).current, 'cccc');
+  assert.equal(other.connections.get(2).events.at(-1).threadId, 'cccc');
 
   // Old unowned history expires; live owners are covered by the idle test.
   fresh.connectedAtMs.set('11111', now - 2 * DAY);
@@ -502,16 +500,18 @@ const asObject = (pairs) => Object.fromEntries([...pairs].sort());
   const lifecycle = { daemonStartedAtMs: restart };
   assert.deepEqual(asObject(mapConnectionsToClients(clients, conns, new Map(), restart + 15_000, undefined, lifecycle)), {},
     'missing reconnect evidence must not use original process order');
-  const recovered = mapReconnectedClients(clients, conns, [old], restart);
+  const recover = (connections, previous = [old]) =>
+    mapReconnectedClients(clients, connections, previous, restart, async events => events.at(-1));
+  const recovered = await recover(conns);
   assert.deepEqual(asObject(recovered), { 44777: 2, 48152: 3, 49427: 1 });
   assert.deepEqual(asObject(mapConnectionsToClients(clients, conns, new Map(), restart + 15_000, recovered, lifecycle)),
     asObject(recovered), 'a verified continuity chain restores the reordered connections');
-  assert.deepEqual(asObject(mapReconnectedClients(clients, conns, [], restart)), {}, 'pruned history stays unbound');
+  assert.deepEqual(asObject(await recover(conns, [])), {}, 'pruned history stays unbound');
   const duplicate = new Map(conns);
   duplicate.set(4, structuredClone(conns.get(2)));
-  assert.ok(!mapReconnectedClients(clients, duplicate, [old], restart).has('44777'), 'duplicate readers are ambiguous');
+  assert.ok(!(await recover(duplicate)).has('44777'), 'duplicate readers are ambiguous');
   const late = new Map([[2, { ...conns.get(2), events: [{ atMs: restart + 90_000, method: 'thread/resume', threadId: 'old-0' }] }]]);
-  assert.deepEqual(asObject(mapReconnectedClients(clients, late, [old], restart)), {}, 'a later manual resume cannot prove connection identity');
+  assert.deepEqual(asObject(await recover(late)), {}, 'a later manual resume cannot prove connection identity');
   const fresh = [{ pid: 'new', startMs: restart + 20_000 }];
   assert.deepEqual(asObject(mapConnectionsToClients(fresh, book({ 9: [restart + 21_000] }), new Map(), restart + 25_000, undefined, lifecycle)),
     { new: 9 }, 'new processes after daemon startup can still use startup pairing');

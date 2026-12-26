@@ -1,140 +1,110 @@
 #!/usr/bin/env bash
-# `--kill` killed every session for the current directory while its help text
-# said "Kill existing session" in the singular, with no confirmation and no
-# names in the output. With two sessions open in one project — the common case
-# this project is built around — there was no way to retire the old one
-# without taking down the one being used. The default scope is now the newest
-# session, matching --reload, and --all restores the wide scope explicitly.
+# Exercise exact selection and concurrent session changes on a private server.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FAKE_BIN_DIR="$(mktemp -d)"
-TEST_HOME="$(mktemp -d)"
-WORK_DIR="$TEST_HOME/Desktop/prj"
-KILL_LOG="$TEST_HOME/killed.log"
-
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TEST_ROOT=$(mktemp -d /tmp/hud-kill.XXXXXX)
+unset TMUX TMUX_PANE CODEX_HOME CODEX_SESSIONS_PATH
+export HOME="$TEST_ROOT" TMUX_TMPDIR="$TEST_ROOT" XDG_CONFIG_HOME="$TEST_ROOT/.config" SHELL=/bin/sh
+REAL_TMUX=$(command -v tmux)
+export REAL_TMUX
 cleanup() {
-  rm -rf "$FAKE_BIN_DIR" "$TEST_HOME"
+  "$REAL_TMUX" kill-server 2>/dev/null || true
+  rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT
 
-mkdir -p "$WORK_DIR"
+mkdir -p "$TEST_ROOT/prj" "$TEST_ROOT/bin"
+cd "$TEST_ROOT/prj"
+wrapper="$ROOT_DIR/bin/codex-hud"
+old=codex-hud-old
+new=codex-hud-new
+other=codex-hud-other-project
+tmux -f /dev/null new-session -d -s work 'exec sleep 120'
 
-cat > "$FAKE_BIN_DIR/tmux" <<FAKE
-#!/usr/bin/env bash
-cmd="\${1:-}"
-shift || true
-case "\$cmd" in
-  -V)
-    echo "tmux 3.4"
-    ;;
-  list-sessions)
-    if [[ -n "\${STUB_SESSIONS:-}" ]]; then
-      printf '%s\n' "\$STUB_SESSIONS"
-    fi
-    ;;
-  display-message)
-    printf '%s\n' "\${STUB_CURRENT:-}"
-    ;;
-  kill-session)
-    # -t <name>
-    printf '%s\n' "\$2" >> "$KILL_LOG"
-    ;;
-esac
-exit 0
-FAKE
-chmod +x "$FAKE_BIN_DIR/tmux"
-
-export PATH="$FAKE_BIN_DIR:$PATH"
-export HOME="$TEST_HOME"
-unset CODEX_HOME CODEX_SESSIONS_PATH
-
-cd "$WORK_DIR"
-
-# The wrapper derives its session prefix from the working directory, so the
-# fixture names must be built the same way hash_cwd() does.
-if command -v md5sum >/dev/null 2>&1; then
-  cwd_hash=$(printf "%s" "$WORK_DIR" | md5sum | awk '{print $1}')
-else
-  cwd_hash=$(printf "%s" "$WORK_DIR" | md5 -q)
-fi
-prefix="codex-hud-prj-${cwd_hash:0:8}"
-
-OLD="${prefix}-20260818090000-11111"
-NEW="${prefix}-20260819120000-22222"
-OTHER="codex-hud-api-deadbeef-20260819120000-33333"
-SESSIONS="$OLD
-$NEW
-$OTHER
-work"
-
-run_kill() {
-  : > "$KILL_LOG"
-  STUB_SESSIONS="$SESSIONS" "$ROOT_DIR/bin/codex-hud" "$@"
+new_session() {
+  tmux new-session -d -s "$1" 'exec sleep 120'
+  tmux set-option -t "=$1:" @codex_hud_cwd "${2:-$PWD}"
 }
-
-assert_killed() {
-  local expected="$1" label="$2"
-  local actual
-  actual="$(sort "$KILL_LOG" | tr '\n' ' ' | sed 's/ $//')"
-  local want
-  want="$(printf '%s\n' $expected | sort | tr '\n' ' ' | sed 's/ $//')"
-  if [[ "$actual" != "$want" ]]; then
-    echo "FAIL: $label" >&2
-    echo "  expected killed: $want" >&2
-    echo "  actually killed: $actual" >&2
+sessions() {
+  tmux list-sessions -F '#{session_name}' | LC_ALL=C sort
+}
+assert_sessions() {
+  local expected actual
+  expected=$(printf '%s\n' work "$@" | LC_ALL=C sort)
+  actual=$(sessions)
+  if [[ "$expected" != "$actual" ]]; then
+    printf 'Expected sessions:\n%s\nActual sessions:\n%s\n' "$expected" "$actual" >&2
     exit 1
   fi
 }
 
-# External ambiguous selection must fail before killing anything.
-if out="$(run_kill --kill 2>&1)"; then
-  echo "FAIL: ambiguous directory must require --target" >&2
+new_session "$old"
+new_session "$new"
+new_session "$other" "$HOME"
+if out=$("$wrapper" --kill 2>&1); then
+  echo "ambiguous directory must require --target" >&2
   exit 1
 fi
-assert_killed "" "ambiguous selection kills nothing"
-[[ "$out" == *"--target"* && "$out" == *"$OLD"* && "$out" == *"$NEW"* ]]
+[[ "$out" == *"--target"* && "$out" == *"$old"* && "$out" == *"$new"* ]]
+if "$wrapper" --kill --target missing 2>/dev/null; then exit 1; fi
+if "$wrapper" --kill --all --target "$old" 2>/dev/null; then exit 1; fi
+assert_sessions "$old" "$new" "$other"
 
-# Inside tmux the current pane wins even when another session is newer.
-out="$(TMUX=isolated-fixture TMUX_PANE=%1 STUB_CURRENT="$OLD" run_kill --kill)"
-assert_killed "$OLD" "--kill selects the current pane's session"
-[[ "$out" == *"$OLD"* ]]
+# The current pane wins even with a second candidate in the same directory.
+pane=$(tmux display-message -pt "=$old:" '#{pane_id}')
+socket=$(tmux display-message -pt "=$old:" '#{socket_path},#{pid},0')
+out=$(TMUX="$socket" TMUX_PANE="$pane" "$wrapper" --kill)
+[[ "$out" == *"$old"* ]]
+assert_sessions "$new" "$other"
+new_session "$old"
+"$wrapper" --kill --target "$new"
+assert_sessions "$old" "$other"
+pane=$(tmux display-message -pt "=$old:" '#{pane_id}')
+"$wrapper" --kill --target "$pane"
+assert_sessions "$other"
+new_session "$old"
+"$wrapper" --kill
+assert_sessions "$other"
+new_session "$old"
+new_session "$new"
+out=$("$wrapper" --kill --all)
+[[ "$out" != *"$other"* ]]
+assert_sessions "$other"
+if out=$("$wrapper" --kill 2>&1); then exit 1; fi
+[[ "$out" == *"No codex-hud session"* ]]
+assert_sessions "$other"
 
-out="$(run_kill --kill --target "$NEW")"
-assert_killed "$NEW" "explicit session selection"
-out="$(STUB_CURRENT="$OLD" run_kill --kill --target %1)"
-assert_killed "$OLD" "explicit pane selection"
-if out="$(run_kill --kill --target missing 2>&1)"; then exit 1; fi
-assert_killed "" "invalid target does not fall back"
-if out="$(run_kill --kill --all --target "$OLD" 2>&1)"; then exit 1; fi
-assert_killed "" "conflicting flags do not mutate"
-
-: > "$KILL_LOG"
-STUB_SESSIONS="$OLD" "$ROOT_DIR/bin/codex-hud" --kill >/dev/null
-assert_killed "$OLD" "an external unique candidate is selected"
-
-# Explicit wide scope: every session for this directory, and nothing else.
-out="$(run_kill --kill --all)"
-assert_killed "$OLD $NEW" "--kill --all takes every session for this directory"
-if [[ "$out" == *"$OTHER"* ]]; then
-  echo "FAIL: another project's session must never be killed" >&2
-  printf '%s\n' "$out" >&2
-  exit 1
+# Interleave an exit or name reuse immediately before the wrapper's kill.
+# The real tmux server still decides what the submitted command targets.
+cat > "$TEST_ROOT/bin/tmux" <<'RACE'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" == kill-session || ( "$1" == if-shell && "$*" == *kill-session* ) ]]; then
+  "$REAL_TMUX" kill-session -t =codex-hud-t1
+  if [[ "$CHANGE" == reuse ]]; then
+    "$REAL_TMUX" new-session -d -s codex-hud-t1 'exec sleep 120'
+  fi
+  touch "$HOME/interleaved"
 fi
-
-# Nothing to kill is a warning, not a failure, and kills nothing.
-: > "$KILL_LOG"
-out="$(STUB_SESSIONS="work" "$ROOT_DIR/bin/codex-hud" --kill 2>&1 || true)"
-if [[ -s "$KILL_LOG" ]]; then
-  echo "FAIL: no codex-hud session here, yet something was killed" >&2
-  cat "$KILL_LOG" >&2
-  exit 1
-fi
-if [[ "$out" != *"No codex-hud session"* ]]; then
-  echo "FAIL: expected a no-session warning" >&2
-  printf '%s\n' "$out" >&2
-  exit 1
-fi
-
+exec "$REAL_TMUX" "$@"
+RACE
+chmod +x "$TEST_ROOT/bin/tmux"
+new_session codex-hud-t10 "$HOME"
+for change in exit reuse; do
+  new_session codex-hud-t1
+  args=(--target codex-hud-t1)
+  if [[ "$change" == reuse ]]; then args=(--all); fi
+  rm -f "$HOME/interleaved"
+  if out=$(PATH="$TEST_ROOT/bin:$PATH" CHANGE="$change" "$wrapper" --kill "${args[@]}" 2>&1); then
+    echo "a changed session must not report a successful kill" >&2
+    exit 1
+  fi
+  [[ -f "$HOME/interleaved" && "$out" != *"Killed session:"* ]]
+  if [[ "$change" == exit ]]; then
+    assert_sessions "$other" codex-hud-t10
+  else
+    assert_sessions "$other" codex-hud-t10 codex-hud-t1
+  fi
+done
 echo "test-kill-scope: PASS"

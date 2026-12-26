@@ -123,7 +123,12 @@ case "$cmd" in
     ;;
   list-panes)
     append_log "list-panes $*"
-    if [[ -n "${TMUX_PANES:-}" ]]; then
+    if [[ "${@: -1}" == '#{pane_id}|#{pane_pid}|#{@codex_hud_supervisor}|'* ]]; then
+      owner="${TMUX_PANE_ID:-%2}|${TMUX_STORED_MAIN_PANE:-${TMUX_MAIN_PANE_ID:-%1}}|\$0"
+      policy="${TMUX_BASE_HEIGHT:-}|${TMUX_HEIGHT:-}|${TMUX_AUTO:-}|${TMUX_ADAPTIVE:-}|${TMUX_HEIGHT_MAX:-}|${TMUX_HEIGHT_MIN:-}|${TMUX_FIT_HEIGHT:-}|${TMUX_MANUAL_HEIGHT:-}"
+      printf '%s\n' "${TMUX_MAIN_PANE_ID:-%1}|100||20|24|80|${TMUX_MAIN_PANE_IN_MODE:-0}|0|$owner|$policy"
+      printf '%s\n' "${TMUX_PANE_ID:-%2}|101||${TMUX_PANE_HEIGHT:-5}|${TMUX_WINDOW_HEIGHT:-24}|${TMUX_PANE_WIDTH:-80}|0|0|$owner|$policy"
+    elif [[ -n "${TMUX_PANES:-}" ]]; then
       printf "%b\n" "${TMUX_PANES}"
     elif [[ -n "${TMUX_MAIN_PANE_ID:-}" || -n "${TMUX_PANE_ID:-}" ]]; then
       printf "%s\n" "${TMUX_MAIN_PANE_ID:-%1}" "${TMUX_PANE_ID:-%2}"

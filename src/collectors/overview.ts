@@ -188,7 +188,10 @@ export class OverviewCollector {
 
   private async collectLocal(priorityIds: readonly string[], now: number, namespace: string,
     bindingGeneration: number, shared?: SharedOverview): Promise<SessionOverview | undefined> {
-    const started = performance.now();
+    // A supplied clock drives both freshness and elapsed work in replays.
+    // In the live HUD use monotonic time for the scheduling deadline.
+    const clock = this.options.now ?? (() => performance.now());
+    const started = clock();
     const [scanned, bindings] = await Promise.all([
       this.discovery.find(now),
       listOpenHudBindings({ strict: true, namespace }),
@@ -288,7 +291,7 @@ export class OverviewCollector {
       let deferred = urgency(file) >= 1;
       let parsed = false;
       if (deferred && this.lastParseCount < PARSES_PER_REFRESH &&
-        (this.lastParseCount === 0 || performance.now() - started < WORK_BUDGET_MS)) {
+        (this.lastParseCount === 0 || clock() - started < WORK_BUDGET_MS)) {
         if (!parser) parser = new RolloutParser(3);
         parser.setRolloutPath(file.path, file.sessionId);
         this.parsers.delete(file.path);

@@ -2,10 +2,10 @@
 import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
 import { filteredSessions, needsAttention, selectedSession } from '../ui/state.js';
 import { colors, theme, remainingBar, getContextColor, padEnd, HAS_SELECTION_BACKGROUND,
-  sanitizeTerminalText, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
+  sanitizeTerminalText, segmentGraphemes, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
 import { hudDetailsExpanded } from './detail-level.js';
-import { compactSessionTitle, fitSessionTitle } from './session-title.js';
+import { compactSessionTitle, fitOverviewTitles, fitSessionTitle } from './session-title.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderBuildNotice } from './viewport.js';
@@ -14,7 +14,6 @@ import { renderBuildNotice } from './viewport.js';
 // moves the highlight smoothly instead of shifting the whole list every keypress.
 let lastViewportScrollTop = 0;
 let lastViewportScope = '';
-const searchSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 /** Scroll a contiguous slice of the same ordered sessions used by j/k. If
  * the current HUD is outside it, show it separately as a pinned footer. */
@@ -76,7 +75,7 @@ function overviewHeading(
       if (data.overviewSearchCursor === undefined) {
         queryText = truncateStart(query, queryBudget) + '|';
       } else {
-        const parts = [...searchSegmenter.segment(query)].map(p => p.segment);
+        const parts = segmentGraphemes(query);
         const pos = Math.max(0, Math.min(data.overviewSearchCursor, parts.length));
         const before = parts.slice(0, pos).join('');
         const after = parts.slice(pos).join('');
@@ -198,7 +197,9 @@ function compactSelectedRow(session: SessionOverviewItem, width: number, details
   const pane = session.tmuxPane && /^%\d+$/.test(session.tmuxPane) ? session.tmuxPane : '';
   const address = pane && title !== pane && room >= pane.length + 10 ? ' ' + pane : '';
   const available = room - address.length;
-  const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(available / 2));
+  const urgent = needsAttention(session) && !session.unavailable;
+  const detailSpace = urgent ? Math.min(visualLength(details[0] ?? ''), Math.max(0, available - 6)) : 0;
+  const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(available / 2), Math.max(0, available - detailSpace - 2));
   const budget = available - minimumTitle - 2;
   let tail = '';
   for (const detail of details.filter(Boolean)) {
@@ -281,9 +282,18 @@ export function renderOverviewLayout(
     : null);
   // With four rows, two independent alerts and the heading can leave only
   // one selectable target. Share a row only when both messages fit intact.
-  const joinAlerts = maxLines >= 3 && maxLines <= 4 && quotaAlert && overviewWarning &&
-    visualLength(quotaAlert) + 3 + visualLength(overviewWarning) <= quotaWidth;
-  const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(overviewWarning)) - Number(Boolean(joinAlerts));
+  const bothAlerts = quotaAlert && overviewWarning ? quotaAlert + ' · ' + overviewWarning : undefined;
+  const joinAlerts = maxLines >= 3 && maxLines <= 4 && bothAlerts && visualLength(bothAlerts) <= quotaWidth;
+  let combined = joinAlerts ? bothAlerts : undefined;
+  if (!combined && quotaAlert && overviewWarning && maxLines === 3 && searching) {
+    // The editor and its highlighted target each own a row. Shorten both
+    // alerts together, but request room for their full text from the fitter.
+    const quota = renderRateLimitLine(data, width, now, { compact: true }) ?? quotaAlert;
+    const status = healthLine ? theme.warning('! i info') : theme.warning(`${unavailableCount} unavailable`);
+    const left = Math.max(1, width - visualLength(status) - 3);
+    combined = truncateAnsi(quota, left) + ' · ' + status;
+  }
+  const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(overviewWarning)) - Number(Boolean(combined));
   const wantsSummary = showFilters || allSessions.length + warnings > maxLines || Boolean(data.uiNotice);
   const showSummary = wantsSummary && (searching || maxLines > warnings + 1);
   const remaining = maxLines - warnings - Number(showSummary) - 1;
@@ -304,7 +314,8 @@ export function renderOverviewLayout(
   const visible = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity, viewportScope);
   const hidden = allSessions.length - visible.length;
   const heading = wantsSummary ? overviewHeading(data, allSessions, hidden, summaryWidth, compactColumns) : null;
-  const wanted = allSessions.length + warnings + Number(wantsSummary) + Number(scanning) + Number(Boolean(buildNotice));
+  const wanted = allSessions.length + warnings + Number(wantsSummary) + Number(scanning) + Number(Boolean(buildNotice)) +
+    Number(Boolean(combined && !joinAlerts));
 
   const formatAge = (timestamp: Date | undefined): string =>
     timestamp ? formatCompactAge(now - timestamp.getTime()) : '--';
@@ -361,8 +372,12 @@ export function renderOverviewLayout(
       // Even two clipped titles with the same prefix must change when navigation moves.
       if (allSessions.length > 1) details.unshift(colors.dim(`${allSessions.indexOf(selected) + 1}/${allSessions.length}`));
       if (indicators(selected)) details.unshift(indicators(selected));
-      details.push(phaseLabel(selected));
-      if (!selected.freshPrompt && selected.pendingQuestionCount) details.push(theme.warning(`Q${selected.pendingQuestionCount}`));
+      const phase = phaseLabel(selected);
+      const questions = !selected.freshPrompt && selected.pendingQuestionCount
+        ? theme.warning(`Q${selected.pendingQuestionCount}`) : undefined;
+      if (needsAttention(selected) && !selected.unavailable) {
+        details.unshift(...(questions ? [questions, phase] : [phase]));
+      } else details.push(phase);
       if (selected.id === data.overviewSelfSessionId) details.push('[me]');
       if (!selected.tmuxSession && !scanning && !data.uiNotice) details.push('log only');
     }
@@ -378,8 +393,8 @@ export function renderOverviewLayout(
   // Keep row IDs with the cells that were actually given space. No hit tests
   // need to parse ANSI, ellipses, or the whitespace of a shared project.
   const top = [searching && heading?.line,
-    joinAlerts ? quotaAlert + ' · ' + overviewWarning : quotaAlert,
-    !searching && showSummary && heading?.line, !joinAlerts && overviewWarning]
+    combined ?? quotaAlert,
+    !searching && showSummary && heading?.line, !combined && overviewWarning]
     .filter((line): line is string => Boolean(line)).map((line, i) => truncateAnsi(line, i ? width : headingWidth));
   if (measure && !searching && showSummary) measure.overviewSummaryRow = Number(Boolean(quotaAlert));
   if (!visible.length) return finish(top, wanted);
@@ -514,6 +529,7 @@ export function renderOverviewLayout(
     titleColumnWidth += Math.max(0, growth);
   }
 
+  const fittedTitles = titleColumnWidth ? fitOverviewTitles(titles, titleColumnWidth) : [];
   const rows = visible.map((session, index) => {
     const isSelected = session === selected;
     const line = top.length + index;
@@ -539,7 +555,7 @@ export function renderOverviewLayout(
         : theme.projectName;
     const parts = [
       ...(projectColumnWidth ? [padEnd(projectStyle(project), projectColumnWidth)] : []),
-      ...(titleColumnWidth ? [padEnd(titleStyle(fitSessionTitle(titles[index], titleColumnWidth)), titleColumnWidth)] : []),
+      ...(titleColumnWidth ? [padEnd(titleStyle(fittedTitles[index]), titleColumnWidth)] : []),
       ...(showModel ? [padEnd(modelDisplays[index], modelColumnWidth)] : []),
       padEnd(phaseLabels[index], phaseColumnWidth),
       padEnd(ctxDisplays[index], ctxColumnWidth),

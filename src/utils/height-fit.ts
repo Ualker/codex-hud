@@ -35,6 +35,7 @@ export class HeightFitPolicy {
   private manual = false;
   private manualTarget?: number;
   private shrink?: { rows: number; layout: Layout; since: number };
+  private clippedTarget?: number;
   private pendingResize?: { fromRows: number; toRows: number; untilMs: number };
 
   constructor(options: HeightFitOptions) {
@@ -84,6 +85,13 @@ export class HeightFitPolicy {
         this.pendingResize = undefined;
       }
     }
+    // A short window can never reach this target. The client-resized hook
+    // retains the original goal and reapplies it when space comes back.
+    if (this.clippedTarget !== undefined) {
+      if (target === this.clippedTarget && currentRows === this.expectedRows) return null;
+      if (currentRows === this.clippedTarget) this.expectedRows = currentRows;
+      this.clippedTarget = undefined;
+    }
     // A drag becomes the baseline for the next drag, even when the second
     // one happens to restore a previously requested program height.
     if (this.expectedRows !== undefined && currentRows !== this.expectedRows) {
@@ -123,6 +131,7 @@ export class HeightFitPolicy {
         : rows;
       this.shrink = undefined;
       this.expectedRows = effectiveRows;
+      this.clippedTarget = effectiveRows < rows ? rows : undefined;
       this.pendingResize = fromRows !== undefined && fromRows !== effectiveRows
         ? { fromRows, toRows: effectiveRows, untilMs: nowMs + 500 }
         : undefined;

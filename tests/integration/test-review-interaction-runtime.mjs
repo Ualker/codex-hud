@@ -209,7 +209,22 @@ try {
    'u narrows the overview to marked or completed unread rows');
  const prefs = () => JSON.parse(Buffer.from(tmux(['show-option','-qv','-t','hud-one','@codex_hud_ui']),'base64')).preferences;
  await waitFor(() => prefs().filter === 'unread' && receipts().includes('"marked"'), 'manual mark and filter persisted');
- reload();
+ // A slow first pass can publish a bound label before parsing its rollout.
+ // Hold just that row until the navigation test releases it.
+ const release = path.join(root, 'target-ready');
+ const defer = path.join(root, 'defer-target.mjs');
+ fs.writeFileSync(defer, `
+   import fs from 'node:fs';
+   import { OverviewCollector } from ${JSON.stringify('file://' + path.join(repo, 'dist/collectors/overview.js'))};
+   const refresh = OverviewCollector.prototype.refresh;
+   OverviewCollector.prototype.refresh = async function(...args) {
+     const snapshot = await refresh.apply(this, args);
+     if (fs.existsSync(${JSON.stringify(release)})) return snapshot;
+     return { ...snapshot, sessions: snapshot.sessions.map(row => row.id === ${JSON.stringify(thread)}
+       ? { ...row, refreshing: true, turnActivity: undefined } : row) };
+   };
+ `);
+ tmux(['respawn-pane','-k','-t',hud,command.replace(quote(process.execPath), `${quote(process.execPath)} --import ${quote(defer)}`)]);
  await waitFor(() => capture().includes('Unread 1/2') && unread(), 'a manually marked log survives reload');
  tmux(['send-keys','-H','-t',hud,...Buffer.from('/umnN').toString('hex').match(/../g)]);
  await waitFor(() => capture().includes('/umnN|') && capture().includes('No matching'), 'navigation keys stay text in the editor');
@@ -224,7 +239,13 @@ try {
  for (const key of ['n', 'N']) {
    clickRow('History report');
    await waitFor(() => selected('History report'), 'navigation starts on a quiet row');
-   tmux(['send-keys','-t',hud,key]);
+   if (key === 'n') {
+     assert.match(capture(), /Target label.*Updating/);
+     // Keep the old snapshot on screen for the keypress. The next refresh
+     // sees the real failed turn and must complete that same navigation.
+     tmux(['send-keys','-t',hud,key]);
+     fs.writeFileSync(release, '');
+   } else tmux(['send-keys','-t',hud,key]);
    await waitFor(() => selected('Target label'), key + ' selects the outstanding issue without opening it');
    assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one');
  }

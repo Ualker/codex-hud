@@ -10,7 +10,7 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-install-
 const home = path.join(root, 'home');
 const tools = path.join(root, 'bin');
 const offline = {
-  ...process.env, HOME: home, ZDOTDIR: home, SHELL: '/bin/bash',
+  ...process.env, HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: path.join(home, '.config'), SHELL: '/bin/bash',
   PATH: tools + path.delimiter + process.env.PATH,
   npm_config_cache: path.join(root, 'empty-npm-cache'), npm_config_offline: 'true',
   npm_config_audit: 'false', npm_config_fund: 'false',

@@ -815,8 +815,20 @@ export class AgentActivityCollector {
     let forkError: string | undefined;
     const stagedNodes = new Map<string, TrackedAgentNode>();
     const touchedThreadIds = new Set<string>();
+    const prepareFork = async (sourceId: string): Promise<void> => {
+      try {
+        candidate.pendingFork = await this.readRootForkTurnIds(sourceId, (path, version, error) => {
+          const backoffMs = this.retryDelay(0);
+          candidate.invalidSource = { path, version, rootVersion: observedVersion, error, backoffMs,
+            retryAtMs: nowMs + backoffMs };
+        });
+      } catch (error) {
+        forkError = `Root fork source ${sourceId}: ${errorMessage(error)}`;
+        throw error;
+      }
+    };
     try {
-      candidate.offset = await scanCompleteJsonl(root.session.path, candidate.offset, async (record) => {
+      candidate.offset = await scanCompleteJsonl(root.session.path, candidate.offset, (record) => {
         if (!candidate.canonicalValidated) {
           const payload = requireCanonicalSessionMeta(
             [record], root.session.sessionId, `Root ${root.session.sessionId}`
@@ -825,18 +837,8 @@ export class AgentActivityCollector {
           candidate.forkedFromId = optionalNonEmptyString(
             payload.forked_from_id, `Root ${root.session.sessionId} forked_from_id`
           );
-          if (candidate.forkedFromId !== null) {
-            try {
-              candidate.pendingFork = await this.readRootForkTurnIds(candidate.forkedFromId, (path, version, error) => {
-                const backoffMs = this.retryDelay(0);
-                candidate.invalidSource = { path, version, rootVersion: observedVersion, error, backoffMs,
-                  retryAtMs: nowMs + backoffMs };
-              });
-            } catch (error) {
-              forkError = `Root fork source ${candidate.forkedFromId}: ${errorMessage(error)}`;
-              throw error;
-            }
-          }
+          if (candidate.forkedFromId !== null) return prepareFork(candidate.forkedFromId);
+          return;
         }
         const started = collectPhysicalTurnId(record, addedTurns);
         if (candidate.pendingFork) {
