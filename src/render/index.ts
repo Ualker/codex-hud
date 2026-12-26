@@ -4,8 +4,10 @@
  */
 
 import type { HudData, RenderOptions, LayoutConfig, LayoutMode, SessionOverviewItem } from '../types.js';
+import { text } from './locale.js';
 import { renderHud } from './header.js';
-import { compactHeaderControls, markHiddenRows } from './viewport.js';
+import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
+import { compactHeaderControls, fitNotice, markHiddenRows } from './viewport.js';
 import type { MouseControl } from '../utils/mouse-input.js';
 import {
   advanceSpinnerFrame,
@@ -36,14 +38,23 @@ let lastSpinnerAdvanceMs = Number.NEGATIVE_INFINITY;
 const MOUSE_ON = '\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1004h';
 const MOUSE_OFF = '\x1b[?2004l\x1b[?1004l\x1b[?1006l\x1b[?1000l';
 
-let lastStdoutFrame: string | null = null;
+interface Screen {
+  width: number;
+  height: number;
+  tty: boolean;
+  lines: string[];
+}
+let lastStdoutFrame: Screen | null = null;
 let hasEverRendered = false;
 // The hint is the only on-screen record of the hotkeys, so it must describe
 // the binding this session actually has. It used to teach only the clunky
 // path (focus the pane first) even when the wrapper had installed a global
 // toggle that works from the Codex pane.
-const STATUS_HINT = `[view] [?] help · ${process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T'} view · t tools · d details · r rename · i info`;
-const OVERVIEW_HINT = '[view] [?] help · / search · j/k select · Enter open · p pin · i info';
+const toggle = process.env.CODEX_HUD_TOGGLE_KEY || 'Ctrl+T';
+const STATUS_HINT = text(`[view] [?] help · ${toggle} view · t tools · d details · r rename · i info`,
+  `[view] [?] 帮助 · ${toggle} 切换 · t 工具 · d 详情 · r 改名 · i 信息`);
+const OVERVIEW_HINT = text('[view] [?] help · / search · j/k select · Enter open · p pin · i info',
+  '[view] [?] 帮助 · / 搜索 · j/k 选择 · Enter 打开 · p 置顶 · i 信息');
 let headerButtons: { start: number; width: number; hasHelp: boolean } | undefined;
 let peerButton: { row: number; start: number; width: number } | undefined;
 type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession'>;
@@ -140,50 +151,67 @@ export function renderFallbackFrame(summary: string): void {
   }
 }
 
-/** Keep the selected setting visible when its full label would be clipped. */
-function fitNotice(notice: string, width: number): string {
-  const short = notice.split(' · ')[0];
-  if (visualLength(notice) <= width) return notice;
-  if (visualLength(short) <= width) return short;
-  const compact = short.replace(/^Tool text: /, 't ').replace(/^History\/info: /, 'd ').replace(/^Layout: /, 'c ');
-  return truncateAnsi(compact, width);
+/** Reflow the one-line layout around feedback, without changing height demand
+ * or silently truncating a required action. Narrower controls are temporary. */
+function fitSingleNotice(data: HudData, options: RenderOptions, original: string, notice: string): {
+  line: string; controls: string;
+} | undefined {
+  const buttons = compactHeaderControls(options.width);
+  const originalWidth = visualLength(original);
+  for (const controls of new Set([buttons, ...(buttons ? ['[view]', ''] : [])])) {
+    const available = options.width - (controls ? controls.length + 1 : 0);
+    const room = Math.max(10, Math.floor(available / 3), available - originalWidth - 1);
+    const feedback = fitNotice(notice, room, data.uiNoticeShort);
+    const budget = available - visualLength(feedback) - 1;
+    if (budget < 1) continue;
+    const alert = renderCompactAlerts(data, budget);
+    if (alert?.includes('…')) continue;
+    const line = originalWidth <= budget ? original : renderHud(data, {
+      ...options, width: budget, reservedRow1Width: 0, measure: undefined,
+    })[0];
+    if (!line || visualLength(line) > budget) continue;
+    return { line: line + ' ' + colors.dim(feedback), controls };
+  }
+  return undefined;
 }
 
 function applyStatusHint(lines: string[], width: number, height: number, hint: string, notice: string | null,
-  summaryRow?: number): string[] {
+  summaryRow?: number, short?: string): string[] {
   headerButtons = undefined;
   if (!hint || lines.length === 0 || width <= 0) {
     return lines;
   }
 
   const firstLine = lines[0] ?? '';
-  const controls = compactHeaderControls(width);
+  const controls = hint === '[view]' ? hint : compactHeaderControls(width);
   if (!controls) return lines;
-  const shownHint = !notice && visualLength(firstLine) + 1 + visualLength(hint) <= width ? hint : controls;
-  const status = colors.dim(shownHint);
-  const statusLen = visualLength(status);
+  let shownHint = !notice && visualLength(firstLine) + 1 + visualLength(hint) <= width ? hint : controls;
   const nextLines = [...lines];
   // Transient feedback must not erase the access badge or a jump target.
   // Use an empty row first, otherwise use spare cells on the shortest row.
   if (notice) {
     if (lines.length < height) {
-      nextLines.push(colors.dim(fitNotice(notice, width)));
+      nextLines.push(colors.dim(fitNotice(notice, width, short)));
     } else {
-      const free = lines.map((line, index) => width - visualLength(line) - 2 - (index === 0 ? statusLen + 1 : 0));
+      const free = lines.map((line, index) => width - visualLength(line) - 2 - (index === 0 ? controls.length + 1 : 0));
       const room = Math.max(...free);
       const row = free.indexOf(room);
       if (room < visualLength(notice) && summaryRow !== undefined && summaryRow < nextLines.length) {
-        const budget = width - (summaryRow === 0 ? statusLen + 1 : 0);
-        nextLines[summaryRow] = colors.dim(fitNotice(notice, budget));
+        const budget = width - (summaryRow === 0 ? controls.length + 1 : 0);
+        nextLines[summaryRow] = colors.dim(fitNotice(notice, budget, short));
+      } else if (short && room + 1 < visualLength(short) && visualLength(firstLine + ' ' + short) <= width) {
+        nextLines[0] += ' ' + colors.dim(short);
+        shownHint = visualLength(nextLines[0]) + 7 <= width ? '[view]' : '';
       } else if (room >= 4) {
-        const fitted = fitNotice(notice, room + 1);
+        const fitted = fitNotice(notice, room + 1, short);
         nextLines[row] += (visualLength(fitted) > room ? ' ' : '  ') + colors.dim(fitted);
       }
     }
   }
-  if (visualLength(nextLines[0]) + 1 + statusLen <= width) {
+  const statusLen = visualLength(shownHint);
+  if (shownHint && visualLength(nextLines[0]) + 1 + statusLen <= width) {
     headerButtons = { start: width - statusLen + 1, width: statusLen, hasHelp: shownHint.startsWith('[view] [?]') };
-    nextLines[0] = padEnd(nextLines[0], width - statusLen) + status;
+    nextLines[0] = padEnd(nextLines[0], width - statusLen) + colors.dim(shownHint);
   }
   return nextLines;
 }
@@ -288,10 +316,7 @@ export interface RenderedFrame {
   height: number;
 }
 
-/**
- * Output HUD to stdout without screen control
- * Used when running in a tmux pane
- */
+/** Paint changed rows on a terminal and emit complete frames to pipes. */
 export function renderToStdout(data: HudData): RenderedFrame {
   const width = getTerminalWidth();
   const height = getTerminalHeight();
@@ -303,7 +328,15 @@ export function renderToStdout(data: HudData): RenderedFrame {
   const hintVisible = statusHintVisible();
   const activeHint = overlayOpen ? compactHeaderControls(width)
     : data.displayMode === 'overview' ? OVERVIEW_HINT : STATUS_HINT;
-  const hint = data.labelDraft !== undefined || data.overviewSearching ? '' : hintVisible ? activeHint : compactHeaderControls(width);
+  let hint = data.labelDraft !== undefined || data.overviewSearching ? '' : hintVisible ? activeHint : compactHeaderControls(width);
+  // A selected task, pane address and compact action/quota cells need at
+  // least 25 columns together. A two-line pane can put feedback on the quota row.
+  if (hint && !overlayOpen && data.displayMode === 'overview' &&
+      (maxLines === 1 || (maxLines === 2 && data.uiNoticeShort)) && hasQuotaStop(data.rateLimits, Date.now())) {
+    const extra = maxLines === 1 && data.uiNoticeShort ? visualLength(data.uiNoticeShort) + 1 : 0;
+    const spare = width - 25 - (width >= 25 + extra ? extra : 0);
+    if (spare < 11) hint = spare >= 7 ? '[view]' : '';
+  }
   const options: RenderOptions = {
     measure: { wantedRows: 0 },
     width,
@@ -334,8 +367,11 @@ export function renderToStdout(data: HudData): RenderedFrame {
   // The one/two-row overview composes notices with the target and quota itself.
   const headerNoticeFits = data.displayMode !== 'overview' || maxLines > 2;
   const notice = headerNoticeFits ? data.uiNotice ?? null : null;
+  const feedback = maxLines === 1 && notice && !overlayOpen && data.labelDraft === undefined
+    ? fitSingleNotice(data, options, fitted[0] ?? '', notice) : undefined;
   const lines = truncateLines(
-    applyStatusHint(fitted, width, maxLines, hint, notice, options.measure?.overviewSummaryRow),
+    feedback ? applyStatusHint([feedback.line], width, maxLines, feedback.controls, null)
+      : applyStatusHint(fitted, width, maxLines, hint, notice, options.measure?.overviewSummaryRow, data.uiNoticeShort),
     width
   );
   // Only the layout knows which columns identify a row. A clipped project or
@@ -354,31 +390,36 @@ export function renderToStdout(data: HudData): RenderedFrame {
     height,
   };
 
-  const frame = `${width}x${height}\n${lines.join('\n')}`;
-  if (frame === lastStdoutFrame) {
+  const tty = Boolean(process.stdout.isTTY);
+  const previous = lastStdoutFrame;
+  const clear = !previous || previous.width !== width || previous.height !== height || previous.tty !== tty;
+  if (!clear && previous.lines.length === lines.length && lines.every((line, i) => line === previous.lines[i])) {
     return rendered;
   }
 
-  const needsFullClear = lastStdoutFrame === null;
-  const isFirstRender = !hasEverRendered;
-  hasEverRendered = true;
-  lastStdoutFrame = frame;
-
-  // Clear the screen on the first render so the top line reliably appears in
-  // new panes, and again after an invalidation (resize) to drop artifacts;
-  // hide the cursor at the same time (cleanupRenderer restores it). The
-  // scrollback wipe stays strictly first-render-only.
-  let frameOut = SYNC_START + (isFirstRender && clearScrollback ? CLEAR_SCROLLBACK : '') + (needsFullClear ? HIDE_CURSOR + CLEAR_SCREEN : '') + CURSOR_HOME;
-
-  const totalLines = Math.max(lines.length, maxLines);
-  for (let i = 0; i < totalLines; i++) {
-    const text = i < lines.length ? lines[i] : '';
-    const suffix = i < totalLines - 1 ? '\n' : '';
-    frameOut += CLEAR_LINE + text + suffix;
+  let frameOut = SYNC_START;
+  if (!hasEverRendered && clearScrollback) frameOut += CLEAR_SCROLLBACK;
+  if (clear) frameOut += HIDE_CURSOR + CLEAR_SCREEN;
+  if (tty) {
+    // Absolute row addresses keep an unexpectedly wide glyph from moving
+    // following rows. Disable right-edge wrapping only during this write.
+    frameOut += '\x1b[?7l';
+    const rows = clear ? lines.length : Math.max(previous.lines.length, lines.length);
+    for (let i = 0; i < rows; i++) {
+      const line = lines[i] ?? '';
+      if (!clear && line === (previous.lines[i] ?? '')) continue;
+      frameOut += `\x1b[${i + 1};1H` + CLEAR_LINE + line;
+    }
+    frameOut += '\x1b[?7h';
+  } else {
+    // Pipe consumers need a complete, independently decodable snapshot.
+    frameOut += CURSOR_HOME;
+    for (let i = 0; i < maxLines; i++) {
+      frameOut += CLEAR_LINE + (lines[i] ?? '') + (i < maxLines - 1 ? '\n' : '');
+    }
   }
-  frameOut += SYNC_END;
-  // One write per frame: fewer syscalls and no partially painted frame when
-  // the terminal refreshes mid-update.
-  process.stdout.write(frameOut);
+  process.stdout.write(frameOut + SYNC_END);
+  hasEverRendered = true;
+  lastStdoutFrame = { width, height, tty, lines };
   return rendered;
 }

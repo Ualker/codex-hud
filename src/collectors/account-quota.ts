@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import type { RateLimitSnapshot } from '../types.js';
-import { validRateLimits } from '../protocol/rollout-record.js';
+import { parseRfc3339Ms, validRateLimits } from '../protocol/rollout-record.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { resolveHudStateFile } from '../utils/state-dir.js';
@@ -25,8 +25,8 @@ function reviveReading(raw: unknown): AccountRateLimits | typeof confirmedMiss |
   if (snapshot.windowsRetained && [snapshot.primary, snapshot.secondary].some(
     window => window?.used_percent != null && window.windowObservedAtMs == null
   )) return null;
-  const date = new Date(observedAt);
-  return Number.isFinite(date.getTime()) ? { limits: snapshot, observedAt: date } : null;
+  const timestamp = parseRfc3339Ms(observedAt);
+  return timestamp === undefined ? null : { limits: snapshot, observedAt: new Date(timestamp) };
 }
 
 function poolKey(pool: string | undefined): string {
@@ -39,14 +39,17 @@ export class AccountQuota {
   private trendPool?: string;
   private trend?: QuotaTrendTracker;
   private readonly cache = new AsyncSnapshotCache<AccountRateLimits | null>(
-    null, () => this.load(this.pool), { ttlMs: ACCOUNT_LIMITS_INTERVAL_MS }
+    null, () => this.load(this.pool), { ttlMs: 0 }
   );
 
   constructor(private readonly namespace: string, private readonly boundPath: () => string | undefined) {}
 
   private async load(pool: string | undefined): Promise<AccountRateLimits | null> {
     const key = `account-limits-${this.namespace}-${poolKey(pool)}`;
-    const readShared = () => readSharedSnapshot(key, ACCOUNT_LIMITS_INTERVAL_MS, reviveReading);
+    // Use the same clock as the polling schedule. A slow read must not
+    // keep the snapshot fresh through the next scheduled attempt.
+    const started = Date.now();
+    const readShared = () => readSharedSnapshot(key, ACCOUNT_LIMITS_INTERVAL_MS - 1, reviveReading);
     const shared = readShared();
     if (shared === confirmedMiss) return null;
     if (shared) return shared;
@@ -63,7 +66,7 @@ export class AccountQuota {
       const path = this.boundPath();
       const reading = await findLatestAccountRateLimits(path ? [path] : [], pool);
       if (reading === undefined) throw new Error('Unable to finish reading account quota from rollouts.');
-      writeSharedSnapshot(key, reading);
+      writeSharedSnapshot(key, reading, started);
       return reading;
     } finally {
       if (typeof release === 'function') release();

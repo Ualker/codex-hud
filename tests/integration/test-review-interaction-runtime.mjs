@@ -131,7 +131,8 @@ try {
  tmux(['resize-pane','-t',hud,'-y','1']);
  await waitFor(()=>capture().includes('> History report'),'one-line overview displays the selected log');
  tmux(['send-keys','-t',hud,'Enter']);
- await waitFor(()=>capture().includes('History report') && capture().includes('no live HUD'),'Enter explains the log-only target in the same row');
+ await waitFor(()=>capture().split('\n').some(row=>row.includes('History report') && row.includes('no live HUD')),
+   'Enter explains the log-only target in the same row');
  assert.equal(tmux(['list-clients','-F','#{session_name}']),'hud-one');
  tmux(['resize-pane','-t',hud,'-y','9']);
  tmux(['send-keys','-t',hud,'i']);

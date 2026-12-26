@@ -13,6 +13,7 @@ const definition = (name) => {
 // Bash errexit. Stub only the tmux boundary, never the function under test.
 const script = `set -e
 SCRIPT_DIR="$PWD/bin"
+source "$SCRIPT_DIR/lib/cmux.sh"
 HUD_DIR="$PWD"\nhud_session_checkout() { echo "$HUD_DIR"; }\ninfo() { echo "$*"; }
 warn() { echo "$*" >&2; }
 error() { echo "$*" >&2; exit 1; }
@@ -31,13 +32,16 @@ tmux() {
     show-option)
       case "\${@: -1}" in
         @codex_hud_pane) echo %2 ;;
+        @codex_hud_root) echo "$HUD_DIR" ;;
         @codex_hud_cwd) [[ "$STORED" == yes ]] && pwd || true ;;
         @codex_hud_session_start) [[ "$STORED" == yes ]] && echo 100 || true ;;
       esac ;;
     show-options) [[ "$FAILURE" != attachment ]] || return 1; printf '%s\n' DISPLAY ATTACH_TEST ;;
     display) echo 80 ;;
     display-message)
-      if [[ "\${!#}" == '#{pane_start_command}' ]]; then
+      if [[ "\${!#}" == '#{session_id}' ]]; then
+        echo '$0'
+      elif [[ "\${!#}" == '#{pane_start_command}' ]]; then
         if [[ "$FAILURE" == direct ]]; then echo "node $HUD_DIR/dist/index.js"; else echo "bash $HUD_DIR/bin/codex-hud-renderer"; fi
       elif [[ "\${!#}" == '#{?pane_dead,dead,#{pane_pid}}' &&
               (( "$FAILURE" == dead && "$4" == %2 ) || ( "$FAILURE" == main-dead && "$4" == %1 )) ]]; then
@@ -47,13 +51,18 @@ tmux() {
       else
         echo 12345
       fi ;;
-    respawn-pane)
-      if [[ "$FAILURE" == dead && "$2" == -k ]]; then return 1; fi
+    if-shell)
+      [[ "$6" == *'respawn-pane '* ]] || return 0
+      [[ "$5" == *'#{session_id}'* && "$5" == *'#{@codex_hud_main_pane}'* && "$5" == *'#{@codex_hud_pane}'* ]] || return 1
+      if [[ "$FAILURE" == dead && "$6" == *'respawn-pane -k '* ]]; then return 1; fi
+      if [[ "$FAILURE" == reused ]]; then echo changed; return 0; fi
       echo "RESPAWN $session_name" >&2
       [[ "$FAILURE" != respawn && !( "$FAILURE" == partial && "$session_name" == second ) ]] ;;
   esac
 }
 ${definition('configure_session_attachments')}
+${definition('session_data_root')}
+${definition('load_hud_data_roots')}
 ${definition('check_renderer_launcher')}
 ${definition('check_renderer_settings')}
 ${definition('prepare_reload_batch')}
@@ -67,13 +76,13 @@ else
 fi
 `;
 for (const stored of ['yes', 'no']) {
-  for (const failure of ['none', 'dead', 'main-dead', 'missing', 'respawn', 'startup', 'height', 'attachment', 'imports', stored === 'yes' ? 'command' : 'direct']) {
+  for (const failure of ['none', 'dead', 'main-dead', 'missing', 'reused', 'respawn', 'startup', 'height', 'attachment', 'imports', stored === 'yes' ? 'command' : 'direct']) {
     const result = spawnSync('bash', ['-c', script], { encoding: 'utf8',
       env: { ...process.env, STORED: stored, FAILURE: failure, SCOPE: 'one' } });
     const succeeds = failure === 'none' || failure === 'dead';
     assert.equal(result.status, succeeds ? 0 : 1, `${stored}/${failure}: ${result.stderr}`);
     assert.equal(result.stdout.includes('Reloaded HUD pane'), succeeds, 'failure never reports success');
-    if (['height', 'command', 'attachment', 'missing', 'main-dead', 'imports', 'direct'].includes(failure)) {
+    if (['height', 'command', 'attachment', 'missing', 'main-dead', 'imports', 'direct', 'reused'].includes(failure)) {
       assert.doesNotMatch(result.stderr, /RESPAWN/, 'preparation failure must not kill the old HUD');
     }
   }

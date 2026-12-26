@@ -6,6 +6,14 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 ## English
 
+### What the HUD verifies
+
+- `binding.evidence` distinguishes a direct TUI connect line (`connect-line`), a unique resume after restart (`reconnect`), a process-time match (`startup-timing`) and an unavailable start time (`unverified-start`). A later conflicting resume can revoke a match. Reconnect history advances up to five pages of 2,000 records per refresh. The cursor survives refreshes and the HUD reports catch-up until it reaches the watermark.
+- The launcher pins the physical Codex and sessions roots. A reload compares the candidate namespace with the saved one before replacing a renderer. Ordinary and cross-directory reloads recheck both pane identities inside the tmux command queue. The replacement must publish an acceptable binding or a verified ready state. Uninstall removes management markers from retained sessions.
+- A large agent scan (at least 8 MiB unread) validates every committed JSONL line in a worker. Only tracking evidence crosses back into the renderer. A damaged root withdraws active rows and counts while the collector retries. A reopened long history restores recorded command failures even when a later outer call reports completion.
+- Overview scheduling preserves in-progress cursors, rotates changed logs and limits parser residency. A TTY receives a full repaint after resize and changed rows between resizes. Pipe consumers receive whole frames. Project health allows for the five-minute deep-idle interval. Quota freshness starts at the beginning of a scheduled scan.
+- `--doctor --share` includes only aggregate counters, fixed probe names and version fields. No raw diagnostics are copied. Keep detailed JSON reports local. See [Troubleshooting](TROUBLESHOOTING.md) and [Configuration](CONFIGURATION.md).
+
 ### Binding, privacy and recovery
 
 `--kill` and `--kill --all` check the exact session name against the tmux session ID captured during selection. A renamed or replaced session fails the check. If a build swap is interrupted, the installer checks the staged directories and backups before restoring the previous build. Failed restores leave the backups available for recovery.
@@ -121,6 +129,14 @@ Unexpected global exceptions stop the renderer. The wrapper restarts only that p
 The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and four concurrent long-log readers. `npm run bench:runtime` also exercises 1/5/20 full HUD processes, process binding, SQLite, tmux, Git, watchers and continuous log appends. Use `--mode single` or `--mode mixed` for individual views or one overview with the remaining HUDs in single view. `--active 1 --background-logs` adds one busy peer and unrelated log traffic. `--reconnect` replaces a simulated daemon and renumbers its connections. Supported tmux tests and runtime benchmarks use private servers or substitutes. Legacy manual tmux/install entry points are retired. Runtime benchmarks clean up on success; failures retain per-HUD metrics, bounded stdout/stderr and exit details, and print their diagnostics directory.
 
 ## 中文
+
+### 归属、重载与状态恢复
+
+- `binding.evidence` 分为终端直接连接记录（`connect-line`）、重启后的唯一恢复记录（`reconnect`）、启动时间推测（`startup-timing`）和启动时间不可用（`unverified-start`）。后续出现矛盾时会撤销推导的匹配。每轮最多读取 5 页重连历史，每页 2,000 条，保留游标，追赶期间显示等待状态。
+- 新建会话保存 Codex 与会话日志的实际目录。预览和真实重载都核对数据范围，定向与跨目录重载在 tmux 执行替换时复核主窗格和 HUD 的身份。替换后需通过绑定或就绪检查。卸载会撤销保留会话的管理登记。
+- 未读部分达到 8 MiB 时，子代理扫描在后台线程逐行验证完整 JSONL 记录，只把跟踪所需的证据交给渲染进程。根日志损坏时撤下活跃行和计数，修复后自动重试。重开长日志会恢复已有的命令失败记录，外层脚本结束也不会覆盖退出码。
+- 总览保留仍在追赶的解析进度，轮换处理发生变化的文件。终端在尺寸变化后完整绘制，平时仅更新变化的行。管道输出保持完整画面。项目扫描告警考虑 5 分钟的深度空闲间隔，额度刷新从采集开始时计时。
+- `--doctor --share` 只导出汇总计数、固定探针数据和版本字段，逐窗格详情保留在本地。参见[排障](TROUBLESHOOTING.md)和[配置](CONFIGURATION.md)。
 
 ### 绑定、隐私与恢复
 

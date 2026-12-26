@@ -23,6 +23,7 @@ export interface PaneHeightSettings {
   maxRows: number;
   initialRows?: number;
   manualRows?: number;
+  collapsedFrom?: number;
 }
 
 function tmux(args: readonly string[]): Promise<string | null> {
@@ -61,17 +62,19 @@ export function parsePaneHeightSettings(
   if (
     !Number.isInteger(maxRows) ||
     maxRows < 1 ||
-    (minRows !== undefined && (!Number.isInteger(minRows) || minRows < 1 || maxRows < minRows))
+    (minRows !== undefined && (!Number.isInteger(minRows) || minRows < 1 || (adaptive === '1' && maxRows < minRows)))
   ) {
     return null;
   }
   const initialRows = Number(values.get('@codex_hud_height'));
   const manualRows = Number(values.get('@codex_hud_manual_height'));
+  const collapsedFrom = Number(values.get('@codex_hud_collapsed'));
   return {
     adaptive: adaptive === '1', maxRows,
     ...(minRows === undefined ? {} : { minRows }),
     ...(Number.isInteger(initialRows) && initialRows > 0 ? { initialRows } : {}),
     ...(Number.isInteger(manualRows) && manualRows > 0 ? { manualRows } : {}),
+    ...(Number.isSafeInteger(collapsedFrom) && collapsedFrom > 0 ? { collapsedFrom } : {}),
   };
 }
 
@@ -95,34 +98,58 @@ export async function applyPaneHeightMeasured(
   tmuxSession: string,
   paneId: string,
   rows: number,
-  observedRows: number
+  observedRows: number,
+  options: { collapsed?: boolean } = {}
 ): Promise<PaneHeightApplyResult> {
   // tmux parses the branch as a command list. Only interpolate pane IDs
   // and positive integers; the session name stays in an argv value.
   if (!/^%\d+$/.test(paneId) || !Number.isSafeInteger(rows) || rows < 1 ||
       !Number.isSafeInteger(observedRows) || observedRows < 1) return { applied: false };
   const target = `${exactSession(tmuxSession)}.${paneId}`;
-  const windowRows = Number(await tmux(['display-message', '-p', '-t', target, '#{window_height}']));
-  if (!Number.isSafeInteger(windowRows) || windowRows < 3) return { applied: false };
-  // Match hud_height_limit in bin/lib/common.sh. Keep four rows for Codex
-  // plus the border. The hook needs the unclipped goal when the window grows.
-  const fitted = Math.min(rows, Math.max(1, windowRows - 5));
+  // Only the space shared with the adjacent main pane is available. A
+  // vertically stacked third pane must not be counted towards Codex's floor.
+  const box = '#{pane_height}/#{pane_top}/#{pane_left}/#{pane_width}';
+  const main = '#{P:#{?#{==:#{@codex_hud_main_pane},#{pane_id}},' + box + ',}}';
+  const layout = ['#{window_height}', box, main, '#{@codex_hud_height_adaptive}',
+    '#{@codex_hud_manual_height}', '#{@codex_hud_collapsed}'].join('|');
+  const snapshot = (await tmux(['display-message', '-p', '-t', target, layout]))?.trim();
+  if (!snapshot || !/^[0-9/|]+$/.test(snapshot)) return { applied: false };
+  const [window, hud, codex, adaptive, manual, saved] = snapshot.split('|');
+  const windowRows = Number(window);
+  if (!Number.isSafeInteger(windowRows) || windowRows < 3 || !hud || !codex) return { applied: false };
+  const [height, top, left, width] = hud.split('/').map(Number);
+  const [mainHeight, mainTop, mainLeft, mainWidth] = codex.split('/').map(Number);
+  if (height !== observedRows || !(mainHeight > 0)) return { applied: false };
+  const adjacent = left === mainLeft && width === mainWidth &&
+    (top === mainTop + mainHeight + 1 || mainTop === top + height + 1);
+  const { collapsed } = options;
+  // Do not collapse a user-rearranged split if we cannot safely restore it.
+  if (collapsed !== undefined && !adjacent) return { applied: false };
+  if (collapsed === undefined && (adaptive !== '1' || saved)) return { applied: false };
+  const explicit = collapsed === false && (adaptive === '0' || Number(manual) > 0);
+  const limit = adjacent ? Math.max(1, height + mainHeight - (explicit ? 1 : 4)) : height;
+  const fitted = collapsed ? 1 : Math.min(rows, limit);
   const owned = `#{&&:#{==:#{pane_id},${paneId}},#{==:#{@codex_hud_pane},${paneId}}}`;
-  const adaptive = '#{==:#{@codex_hud_height_adaptive},1}';
-  const unchanged = `#{&&:#{==:#{pane_height},${observedRows}},#{==:#{window_height},${windowRows}}}`;
-  const guard = `#{&&:${owned},#{&&:${adaptive},${unchanged}}}`;
+  const guard = `#{&&:${owned},#{==:${layout},${snapshot}}}`;
   // A drag or fixed-height reload between paint and this command takes
   // precedence. Check the geometry and update it in one tmux command queue.
-  const command = [
-    `set-option -q -t ${paneId} ${FIT_HEIGHT_OPTION} ${rows}`,
+  const command: string[] = [];
+  if (collapsed === undefined) {
+    command.push(`set-option -q -t ${paneId} ${FIT_HEIGHT_OPTION} ${rows}`,
+      `set-option -qu -t ${paneId} @codex_hud_manual_height`);
+  } else if (collapsed) {
+    command.push(`set-option -q -t ${paneId} @codex_hud_collapsed ${Number(saved) || observedRows}`);
+  } else {
+    command.push(`set-option -qu -t ${paneId} @codex_hud_collapsed`);
+  }
+  command.push(
     `set-option -q -t ${paneId} @codex_hud_height ${fitted}`,
-    `set-option -qu -t ${paneId} @codex_hud_manual_height`,
     ...(observedRows === fitted ? [] : [`resize-pane -t ${paneId} -y ${fitted}`]),
     `display-message -p -t ${paneId} "resized #{pane_height}"`,
-  ].join(' ; ');
+  );
   // The colon introduces a window, the dot a pane. With "session:%id"
   // tmux 3.7c tested the focused Codex pane instead of the HUD.
-  const output = await tmux(['if-shell', '-F', '-t', target, guard, command]);
+  const output = await tmux(['if-shell', '-F', '-t', target, guard, command.join(' ; ')]);
   const match = /^resized(?:\s+(\d+))?$/.exec(output?.trim() ?? '');
   if (!match) return { applied: false };
   const actualRows = match[1] ? Number(match[1]) : undefined;

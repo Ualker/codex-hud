@@ -1,9 +1,10 @@
+import { text } from '../locale.js';
 import type { HudData, RateLimitWindow } from '../../types.js';
 import { isExpiredWindow, liveWindows, rateLimitAlertKind, windowObservedAtMs } from '../../collectors/rate-limit-windows.js';
 import { formatCompactAge, formatCompoundDuration } from '../../utils/format-age.js';
 import { colors, icons, inlineSeparator, theme, truncateAnsi, visualLength } from '../colors.js';
 
-function formatRateWindow(windowMinutes: number | undefined): string {
+export function formatRateWindow(windowMinutes: number | undefined): string {
   if (!windowMinutes || windowMinutes <= 0) {
     return 'limit';
   }
@@ -38,7 +39,7 @@ function formatResetTime(
   }
   const untilMs = date.getTime() - nowMs;
   if (untilMs > 0 && untilMs < RESET_RELATIVE_WINDOW_MS) {
-    return `in ${formatCompoundDuration(untilMs)}`;
+    return text(`in ${formatCompoundDuration(untilMs)}`, `${formatCompoundDuration(untilMs)} 后`);
   }
   return windowMinutes && windowMinutes >= 1440
     ? date.toLocaleString([], {
@@ -81,7 +82,7 @@ const PROJECTION_MIN_BASELINE_MS = 24 * 60 * 60 * 1000;
 function formatExhaustionEta(exhaustsAtMs: number, nowMs: number): string {
   const untilMs = exhaustsAtMs - nowMs;
   if (untilMs < RESET_RELATIVE_WINDOW_MS) {
-    return `in ${formatCompoundDuration(untilMs)}`;
+    return text(`in ${formatCompoundDuration(untilMs)}`, `${formatCompoundDuration(untilMs)} 后`);
   }
   return `~${new Date(exhaustsAtMs).toLocaleString([], {
     month: '2-digit',
@@ -107,24 +108,24 @@ export function renderCompactAlerts(
 ): string | null {
   const cells: Array<[string, string, string?]> = [];
   const phase = data.paneFreshSession ? undefined : data.turnActivity?.phase;
-  if (phase === 'awaiting-approval') cells.push([theme.warning('Approval needed'), theme.warning('Approval'), theme.warning('Ask')]);
+  if (phase === 'awaiting-approval') cells.push([theme.warning(text('Approval needed', '等待审批')), theme.warning(text('Approval', '审批')), theme.warning(text('Ask', '批'))]);
   if (phase === 'failed' || phase === 'interrupted' || phase === 'aborted') {
-    cells.push([theme.error(`Turn ${phase}`), theme.error(phase)]);
+    cells.push([theme.error(text(`Turn ${phase}`, phase === 'failed' ? '回合失败' : '回合中止')), theme.error(phase)]);
   }
   const count = data.paneFreshSession ? 0 : data.pendingQuestionCount ?? 0;
-  if (count) cells.push([theme.warning(`${count} to answer`), theme.warning(`Q${count}`)]);
+  if (count) cells.push([theme.warning(text(`${count} to answer`, `待答 ${count}`)), theme.warning(`Q${count}`)]);
 
   const limits = data.rateLimits;
   const exhausted = exhaustedWindows(limits, now);
   const windowIndex = cells.length;
   for (const window of exhausted) {
     const label = formatRateWindow(window.window_minutes);
-    cells.push([theme.error(`${label} 0% left`), theme.error(`${label} 0%`)]);
+    cells.push([theme.error(text(`${label} 0% left`, `${label} 剩余 0%`)), theme.error(`${label} 0%`)]);
   }
   const kind = rateLimitAlertKind(limits, now);
-  if (limits?.spend_control_reached) cells.push([theme.error('spend limit reached'), theme.error('spend limit')]);
-  else if (kind === 'credits-exhausted') cells.push([theme.error('credits: 0'), theme.error('credits: 0')]);
-  else if (kind && !exhausted.length) cells.push([theme.error('limit reached'), theme.error('limit')]);
+  if (limits?.spend_control_reached) cells.push([theme.error(text('spend limit reached', '已达消费上限')), theme.error(text('spend limit', '消费上限'))]);
+  else if (kind === 'credits-exhausted') cells.push([theme.error(text('credits: 0', '余额 0')), theme.error(text('credits: 0', '余额 0'))]);
+  else if (kind && !exhausted.length) cells.push([theme.error(text('limit reached', '额度耗尽')), theme.error('limit')]);
 
   if (!cells.length) return null;
   const full = cells.map(([long]) => long).join(inlineSeparator());
@@ -178,9 +179,9 @@ export function renderRateLimitLine(
 
   const parts: string[] = [];
   if (limits.spend_control_reached) {
-    parts.push(theme.error('spend limit reached'));
+    parts.push(theme.error(text('spend limit reached', '已达消费上限')));
     if (!options.compact && data.rateLimitsObservedAt && nowMs - data.rateLimitsObservedAt.getTime() >= 5 * 60_000) {
-      parts.push(colors.dim('awaiting refresh'));
+      parts.push(colors.dim(text('awaiting refresh', '等待读数刷新')));
     }
   }
   for (const window of shownWindows) {
@@ -197,7 +198,7 @@ export function renderRateLimitLine(
     // and the reader was left to do the subtraction between three directions.
     parts.push(
       color(
-        `${formatRateWindow(window.window_minutes)} ${Math.max(0, Math.round(100 - usedPercent))}%${options.compact ? '' : ' left'}`
+        `${formatRateWindow(window.window_minutes)} ${options.compact ? '' : text('', '剩余 ')}${Math.max(0, Math.round(100 - usedPercent))}%${options.compact ? '' : text(' left', '')}`
       )
     );
     const reset = !options.compact && formatResetTime(
@@ -206,14 +207,14 @@ export function renderRateLimitLine(
       nowMs
     );
     if (reset) {
-      parts.push(colors.dim(`resets ${reset}`));
+      parts.push(colors.dim(text(`resets ${reset}`, `${reset} 重置`)));
     }
   }
   if (reached && !limits.spend_control_reached) {
-    parts.push(theme.error('limit reached'));
+    parts.push(theme.error(text('limit reached', '额度耗尽')));
   }
   if (creditsExhausted) {
-    parts.push(theme.error('credits: 0'));
+    parts.push(theme.error(text('credits: 0', '余额 0')));
   }
   // The projected exhaustions, stated only while they precede their own
   // window's reset — the only case where the pace changes what the user
@@ -241,7 +242,7 @@ export function renderRateLimitLine(
       }
       parts.push(
         colors.dim(
-          `${icons.arrow} ${formatRateWindow(windowMinutes)} empty ${formatExhaustionEta(projection.exhaustsAtMs, nowMs)}`
+          text(`${icons.arrow} ${formatRateWindow(windowMinutes)} empty ${formatExhaustionEta(projection.exhaustsAtMs, nowMs)}`, `${icons.arrow} ${formatRateWindow(windowMinutes)} 预计 ${formatExhaustionEta(projection.exhaustsAtMs, nowMs)} 用尽`)
         )
       );
     }
@@ -264,8 +265,10 @@ export function renderRateLimitLine(
 export function quotaFreshness(data: HudData, now = Date.now()): string {
   const ages = liveWindows(data.rateLimits, now).flatMap(window => {
     const time = windowObservedAtMs(window, data.rateLimitsObservedAt);
-    return time == null ? [] : [`${formatRateWindow(window.window_minutes)} ${formatCompactAge(now - time)} ago`];
+    return time == null ? [] : [`${formatRateWindow(window.window_minutes)} ${formatCompactAge(now - time)}${text(' ago', '前')}`];
   });
-  if (!ages.length && data.rateLimitsObservedAt) ages.push(`observed ${formatCompactAge(now - data.rateLimitsObservedAt.getTime())} ago`);
-  return [`Quota: ${data.rateLimitsSource ?? 'unavailable'}`, ...ages].join(' · ');
+  if (!ages.length && data.rateLimitsObservedAt) ages.push(`${text('observed ', '')}${formatCompactAge(now - data.rateLimitsObservedAt.getTime())}${text(' ago', '前')}`);
+  const source = data.rateLimitsSource;
+  const label = source === 'session log' ? '当前会话' : source === 'account logs' ? '账号日志' : '不可用';
+  return [text(`Quota: ${source ?? 'unavailable'}`, `额度来源 ${label}`), ...ages].join(' · ');
 }

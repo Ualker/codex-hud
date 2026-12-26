@@ -65,6 +65,16 @@ try {
   assert.equal((await request('exit', 4)).size, 4);
   assert.deepEqual(calls.map(call => call.pids), ids.slice(0, 4).map(pid => [pid]),
     'a small active group must not spawn a separate ps for every stale participant');
+  elapsed += 751;
+  assert.equal((await request('exit', 2)).size, 2);
+  assert.deepEqual(calls.map(call => call.pids), [ids.slice(0, 2)],
+    'a pair of live targets must not trigger 24 separate probes for stale participants');
+  elapsed += 751;
+  calls.length = 0;
+  const overlapping = await Promise.all([0, 1, 2].map(i => getProcessStartTimesMs(ids.slice(i, i + 2))));
+  assert.deepEqual(overlapping.map(births => births.size), [2, 2, 2]);
+  assert.deepEqual(calls.flatMap(call => call.pids).sort(), ids.slice(0, 4),
+    'overlapping requests share the four demanded PID observations without querying the other twenty');
 
   await request('lifetime', 4);
   elapsed += 730;

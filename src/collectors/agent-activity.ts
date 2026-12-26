@@ -1,6 +1,11 @@
 import { basename } from 'node:path';
+import { Worker } from 'node:worker_threads';
+import type { AgentScanRequest, AgentScanResult } from './agent-jsonl-worker.js';
 import { parseRolloutFilename } from './rollout-discovery.js';
-import { asRecord, AGENT_ACTIVITY_KINDS, isTurnStart, parseRfc3339Ms, turnTimestampMs, type JsonRecord } from '../protocol/rollout-record.js';
+import {
+  asRecord, AGENT_ACTIVITY_KINDS, isReplayedStart, isTurnStart, parseRfc3339Ms, responseTurnId, turnTimestampMs,
+  type JsonRecord, type TurnClock,
+} from '../protocol/rollout-record.js';
 import type {
   AgentActivity,
   AgentActivityRow,
@@ -10,7 +15,9 @@ import {
   findRolloutByThreadId,
   type SessionFile,
 } from './session-finder.js';
-import { InvalidJsonlRecord, JsonlRecordValidationError, scanCompleteJsonl } from '../utils/jsonl-tail.js';
+import {
+  InvalidJsonlRecord, JsonlReadError, JsonlRecordValidationError, scanCompleteJsonl,
+} from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
 
@@ -35,6 +42,7 @@ export interface AgentState {
   lifecycle: AgentLifecycle;
   activeTurnId: string | null;
   startedAtMs: number | null;
+  terminalTurn?: TurnClock;
   lastCompleteLocalRecordAtMs: number | null;
   trackingError: string | null;
 }
@@ -152,10 +160,11 @@ function startedAtMs(payload: JsonRecord, recordTimestampMs: number): number {
   return ms;
 }
 
-function clearActiveTurn(state: AgentState): AgentState {
+function clearActiveTurn(state: AgentState, endedAtMs: number): AgentState {
   return {
     ...state,
     lifecycle: 'idle',
+    terminalTurn: { turnId: state.activeTurnId ?? undefined, startedAtMs: state.startedAtMs ?? undefined, endedAtMs },
     activeTurnId: null,
     startedAtMs: null,
     lastCompleteLocalRecordAtMs: null,
@@ -172,49 +181,42 @@ export function reduceAgentLifecycleRecord(
   }
 
   const recordTimestampMs = requireRecordTimestampMs(entry);
-  let next =
-    state.lifecycle === 'running'
-      ? { ...state, lastCompleteLocalRecordAtMs: recordTimestampMs }
-      : { ...state };
-
-  if (entry.type !== 'event_msg') {
-    return next;
-  }
-
   const payload = asRecord(entry.payload);
-  if (!payload) {
+  if (entry.type === 'event_msg' && !payload) {
     throw new JsonlRecordValidationError(
       'Invalid agent lifecycle record: event_msg.payload must be a JSON object.'
     );
   }
 
-  if (isTurnStart(payload.type)) {
-    next = {
-      ...next,
+  const event = entry.type === 'event_msg' ? payload : null;
+  if (event && isTurnStart(event.type)) {
+    const turnId = requireTurnId(event.turn_id, event.type);
+    const start = startedAtMs(event, recordTimestampMs);
+    const previous = state.lifecycle === 'running'
+      ? { turnId: state.activeTurnId ?? undefined, startedAtMs: state.startedAtMs ?? undefined }
+      : state.terminalTurn;
+    if (isReplayedStart(turnId, start, previous)) return state;
+    return {
+      ...state,
       lifecycle: 'running',
-      activeTurnId: requireTurnId(payload.turn_id, payload.type),
-      startedAtMs: startedAtMs(payload, recordTimestampMs),
+      activeTurnId: turnId,
+      terminalTurn: undefined,
+      startedAtMs: start,
       lastCompleteLocalRecordAtMs: recordTimestampMs,
     };
-  } else if (payload.type === 'task_complete') {
-    const turnId = requireTurnId(payload.turn_id, 'task_complete');
-    if (turnId === state.activeTurnId) {
-      next = clearActiveTurn(next);
-    }
-  } else if (payload.type === 'turn_aborted') {
-    const turnId =
-      payload.turn_id === null || payload.turn_id === undefined
-        ? null
-        : requireTurnId(payload.turn_id, 'turn_aborted');
-    if (
-      state.lifecycle === 'running' &&
-      (turnId === null || turnId === state.activeTurnId)
-    ) {
-      next = clearActiveTurn(next);
-    }
+  }
+  if (event?.type === 'task_complete' || event?.type === 'turn_aborted') {
+    const turnId = event.type === 'turn_aborted' && event.turn_id == null
+      ? null : requireTurnId(event.turn_id, event.type);
+    if (state.lifecycle !== 'running' || (turnId && turnId !== state.activeTurnId)) return state;
+    return clearActiveTurn(state, turnTimestampMs(event.completed_at) ?? recordTimestampMs);
   }
 
-  return next;
+  const recordTurnId = entry.type === 'response_item' && payload ? responseTurnId(payload) : payload?.turn_id;
+  if (state.lifecycle !== 'running' ||
+      (typeof recordTurnId === 'string' && recordTurnId !== state.activeTurnId) ||
+      (state.lastCompleteLocalRecordAtMs !== null && recordTimestampMs <= state.lastCompleteLocalRecordAtMs)) return state;
+  return { ...state, lastCompleteLocalRecordAtMs: recordTimestampMs };
 }
 
 export function isRunningVisible(
@@ -304,6 +306,7 @@ export function deriveAgentActivity({
     let hasError = false;
     let hasRunning = false;
     let oldestStartedAtMs: number | null = null;
+    let latestActivityMs = -Infinity;
     let activeDescendantCount = 0;
     let subtreeVisibleCount = 0;
 
@@ -329,6 +332,7 @@ export function deriveAgentActivity({
       if (visible.status === 'running') {
         hasRunning = true;
       }
+      latestActivityMs = Math.max(latestActivityMs, subtree[index].lastCompleteLocalRecordAtMs ?? visible.startedAtMs);
       oldestStartedAtMs =
         oldestStartedAtMs === null
           ? visible.startedAtMs
@@ -354,6 +358,7 @@ export function deriveAgentActivity({
     };
     if (oldestStartedAtMs !== null) {
       row.elapsedStartedAt = new Date(oldestStartedAtMs);
+      row.lastActivityAt = new Date(latestActivityMs);
     }
     rows.push(row);
   }
@@ -614,7 +619,7 @@ function validateChildCanonicalMeta(
 }
 
 function resetNode(node: TrackedAgentNode): TrackedAgentNode {
-  return { ...node, lifecycle: 'starting', activeTurnId: null,
+  return { ...node, lifecycle: 'starting', activeTurnId: null, terminalTurn: undefined,
     startedAtMs: node.spawnedAtMs,
     lastCompleteLocalRecordAtMs: null, offset: 0,
     physicalTurnIds: new Set(), canonicalValidated: false,
@@ -626,6 +631,55 @@ function defaultTrackingErrorLogger(message: string): void {
   // stderr would land inside the rendered HUD frame, so diagnostics go to
   // the optional log file instead.
   logHudError('agent-activity', message);
+}
+
+// Release the single worker slot before replaying any callbacks. A root's
+// first callback may itself request a large fork-source scan.
+let scanQueue = Promise.resolve();
+function readLargeAgentLog(request: AgentScanRequest): Promise<AgentScanResult> {
+  const result = scanQueue.then(() => new Promise<AgentScanResult>((resolve, reject) => {
+    const worker = new Worker(new URL('./agent-jsonl-worker.js', import.meta.url), {
+      execArgv: [], stdout: true, stderr: true,
+    });
+    let reply: AgentScanResult | undefined;
+    worker.once('message', value => { reply = value; });
+    worker.once('error', reject);
+    worker.once('exit', code => {
+      if (code === 0 && reply) resolve(reply);
+      else reject(new Error(`Agent JSONL worker exited without a result (${code}).`));
+    });
+    worker.postMessage(request);
+  }));
+  scanQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+async function scanAgentRecords(
+  role: AgentScanRequest['role'], file: string, offset: number, size: number,
+  consume: (record: unknown) => void | Promise<void>
+): Promise<number> {
+  if (size - offset < 8 * 1024 * 1024) return scanCompleteJsonl(file, offset, consume);
+  const { records, nextOffset, error } = await readLargeAgentLog({ file, offset, role });
+  for (const { record, line } of records) {
+    try {
+      const pending = consume(record);
+      if (pending) await pending;
+    } catch (cause) {
+      if (line && cause instanceof JsonlRecordValidationError) throw new InvalidJsonlRecord(file, line, cause);
+      throw cause;
+    }
+  }
+  if (!error) return nextOffset;
+  if (error.line) {
+    const invalid = new InvalidJsonlRecord(file, error.line, new SyntaxError('Invalid JSON'));
+    // Do not cache damage repaired while the worker result was in transit.
+    if (await invalid.stillPresent()) throw invalid;
+    throw new JsonlReadError('JSONL_TRUNCATED', `Agent rollout changed while reading: ${file}`);
+  }
+  if (error.code === 'JSONL_RECORD_TOO_LARGE' || error.code === 'JSONL_TRUNCATED') {
+    throw new JsonlReadError(error.code, error.message);
+  }
+  throw Object.assign(new Error(error.message), { code: error.code });
 }
 
 export class AgentActivityCollector {
@@ -828,7 +882,7 @@ export class AgentActivityCollector {
       }
     };
     try {
-      candidate.offset = await scanCompleteJsonl(root.session.path, candidate.offset, (record) => {
+      candidate.offset = await scanAgentRecords('root', root.session.path, candidate.offset, observedVersion.size, (record) => {
         if (!candidate.canonicalValidated) {
           const payload = requireCanonicalSessionMeta(
             [record], root.session.sessionId, `Root ${root.session.sessionId}`
@@ -912,7 +966,7 @@ export class AgentActivityCollector {
     const version = readFileVersion(source.path);
     let canonicalValidated = false;
     const turnIds = new Set<string>();
-    await scanCompleteJsonl(source.path, 0, (record) => {
+    await scanAgentRecords('source', source.path, 0, version.size, (record) => {
       if (!canonicalValidated) {
         requireCanonicalSessionMeta([record], sourceThreadId, `Root fork source ${sourceThreadId}`);
         canonicalValidated = true;
@@ -1020,7 +1074,7 @@ export class AgentActivityCollector {
             invalid.parentTurnCount === parent.physicalTurnIds.size &&
             !fileWasReplaced(invalid.version, observedVersion) && await invalid.error.stillPresent()) throw invalid.error;
         }
-        const nextOffset = await scanCompleteJsonl(rolloutPath!, readOffset, (record) => {
+        const nextOffset = await scanAgentRecords('child', rolloutPath!, readOffset, observedVersion?.size ?? 0, (record) => {
           if (!candidate.canonicalValidated) {
             if (resolvedSessionId === null) {
               throw new Error('unvalidated agent rollout must be resolved before canonical validation.');

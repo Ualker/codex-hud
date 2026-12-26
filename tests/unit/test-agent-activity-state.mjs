@@ -94,6 +94,7 @@ check('typed seed creates a visible starting state with a leaf label', () => {
   });
   assert.equal(activity.rows[0].status, 'starting');
   assert.equal(activity.rows[0].elapsedStartedAt.getTime(), 12_345);
+  assert.equal(activity.rows[0].lastActivityAt.getTime(), 12_345);
 });
 
 check('local task_started enters running and resets the timer', () => {
@@ -438,6 +439,7 @@ check('terminal direct child aggregates all visible active generations', () => {
   assert.equal(activity.rows[0].status, 'running');
   assert.equal(activity.rows[0].activeDescendantCount, 2);
   assert.equal(activity.rows[0].elapsedStartedAt.getTime(), 2_000);
+  assert.equal(activity.rows[0].lastActivityAt.getTime(), 9_500);
   assert.equal(activity.visibleAgentCount, 2);
   assert.equal(activity.updatedAt.getTime(), 10_000);
   console.log(

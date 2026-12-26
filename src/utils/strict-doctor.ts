@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { pidOfProcessUuid, processTableStarts, readProcStartTimes, readProcessTable } from '../collectors/process-probes.js';
-import { recentDiagnostic } from './diagnostics-contract.js';
+import { bindingIssues } from './diagnostics-contract.js';
 
 const exec = promisify(execFile);
 type Data = Record<string, unknown>;
@@ -104,32 +104,11 @@ function checkBinding(
   const { main } = session;
   const pid = Number(runtime.pid);
   const binding = object(runtime.binding);
-  if (runtime.mainPane !== main || binding.paneId !== main) issue('binding-pane', 'Binding and registration disagree on the main pane.');
-  if (binding.error) issue('binding-error', 'The latest session lookup failed.');
-  if (binding.publicationPending) issue('binding-publication', 'The HUD is retrying publication of its binding.');
-  if (typeof binding.lastCheckAt !== 'number' || !(binding.lastCheckAt > 0)) {
-    issue('binding-pending', 'The first session lookup has not completed.');
-  } else if (!recentDiagnostic(binding.lastCheckAt)) {
-    // A renderer may keep publishing while a binding probe is stuck.
-    issue('binding-stale', 'No recent session lookup has completed.');
-  } else if (binding.sessionId && !binding.error && (binding.waitingReason || binding.reliability === 'pending')) {
-    issue('binding-pending', 'The last known thread is still being verified.');
-  }
-  // A previously published prompt cannot disprove a new ownership failure.
-  const ready = !binding.waitingReason &&
-    (binding.awaitingSessionId === true || binding.source === 'session-ready');
-  const thread = typeof binding.sessionId === 'string' && binding.sessionId.trim();
-  if (!thread && !(binding.sessionId === null && ready)) issue('unbound', 'No verified thread or ready prompt.');
-  if (!bound || bound.ownerPid !== runtime.pid || bound.tmuxSession !== session.session ||
-      bound.namespace !== session.namespace || bound.sessionId !== binding.sessionId ||
-      (!binding.sessionId && bound.freshPrompt !== true)) {
-    issue('binding-owner', 'The published binding does not match this renderer and thread.');
-  }
+  for (const problem of bindingIssues(session, runtime, bound)) issue(problem.code, problem.message);
   const started = inventory.starts?.get(String(pid));
   if (started !== undefined && bound?.ownerStartedAt !== undefined && bound.ownerStartedAt !== started) {
     issue('binding-generation', 'The binding was published by another process generation.');
   }
-  if (bound?.codexExited === true) issue('codex-exited', 'The bound Codex process exited.');
   for (const key of ['renderer', 'rollout', 'session']) {
     if (object(object(runtime.collectors)[key]).status === 'error') issue('collector-error', 'Current collector failure in ' + key + '.');
   }

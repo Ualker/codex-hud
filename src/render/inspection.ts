@@ -1,17 +1,34 @@
 import type { HudData } from '../types.js';
-import { filteredSessions, isLiveOverviewTarget, selectedSession } from '../ui/state.js';
+import { text } from './locale.js';
+import { sessionTitle } from '../utils/privacy.js';
+import { toolDisplayDetail, toolDetailsMode } from './lines/activity-line.js';
+import { isExpiredWindow, liveWindows } from '../collectors/rate-limit-windows.js';
+import { resolveOverviewSelection, isLiveOverviewTarget } from '../ui/state.js';
 import { colors, sanitizeTerminalText, theme, truncate, visualLength } from './colors.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderPagedRows, wrapOverlayText } from './viewport.js';
-import { quotaFreshness } from './lines/quota-line.js';
+import { formatRateWindow, quotaFreshness } from './lines/quota-line.js';
+
+const phaseNames = {
+  thinking: '思考中', 'running-tool': '使用工具', responding: '回复中', idle: '空闲', exited: '已退出',
+};
+
+const collectorStatus = { fresh: '正常', pending: '等待中', error: '异常', stale: '已过期' };
+
+const bindingReasons = new Map([
+  ['Multiple connections match this pane', '有多个连接与该窗格匹配'],
+  ['Multiple log databases match this pane', '有多个日志库与该窗格匹配'],
+  ['Connection logs unavailable', '连接日志不可用'],
+  ['Waiting for TUI start time to verify connection ownership', '正在等待终端启动时间以验证连接归属'],
+  ['Waiting for confirmed connection ownership', '正在确认连接归属'],
+  ['Waiting for a loaded session on this connection', '等待此连接加载会话'],
+  ['Catching up on connection history', '正在读取连接历史'],
+]);
 
 /** Keep the selected target separate from the local HUD's collector state. */
 export function renderInspection(data: HudData, width: number, maxLines = 5): string[] {
   const inOverview = data.displayMode === 'overview';
-  const selected = inOverview
-    ? selectedSession(filteredSessions(data.overview?.sessions ?? [], data.overviewFilter ?? 'all',
-      data.overviewSearch, data.overviewSelectionId),
-      data.overviewSelectionId, data.overviewSelfSessionId) : undefined;
+  const selected = inOverview ? resolveOverviewSelection(data.overview?.sessions ?? [], data).selected : undefined;
   const lines: string[] = [];
   const add = (text: string, style = theme.value, inline = false): void => {
     const rows = wrapOverlayText(text, width);
@@ -35,65 +52,83 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   const questions = fresh ? 0 : inOverview ? selected?.pendingQuestionCount : data.pendingQuestionCount;
   const exited = turn?.phase === 'exited' || (!inOverview && data.codexExited);
   const target = inOverview
-    ? selected?.tmuxSession ? `Target: ${selected.tmuxSession}` : selected ? 'Log only · no live HUD to open' : 'No available overview target'
-    : `Target: ${data.hudSession ?? 'no tmux target'}`;
+    ? selected?.tmuxSession
+      ? text('Target: ', '目标 ') + selected.tmuxSession
+      : selected
+        ? text('Log only · no live HUD to open', '仅有日志 · 没有在线会话')
+        : text('No available overview target', '总览没有可用目标')
+    : text('Target: ', '目标 ') + (data.hudSession ?? text('no tmux target', '没有目标窗格'));
   const fullTarget = sanitizeTerminalText(target, true);
   // A complete target should appear once. In very short panes keep room
   // for the state beside it and use the live pane ID when space is tight.
   const targetWidth = maxLines >= 4 ? width : Math.min(width, Math.max(20, Math.floor(width / 2)));
   const showPaneFirst = selected?.tmuxPane && visualLength(fullTarget) > targetWidth;
-  const shortTarget = truncate(showPaneFirst ? `Pane: ${selected.tmuxPane}` : fullTarget, targetWidth);
+  const shortTarget = truncate(showPaneFirst ? text(`Pane: ${selected.tmuxPane}`, `窗格 ${selected.tmuxPane}`) : fullTarget, targetWidth);
   add(shortTarget, colors.bold);
 
   // Short panes should show what needs attention before IDs or long paths.
   if (inOverview && !selected) {
-    add('Return to overview and select a session with j/k.', theme.warning, true);
+    add(text('Return to overview and select a session with j/k.', '请回到总览，用 j/k 选择会话。'), theme.warning, true);
   } else if (exited) {
-    add('Codex exited · no live HUD', theme.warning, true);
-    if (!inOverview) add('Run codex in the main pane to restart', theme.value, true);
+    add(text('Codex exited · no live HUD', 'Codex 已退出 · 会话离线'), theme.warning, true);
+    if (!inOverview) add(text('Run codex in the main pane to restart', '在主窗格运行 codex 重新启动'), theme.value, true);
   } else if (selected?.unavailable) {
-    add('Session log unavailable', theme.error, true);
-    add('Check the rollout path and read access', theme.value, true);
+    add(text('Session log unavailable', '无法读取会话日志'), theme.error, true);
+    add(text('Check the rollout path and read access', '请检查日志路径和读取权限'), theme.value, true);
   } else if (turn?.phase === 'awaiting-approval') {
-    add('Approval needed', theme.warning, true);
+    add(text('Approval needed', '等待审批'), theme.warning, true);
   } else if (turn?.phase === 'failed' || turn?.phase === 'interrupted' || turn?.phase === 'aborted') {
-    add(turn.phase === 'interrupted' ? 'Turn likely interrupted' : `Turn ${turn.phase}`, theme.error, true);
+    add(turn.phase === 'interrupted' ? text('Turn likely interrupted', '回合可能已中断') : text(`Turn ${turn.phase}`, `回合${turn.phase === 'failed' ? '失败' : '已取消'}`), theme.error, true);
     const reason = turn.lastTurnError?.message ?? turn.lastTurnError?.code;
-    if (reason) add(`Reason: ${reason}`, theme.value, true);
+    if (reason) add(text(`Reason: ${reason}`, `原因 ${reason}`), theme.value, true);
   } else if (turn && !binding?.error && !binding?.waitingReason) {
-    add(`State: ${turn.phase.replace('-', ' ')}`, theme.value, true);
+    add(text(`State: ${turn.phase.replace('-', ' ')}`, `状态 ${phaseNames[turn.phase]}`), theme.value, true);
   } else if (awaitingFirst) {
-    add('Waiting for first message', theme.value, true);
+    add(text('Waiting for first message', '等待首条消息'), theme.value, true);
   } else if ((selected || data.session) && !binding?.error && !binding?.waitingReason && !problems.length) {
-    add('No activity data', theme.dim, true);
+    add(text('No activity data', '暂无活动记录'), theme.dim, true);
   }
-  if (questions) add(`Questions awaiting your reply: ${questions}`, theme.warning, true);
-  if (selected?.refreshing) add('Updating session log', theme.dim, true);
-  if (selected && isLiveOverviewTarget(selected)) add('Enter in overview: open this target', theme.dim, true);
-  if (binding?.error) add(`Binding error: ${binding.error}`, theme.error, true);
-  if (binding?.waitingReason) add(`Reason: ${binding.waitingReason}`, theme.warning, true);
+  if (questions) add(text(`Questions awaiting your reply: ${questions}`, `有 ${questions} 个问题等你回复`), theme.warning, true);
+  if (selected?.refreshing) add(text('Updating session log', '正在更新会话日志'), theme.dim, true);
+  if (selected && isLiveOverviewTarget(selected)) add(text('Enter in overview: open this target', '在总览中按 Enter 打开该会话'), theme.dim, true);
+  if (binding?.error) add(text(`Binding error: ${binding.error}`, `归属检查失败 ${binding.error}`), theme.error, true);
+  if (binding?.waitingReason) add(text(`Reason: ${binding.waitingReason}`, `原因 ${bindingReasons.get(binding.waitingReason) ?? binding.waitingReason}`), theme.warning, true);
   const now = Date.now();
+  // Keep the command at the same privacy level as its activity row. Neither
+  // the previous turn nor this HUD's own command belongs to a peer row.
+  const failure = !inOverview && !awaitingFirst ? data.toolActivity?.turn?.lastFailure : undefined;
+  if (failure) {
+    const detail = toolDisplayDetail(failure, toolDetailsMode());
+    const exit = failure.result?.exitCode;
+    const age = formatCompactAge(now - failure.endedAtMs);
+    add([text('Last failure', '最近失败'), failure.name, detail, exit == null ? '' : `exit ${exit}`]
+      .filter(Boolean).join(' · '), theme.error);
+    add([text(`${age} ago`, `${age}前`), turn?.turnId && text(`Turn ${turn.turnId}`, `回合 ${turn.turnId}`)]
+      .filter(Boolean).join(' · '), theme.dim, true);
+  }
   if (binding) {
     const checking = Boolean(binding.error || binding.waitingReason);
-    const check = binding.lastCheckAt ? `Checked ${formatCompactAge(now - binding.lastCheckAt)} ago` : '';
-    if (check || checking) add([check, checking && 'Retrying automatically'].filter(Boolean).join(' · '), theme.dim, true);
+    const elapsed = binding.lastCheckAt ? formatCompactAge(now - binding.lastCheckAt) : undefined;
+    const check = elapsed ? text(`Checked ${elapsed} ago`, `${elapsed}前核对`) : '';
+    if (check || checking) add([check, checking && text('Retrying automatically', '正在自动重试')].filter(Boolean).join(' · '), theme.dim, true);
   }
   if (!inOverview && !exited && !turn && !questions && !binding?.error && !binding?.waitingReason && (!data.session || awaitingFirst) &&
       !problems.some(([name]) => name === 'session' || name === 'rollout')) {
-    add('Send a message in Codex to create a rollout', theme.value, true);
+    add(text('Send a message in Codex to create a rollout', '在 Codex 中发送消息后会生成日志'), theme.value, true);
   }
 
-  const age = (at?: Date) => at ? ` · ${formatCompactAge(now - at.getTime())} old` : '';
+  const age = (at?: Date) => at ? text(` · ${formatCompactAge(now - at.getTime())} old`, ` · ${formatCompactAge(now - at.getTime())}前`) : '';
   for (const [name, health] of problems) {
     const reason = health.errorSummary ?? health.errorKind;
-    add(`This HUD · ${name}: ${health.status}${age(health.lastSuccessAt)}`,
+    add(text(`This HUD · ${name}: ${health.status}${age(health.lastSuccessAt)}`, `本机 HUD · ${name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`),
       health.status === 'error' ? theme.error : theme.warning, true);
-    if (reason) add(`Reason: ${reason}`, theme.value, true);
+    if (reason) add(text(`Reason: ${reason}`, `原因 ${reason}`), theme.value, true);
   }
-  const backlog = `Log backlog: ${data.pendingBytes === undefined ? 'unavailable' : data.pendingBytes + ' bytes'}`;
+  const backlog = text('Log backlog: ', '日志积压 ') + (data.pendingBytes === undefined
+    ? text('unavailable', '未知') : data.pendingBytes + text(' bytes', ' 字节'));
   if (data.pendingBytes) add(backlog, theme.warning, true);
-  if (data.hudBuildUpdated) add('New HUD build available · codex-hud --reload', theme.warning, true);
-  const doctor = 'Diagnostics: codex-hud --doctor --json';
+  if (data.hudBuildUpdated) add(text('New HUD build available · codex-hud --reload', '有新版 HUD · codex-hud --reload'), theme.warning, true);
+  const doctor = text('Diagnostics: codex-hud --doctor --json', '本地诊断 · codex-hud --doctor --json');
   const needsDoctor = Boolean(binding?.error || binding?.waitingReason || problems.length || selected?.unavailable);
   if (needsDoctor) add(doctor, theme.info, true);
 
@@ -102,24 +137,33 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   if (shortTarget !== fullTarget) add(fullTarget);
   if (selected || !inOverview) {
     const session = inOverview ? selected : data.session;
-    add(`Session: ${session?.id ?? 'not bound yet'}`);
-    if (selected?.tmuxPane && !showPaneFirst) add(`Pane: ${selected.tmuxPane}`, theme.value, true);
+    add(text('Session: ', '会话 ') + (session?.id ?? text('not bound yet', '尚未绑定')));
+    if (selected?.tmuxPane && !showPaneFirst) add(text(`Pane: ${selected.tmuxPane}`, `窗格 ${selected.tmuxPane}`), theme.value, true);
     if (inOverview && selected?.targets && selected.targets.length > 1) {
-      const targetList = selected.targets.map(t => `${t.tmuxPane ?? t.tmuxSession}${t.codexExited ? ' (exited)' : ''}`).join(', ');
-      add(`Panes: ${targetList}`, theme.dim);
+      const targetList = selected.targets.map(t => `${t.tmuxPane ?? t.tmuxSession}${t.codexExited ? text(' (exited)', '（已退出）') : ''}`).join(', ');
+      add(text(`Panes: ${targetList}`, `窗格 ${targetList}`), theme.dim);
     }
     if (!inOverview) {
       const reliability = binding?.reliability;
-      add(`Binding: ${binding?.source ?? 'unknown'}${reliability ? ' · ' + reliability : ''}`,
+      add(text('Binding: ', '归属 ') + (binding?.source ?? text('unknown', '未知')) + (reliability ? ' · ' + reliability : ''),
         reliability && reliability !== 'verified' ? theme.warning : theme.value, true);
-      if (binding?.paneId) add(`Main pane: ${binding.paneId}`, theme.value, true);
+      if (binding?.evidence) {
+        const evidence = {
+          'connect-line': text('TUI connection log', '终端连接记录'),
+          'reconnect': text('Unique resume after daemon restart', '服务重启后的唯一恢复记录'),
+          'startup-timing': text('Inferred from process start time', '根据进程启动时间推断'),
+          'unverified-start': text('Process start time unavailable', '暂时无法确认进程启动时间'),
+        };
+        add(evidence[binding.evidence], theme.dim, true);
+      }
+      if (binding?.paneId) add(text(`Main pane: ${binding.paneId}`, `主窗格 ${binding.paneId}`), theme.value, true);
       if (binding?.tuiPid) add(`Codex PID: ${binding.tuiPid}`, theme.value, true);
-      if (binding?.daemonConnectionId !== undefined) add(`Connection: ${binding.daemonConnectionId}`, theme.value, true);
-      if (data.session?.forkedFromId) add(`Forked from: ${data.session.forkedFromId}`, theme.dim);
+      if (binding?.daemonConnectionId !== undefined) add(text(`Connection: ${binding.daemonConnectionId}`, `连接 ${binding.daemonConnectionId}`), theme.value, true);
+      if (data.session?.forkedFromId) add(text(`Forked from: ${data.session.forkedFromId}`, `派生自 ${data.session.forkedFromId}`), theme.dim);
       if (data.contextUsage?.compactCount) {
         const lastCompact = data.contextUsage.lastCompactTime
-          ? ` · last ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())} ago` : '';
-        add(`Compacts: ${data.contextUsage.compactCount}${lastCompact}`, theme.dim);
+          ? text(` · last ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())} ago`, ` · 上次在 ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())}前`) : '';
+        add(text(`Compacts: ${data.contextUsage.compactCount}${lastCompact}`, `上下文压缩 ${data.contextUsage.compactCount} 次${lastCompact}`), theme.dim);
       }
       const lastTurnMs = data.turnActivity?.lastTurnDurationMs;
       const ttftMs = data.turnActivity?.lastTimeToFirstTokenMs;
@@ -129,9 +173,9 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
         : undefined;
       if ((lastTurnMs !== undefined && Number.isFinite(lastTurnMs)) || (ttftMs !== undefined && Number.isFinite(ttftMs)) || cacheHitPct !== undefined) {
         const perfParts = [
-          lastTurnMs !== undefined && Number.isFinite(lastTurnMs) ? `Last turn: ${formatCompactAge(lastTurnMs)}` : '',
+          lastTurnMs !== undefined && Number.isFinite(lastTurnMs) ? text(`Last turn: ${formatCompactAge(lastTurnMs)}`, `上回合 ${formatCompactAge(lastTurnMs)}`) : '',
           ttftMs !== undefined && Number.isFinite(ttftMs) ? `TTFT: ${ttftMs < 1000 ? Math.round(ttftMs) + 'ms' : (ttftMs / 1000).toFixed(1) + 's'}` : '',
-          cacheHitPct !== undefined ? `Cache hit: ${cacheHitPct}%` : '',
+          cacheHitPct !== undefined ? text(`Cache hit: ${cacheHitPct}%`, `缓存命中 ${cacheHitPct}%`) : '',
         ].filter(Boolean);
         if (perfParts.length) add(perfParts.join(' · '), theme.dim);
       }
@@ -142,31 +186,45 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
           .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
           .slice(0, 5)
           .map(([name, count]) => `${sanitizeTerminalText(name)} ×${count}`);
-        if (topTools.length) add(`Top tools: ${topTools.join(' · ')}`, theme.dim);
+        if (topTools.length) add(text('Top tools: ', '常用工具 ') + topTools.join(' · '), theme.dim);
       }
       if (data.planProgress && data.planProgress.totalSteps > 0) {
-        add(`Plan: ${data.planProgress.completedSteps}/${data.planProgress.totalSteps} steps (P to browse)`, theme.dim);
+        add(text(`Plan: ${data.planProgress.completedSteps}/${data.planProgress.totalSteps} steps (P to browse)`, `计划 ${data.planProgress.completedSteps}/${data.planProgress.totalSteps} 步（按 P 查看）`), theme.dim);
       }
     }
-    add(`Directory: ${inOverview ? selected?.cwd ?? 'unknown' : data.project.cwd}`);
-    if (session?.rolloutPath) add(`Rollout: ${session.rolloutPath}`);
+    add(text('Directory: ', '目录 ') + (inOverview ? selected?.cwd ?? text('unknown', '未知') : data.project.cwd));
+    if (session?.rolloutPath) add(text(`Rollout: ${session.rolloutPath}`, `日志 ${session.rolloutPath}`));
+    const title = !awaitingFirst && sessionTitle(session?.title);
+    if (title && title !== selected?.label) add(text(`Title: ${title}`, `标题 ${title}`), theme.dim);
   }
 
-  if (collectors.length > problems.length) add('Collectors on this HUD', theme.dim);
+  if (collectors.length > problems.length) add(text('Collectors on this HUD', '本 HUD 的采集器'), theme.dim);
   for (const [name, health] of collectors) {
     if (health.status === 'error' || health.status === 'stale') continue;
-    add(`${name}: ${health.status}${age(health.lastSuccessAt)}`);
-    if (health.errorSummary) add(`Reason: ${health.errorSummary}`, theme.value, true);
+    add(text(`${name}: ${health.status}${age(health.lastSuccessAt)}`, `${name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`));
+    if (health.errorSummary) add(text(`Reason: ${health.errorSummary}`, `原因 ${health.errorSummary}`), theme.value, true);
   }
-  if (!collectors.length) add('Collectors on this HUD: unavailable', theme.dim);
+  if (!collectors.length) add(text('Collectors on this HUD: unavailable', '暂无采集器状态'), theme.dim);
   if (!data.pendingBytes) add(backlog);
   const quotaMeta = [
-    data.rateLimits?.plan_type ? `plan ${data.rateLimits.plan_type}` : '',
-    data.rateLimits?.credits?.balance ? `credits ${data.rateLimits.credits.balance}` : '',
+    data.rateLimits?.plan_type ? text(`plan ${data.rateLimits.plan_type}`, `套餐 ${data.rateLimits.plan_type}`) : '',
+    data.rateLimits?.credits?.balance ? text(`credits ${data.rateLimits.credits.balance}`, `余额 ${data.rateLimits.credits.balance}`) : '',
   ].filter(Boolean).join(' · ');
   add(quotaMeta ? `${quotaFreshness(data, now)} · ${quotaMeta}` : quotaFreshness(data, now));
+  const expired = [data.rateLimits?.primary, data.rateLimits?.secondary]
+    .filter(window => window != null && isExpiredWindow(window, now));
+  if (expired.length) add(text('Expired readings hidden · waiting for new data', '已隐藏过期额度，等待新读数'), theme.dim);
+  for (const window of liveWindows(data.rateLimits, now)) {
+    if (!window.window_minutes) continue;
+    const projection = data.quotaProjections?.[window.window_minutes];
+    if (!projection?.baselineMs) continue;
+    const duration = formatCompactAge(projection.baselineMs);
+    const label = formatRateWindow(window.window_minutes);
+    add(text(`${label} estimate based on ${duration} of usage`, `${label} 预测依据为最近 ${duration} 的用量`), theme.dim);
+  }
   if (!needsDoctor) add(doctor, theme.info);
-  add('r: rename this HUD for an easier-to-recognize title', theme.dim);
-  return renderPagedRows('HUD info', 'i', lines, data.inspectionPage ?? 0, width, maxLines,
+  add(text('r: rename this HUD for an easier-to-recognize title', '按 r 重命名当前 HUD，方便在总览中识别'), theme.dim);
+  add(text('Share a redacted report', '导出脱敏诊断') + ' · codex-hud --doctor --share', theme.dim);
+  return renderPagedRows(text('HUD info', 'HUD 信息'), 'i', lines, data.inspectionPage ?? 0, width, maxLines,
     { inlineNavigation: maxLines <= 4 });
 }

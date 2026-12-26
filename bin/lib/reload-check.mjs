@@ -127,25 +127,22 @@ function inspect() {
 
 // Diagnostic and binding writes are independent. Wait for the same new
 // renderer to own both, including the first completed session lookup.
-function observe(expected) {
+function observe(expected, bindingIssues) {
   const [, pid, dead, , , namespace, binding, diagnostics] = registeredHud();
   if (dead !== '0') throw new Error('HUD pane exited during reload.');
   const runtime = decode(diagnostics);
   if (pid === oldPanePid || !runtime || String(runtime.pid) === oldNode) return null;
   const updated = Date.parse(runtime.updatedAt);
   const check = runtime.binding;
-  if (!(updated >= started && updated <= Date.now()) || !(check?.lastCheckAt >= started) || check.error ||
-      runtime.mainPane !== main || check.paneId !== main || (namespace && runtime.namespace !== namespace) ||
-      runtime.collectors?.renderer?.status === 'error' || runtime.collectors?.rollout?.status === 'error') return null;
+  if (!(updated >= started && updated <= Date.now()) || !(check?.lastCheckAt >= started) ||
+      (namespace && runtime.namespace !== namespace) ||
+      ['renderer', 'rollout', 'session'].some(key => runtime.collectors?.[key]?.status === 'error')) return null;
   const current = decode(binding);
-  if (current && (current.ownerPid !== runtime.pid || current.tmuxSession !== session ||
-      current.namespace !== runtime.namespace || current.sessionId !== check.sessionId)) return null;
+  if (bindingIssues({ session, main, namespace: namespace || runtime.namespace }, runtime, current).length) return null;
   if (expected?.sessionId && current?.sessionId !== expected.sessionId) {
     if (current?.sessionId) throw new Error('HUD resolved a different thread after reload.');
     return null;
   }
-  // A ready session may not have a rollout or even a thread ID yet.
-  if (!current && (check.sessionId || check.awaitingSessionId || expected?.freshPrompt)) return null;
   if (root) {
     const state = buildStatus(runtime);
     if (state === 'unknown') return null;
@@ -155,11 +152,12 @@ function observe(expected) {
 }
 
 async function verify() {
+  const { bindingIssues } = await import('../../dist/utils/diagnostics-contract.js');
   const expected = decode(oldBinding);
   const deadline = performance.now() + 8000;
   let previous;
   while (performance.now() < deadline) {
-    const pid = observe(expected);
+    const pid = observe(expected, bindingIssues);
     if (pid && pid === previous) return pid;
     previous = pid;
     await delay(150);

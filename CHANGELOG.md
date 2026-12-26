@@ -1,0 +1,60 @@
+# Changelog / 更新记录
+
+## 2026-12-26
+
+- Recheck inferred connection ownership after a daemon restart. Page through older logs and busy subagent histories. / 服务重启后重新验证推导的归属，分页处理长历史和大量子代理。
+- Guard reload and uninstall operations with pane identity and data scope. / 重载前复核进程与数据范围，卸载后保留主窗格并撤销管理登记。
+- Keep failure evidence and question state across log replay. Withdraw stale agent activity on tracking errors. / 重放日志时保留失败证据与问题状态，跟踪失败时撤销旧的子代理计时。
+- Redact quoted credentials and signed URLs. Add `--doctor --share`. / 补充复杂引号、凭据和签名链接脱敏，支持本地导出诊断汇总。
+- Add `b`, `v` and `CODEX_HUD_LANG=zh`. Improve narrow layouts, failure details, agent activity and plan navigation. / 新增返回、收起和可选中文界面，优化窄窗、失败详情、子代理活动与计划阅读。
+- Update changed terminal rows only. Adapt polling, rotate overview work and move large agent scans off the main thread. / 按行更新终端，动态调整轮询间隔，公平调度总览，将大日志的子代理扫描移到后台。
+
+## Earlier changes
+
+| Date | Change |
+|------|--------|
+| 2026-09-24 | Managed daemon: a TUI's startup probe connection (`experimentalFeature/list` only) no longer takes its pane's pairing, which left new panes unbound for 15 minutes; the daemon connection now decides before the pane's own log rows, and the agents overview's rows no longer bind a pane to another pane's session; HUDs hand the daemon connection ledger on through a state file, so a reloaded HUD keeps a long session whose early log rows Codex has pruned (it showed the thread the pane had left, or nothing); a TUI running its own app-server beside a daemon binds by its own rows again and stays out of the daemon's pairing |
+| 2026-09-23 | codex 0.156 managed daemon (`features.daemon_auto_start`): each pane binds through its own daemon connection (`app_server.connection_id`, paired by the TUI's connect time, else by launch order) instead of the pane process tree, which held no thread for most panes and every pane's threads for the one that launched the daemon; daemon clients never fall back to shell snapshots or the cwd guess |
+| 2026-09-10 | Cold binding prefers established sessions; stale working phases probe process liveness; list shares one process snapshot; reload/startup failures return nonzero; RC symlinks, modes and repeat installs preserved; compact HUD with independent `d` details, no wheel mode changes, title before uptime; CI includes 74server |
+| 2026-09-05 | Rollout changes paint at once (fs.watch + wake re-arms the render tick); row budget rebuilt as fill-back with the environment row merging onto row 1; content-fitted pane height; mouse reporting (click toggles, wheel cycles details, no more copy-mode freeze); session title from the first prompt on row 1 and in the overview; verified-safe glyph set and a per-frame spinner; `Turn:` label; unknown-record note names the type; slow-probe note; builtins dropped from command heads; process-tree and Codex-pid caches replace most `ps` spawns; git refresh on tool completion; shared account-quota/git snapshots across HUDs; slow collectors in-process (no worker isolate); `Prefix+H` installed while unbound; `--cycle-details`; `--list` marks the newest session; `--doctor` reports the notify hook |
+| 2026-09-03 | codex 0.153 `token_usage_record` whitelisted |
+| 2026-09-02 | Failed-turn phase and `turn-failed` notification; exhaustion snapshots keep their windows; quota row states what remains; 24h-baseline forecast gate |
+| 2026-08-28 | Per-window burn-rate series (0.150 5h/weekly swap); `exec` display name; session row dims under a fresh prompt; same-directory workdir omitted; argv certification |
+| 2026-08-24 | Token carry-over across batches; every consumed variable baked into the pane command; `/new` fresh-prompt detection; 0.149 subcommands passed through; `turn-completed` notification; shared burn-rate baseline; launch flags read off the live process |
+| 2026-08-20 | Quota scan walks past degenerate snapshots; `HUD updated on disk` notice; `CODEX_HUD_NOTIFY_CMD`; reset countdown; burn-rate forecast; `Codex exited` detection |
+| 2026-08-19 | Quota row survives exhaustion; `Fast: ?` resolves on a complete scan; `--kill` scoped to the newest session; last-turn duration; `--doctor` shows the log; stream-error interruption detection |
+| 2026-08-13 | 0.147 code-mode tool details and exit codes; `codex` subcommands passed through; full session id; overview quota and cold-start row |
+| 2026-08-12 | Quota expiry and account-wide source; row-budget layout; overview lists open HUDs; bounded first read; provisional frame; calm quota; overview addresses; `--list` details |
+| 2026-08-05 | Ctrl+C in the pane; remain-on-exit; `--reload --all`; first frame before collectors; render memoization; worker respawn |
+| 2026-08-04 | Command heads for execution tools in `targets` mode, parse-queue/malformed-line freeze fixes, chokidar 5 watcher repair (midnight-safe), async session probes, tracking-error backoff, OSC 8 hyperlinks, aligned overview columns |
+| 2026-07-30 | Incremental protocol parsing, async collector caches, health/rate/turn state, Unicode width, privacy, and HUD controls |
+| 2026-07-12 | Document authoritative subagent activity, timeout semantics, and overview filtering |
+| 2026-04-09 | Add quick install/sync/upgrade/uninstall commands |
+| 2026-04-09 | Bind HUD session to current tmux pane; display reasoning effort |
+| 2026-02-09 | Keep Codex pane focused after resize; refine mouse-scroll defaults |
+| 2026-02-09 | Update session attach defaults and scrollback config |
+
+## 历史更新
+
+| 日期 | 变更 |
+|------|------|
+| 2026-09-24 | managed daemon：TUI 启动时的探测连接（只调 `experimentalFeature/list`）不再抢走 pane 的配对——新开的 pane 曾因此 15 分钟不显示会话；daemon 连接先于 pane 自己的日志行决定绑定，agents 概览列出的线程行不再把 pane 绑到别的 pane 的会话；HUD 之间通过状态文件传递 daemon 连接账本，重载后的 HUD 不会因 Codex 裁掉了长会话的早期日志而显示 pane 早已离开的会话或干脆不绑定；与 daemon 并存、自带 app-server 的 TUI 重新按自己的日志绑定，不再参与 daemon 连接配对 |
+| 2026-09-23 | 适配 codex 0.156 managed daemon（`features.daemon_auto_start`）：各 pane 改按自己的 daemon 连接绑定会话（`app_server.connection_id`，先按 TUI 连上 daemon 的时刻配对、再按启动先后），不再扫 pane 进程树——那里多数 pane 一个会话都看不到，拉起 daemon 的那个 pane 却能看到所有 pane 的会话；daemon 客户端不再回退到 shell 快照或按目录猜 |
+| 2026-09-10 | 冷启动优先绑定真实会话；静默工作状态检查进程存活；列表共用进程快照；重启失败/启动即退出如实报错；RC 符号链接、权限和重复安装保护；默认收起静态详情，`d` 独立展开，滚轮不切换模式，标题优先于运行时长；74server 纳入 CI |
+| 2026-09-05 | rollout 变化即时上屏（fs.watch + 唤醒重排渲染 tick）；版面改为回填式行预算、环境行并入第 1 行；pane 高度跟随内容；鼠标上报（点击切视图、滚轮切详情，不再进 copy-mode 冻结）；首条提示词作会话标题上第 1 行与概览；验证安全字形集与逐帧 spinner；`Turn:` 标签；未识别记录备注写明类型；探测慢备注；命令头过滤 shell 内建；进程树与 Codex pid 缓存替代大部分 `ps`；工具完成触发 git 刷新；多 HUD 共享账号配额/git 快照；慢采集器进程内异步执行（不再有 worker isolate）；`Prefix+H` 未占用即安装；`--cycle-details`；`--list` 标注最新会话；`--doctor` 报告通知钩子 |
+| 2026-09-03 | 白名单收录 codex 0.153 的 `token_usage_record` |
+| 2026-09-02 | 回合失败相位与 `turn-failed` 通知；耗尽快照保留窗口；配额行改剩余语义；24h 基线预报放行 |
+| 2026-08-28 | 按窗口分序列的燃速追踪（0.150 5h/周窗口换位）；`exec` 展示名；fresh 提示下 Session 行降暗；同目录 workdir 省略；argv 认证 |
+| 2026-08-24 | 跨批次 token 保留；全部消费变量烘焙进 pane 命令；`/new` 新提示符探测；0.149 子命令透传；`turn-completed` 通知；共享燃速基线；活体进程读取启动 flag |
+| 2026-08-20 | 配额扫描越过退化快照；`HUD updated on disk` 提示；`CODEX_HUD_NOTIFY_CMD`；reset 倒计时；燃速预报；`Codex exited` 探测 |
+| 2026-08-19 | 耗尽后配额行不消失；完整扫描后 `Fast: ?` 转正；`--kill` 只杀最新会话；上一轮耗时；`--doctor` 显示日志；stream error 中断探测 |
+| 2026-08-13 | 0.147 code-mode 工具细节与退出码；`codex` 子命令透传；完整 session id；概览配额与冷启动自身行 |
+| 2026-08-12 | 限额时效与账号级来源；行预算版面；概览列出在开 HUD；有界首读；占位首帧；平静配额；概览地址列；`--list` 详情 |
+| 2026-08-05 | pane 内 Ctrl+C；remain-on-exit；`--reload --all`；首帧不等采集器；渲染记忆化；worker 重建 |
+| 2026-08-04 | targets 模式显示执行命令头部、parse-queue/坏行永久冻结修复、chokidar 5 watcher 修复（跨午夜安全）、会话探测异步化、tracking-error 退避、OSC 8 超链接、概览列对齐 |
+| 2026-07-30 | 增量协议解析、异步采集缓存、健康/限流/turn 状态、Unicode 宽度、隐私和 HUD 控制命令 |
+| 2026-07-12 | 记录权威 subagent 活动、timeout 语义与概览过滤行为 |
+| 2026-04-09 | 新增快速安装/同步/升级/卸载命令 |
+| 2026-04-09 | HUD 按 tmux pane 绑定会话；显示 reasoning effort |
+| 2026-02-09 | 修复 resize 后主 pane 焦点漂移；优化鼠标滚动默认行为 |
+| 2026-02-09 | 更新会话复用默认策略与滚动配置 |

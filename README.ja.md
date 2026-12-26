@@ -13,9 +13,11 @@
 
 操作対象は現在の tmux pane のセッションが優先されます。tmux 外では現在のディレクトリに候補が 1 つだけの場合に自動選択します。複数の場合は `--target セッション名` または `--target %pane番号` を指定してください。クリックによる切り替えは表示中の `[view]` ボタンのみです。`Last call` は最後のモデルリクエスト、`Total` はセッション合計です。
 
-## Windows WSL サポート
+このフォークの対応環境は macOS と Linux です。Windows / WSL は未検証です。
 
-Windows サポートは Ubuntu WSL 経由で `feature/windows-support-dual-entry` branch に用意されています。macOS/Linux では `main`、Windows (WSL) ではその feature branch を使用してください。
+`b` で直前のセッションに戻り、`v` で HUD の折りたたみと復元を切り替えます。`CODEX_HUD_LANG=zh` で中国語表示を選べます。`codex-hud --doctor --share` は共有用の集計値をローカルに出力します。
+
+[Configuration](./docs/CONFIGURATION.md) · [Troubleshooting](./docs/TROUBLESHOOTING.md) · [Changelog](./CHANGELOG.md)
 
 > Claude Code の [claude-hud](https://github.com/jarrodwatts/claude-hud) にインスパイアされています。
 
@@ -66,21 +68,6 @@ cd codex-hud
 codex
 ```
 
-### Windows (WSL) — upstream / legacy（`feature/windows-support-dual-entry`）
-
-```powershell
-git clone https://github.com/fwyc0573/codex-hud.git
-cd codex-hud
-git switch feature/windows-support-dual-entry
-.\bin\codex-hud-install.ps1
-
-# 新しい PowerShell または cmd ウィンドウを開いて確認：
-codex --self-check
-
-# WSL HUD で起動：
-codex
-```
-
 ### 管理コマンド
 
 初回インストール後、以下のコマンドがシェルに追加されます：
@@ -89,7 +76,7 @@ codex
 |----------|------|
 | `codex-hud-sync` | 現在のチェックアウトを再ビルドしエイリアスを更新 |
 | `codex-hud-upgrade` | 現在の追跡ブランチを隔離ビルドし、成功後に fast-forward してエイリアスを更新 |
-| `codex-hud-uninstall` | エイリアスを削除し HUD セッションを停止 |
+| `codex-hud-uninstall` | HUD ペインと登録を削除し、メインペインを残す |
 | `codex-hud --doctor --strict [--json]` | 現在の tmux サーバー、インストール先、Codex データ範囲を検証。異常がある場合や対象の HUD がない場合は終了コード 1 |
 
 ## HUD に何が表示される？
@@ -197,7 +184,7 @@ enabled = true
 | Linux | 対応済み |
 | macOS (Apple Silicon) | 対応済み |
 | macOS (Intel) | テスト待ち |
-| Windows (WSL) | `feature/windows-support-dual-entry` で対応済み |
+| Windows (WSL) | このフォークでは未検証 |
 
 ## 開発
 

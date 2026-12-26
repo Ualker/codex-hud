@@ -1,4 +1,5 @@
 import type { HudData } from '../types.js';
+import { text } from './locale.js';
 import { colors, padEnd, sanitizeTerminalText, visualLength } from './colors.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { toolDetailsMode } from './lines/activity-line.js';
@@ -54,18 +55,47 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   const toggle = sanitizeTerminalText(process.env.CODEX_HUD_TOGGLE_KEY ?? '') || 'Ctrl+T';
   const details = hudDetailsExpanded() ? 'full' : 'compact';
   const overview = data.displayMode === 'overview';
-  const issues = data.overviewPeersOnly ? 'f: return to single view'
-    : overview ? 'f: all issues / show all' : 'f: issues in live peers';
-  const jump = 'n/N: next/previous issue';
-  const hud: KeyGroup = ['HUD', `${toggle}: switch view`, overview ? jump : issues, overview ? 'i: inspect' : 'i: inspect · a: agents · P: plan'];
-  const display: KeyGroup = ['Display', `t: tool text (${toolDetailsMode()})`, `d: history/info (${details})`,
-    `c: layout (${data.layoutPreset ?? 'standard'})`];
-  const browse: KeyGroup = ['Overview', 'j/k: select · / search', 'Enter: open live HUD', overview ? issues : jump];
-  const sessions: KeyGroup = ['Sessions', 'Arrows, 2x click, wheel', 'p: pin (*) · [me] current', 'u unread (+) · m toggle read'];
-  const filters: KeyGroup = ['Filters', '1 running · 2 waiting', '3 completed · 4 live · 5 active', '0 all · g project/status'];
-  const edit: KeyGroup = ['Edit', 'r: rename this HUD', 'Enter: save · Ctrl+U: clear', 'Esc: close · q: overlay'];
+  const issues = data.overviewPeersOnly ? text('f: return to single view', 'f: 返回单会话')
+    : overview ? text('f: all issues / show all', 'f: 待处理 / 全部') : text('f: issues in live peers', 'f: 其他会话待处理');
+  const jump = text('n/N: next/previous issue', 'n/N: 下个/上个待处理');
+  const hud: KeyGroup = [
+    'HUD',
+    text(`${toggle}: switch view`, `${toggle}: 切换视图`),
+    overview ? jump : issues,
+    overview ? text('i: inspect', 'i: 信息') : text('i: inspect · a: agents · P: plan', 'i: 信息 · a: 子代理 · P: 计划'),
+  ];
+  const display: KeyGroup = [
+    text('Display', '显示'),
+    text(`t: tool text (${toolDetailsMode()})`, `t: 工具 (${toolDetailsMode()})`),
+    text(`d: history/info (${details})`, `d: 历史和详情 (${details})`),
+    text(`c: layout (${data.layoutPreset ?? 'standard'})`, `c: 布局 (${data.layoutPreset ?? 'standard'})`),
+  ];
+  const browse: KeyGroup = [
+    text('Overview', '总览'),
+    text('j/k: select · / search · b: back', 'j/k: 选择 · / 搜索 · b: 返回'),
+    text('Enter: open live HUD', 'Enter: 打开在线会话'),
+    overview ? issues : jump,
+  ];
+  const sessions: KeyGroup = [
+    text('Sessions', '会话'),
+    text('Arrows, 2x click, wheel', '方向键、双击、滚轮'),
+    text('p: pin (*) · [me] current', 'p: 置顶 (*) · [me] 当前'),
+    text('u unread (+) · m toggle read', 'u 未读 (+) · m 标记已读/未读'),
+  ];
+  const filters: KeyGroup = [
+    text('Filters', '筛选'),
+    text('1 running · 2 waiting', '1 运行中 · 2 等待'),
+    text('3 completed · 4 live · 5 active', '3 完成 · 4 在线 · 5 活跃'),
+    text('0 all · g project/status', '0 全部 · g 项目/状态'),
+  ];
+  const edit: KeyGroup = [
+    text('Edit', '编辑'),
+    text('r: rename this HUD · v: fold', 'r: 改名 · v: 收起/恢复'),
+    text('Enter: save · Ctrl+U: clear', 'Enter: 保存 · Ctrl+U: 清空'),
+    text('Esc: close · q: overlay', 'Esc: 关闭 · q: 退出浮层'),
+  ];
   const groups = overview ? [browse, sessions, filters, hud, display, edit] : [hud, display, browse, sessions, filters, edit];
-  return renderPagedRows('HUD help', '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
-    inlineNavigation: true, context: data.overviewPeersOnly ? 'Live peers' : overview ? 'Overview' : 'Single view',
+  return renderPagedRows(text('HUD help', 'HUD 帮助'), '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
+    inlineNavigation: true, context: data.overviewPeersOnly ? text('Live peers', '其他在线会话') : overview ? text('Overview', '总览') : text('Single view', '单会话'),
   });
 }

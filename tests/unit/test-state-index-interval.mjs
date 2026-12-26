@@ -48,7 +48,7 @@ try {
   executeSql(log, `CREATE TABLE logs(thread_id TEXT, ts INTEGER, ts_nanos INTEGER, process_uuid TEXT, target TEXT);
     INSERT INTO logs VALUES ('${first}',6,123,'pid:33:a','codex_core');`);
   const finder = new SessionFinder(home);
-  const candidates = (since, pid = '33') => finder.recentProcessThreads([pid], since, pid, [log]);
+  const candidates = async (since, pid = '33') => (await finder.recentProcessThreads([pid], since, pid, [log]))?.rows;
   assert.deepEqual(await candidates(1000), [{ threadId: first, lastTs: 6000 }]);
   await releaseIdleSqliteWorker();
   const cold = probes();

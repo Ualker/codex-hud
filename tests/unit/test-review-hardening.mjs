@@ -12,7 +12,8 @@ import { extractCommandHead } from '../../dist/utils/command-head.js';
 import { findJsStringContaining, parseJsLiteral } from '../../dist/utils/js-literal.js';
 import { fileWasReplaced } from '../../dist/utils/file-version.js';
 import { HeightFitPolicy } from '../../dist/utils/height-fit.js';
-import { createPasteReader, LineEditor } from '../../dist/ui/line-editor.js';
+import { LineEditor } from '../../dist/ui/line-editor.js';
+import { createTerminalReader } from '../../dist/ui/terminal-input.js';
 import { interpretMouseInput } from '../../dist/utils/mouse-input.js';
 import { remainingBar, stripAnsi } from '../../dist/render/colors.js';
 import { renderHud } from '../../dist/render/header.js';
@@ -135,7 +136,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 // 6. LineEditor cursor navigation, Alt/SS3 safety, vertical navigation, paste Ctrl+C escape
 {
   const ed = new LineEditor('hello world');
-  ed.input('\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D'); // left 5 -> before "world"
+  createTerminalReader(key => ed.input(key), text => ed.paste(text)).write('\x1b[D'.repeat(5));
   ed.input('my ');
   assert.equal(ed.value, 'hello my world');
   ed.input('\x01'); // Ctrl+A
@@ -154,12 +155,15 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
   assert.equal(searchEd.input('\x1b[B'), undefined);
   assert.equal(searchEd.input('\x1bOA'), undefined);
   assert.deepEqual(moves, [[1, 'abc'], [-1, 'abc']]);
-  assert.equal(searchEd.input('\x0ed\x1b[B\x10\r'), 'save');
+  let action;
+  const reader = createTerminalReader(key => { action = searchEd.input(key); }, text => searchEd.paste(text));
+  reader.write('\x0ed\x1b[B\x10\r');
+  assert.equal(action, 'save');
   assert.deepEqual(moves.slice(2), [[1, 'abc'], [1, 'abcd'], [-1, 'abcd']]);
 
   const keys = [];
   const pastes = [];
-  const pr = createPasteReader(k => keys.push(k), p => pastes.push(p));
+  const pr = createTerminalReader(k => keys.push(k), p => pastes.push(p));
   pr.write('\x1b[200~unterminated paste\x03');
   assert.deepEqual(keys, ['\x03'], 'Ctrl+C must escape an unterminated bracketed paste');
   assert.deepEqual(pastes, []);

@@ -12,12 +12,13 @@ try {
   const bindings = path.join(root, 'bindings'); fs.writeFileSync(bindings, '');
   fs.writeFileSync(path.join(bin, 'tmux'), '#!/bin/sh\ncat "$HUD_TEST_BINDINGS"\n', { mode: 0o755 });
   Object.assign(process.env, { HOME: root, CODEX_HOME: root, CODEX_SESSIONS_PATH: '', HUD_TEST_BINDINGS: bindings, PATH: `${bin}:${process.env.PATH}` });
+  process.env.XDG_STATE_HOME = path.join(root, '.local/state');
   const today = new Date();
   const date = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')];
-  const create = (id, hour, source = 'cli', finished = false) => writeRolloutFile(root, {
+  const create = (id, hour, source = 'cli', finished = false, text = 'PRIVATE PROMPT TITLE') => writeRolloutFile(root, {
     sessionId: id, relativeDir: date.join('/'), timestampLabel: `${date.join('-')}T${hour}-00-00`,
     records: [canonicalSessionMeta({ id, source }), finished ? taskComplete() : taskStarted(),
-      { timestamp: today.toISOString(), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'PRIVATE PROMPT TITLE' }] } }],
+      { timestamp: today.toISOString(), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }],
   });
   const id = '019f1111-1111-7111-8111-111111111111';
   const older = create(id, '00');
@@ -68,6 +69,14 @@ try {
   assert.equal(snapshot.sessions[0].title, undefined);
   const state = process.platform === 'darwin' ? path.join(root, 'Library/Application Support/codex-hud') : path.join(root, '.local/state/codex-hud');
   for (const file of fs.readdirSync(state)) assert.doesNotMatch(fs.readFileSync(path.join(state, file), 'utf8'), /PRIVATE PROMPT TITLE/);
+  delete process.env.CODEX_HUD_HIDE_TITLES;
+  create(id, '03', 'cli', false, String.raw`curl -d "{\"password\":\"SYNTH_PASSWORD\"}" https://example.test?sig=SYNTH_SIGNATURE`);
+  const shared = await new OverviewCollector().refresh();
+  assert.match(shared.sessions[0].title, /password.*\*\*\*.*sig=\*\*\*/);
+  const cached = fs.readdirSync(state).filter(file => /^shared-overview-v.*\.json$/.test(file))
+    .map(file => fs.readFileSync(path.join(state, file), 'utf8')).join('\n');
+  assert.match(cached, /password/);
+  assert.doesNotMatch(cached, /SYNTH_/);
   console.log('test-overview-identity: PASS (dedup, binding authority, 25 subagents, private snapshots)');
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];

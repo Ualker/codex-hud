@@ -11,7 +11,8 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES,
-  isTurnStart, messageTexts, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId, turnTimestampMs,
+  isReplayedStart, isTurnStart, messageTexts, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId,
+  turnTimestampMs, type TurnClock,
 } from '../protocol/rollout-record.js';
 import { readApprovalPolicy } from '../protocol/approval-policy.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
@@ -314,10 +315,12 @@ function isStaleProgress(record: RolloutLine, turn: TurnActivity | null): boolea
     case 'mcp_tool_call_end':
       return !acceptsProgress(turn, event.turn_id);
     default:
-      // A newer explicit start can reuse the preceding ID. A replay of the
-      // original start must not undo the terminal event.
-      if (!isTurnStart(event.type) || !turn || event.turn_id !== turn.turnId || acceptsProgress(turn, event.turn_id)) return false;
-      return (turnTimestampMs(event.started_at) ?? Date.parse(record.timestamp)) < turn.lastActivityAt.getTime();
+      if (!isTurnStart(event.type) || !turn) return false;
+      return isReplayedStart(event.turn_id, turnTimestampMs(event.started_at) ?? Date.parse(record.timestamp), {
+        turnId: turn.turnId,
+        startedAtMs: turn.turnStartedAtMs,
+        endedAtMs: acceptsProgress(turn, turn.turnId) ? undefined : turn.lastActivityAt.getTime(),
+      });
   }
 }
 
@@ -395,6 +398,7 @@ const HISTORY_STATE_MARKERS = [
 ].map((marker) => Buffer.from(marker));
 const HISTORY_WITH_TOKENS = [...HISTORY_STATE_MARKERS, Buffer.from('"token_count"'), Buffer.from('"rate_limit"')];
 const HISTORY_WAIT = Buffer.from('"wait"');
+const HISTORY_COMMAND = Buffer.from('"CommandExecution"');
 const HISTORY_REQUESTS = ['"function_call"', '"custom_tool_call"', '"tool_search_call"', '"mcp_tool_call_begin"']
   .map(marker => Buffer.from(marker));
 const HISTORY_OUTPUTS = ['"function_call_output"', '"custom_tool_call_output"', '"tool_search_output"', '"mcp_tool_call_end"']
@@ -404,7 +408,9 @@ const PLAN_ID_PROBE_BYTES = 32;
 // Historical tool calls can update questions or plans without creating orphaned running tools.
 const historyQuestion = Symbol('question');
 const historyPlan = Symbol('plan');
+const historyCommand = Symbol('command');
 type BatchRecord = RolloutLine | { [historyQuestion]: QuestionEvent }
+  | { [historyCommand]: CommandEvidence; id: string }
   | { [historyPlan]: PlanEvent; turnId?: string; timestamp: string };
 
 interface RolloutBatch {
@@ -436,11 +442,65 @@ function mergeTokenUsage(previous: TokenUsageInfo | null, update: TokenUsageInfo
   return merged;
 }
 
+interface CommandEvidence {
+  exitCode?: number;
+  command?: string;
+  cwd?: string;
+}
+
+function commandEvidence(item: Record<string, unknown>): CommandEvidence {
+  const parsedCommands = Array.isArray(item.parsed_cmd) ? item.parsed_cmd : [];
+  const [program, flags, script] = Array.isArray(item.command) ? item.command : [];
+  // Only a shell's -c argument contains executable source. An arbitrary
+  // trailing argument could be a path, a URL or a credential.
+  const shellScript = typeof program === 'string' && /(?:^|\/)(?:bash|sh|dash|zsh|fish|ksh)$/.test(program) &&
+    typeof flags === 'string' && /^-[A-Za-z]*c[A-Za-z]*$/.test(flags) ? stringValue(script) : undefined;
+  return {
+    exitCode: typeof item.exit_code === 'number' && Number.isSafeInteger(item.exit_code) ? item.exit_code : undefined,
+    command: shellScript ?? stringValue(parsedCommands.find(isRecord)?.cmd) ?? stringValue(item.command),
+    cwd: stringValue(item.cwd),
+  };
+}
+
+function canObserveCommand(name: string): boolean {
+  return isExecutionTool(name) || name.toLowerCase() === 'wait';
+}
+
+function resolveActiveCall<T>(
+  calls: ReadonlyMap<string, T>, recent: readonly { id: string }[],
+  callId: unknown, itemId: unknown, matches: (call: T) => boolean
+): T | undefined {
+  // An explicit call_id never belongs to a sibling. The unified item's own
+  // id, in contrast, is often an unrelated exec-UUID.
+  if (callId != null || (typeof itemId === 'string' && calls.has(itemId))) {
+    const id = callId ?? itemId;
+    const call = typeof id === 'string' ? calls.get(id) : undefined;
+    return call && matches(call) ? call : undefined;
+  }
+  if (itemId && recent.some(call => call.id === itemId)) return;
+  let match: T | undefined;
+  for (const call of calls.values()) {
+    if (!matches(call)) continue;
+    if (match) return;
+    match = call;
+  }
+  return match;
+}
+
+interface HistoricalCall {
+  id: string;
+  request: RolloutLine;
+  first?: CommandEvidence;
+  failure?: CommandEvidence;
+}
+
 interface HistoricalReadings {
   planCalls: Map<string, Buffer>;
   planCells: Set<string>;
-  tailTurnId?: string;
-  openTurn?: { id: string; calls: Map<string, RolloutLine> };
+  firstTailStart?: TurnClock;
+  lastTurn?: TurnClock;
+  maxRecentCalls: number;
+  openTurn?: { id: string; calls: Map<string, HistoricalCall>; recent: { id: string }[] };
   usage?: { info: TokenUsageInfo | null; timestamp: string };
   quota?: { limits: RateLimitSnapshot | null; timestamp: string };
 }
@@ -453,18 +513,37 @@ function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings):
     if (isTurnStart(event.type)) {
       const id = event.turn_id;
       if (id !== turn?.id) {
-        readings.openTurn = id && (!readings.tailTurnId || readings.tailTurnId === id)
-          ? { id, calls: new Map() } : undefined;
+        const tail = readings.firstTailStart;
+        readings.openTurn = id && (!tail?.turnId || tail.turnId === id ||
+          (tail.startedAtMs != null && tail.startedAtMs < (readings.lastTurn?.startedAtMs ?? 0)))
+          ? { id, calls: new Map(), recent: [] } : undefined;
       }
       return;
     }
     if (!turn || (event.turn_id && event.turn_id !== turn.id)) return;
-    if (event.type === 'turn_aborted' || (event.type === 'task_complete' && event.turn_id)) {
+    if (event.type === 'item_completed' && turn.calls.size) {
+      const item = (event as { item?: unknown }).item;
+      if (!isRecord(item) || item.type !== 'CommandExecution') return;
+      const call = resolveActiveCall(turn.calls, turn.recent, item.call_id ?? event.call_id, item.id, candidate => {
+        if (candidate.request.type !== 'response_item') return false;
+        // Single candidates are checked again at replay. Only parallel
+        // requests need an early decode to disambiguate their tool names.
+        return turn.calls.size === 1 || canObserveCommand(analyzeToolCall(candidate.request.payload as ResponseItemPayload).name);
+      });
+      if (!call || call.first?.exitCode || call.failure) return;
+      const evidence = commandEvidence(item);
+      if (!call.first) call.first = evidence;
+      else if (evidence.exitCode) call.failure = evidence;
+      else {
+        call.first.command ??= evidence.command;
+        call.first.cwd ??= evidence.cwd;
+      }
+    } else if (event.type === 'turn_aborted' || (event.type === 'task_complete' && event.turn_id)) {
       readings.openTurn = undefined;
     } else if (event.type === 'mcp_tool_call_end' && event.call_id) {
       turn.calls.delete(event.call_id);
     } else if (event.type === 'mcp_tool_call_begin' && event.call_id && !turn.calls.has(event.call_id)) {
-      turn.calls.set(event.call_id, record);
+      turn.calls.set(event.call_id, { id: event.call_id, request: record });
     }
     return;
   }
@@ -475,7 +554,11 @@ function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings):
   const id = item.call_id ?? item.id;
   if (!id) return;
   if (isToolCallOutputPayload(item)) turn.calls.delete(id);
-  else if (isToolCallPayload(item) && !turn.calls.has(id)) turn.calls.set(id, record);
+  else if (isToolCallPayload(item) && !turn.calls.has(id)) {
+    turn.calls.set(id, { id, request: record });
+    turn.recent.push({ id });
+    if (turn.recent.length > readings.maxRecentCalls) turn.recent.shift();
+  }
 }
 
 /** Never retain instructions or other transcript text from historical settings. */
@@ -517,6 +600,18 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
 
   if (record.type === 'event_msg') {
     const payload = record.payload as EventMsgPayload;
+    if (isTurnStart(payload.type)) {
+      const startedAtMs = turnTimestampMs(payload.started_at) ?? Date.parse(record.timestamp);
+      if (isReplayedStart(payload.turn_id, startedAtMs, readings.lastTurn)) return;
+      if (!readings.lastTurn || readings.lastTurn.turnId !== payload.turn_id || readings.lastTurn.endedAtMs != null) {
+        readings.lastTurn = { turnId: payload.turn_id, startedAtMs };
+      }
+    } else if (readings.lastTurn && (payload.type === 'task_complete' || payload.type === 'turn_aborted') &&
+      (payload.turn_id === readings.lastTurn.turnId || (payload.type === 'turn_aborted' && !payload.turn_id))) {
+      readings.lastTurn.endedAtMs = payload.type === 'task_complete'
+        ? turnTimestampMs(payload.completed_at) ?? Date.parse(record.timestamp)
+        : Date.parse(record.timestamp);
+    }
     trackHistoricalCall(record, readings);
     const update = readings.usage && tokenUsageUpdate(payload);
     if (readings.usage && update) {
@@ -662,7 +757,7 @@ async function readSkippedHistoryState(
     const header = prefix.toString('latin1', 0, 192);
     if (/^\{"timestamp":"[^"]+","type":"response_item","payload":\{"type":"reasoning",/.test(header)) return false;
     const turn = readings.openTurn;
-    if (turn?.calls.size && HISTORY_OUTPUTS.some(marker => prefix.includes(marker))) return true;
+    if (turn?.calls.size && (prefix.includes(HISTORY_COMMAND) || HISTORY_OUTPUTS.some(marker => prefix.includes(marker)))) return true;
     if (markers.some(marker => prefix.includes(marker))) return true;
     if (turn && HISTORY_REQUESTS.some(marker => prefix.includes(marker))) return true;
     if (readings.planCells.size && prefix.includes(HISTORY_WAIT)) return true;
@@ -783,7 +878,8 @@ async function readSkippedHistoryState(
  */
 async function readRolloutBatch(
   rolloutPath: string,
-  fromOffset: number
+  fromOffset: number,
+  maxRecentCalls: number
 ): Promise<RolloutBatch> {
   const readWholeSpan = async (offset: number): Promise<RolloutBatch> => ({
     ...(await readCompleteJsonl<RolloutLine>(rolloutPath, offset, {
@@ -844,12 +940,18 @@ async function readRolloutBatch(
 
   // Usage and quota can arrive on separate events. Recover only the readings
   // the tail cannot supply, including windows preceding a credit-only event.
+  const firstStart = tail.records.find(record =>
+    record.type === 'event_msg' && isTurnStart((record.payload as EventMsgPayload).type)
+  );
+  const startPayload = firstStart?.payload as EventMsgPayload | undefined;
   const readings: HistoricalReadings = {
+    maxRecentCalls,
     planCalls: new Map(),
     planCells: new Set(),
-    tailTurnId: (tail.records.find(record =>
-      record.type === 'event_msg' && isTurnStart((record.payload as EventMsgPayload).type)
-    )?.payload as EventMsgPayload | undefined)?.turn_id,
+    firstTailStart: firstStart && {
+      turnId: startPayload?.turn_id,
+      startedAtMs: turnTimestampMs(startPayload?.started_at) ?? Date.parse(firstStart.timestamp),
+    },
     usage: tailHasUsage ? undefined : { info: null, timestamp: '' },
     quota: tailHasBothWindows ? undefined : { limits: null, timestamp: '' },
   };
@@ -867,7 +969,11 @@ async function readRolloutBatch(
     readings
   );
   if (readings.openTurn) {
-    for (const request of readings.openTurn.calls.values()) middleState.records.push(request);
+    for (const { request, id, first, failure } of readings.openTurn.calls.values()) {
+      middleState.records.push(request);
+      if (first) middleState.records.push({ [historyCommand]: first, id });
+      if (failure) middleState.records.push({ [historyCommand]: failure, id });
+    }
   }
   if (readings.usage?.info) {
     middleState.records.push({ timestamp: readings.usage.timestamp, type: 'event_msg',
@@ -983,7 +1089,7 @@ export async function parseRolloutFile(
   // Commit only bytes through the final newline. A JSON object that is still
   // being written remains unread until a later pass, instead of being skipped
   // permanently by advancing the cursor to EOF.
-  const batch = await readRolloutBatch(rolloutPath, fromOffset);
+  const batch = await readRolloutBatch(rolloutPath, fromOffset, maxRecentCalls);
   partialHistory = batch.partialHistory;
   pendingBytes = batch.pendingBytes ?? 0;
   hasMore = batch.hasMore ?? false;
@@ -1016,46 +1122,18 @@ export async function parseRolloutFile(
   const { commandFailures } = executionState;
   if (executionState.turn && batch.malformedLines) executionState.turn.partial = true;
 
-  const resolveActiveCall = (
-    callId: unknown,
-    itemId: unknown,
-    matches: (call: ToolCall) => boolean
-  ): ToolCall | undefined => {
-    // A late explicit call_id cannot belong to the remaining sibling. The
-    // unified item's own id, in contrast, is often an unrelated exec-UUID.
-    if (callId != null || (typeof itemId === 'string' && runningCalls.has(itemId))) {
-      const id = callId ?? itemId;
-      const call = typeof id === 'string' ? runningCalls.get(id) : undefined;
-      return call && matches(call) ? call : undefined;
-    }
-    if (itemId && toolActivity.recentCalls.some(call => call.id === itemId)) return;
-    let match: ToolCall | undefined;
-    for (const call of runningCalls.values()) {
-      if (!matches(call)) continue;
-      if (match) return;
-      match = call;
-    }
-    return match;
-  };
-
-  const recordCommandExecution = (item: Record<string, unknown>, call: ToolCall): void => {
-    const exitCode = item.exit_code;
+  const recordCommandExecution = (item: CommandEvidence, call: ToolCall): void => {
+    const exitCode = item.exitCode;
     if (commandFailures.get(call.id) !== undefined) return;
     const sawCommand = commandFailures.has(call.id);
-    const firstFailure = typeof exitCode === 'number' && Number.isSafeInteger(exitCode) && exitCode !== 0;
+    const firstFailure = exitCode !== undefined && exitCode !== 0;
     commandFailures.set(call.id, firstFailure ? exitCode : undefined);
     // A wait may observe the failure of a command without itself running it.
     if (!runsShellCommand(call.name)) {
       return;
     }
 
-    const parsedCommands = Array.isArray(item.parsed_cmd) ? item.parsed_cmd : [];
-    const [program, flags, script] = Array.isArray(item.command) ? item.command : [];
-    // Only a shell's -c argument contains executable source. The last
-    // arbitrary argv element could be a path, a URL or a credential.
-    const shellScript = typeof program === 'string' && /(?:^|\/)(?:bash|sh|dash|zsh|fish|ksh)$/.test(program) &&
-      typeof flags === 'string' && /^-[A-Za-z]*c[A-Za-z]*$/.test(flags) ? stringValue(script) : undefined;
-    const rawCommand = shellScript ?? stringValue(parsedCommands.find(isRecord)?.cmd) ?? stringValue(item.command);
+    const rawCommand = item.command;
     // A script may run several commands. Its first failure is more useful
     // than the first successful command or the wrapper's invocation count.
     if (firstFailure && sawCommand) {
@@ -1072,7 +1150,7 @@ export async function parseRolloutFile(
     }
     if (firstFailure || !call.workdir) {
       // `cwd` arrives as a file URL.
-      const cwd = stringValue(item.cwd);
+      const cwd = item.cwd;
       const decoded = cwd?.startsWith('file://')
         ? decodeFileUrlPath(cwd)
         : cwd;
@@ -1200,12 +1278,19 @@ export async function parseRolloutFile(
   };
 
   const applyQuestion = (event: QuestionEvent): void => {
+    // Historical requests and receipts bypass the normal response-item branch.
+    if ((event.kind === 'request' || event.kind === 'receipt') && !acceptsProgress(turnActivity, event.turn)) return;
     // Only closures already effective when the user replied can disambiguate identical titles.
     if (event.kind === 'quotedReply') reconcilePendingQuestions(executionState.questions, session, event.repliedAtMs);
     executionState.questions.apply(event);
   };
   for (const [recordIndex, raw] of batch.records.entries()) {
     if (historyQuestion in raw) { applyQuestion(raw[historyQuestion]); continue; }
+    if (historyCommand in raw) {
+      const call = runningCalls.get(raw.id);
+      if (call && canObserveCommand(call.name)) recordCommandExecution(raw[historyCommand], call);
+      continue;
+    }
     if (historyPlan in raw) {
       if (acceptsProgress(turnActivity, raw.turnId)) applyPlan(raw[historyPlan], new Date(raw.timestamp));
       continue;
@@ -1217,6 +1302,14 @@ export async function parseRolloutFile(
       continue;
     }
 
+    const event = entry.type === 'event_msg' ? entry.payload as EventMsgPayload : undefined;
+    if (event?.type === 'turn_aborted') {
+      // A delayed abort still settles its own questions. An untagged one can
+      // only refer to the currently active turn, never a completed turn.
+      const activeId = turnActivity?.turnId;
+      const abortedId = event.turn_id ?? (acceptsProgress(turnActivity, activeId) ? activeId : undefined);
+      if (abortedId) executionState.questions.abort(abortedId);
+    }
     if (isStaleProgress(entry, turnActivity)) continue;
     const question = questionEvent(entry, call => executionState.questions.has(call));
     if (question) applyQuestion(question);
@@ -1400,11 +1493,12 @@ export async function parseRolloutFile(
       if (isRecord(item)) {
         const callId = item.call_id ?? payload.call_id;
         if (item.type === 'CommandExecution') {
-          const call = resolveActiveCall(callId, item.id, candidate =>
-            isExecutionTool(candidate.name) || candidate.name.toLowerCase() === 'wait');
-          if (call) recordCommandExecution(item, call);
+          const call = resolveActiveCall(runningCalls, toolActivity.recentCalls, callId, item.id,
+            candidate => canObserveCommand(candidate.name));
+          if (call) recordCommandExecution(commandEvidence(item), call);
         } else if (item.type === 'Extension' && item.kind === 'web.search') {
-          const call = resolveActiveCall(callId, item.id, candidate => candidate.name.toLowerCase() === 'web__run');
+          const call = resolveActiveCall(runningCalls, toolActivity.recentCalls, callId, item.id,
+            candidate => candidate.name.toLowerCase() === 'web__run');
           if (call) recordWebSearch(item, call);
         }
       }
@@ -1666,7 +1760,9 @@ export class RolloutParser {
     if (!this.rolloutPath) {
       return null;
     }
-    if (this.parseInFlight) {
+    // Several callers can be waiting on the same first batch. Recheck the
+    // lock after waking so only one can advance the next committed cursor.
+    while (this.parseInFlight) {
       await this.parseInFlight.catch(() => undefined);
     }
     const task = this.parseOnce();

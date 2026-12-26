@@ -1,6 +1,8 @@
 /** Overview rows, column budgets and selection visibility. */
 import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
-import { filteredSessions, needsAttention, selectedSession } from '../ui/state.js';
+import { needsAttention, resolveOverviewSelection } from '../ui/state.js';
+import { isChinese, text } from './locale.js';
+import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
 import { colors, theme, remainingBar, getContextColor, padEnd, HAS_SELECTION_BACKGROUND,
   sanitizeTerminalText, segmentGraphemes, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
@@ -8,7 +10,7 @@ import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle, fitOverviewTitles, fitSessionTitle } from './session-title.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
-import { renderBuildNotice } from './viewport.js';
+import { fitNotice, renderBuildNotice } from './viewport.js';
 
 // Keep a stable scroll offset across upward/downward navigation so pressing `k`
 // moves the highlight smoothly instead of shifting the whole list every keypress.
@@ -51,6 +53,11 @@ function overviewViewport(
   return visible;
 }
 
+const FILTER_NAMES = {
+  all: '全部', attention: '待处理', running: '进行中', waiting: '等待中',
+  completed: '已完成', live: '在线', active: '活跃', unread: '未读',
+};
+
 /** The summary owns the overflow count. It never consumes a target's cells. */
 function overviewHeading(
   data: HudData, sessions: readonly SessionOverviewItem[], hidden: number, width: number, compact: boolean
@@ -61,8 +68,9 @@ function overviewHeading(
   const unread = sessions.reduce((count, row) => row.unread ? count + 1 : count, 0);
   const matchingCount = filter === 'unread' ? unread : sessions.length;
   const matches = `${matchingCount}/${all.length}`;
-  const overflow = hidden ? ` · +${hidden} hidden` : '';
-  const group = data.overviewPeersOnly ? 'Peer attention' : filter[0].toUpperCase() + filter.slice(1);
+  const overflow = hidden ? text(` · +${hidden} hidden`, ` · 隐藏 ${hidden} 条`) : '';
+  const group = data.overviewPeersOnly ? text('Peer attention', '其他会话待处理')
+    : isChinese ? FILTER_NAMES[filter] : filter[0].toUpperCase() + filter.slice(1);
   const count = (filter === 'all' || data.overviewPeersOnly) && !query ? String(sessions.length) : matches;
   const projectMode = data.overviewGroup === 'project';
   let heading = group + ' ' + count;
@@ -97,9 +105,9 @@ function overviewHeading(
     heading = visualLength(heading + overflow) <= width ? heading + overflow : group + ' +' + hidden;
   }
   if (projectMode) {
-    const prefix = visualLength(heading) + 13 <= width ? 'By project · ' : 'Proj · ';
+    const prefix = visualLength(heading) + 13 <= width ? text('By project · ', '按项目 · ') : text('Proj · ', '项目 · ');
     if (visualLength(prefix + heading) <= width) heading = prefix + heading;
-    else if (visualLength('Proj · ' + group) <= width) heading = 'Proj · ' + group + (hidden ? ' +' + hidden : '');
+    else if (visualLength(text('Proj · ', '项目 · ') + group) <= width) heading = text('Proj · ', '项目 · ') + group + (hidden ? ' +' + hidden : '');
   }
   const first = sessions[0];
   const room = width - visualLength(heading) - 3;
@@ -111,11 +119,11 @@ function overviewHeading(
   const append = (text: string) => {
     if (visualLength(heading + ' · ' + text) <= width) heading += ' · ' + text;
   };
-  if (unread && filter !== 'unread') append(`${unread} unread`);
+  if (unread && filter !== 'unread') append(text(`${unread} unread`, `${unread} 条未读`));
   const attention = filter === 'all' && all.filter(needsAttention).length;
-  if (attention) append(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`);
-  append(data.overviewPeersOnly ? 'Esc return' : filter === 'all' ? 'f filter' :
-    filter === 'attention' ? 'f show all' : filter === 'unread' ? 'u show all' : '0 show all');
+  if (attention) append(text(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`, `${attention} 项待处理`));
+  append(data.overviewPeersOnly ? text('Esc return', 'Esc 返回') : filter === 'all' ? text('f filter', 'f 筛选') :
+    filter === 'attention' ? text('f show all', 'f 显示全部') : filter === 'unread' ? text('u show all', 'u 显示全部') : text('0 show all', '0 显示全部'));
   return { line: colors.dim(truncateAnsi(heading, width)), sharedProject: Boolean(project) };
 }
 
@@ -187,18 +195,19 @@ function overviewAddress(
 }
 
 function rowTitle(row: SessionOverviewItem): string {
-  return compactSessionTitle(sessionTitle(row.title, row.label), row.cwd);
+  return compactSessionTitle(sessionTitle(row.title), row.cwd, row.label);
 }
 
 /** A short pane must identify the selected target even when warnings also need the row. */
-function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[], selected = true): string {
+function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[], selected = true,
+  protectFirst = false): string {
   const title = rowTitle(session) || overviewAddress(session);
   const room = Math.max(0, width - 2);
   const pane = session.tmuxPane && /^%\d+$/.test(session.tmuxPane) ? session.tmuxPane : '';
   const address = pane && title !== pane && room >= pane.length + 10 ? ' ' + pane : '';
   const available = room - address.length;
-  const urgent = needsAttention(session) && !session.unavailable;
-  const detailSpace = urgent ? Math.min(visualLength(details[0] ?? ''), Math.max(0, available - 6)) : 0;
+  const urgent = protectFirst || (needsAttention(session) && !session.unavailable);
+  const detailSpace = urgent ? Math.min(visualLength(details[0] ?? ''), Math.max(0, available - 4)) : 0;
   const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(available / 2), Math.max(0, available - detailSpace - 2));
   const budget = available - minimumTitle - 2;
   let tail = '';
@@ -234,7 +243,7 @@ export function renderOverviewLayout(
   const searching = data.overviewSearching === true;
   const showFilters = Boolean(data.overview?.namespace || data.overviewGroup === 'project' ||
     filter !== 'all' || data.overviewSearch || searching);
-  const allSessions = filteredSessions(fallback ? [fallback] : sessions, filter, data.overviewSearch, data.overviewSelectionId);
+  const { rows: allSessions, selectionId, selected } = resolveOverviewSelection(fallback ? [fallback] : sessions, data);
   const compactColumns = width < 72;
   const now = Date.now();
   const quotaWidth = searching ? width : headingWidth;
@@ -246,18 +255,18 @@ export function renderOverviewLayout(
     protocolHealth: undefined,
     collectorHealth: { overview: data.collectorHealth?.overview, publication: data.collectorHealth?.publication },
   }, width) ?? (data.bindingInfo?.waitingReason && !data.codexExited
-    ? theme.warning(truncate('? This HUD · confirming session ownership · i info', width)) : null);
+    ? theme.warning(truncate(text('? This HUD · confirming session ownership · i info', '? 当前 HUD · 核对会话归属中 · i 详情'), width)) : null);
   if (!allSessions.length) {
     const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns).line : null;
-    const message = !scanned ? 'Looking for sessions…'
-      : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : 'No live peers need attention · Esc return')
-      : !sessions.length ? (healthLine ? null : 'No active sessions')
-      : data.overviewSearch ? 'No matching sessions · Esc clear'
-      : filter === 'attention' ? 'No sessions need attention · f show all'
-      : filter === 'live' ? 'No live targets · 0 show all'
-      : filter === 'active' ? 'All quiet · 0 show all'
-      : filter === 'unread' ? 'No unread sessions · u show all'
-      : 'No matching sessions · 0 show all';
+    const message = !scanned ? text('Looking for sessions…', '正在查找会话…')
+      : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : text('No live peers need attention · Esc return', '暂无待处理的在线会话 · Esc 返回'))
+      : !sessions.length ? (healthLine ? null : text('No active sessions', '暂无活跃会话'))
+      : data.overviewSearch ? text('No matching sessions · Esc clear', '无匹配会话 · Esc 清除')
+      : filter === 'attention' ? text('No sessions need attention · f show all', '暂无待处理会话 · f 显示全部')
+      : filter === 'live' ? text('No live targets · 0 show all', '暂无在线会话 · 0 显示全部')
+      : filter === 'active' ? text('All quiet · 0 show all', '暂无活动 · 0 显示全部')
+      : filter === 'unread' ? text('No unread sessions · u show all', '暂无未读会话 · u 显示全部')
+      : text('No matching sessions · 0 show all', '无匹配会话 · 0 显示全部');
     const warnings = Number(Boolean(quotaAlert)) + Number(Boolean(healthLine));
     const room = maxLines - warnings - Number(Boolean(message));
     if (measure && !searching && room > 0 && summary) measure.overviewSummaryRow = Number(Boolean(quotaAlert));
@@ -274,12 +283,14 @@ export function renderOverviewLayout(
     includeBelowPressure: true,
   });
   const scanningNote = scanning
-    ? colors.dim('Looking for other sessions…')
+    ? colors.dim(text('Looking for other sessions…', '正在查找其他会话…'))
     : null;
   const unavailableCount = allSessions.filter((session) => session.unavailable).length;
-  const overviewWarning = healthLine ?? (unavailableCount > 0
-    ? theme.warning(`${unavailableCount} session log${unavailableCount === 1 ? '' : 's'} unavailable · retrying`)
-    : null);
+  const noTarget = text('Target changed · j/k to select', '目标已变化 · j/k 重新选择');
+  const targetMissing = selectionId !== undefined && !selected;
+  const overviewWarning = healthLine ?? (targetMissing ? theme.warning(noTarget) : unavailableCount > 0
+    ? theme.warning(text(`${unavailableCount} session log${unavailableCount === 1 ? '' : 's'} unavailable · retrying`,
+      `${unavailableCount} 份会话日志暂不可用 · 正在重试`)) : null);
   // With four rows, two independent alerts and the heading can leave only
   // one selectable target. Share a row only when both messages fit intact.
   const bothAlerts = quotaAlert && overviewWarning ? quotaAlert + ' · ' + overviewWarning : undefined;
@@ -289,7 +300,9 @@ export function renderOverviewLayout(
     // The editor and its highlighted target each own a row. Shorten both
     // alerts together, but request room for their full text from the fitter.
     const quota = renderRateLimitLine(data, width, now, { compact: true }) ?? quotaAlert;
-    const status = healthLine ? theme.warning('! i info') : theme.warning(`${unavailableCount} unavailable`);
+    const status = healthLine ? theme.warning(text('! i info', '! i 详情'))
+      : targetMissing ? theme.warning(text('j/k choose', 'j/k 重选'))
+      : theme.warning(text(`${unavailableCount} unavailable`, `${unavailableCount} 个不可用`));
     const left = Math.max(1, width - visualLength(status) - 3);
     combined = truncateAnsi(quota, left) + ' · ' + status;
   }
@@ -301,14 +314,6 @@ export function renderOverviewLayout(
   const showBuild = Boolean(buildNotice) && remaining > Number(showScanning);
   const reserved = warnings + Number(showScanning) + Number(showSummary) + Number(showBuild);
   const capacity = maxLines <= 2 ? 1 : Math.max(0, maxLines - reserved);
-  // Enter in the search editor applies the first match unless the user moved
-  // through results with Up/Down while typing.
-  const selectionId = searching
-    ? (data.overviewSearchSelectionId && allSessions.some(row => row.id === data.overviewSearchSelectionId)
-      ? data.overviewSearchSelectionId
-      : (data.overviewSearch?.trim() ? allSessions[0].id : undefined))
-    : data.overviewSelectionId;
-  const selected = selectedSession(allSessions, selectionId, data.overviewSelfSessionId);
   const focus = selectionId ?? (capacity === 1 || selected?.id !== data.overviewSelfSessionId ? selected?.id : undefined);
   const viewportScope = `${filter}|${data.overviewGroup ?? 'status'}|${data.overviewSearch ?? ''}|${Boolean(data.overviewPeersOnly)}`;
   const visible = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity, viewportScope);
@@ -323,67 +328,103 @@ export function renderOverviewLayout(
     session: SessionOverviewItem
   ): string => {
     if (session.unavailable) {
-      return theme.warning('Unknown');
+      return theme.warning(text('Unknown', '未知'));
     }
     // An open session that has never run a turn is not unknown; Codex simply
     // has not written a rollout for it yet.
     if (session.neverStarted) {
-      return colors.dim('Ready');
+      return colors.dim(text('Ready', '就绪'));
     }
     // A confirmed new session outranks the previous task's phase.
     if (session.freshPrompt) {
-      return colors.dim('Ready');
+      return colors.dim(text('Ready', '就绪'));
     }
-    if (session.refreshing && !needsAttention(session)) return colors.dim('Updating');
+    if (session.refreshing && !needsAttention(session)) return colors.dim(text('Updating', '刷新中'));
     const phase = session.turnActivity?.phase;
     switch (phase) {
       case 'awaiting-approval':
-        return theme.warning('Approval');
+        return theme.warning(text('Approval', '审批'));
       case 'running-tool':
-        return theme.toolRunning('Tool');
+        return theme.toolRunning(text('Tool', '执行中'));
       case 'thinking':
-        return theme.toolRunning('Thinking');
+        return theme.toolRunning(text('Thinking', '思考中'));
       case 'responding':
-        return theme.info('Responding');
+        return theme.info(text('Responding', '回复中'));
       case 'aborted':
-        return theme.error('Aborted');
+        return theme.error(text('Aborted', '已取消'));
       case 'failed':
-        return theme.error('Failed');
+        return theme.error(text('Failed', '失败'));
       case 'interrupted':
-        return theme.error('Interrupted');
+        return theme.error(text('Interrupted', '已中断'));
       case 'exited':
-        return colors.dim('Exited');
+        return colors.dim(text('Exited', '已退出'));
       case 'idle':
-        return colors.dim('Idle');
+        return colors.dim(text('Idle', '空闲'));
       default:
-        return colors.dim('Unknown');
+        return colors.dim(text('Unknown', '未知'));
     }
   };
 
   if (maxLines <= 2) {
+    const stopped = hasQuotaStop(data.rateLimits, now);
     const shortQuota = quotaAlert && renderRateLimitLine(data, headingWidth, now, { compact: true });
-    const warning = healthLine ?? (unavailableCount ? theme.warning(`${unavailableCount} unavailable`) : '');
-    const alerts = [data.uiNotice, shortQuota, warning, scanningNote].filter((line): line is string => Boolean(line));
+    const warning = healthLine ?? (unavailableCount
+      ? theme.warning(text(`${unavailableCount} unavailable`, `${unavailableCount} 个不可用`)) : '');
+    // A transient notice must never push an exhausted window off the banner.
+    const quotaLength = shortQuota ? visualLength(shortQuota) : 0;
+    const separator = data.uiNoticeShort && quotaLength + 3 + visualLength(data.uiNoticeShort) > headingWidth ? ' ' : ' · ';
+    const noticeRoom = headingWidth - (shortQuota ? quotaLength + separator.length : 0);
+    const feedbackWidth = maxLines === 1
+      ? Math.min(noticeRoom, Math.max(10, visualLength(data.uiNoticeShort ?? ''), Math.floor(noticeRoom / 3)))
+      : noticeRoom;
+    const notice = data.uiNotice && noticeRoom >= 4
+      ? fitNotice(data.uiNotice, feedbackWidth, data.uiNoticeShort)
+      : '';
+    const alerts = [shortQuota, notice, warning, scanningNote].filter((line): line is string => Boolean(line));
     if (maxLines === 1 && searching && heading) return finish([heading.line], wanted);
-    const banner = searching ? heading?.line : alerts.join(' · ') || heading?.line;
+    const banner = searching ? heading?.line : alerts.join(separator) || heading?.line;
     const separateBanner = maxLines === 2 && banner;
-    const details = separateBanner ? [] : [...alerts];
-    if (selected) {
-      // Even two clipped titles with the same prefix must change when navigation moves.
-      if (allSessions.length > 1) details.unshift(colors.dim(`${allSessions.indexOf(selected) + 1}/${allSessions.length}`));
-      if (indicators(selected)) details.unshift(indicators(selected));
-      const phase = phaseLabel(selected);
-      const questions = !selected.freshPrompt && selected.pendingQuestionCount
-        ? theme.warning(`Q${selected.pendingQuestionCount}`) : undefined;
-      if (needsAttention(selected) && !selected.unavailable) {
-        details.unshift(...(questions ? [questions, phase] : [phase]));
-      } else details.push(phase);
-      if (selected.id === data.overviewSelfSessionId) details.push('[me]');
-      if (!selected.tmuxSession && !scanning && !data.uiNotice) details.push('log only');
-    }
     const rowWidth = separateBanner ? width : headingWidth;
-    const row = selected ? compactSelectedRow(selected, rowWidth, details)
-      : truncateAnsi(['No selection · j/k choose', ...details].join(' · '), rowWidth);
+    const details: string[] = [];
+    const includeQuota = stopped && (!separateBanner || searching);
+    const feedback = !separateBanner && notice;
+    if (selected) {
+      const phase = phaseLabel(selected);
+      const urgent = needsAttention(selected) && !selected.unavailable && !selected.freshPrompt;
+      const budget = Math.max(1, rowWidth - 6 - (selected.tmuxPane ? selected.tmuxPane.length + 1 : 0));
+      const position = allSessions.length > 1 ? colors.dim(`${allSessions.indexOf(selected) + 1}/${allSessions.length}`) : '';
+      if (includeQuota) {
+        // Leave space for feedback if the complete set of actions still fits.
+        const signals = urgent ? { ...selected, rateLimits: data.rateLimits } : { rateLimits: data.rateLimits };
+        const space = budget - (feedback ? visualLength(feedback) + 1 : 0);
+        const brief = space > 0 ? renderCompactAlerts(signals, space, now) : null;
+        const status = brief && !brief.includes('…') ? brief : renderCompactAlerts(signals, budget, now);
+        if (status) details.push(status);
+      } else if (urgent) {
+        const count = selected.pendingQuestionCount;
+        // Keep approval and pending questions together as a single cell.
+        const approval = selected.turnActivity?.phase === 'awaiting-approval';
+        const shortPhase = approval && count && rowWidth <= 32 ? theme.warning(text('Appr', '审批')) : phase;
+        const action = count ? (approval ? shortPhase + ' ' : '') + theme.warning(`Q${count}`) : phase;
+        details.push(action);
+      }
+      // Even two clipped titles with the same prefix must change when navigation moves.
+      if (position && !urgent && includeQuota && details[0] && visualLength(details[0] + ' ' + position) <= budget) {
+        details[0] += ' ' + position;
+      }
+      if (feedback) {
+        if (!details.length) details.push(feedback);
+        else if (visualLength(details[0] + ' ' + feedback) <= budget) details[0] += ' ' + feedback;
+      }
+      if (indicators(selected)) details.push(indicators(selected));
+      if (position && (urgent || !includeQuota)) details.push(position);
+      if (!separateBanner) details.push(...alerts.filter(item => item !== notice && !(includeQuota && item === shortQuota)));
+      if (!urgent || (selected.pendingQuestionCount && selected.turnActivity?.phase !== 'awaiting-approval')) details.push(phase);
+      if (selected.id === data.overviewSelfSessionId) details.push('[me]');
+      if (!selected.tmuxSession && !scanning && !data.uiNotice) details.push(text('log only', '仅日志'));
+    }
+    const row = selected ? compactSelectedRow(selected, rowWidth, details, true, Boolean(includeQuota || feedback))
+      : truncateAnsi([noTarget, ...(separateBanner ? [] : alerts)].join(' · '), rowWidth);
     if (selected && rowWidth >= 5) measure?.overviewRows?.push({ session: selected, line: separateBanner ? 1 : 0, selected: true });
     const lines = separateBanner ? [truncateAnsi(banner, headingWidth), row] : [row];
     if (quotaCalm && !quotaAlert && lines.length < maxLines) lines.push(quotaCalm);
@@ -415,10 +456,10 @@ export function renderOverviewLayout(
     const phase = phaseLabel(session);
     const count = session.pendingQuestionCount ?? 0;
     const agents = !session.freshPrompt && (session.activeAgentCount ?? 0) > 0
-      ? colors.dim(compactColumns ? ` · ${session.activeAgentCount}a` : ` · ${session.activeAgentCount} ${session.activeAgentCount === 1 ? 'agent' : 'agents'}`)
+      ? colors.dim(compactColumns ? ` · ${session.activeAgentCount}a` : text(` · ${session.activeAgentCount} ${session.activeAgentCount === 1 ? 'agent' : 'agents'}`, ` · ${session.activeAgentCount} 个子代理`))
       : '';
     if (!count || session.freshPrompt) return phase + agents;
-    return phase + theme.warning(compactColumns ? ` Q${count}` : ` · ${count} to answer`) + agents;
+    return phase + theme.warning(compactColumns ? ` Q${count}` : text(` · ${count} to answer`, ` · ${count} 项待答`)) + agents;
   });
   let phaseColumnWidth = Math.max(
     ...phaseLabels.map((label) => visualLength(label))
@@ -430,13 +471,13 @@ export function renderOverviewLayout(
   const contextText = (session: SessionOverviewItem): string => {
     const ctx = session.freshPrompt || session.unavailable ? undefined : session.contextUsage;
     return ctx
-      ? getContextColor(ctx.percent)(`${Math.max(0, 100 - ctx.percent)}%${compactColumns ? '' : ' left'}`)
+      ? getContextColor(ctx.percent)(`${Math.max(0, 100 - ctx.percent)}%${compactColumns ? '' : text(' left', ' 剩余')}`)
       : colors.dim('--');
   };
   let ctxDisplays = visible.map(contextText);
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
   const ageTexts = visible.map((session) =>
-    session.lastActivityAt ? `${formatAge(session.lastActivityAt)} ago` : '--'
+    session.lastActivityAt ? formatAge(session.lastActivityAt) + text(' ago', ' 前') : '--'
   );
   // Reserve 7 cells (` 5m ago` / `12m ago`) so 1-digit vs 2-digit ages never shift neighbouring columns.
   const ageColumnWidth = Math.max(7, ...ageTexts.map(visualLength));
@@ -496,7 +537,7 @@ export function renderOverviewLayout(
     spare -= ctxPadding;
     ctxDisplays = ctxDisplays.map(text => ' '.repeat(ctxColumnWidth - visualLength(text)) + text);
   }
-  const phasePadding = Math.max(0, Math.min(spare, 'Interrupted'.length - phaseColumnWidth));
+  const phasePadding = Math.max(0, Math.min(spare, visualLength(text('Interrupted', '已中断')) - phaseColumnWidth));
   phaseColumnWidth += phasePadding;
   spare -= phasePadding;
   if (models.size > 1 && spare >= separatorWidth + modelColumnWidth) {
@@ -540,7 +581,7 @@ export function renderOverviewLayout(
       const address = !session.tmuxSession && !scanning ? 'log' : '';
       const phase = tableWidth <= 32 && !session.freshPrompt && session.pendingQuestionCount &&
         session.turnActivity?.phase === 'awaiting-approval'
-        ? theme.warning('Appr Q' + session.pendingQuestionCount) : phaseLabels[index];
+        ? theme.warning(text('Appr Q', '审批 Q') + session.pendingQuestionCount) : phaseLabels[index];
       return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, contextText(session)], isSelected);
     }
     const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);

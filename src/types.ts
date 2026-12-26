@@ -601,6 +601,8 @@ export interface AgentActivityRow {
   label: string;
   status: AgentDisplayStatus;
   elapsedStartedAt?: Date;
+  /** Latest valid activity in this visible subtree, including its initial spawn. */
+  lastActivityAt?: Date;
   activeDescendantCount: number;
 }
 
@@ -688,6 +690,7 @@ export interface HudData {
   hudSession?: string;
   bindingInfo?: {
     source: string;
+    evidence?: 'connect-line' | 'reconnect' | 'startup-timing' | 'unverified-start';
     reliability?: 'verified' | 'inferred' | 'pending';
     error: string | null;
     waitingReason?: string;
@@ -697,6 +700,7 @@ export interface HudData {
     daemonConnectionId?: number;
   };
   uiNotice?: string;
+  uiNoticeShort?: string;
   overviewFilter?: OverviewFilter;
   /** A temporary single-view shortcut. Never saved as the user's default. */
   overviewPeersOnly?: boolean;

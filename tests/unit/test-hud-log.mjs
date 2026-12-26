@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -95,6 +95,25 @@ try {
   // Logging must never throw, even when the target is unwritable.
   process.env.CODEX_HUD_LOG_FILE = path.join(dir, 'missing', 'nested', 'x.log');
   assert.doesNotThrow(() => logHudError('scope', 'unwritable target'));
+
+  // Isolate the deadline: a blocking open() also blocks this process's timers.
+  const fifo = path.join(dir, 'pipe');
+  execFileSync('mkfifo', [fifo]);
+  const state = path.join(path.dirname(modulePath), 'state-dir.js');
+  for (const action of [
+    `logHudError('scope', 'no reader')`,
+    `assert.throws(() => readPrivateState(process.env.CODEX_HUD_LOG_FILE), /not a regular file/)`,
+  ]) {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { logHudError } from ${JSON.stringify(modulePath)};
+      import { readPrivateState } from ${JSON.stringify(state)};
+      ${action}
+    `], { env: { ...process.env, CODEX_HUD_LOG_FILE: fifo }, timeout: 3000, encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(fs.lstatSync(fifo).isFIFO());
+  }
 
   // A file at the size limit restarts instead of growing without bound.
   const rotatingFile = path.join(dir, 'rotating.log');

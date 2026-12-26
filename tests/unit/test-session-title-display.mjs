@@ -14,6 +14,14 @@ assert.equal(compactSessionTitle('比较 https://example.com/a/b 与 /tmp/lib/fi
 assert.equal(compactSessionTitle('/work/project-two，修复', '/work/project'), 'project-two，修复');
 assert.equal(compactSessionTitle('\x1b[31m/tmp/example.ts\x1b[0m，修复'), 'example.ts，修复');
 
+const request = '请帮我全面review下这个codex-hud仓库，看看有哪些能够优化的点！（比如美学，性能，交互）';
+assert.equal(compactSessionTitle(request), 'codex-hud · 全面审查');
+assert.equal(compactSessionTitle('麻烦帮我检查一下 src.ts 文件，排查 TS2322，谢谢！'), 'src.ts · 检查 · 排查 TS2322');
+assert.equal(compactSessionTitle('请求发生异常，检查 401'), '请求发生异常，检查 401');
+assert.equal(compactSessionTitle('请不要重启线上服务'), '请不要重启线上服务');
+assert.equal(compactSessionTitle(request, cwd, '请帮我检查 /a/hud.ts 文件'), '请帮我检查 /a/hud.ts 文件');
+assert.match(compactSessionTitle(request.replace('性能', '检查 src.ts')), /src\.ts/);
+
 const names = ['codex-hud', 'AI-web-manager', 'agent_fleet_monitor.py', 'ssh_gpu_monitor.py'];
 const titles = names.map((name) => name.endsWith('.py')
   ? `优化下${cwd}/scripts/${name}这个的UI和交互`
@@ -27,6 +35,15 @@ const sessions = titles.map((title, index) => ({
 const data = { config: {}, project: { cwd, projectName: 'prj' }, git: { isGitRepo: false },
   displayMode: 'overview', overview: { updatedAt: new Date(), sessions } };
 const layout = { mode: 'expanded', showSeparators: false, showDuration: false, barWidth: 8 };
+for (const displayMode of ['single', 'overview']) {
+  const task = { ...sessions[0], title: request };
+  const hud = { ...data, displayMode, session: task, overview: { ...data.overview, sessions: [task] } };
+  const frame = () => renderHud(hud, { width: 160, maxLines: 6, layout }).map(stripAnsi).join('\n');
+  assert.match(frame(), /codex-hud · 全面审查/);
+  assert.equal(task.title, request, 'the complete safe prompt remains available to search and inspection');
+  hud.sessionLabel = task.label = '请帮我检查 /a/hud.ts 文件';
+  assert.ok(frame().includes(task.label), 'a manual label is never rewritten');
+}
 for (const width of [40, 60, 80, 140, 180]) {
   const rows = renderHud(data, { width, maxLines: 6, showDetails: true, layout }).map(stripAnsi);
   for (let i = 0; i < rows.length; i++) {

@@ -26,7 +26,18 @@ function attempt<T>(fn: () => T): T | null {
 const codexHome = attempt(getCodexHome);
 const sessionsDir = attempt(getSessionsDir);
 
+async function checkRuntimeImports() {
+  // A matching build fingerprint cannot tell whether the installed packages
+  // still load. Use the same probe as renderer preflight, in a separate Node.
+  try {
+    await exec(process.execPath, [path.join(root, 'scripts/runtime-dependencies.mjs'), root, 'imports'], { timeout: 6000 });
+  } catch {
+    errors.push('Cannot load HUD dependencies. Run codex-hud-sync to repair the installation.');
+  }
+}
+
 async function printPathChecks(): Promise<void> {
+  await checkRuntimeImports();
   if (codexHome) console.log(`Codex home: ${codexHome}`);
   if (sessionsDir) console.log(`Sessions directory: ${sessionsDir}`);
   for (const message of errors) console.error(message);
@@ -52,7 +63,9 @@ async function printPathChecks(): Promise<void> {
   process.exitCode = Math.min(errors.length, 125);
 }
 
-async function printReport(strict: boolean, json: boolean): Promise<void> {
+async function printReport(strict: boolean, json: boolean, share = false): Promise<void> {
+  // Strict deployment verification also validates the lockfile and imports.
+  if (!strict) await checkRuntimeImports();
   const namespace = getCodexDataNamespace();
   let sqlite: { backend: string; message?: string };
   try {
@@ -72,6 +85,26 @@ async function printReport(strict: boolean, json: boolean): Promise<void> {
     codexHome, sessionsDir,
     notifyConfigured: Boolean(process.env.CODEX_HUD_NOTIFY_CMD),
     panes: live.panes, summary: live.summary, errors };
+  if (share) {
+    // Project a fixed set of aggregate counters. A denylist on the full
+    // report would silently publish new fields, paths and diagnostic text.
+    const { total, fresh, ready, bound, bindingErrors, builds, deepIdle, pendingBytes,
+      longestBacklogMs, memorySamples, rssBytes, cpu, sqlite: sql, sqliteSamples, probes } = live.summary;
+    const safe = {
+      schemaVersion: 1, generatedAt: report.generatedAt, node: report.node,
+      platform: process.platform, arch: process.arch,
+      version: /^\d+\.\d+\.\d+$/.test(report.hud.version) ? report.hud.version : undefined,
+      build: live.buildId?.slice(0, 12), buildPending: report.hud.buildPending,
+      backend: ['native', 'cli'].includes(sqlite.backend) ? sqlite.backend : 'unavailable',
+      errorCount: errors.length,
+      sessions: { total, fresh, ready, bound, bindingErrors, builds, deepIdle },
+      collectors: live.summary.collectors,
+      resources: { memorySamples, rssBytes, cpu, pendingBytes, longestBacklogMs },
+      sqlite: { samples: sqliteSamples, ...sql }, probes,
+    };
+    process.stdout.write(JSON.stringify(safe, null, 2) + '\n');
+    return;
+  }
   if (!strict) {
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     return;
@@ -101,7 +134,8 @@ async function inspectRuntime(namespace: string, strict = false) {
     // diagnostic. Keep these extra fields out of the public pane payload.
     const prefix = strict ? '#{session_id}\t#{@codex_hud_root}\t#{@codex_hud_namespace}\t#{@codex_hud_main_pane}\t#{@codex_hud_bound}\t' : '';
     const format = `#{session_name} #{pane_id} #{pane_dead} #{@codex_hud_pane} #{pane_pid} #{${DIAGNOSTICS_OPTION}}`;
-    const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F', prefix + format], {
+    const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F',
+      `#{?@codex_hud_unmanaged,,${prefix}${format}}`], {
       timeout: 3000, maxBuffer: (strict ? 10 : 1) * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
     });
     for (const row of stdout.split('\n')) {
@@ -189,5 +223,6 @@ async function watchRuntime(seconds: number) {
 // JSON consumers use errors[] to inspect a completed report. The text
 // self-check also conveys failed path checks through its process status.
 if (process.argv[2] === '--text-paths') await printPathChecks();
+else if (process.argv.includes('--share')) await printReport(false, true, true);
 else if (process.argv[2] === '--watch') await watchRuntime(Number(process.argv[3] ?? Infinity));
 else await printReport(process.argv.includes('--strict'), process.argv.includes('--json'));

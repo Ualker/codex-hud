@@ -116,7 +116,7 @@ for (const layoutPreset of ['standard', 'coexist']) {
 
 setHudDetails(false);
 setToolDetailsMode('targets');
-const notice = paint({ ...base, uiNotice: 'Tool text: targets · t cycle' }, 32, 4);
+const notice = paint({ ...base, uiNotice: 'Tool text: targets · t cycle', uiNoticeShort: 't targets' }, 32, 4);
 assert.match(notice.join('\n'), /(?:Tool text:|t) targets/);
 for (const width of [25, 26, 32, 40]) assert.match(paint(base, width, 1)[0], /72% left/);
 for (const width of [80, 100, 120, 140]) {

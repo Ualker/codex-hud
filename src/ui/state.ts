@@ -3,14 +3,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
+import type { HudData, SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { exactSession } from '../utils/tmux-server.js';
 import { sanitizeTerminalText } from '../render/colors.js';
+import { compactSessionTitle } from '../render/session-title.js';
 import { editorGraphemes } from './line-editor.js';
 import { attentionKind } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
+import { bindingIssues, DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { hudBindingRowId, isHudBindingOwnerAlive } from '../collectors/open-huds.js';
 const exec = promisify(execFile);
 export async function saveWorkingDirectory(session: string | undefined, cwd: string): Promise<void> {
@@ -153,9 +154,14 @@ function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter, selecte
 export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFilter, query = '', selected?: string): SessionOverviewItem[] {
   const needle = query.trim().normalize().toLowerCase();
   if (!needle && filter === 'all') return rows;
-  return rows.filter(row => matchesFilter(row, filter, selected) && (!needle ||
-    [sessionTitle(row.title), row.label, row.projectName, row.tmuxSession, row.tmuxPane, row.id]
-      .some(value => value?.normalize().toLowerCase().includes(needle))));
+  const matches = (value?: string) => value?.normalize().toLowerCase().includes(needle);
+  return rows.filter(row => {
+    if (!matchesFilter(row, filter, selected)) return false;
+    if (!needle) return true;
+    const title = sessionTitle(row.title);
+    return [title, row.label, row.projectName, row.tmuxSession, row.tmuxPane, row.id].some(matches) ||
+      matches(compactSessionTitle(title, row.cwd, row.label));
+  });
 }
 export function moveSelection(rows: SessionOverviewItem[], selected: string | undefined, delta: number): string | undefined {
   if (!rows.length)
@@ -170,6 +176,19 @@ export function selectedSession(
 ): SessionOverviewItem | undefined {
   if (selected !== undefined) return rows.find(row => row.id === selected);
   return rows.find(row => row.id === current) ?? rows.find(row => row.tmuxSession) ?? rows[0];
+}
+
+/** The search editor owns its cursor. A read row retained under the ordinary
+ * cursor must not leak into the editor's preview, navigation or confirmation. */
+export function resolveOverviewSelection(sessions: SessionOverviewItem[], data: Pick<HudData,
+  'overviewFilter' | 'overviewSearch' | 'overviewSelectionId' | 'overviewSelfSessionId' |
+  'overviewSearching' | 'overviewSearchSelectionId'>) {
+  const cursor = data.overviewSearching ? undefined : data.overviewSelectionId;
+  const rows = filteredSessions(sessions, data.overviewFilter ?? 'all', data.overviewSearch, cursor);
+  const selectionId = data.overviewSearching
+    ? data.overviewSearchSelectionId ?? (data.overviewSearch?.trim() ? rows[0]?.id : undefined)
+    : cursor;
+  return { rows, selectionId, selected: selectedSession(rows, selectionId, data.overviewSelfSessionId) };
 }
 
 /** Scan from the actual cursor, including when it is on a quiet row.
@@ -380,24 +399,44 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
     if (diagnostics && ownerPid !== undefined) {
       if (!/^[A-Za-z0-9+/]+=*$/.test(diagnostics)) return null;
       const runtime = JSON.parse(Buffer.from(diagnostics, 'base64').toString('utf8'));
-      const binding = runtime.binding;
-      if (runtime.pid !== ownerPid || runtime.namespace !== value.namespace || runtime.mainPane !== pane ||
-          binding?.sessionId !== value.sessionId || binding.publicationPending || binding.error ||
-          !recentDiagnostic(binding.lastCheckAt) || !recentDiagnostic(Date.parse(runtime.updatedAt))) return null;
+      if (runtime.namespace !== value.namespace || !recentDiagnostic(Date.parse(runtime.updatedAt)) ||
+          bindingIssues({ session: tmuxSession, main: pane, namespace: value.namespace }, runtime, value).length) return null;
     }
   }
   return { session, active, workspace, surface, ownerPid, ownerStartedAt, encoded: expected ? encoded : '',
     diagnostics: expected && ownerPid !== undefined ? diagnostics : '' };
 }
 
+const previousOption = '@codex_hud_previous';
+
+/** A return address travels with the destination HUD, including cmux jumps.
+ * Only the original pane in this namespace can satisfy the saved thread ID. */
+export async function focusPreviousSession(currentId: string | undefined): Promise<boolean> {
+  const session = process.env.CODEX_HUD_TMUX_SESSION;
+  if (!session || !currentId) return false;
+  try {
+    const { stdout } = await exec('tmux', ['show-option', '-qv', '-t', exactSession(session), previousOption],
+      { timeout: 1500, maxBuffer: 16384 });
+    const saved = decodeOption(stdout.trim()) as Record<string, unknown> | undefined;
+    if (!saved || saved.namespace !== getCodexDataNamespace() || saved.to !== currentId ||
+        typeof saved.session !== 'string' || saved.session === session || typeof saved.id !== 'string' || !saved.id ||
+        typeof saved.pane !== 'string' || !/^%\d+$/.test(saved.pane)) return false;
+    return focusSession(saved.session, saved.id, currentId, saved.pane);
+  } catch {
+    return false;
+  }
+}
+
 /** Validate the advertised binding again at activation time; never jump on a stale row. */
-export async function focusSession(tmuxSession: string | undefined, expectedSessionId?: string): Promise<boolean> {
+export async function focusSession(
+  tmuxSession: string | undefined, expectedSessionId?: string, fromId?: string, expectedPane?: string
+): Promise<boolean> {
   if (!tmuxSession)
     return false;
   try {
-    const { stdout } = await exec('tmux', ['show-option', '-qv', '-t', tmuxSession, '@codex_hud_main_pane'], { timeout: 1500 });
+    const { stdout } = await exec('tmux', ['show-option', '-qv', '-t', exactSession(tmuxSession), '@codex_hud_main_pane'], { timeout: 1500 });
     const pane = stdout.trim();
-    if (!/^%\d+$/.test(pane))
+    if (!/^%\d+$/.test(pane) || (expectedPane && pane !== expectedPane))
       return false;
     const initial = await readFocusTarget(pane, tmuxSession, expectedSessionId);
     if (!initial) return false;
@@ -429,6 +468,19 @@ export async function focusSession(tmuxSession: string | undefined, expectedSess
     }
     if (target.active === '0') commands.push(`select-window -t ${pane}`);
     commands.push(`select-pane -t ${pane}`);
+    const from = process.env.CODEX_HUD_TMUX_SESSION;
+    const fromPane = process.env.CODEX_HUD_MAIN_PANE;
+    if (from && from !== tmuxSession && expectedSessionId && fromPane && /^%\d+$/.test(fromPane)) {
+      // Keep this inside the guarded switch. A failed jump must not replace
+      // an earlier return address. No title, label or path is stored.
+      if (fromId) {
+        const address = Buffer.from(JSON.stringify({ namespace: getCodexDataNamespace(), session: from,
+          id: fromId, pane: fromPane, to: expectedSessionId })).toString('base64');
+        commands.push(`set-option -t ${pane} ${previousOption} ${address}`);
+      } else {
+        commands.push(`set-option -qu -t ${pane} ${previousOption}`);
+      }
+    }
     // Check the exact latest publication inside the server before switching
     // a client or handing its keyboard to this pane.
     const checks = [`#{==:#{session_id},${target.session}}`, `#{==:#{@codex_hud_main_pane},${pane}}`, '#{==:#{pane_dead},0}'];

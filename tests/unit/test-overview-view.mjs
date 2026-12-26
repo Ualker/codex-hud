@@ -5,6 +5,7 @@ import { renderOverviewLayout } from '../../dist/render/overview.js';
 import { visualLength } from '../../dist/render/colors.js';
 import { filteredSessions, normalizePreferences } from '../../dist/ui/state.js';
 import { LineEditor } from '../../dist/ui/line-editor.js';
+import { createTerminalReader } from '../../dist/ui/terminal-input.js';
 
 const activity = (phase, turnId) => ({ phase, turnId, since: new Date(100), lastActivityAt: new Date(100) });
 const sample = (rows, stamp = 100) => ({ sessions: rows, updatedAt: new Date(stamp) });
@@ -35,7 +36,10 @@ assert.deepEqual(filteredSessions([
 ], 'live').map(row => row.id), ['new'], 'an exited Codex is excluded even when the main pane lives on');
 for (const term of ['待回', ' ship NEW ', '%42', 'HUD-Live']) assert.deepEqual(matched('all', term), ['alpha']);
 assert.deepEqual(matched('running', 'DESKTOP'), ['alpha']);
+const autoTitle = [{ ...idle, title: '全面review下这个codex-hud仓库' }];
+for (const query of ['review', '全面审查']) assert.equal(filteredSessions(autoTitle, 'all', query).length, 1);
 process.env.CODEX_HUD_HIDE_TITLES = '1';
+for (const query of ['review', '全面审查']) assert.deepEqual(filteredSessions(autoTitle, 'all', query), []);
 assert.deepEqual(matched('all', '归档'), [], 'search cannot reveal a hidden title');
 assert.deepEqual(matched('all', '待回'), ['alpha']);
 delete process.env.CODEX_HUD_HIDE_TITLES;
@@ -50,12 +54,61 @@ for (const query of ['', 'desktop']) {
   const pick = new OverviewView();
   pick.snapshot(sample([active, idle]), []);
   pick.editor = new LineEditor('', delta => pick.move('all', active.id, delta));
-  assert.equal(pick.editor.input(query + '\x1b[B\r'), 'save');
+  let action;
+  const reader = createTerminalReader(key => { action = pick.editor.input(key); }, text => pick.editor.paste(text));
+  reader.write(query + '\x1b[B\r');
+  assert.equal(action, 'save');
   assert.equal(pick.searchPickedId, idle.id);
   pick.finishSearch(true, 'all');
   assert.equal(pick.selectedId, idle.id, 'Enter commits the preview even without a search term');
 }
 const view = new OverviewView();
+for (const filter of ['active', 'unread']) {
+  const lookup = new OverviewView();
+  const tasks = ['alpha', 'beta', 'gamma'].map((id, i) => ({
+    ...idle, id, title: '检查任务 ' + id, tmuxSession: 'hud-' + id, tmuxPane: '%' + (12 + i),
+  }));
+  const show = (rows = tasks) => {
+    const overview = lookup.snapshot(sample(rows), [], undefined, undefined, 'status', filter);
+    const measure = { wantedRows: 0 };
+    renderOverviewLayout({
+      overview, overviewFilter: filter, overviewSearching: !!lookup.editor,
+      overviewSelectionId: lookup.selectedId, overviewSearchSelectionId: lookup.searchPickedId,
+      overviewSearch: lookup.query,
+    }, { barWidth: 8 }, 100, 5, 100, measure);
+    const selected = measure.overviewRows?.find(row => row.selected)?.session;
+    assert.equal(selected, lookup.selection(filter), 'paint and input resolve the identical task');
+    return selected?.id;
+  };
+  lookup.snapshot(sample(tasks), []);
+  for (const row of tasks) assert.ok(lookup.toggleUnread(row, filter));
+  lookup.selectedId = 'alpha';
+  assert.equal(show(), 'alpha');
+  assert.ok(lookup.acknowledge('alpha'));
+  assert.equal(show(), 'alpha', 'the read row stays under the cursor outside search');
+  lookup.editor = new LineEditor('检查任务', delta => lookup.move(filter, undefined, delta));
+  assert.equal(show(), 'beta', 'the old read row is excluded from all search results');
+  lookup.editor.input('\x1b[B');
+  assert.equal(show(), 'gamma');
+  assert.equal(lookup.finishSearch(true, filter), true);
+  assert.equal(show(), 'gamma');
+  lookup.editor = new LineEditor('检查任务');
+  assert.equal(show(), 'beta');
+  assert.equal(show([tasks[2], tasks[1]]), 'beta', 'the initial preview survives a refresh');
+  assert.equal(show([tasks[2]]), undefined, 'a vanished result cannot pick the replacement');
+  assert.equal(lookup.finishSearch(true, filter), false);
+  assert.equal(show([tasks[2]]), undefined);
+  lookup.move(filter, undefined, 1);
+  assert.equal(show([tasks[2]]), 'gamma', 'explicit navigation chooses another row');
+  lookup.editor = new LineEditor('检查任务');
+  assert.equal(show([tasks[2]]), 'gamma');
+  show([{ ...tasks[2], tmuxSession: 'replaced' }]);
+  assert.equal(lookup.finishSearch(true, filter), false, 'a changed destination requires reselection');
+  lookup.editor = new LineEditor('检查任务');
+  assert.equal(show([tasks[2]]), 'gamma');
+  show([{ ...tasks[2], tmuxPane: '%999' }]);
+  assert.equal(lookup.finishSearch(true, filter), false, 'a reused session name requires reselection');
+}
 const baseline = sample(rows);
 const opened = view.snapshot(baseline, prefs.pinned);
 assert.equal(opened.sessions[0].id, 'idle');

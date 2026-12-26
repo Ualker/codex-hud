@@ -243,7 +243,7 @@ class SessionDirectoryWatcher extends FileChanges {
   private rescan = false;
   private scanning?: Promise<void>;
   private midnight?: NodeJS.Timeout;
-  private readonly polling = !['', '0', 'false'].includes((process.env.CHOKIDAR_USEPOLLING ?? '').toLowerCase());
+  private readonly polling = usePolling();
   private readonly interval = Math.max(1, Number.parseInt(process.env.CHOKIDAR_INTERVAL ?? '', 10) || 1000);
 
   get directoryCount(): number { return this.directories.size; }
@@ -399,6 +399,90 @@ export function createShellSnapshotWatcher(): FileWatcher {
   });
 }
 
+function usePolling(): boolean {
+  return !['', '0', 'false'].includes((process.env.CHOKIDAR_USEPOLLING ?? '').toLowerCase());
+}
+
+interface WatchedFile {
+  signature?: string | null;
+  busy?: boolean;
+  failed?: boolean;
+}
+
+/** Exact log paths only. Keep the same observation across cadence changes
+ * so an append or atomic rename during an idle transition cannot disappear. */
+class RolloutPolling extends FileChanges {
+  private readonly files = new Map<string, WatchedFile>();
+  private timer?: NodeJS.Timeout;
+  private readonly configured = Number.parseInt(process.env.CHOKIDAR_INTERVAL ?? '', 10);
+  interval = this.configured > 0 ? this.configured : 500;
+  get targetCount(): number { return this.files.size; }
+
+  setPaths(paths: ReadonlySet<string>): void {
+    for (const file of this.files.keys()) if (!paths.has(file)) this.files.delete(file);
+    for (const file of paths) {
+      if (this.files.has(file)) continue;
+      const entry: WatchedFile = {};
+      this.files.set(file, entry);
+      void this.check(file, entry);
+    }
+    if (Boolean(this.timer) !== Boolean(paths.size)) this.schedule();
+  }
+
+  setIntervalMs(ms: number): void {
+    if (this.configured > 0 || this.interval === ms) return;
+    this.interval = ms;
+    this.schedule();
+  }
+
+  private schedule(): void {
+    clearInterval(this.timer);
+    this.timer = undefined;
+    if (this.files.size) {
+      this.timer = setInterval(() => {
+        for (const [file, entry] of this.files) void this.check(file, entry);
+      }, this.interval);
+      this.timer.unref();
+    }
+  }
+
+  private async check(file: string, entry: WatchedFile): Promise<void> {
+    if (entry.busy) return;
+    entry.busy = true;
+    let signature: string | null;
+    try {
+      const stat = await fs.promises.stat(file);
+      signature = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        if (!entry.failed) reportWatcherError('Rollout polling', error);
+        entry.failed = true;
+        return;
+      }
+      signature = null;
+    } finally {
+      entry.busy = false;
+    }
+    if (this.files.get(file) !== entry) return;
+    const previous = entry.signature;
+    entry.signature = signature;
+    const recovered = entry.failed;
+    entry.failed = false;
+    if ((previous !== undefined && signature !== previous) || (recovered && signature !== null)) {
+      this.notify(file, signature === null ? 'unlink' : previous === null ? 'add' : 'change');
+    }
+  }
+
+  stop(): void {
+    this.files.clear();
+    this.schedule();
+  }
+}
+
+function exactRolloutWatcher(): FileWatcher | RolloutPolling {
+  return usePolling() ? new RolloutPolling() : new FileWatcher([]);
+}
+
 /**
  * Unified watcher manager for all HUD-related file monitoring
  */
@@ -406,9 +490,9 @@ export class HudFileWatcher {
   private configWatcher: FileWatcher;
   private sessionWatcher: SessionDirectoryWatcher | null = null;
   private shellSnapshotWatcher: FileWatcher | null = null;
-  private rolloutWatcher = new FileWatcher([]);
+  private rolloutWatcher = exactRolloutWatcher();
   private currentRolloutPath: string | null = null;
-  private overviewWatcher = new FileWatcher([]);
+  private overviewWatcher = exactRolloutWatcher();
   private agentRolloutPaths = new Set<string>();
 
   private onConfigChangeCallbacks: (() => void | Promise<void>)[] = [];
@@ -488,8 +572,15 @@ export class HudFileWatcher {
     this.overviewWatcher.setPaths(next);
   }
 
+  setRolloutPollMs(interval: number): void {
+    if (this.rolloutWatcher instanceof RolloutPolling) this.rolloutWatcher.setIntervalMs(interval);
+    // The overview coalesces all peer activity into at most one scan per second.
+    if (this.overviewWatcher instanceof RolloutPolling) this.overviewWatcher.setIntervalMs(Math.max(1000, interval));
+  }
+
   getDiagnostics() {
     return {
+      ...(this.rolloutWatcher instanceof RolloutPolling ? { pollMs: this.rolloutWatcher.interval } : {}),
       directories: this.sessionWatcher?.directoryCount ?? 0,
       trackedRollouts: this.rolloutWatcher.targetCount,
       overviewRollouts: this.overviewWatcher.targetCount,

@@ -255,13 +255,11 @@ function graphemeWidth(grapheme: string): number {
       return 1;
     }
   }
-  // Text-presentation symbols such as ⚠ and © occupy one cell in tmux.
-  // Emoji presentation, flags, and keycaps occupy two cells per cluster.
-  if (!grapheme.includes('\uFE0E') && (
-    /\p{Emoji_Presentation}/u.test(grapheme) ||
-    /\p{Emoji}\uFE0F/u.test(grapheme) ||
-    /^[#*0-9]\uFE0F?\u20E3$/u.test(grapheme)
-  )) {
+  // tmux keeps a default-wide base (⚡, ⌚, ✅) at two cells even with
+  // VS15. Text-default bases (⚠, ❤, ©) only widen with VS16.
+  if (/\p{Emoji_Presentation}/u.test(grapheme) ||
+      /\p{Emoji}\uFE0F/u.test(grapheme) ||
+      /^[#*0-9]\uFE0F?\u20E3$/u.test(grapheme)) {
     return 2;
   }
 

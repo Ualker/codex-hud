@@ -6,6 +6,7 @@ import { SessionFinder } from '../../dist/collectors/session-finder.js';
 import { releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
 import { getSqliteDiagnostics } from '../../dist/utils/sqlite-probe.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
+import { readSharedSnapshot, writeSharedSnapshot } from '../../dist/utils/shared-snapshot.js';
 import { executeSql } from '../helpers/sqlite.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-ownership-')));
@@ -101,6 +102,7 @@ try {
     assert.equal(await client.check(true), null);
     assert.equal(client.isAwaitingSessionId(), true);
     assert.equal(client.getDiagnostics().reliability, 'inferred');
+    assert.equal(client.getDiagnostics().evidence, 'startup-timing');
     assert.equal(client.daemonLink.ledger.connections.get(0).owner, undefined);
     executeSql(db, `INSERT INTO logs VALUES (2, ${stamp}, 2, 'INFO', 'codex_tui', 'unrelated', NULL, 'pid:2147483647:other');`);
     assert.equal(await client.check(), null);
@@ -118,6 +120,7 @@ try {
     request(5, 'thread/start', main, 1, stamp + 5);
     assert.equal((await client.check())?.path, file);
     assert.equal(client.getDiagnostics().reliability, 'verified');
+    assert.equal(client.getDiagnostics().evidence, 'connect-line');
   }
 
   // Feed OS birth observations explicitly to exercise the same generations
@@ -147,7 +150,102 @@ try {
     const link = await lookup();
     assert.equal(link.connectionId, 2, kind + ' must recover on the first poll with a resume');
     assert.equal(link.inferred, false);
+    assert.equal(link.evidence, 'reconnect');
     assert.equal((await client.connectionBinding(link)).threadId, selected);
+  }
+
+  {
+    const { db, request, connect, finder, rollout, changes } = fixture('duplicate-late', true);
+    const client = finder();
+    const tree = await client.getProcessTree();
+    const birth = stamp - 100, restart = stamp - 5;
+    const starts = new Map([[pid, birth * 1000], [daemon, restart * 1000]]);
+    const discover = client.findDaemonConnection.bind(client);
+    client.findDaemonConnection = (tree, pid, modes, file, now) => discover(tree, pid, modes, file, now, starts);
+    rollout(main);
+    rollout(side);
+    connect(1, birth + 1);
+    request(2, 'thread/start', main, 5, birth + 1, '2147483647');
+    request(3, 'thread/resume', main, 2, restart + 1);
+    assert.equal((await client.check(true))?.sessionId, main);
+    assert.equal(client.getDiagnostics().evidence, 'reconnect');
+    const link = client.daemonLink;
+    assert.equal(link.connectionId, 2);
+    assert.equal(link.ledger.connections.get(2).owner.pid, pid);
+    const snapshot = () => readSharedSnapshot(link.ledger.sharedName, 60_000, raw => raw);
+    const stale = snapshot();
+    assert.equal(new Map(stale.ledger.connections).get(2).owner.pid, pid);
+    // The second resume appears on a later poll, before either client
+    // starts another task. A previously published owner cannot decide it.
+    request(4, 'thread/resume', main, 3, restart + 2);
+    request(5, 'thread/start', side, 2, restart + 3);
+    client.lastFullResolveAt = Date.now();
+    assert.equal(await client.check(), null, 'a late competing resume invalidates the owner before the full check');
+    assert.deepEqual(changes, [main, null], 'the ambiguous /new must not reach the renderer');
+    assert.equal(client.getDiagnostics().reliability, 'pending');
+    assert.equal(link.ledger.connections.get(2).owner, undefined, 'do not republish the disputed owner');
+    assert.equal(new Map(snapshot().ledger.connections).get(2).owner, undefined,
+      'withdraw the shared pairing without waiting for a successful bind or the next 30s publication');
+    writeSharedSnapshot(link.ledger.sharedName, stale);
+    link.ledger.sharedReadAt = -Infinity;
+    assert.equal(await finder().findDaemonConnection(tree, pid, new Set(), db, Date.now(), starts), 'unpaired',
+      'merging an older peer must not reintroduce the disputed owner');
+  }
+
+  {
+    const { db, request, connect, finder, rollout } = fixture('long-reconnect', true);
+    const client = finder();
+    const tree = await client.getProcessTree();
+    const birth = stamp - 100, restart = stamp - 5;
+    const starts = new Map([[pid, birth * 1000], [daemon, restart * 1000]]);
+    const lookup = () => client.findDaemonConnection(tree, pid, new Set(), db, Date.now(), starts);
+    rollout(main);
+    connect(1, birth + 1);
+    request(2, 'thread/start', main, 5, birth + 1, '2147483647');
+    executeSql(db, `WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<10001)
+      INSERT INTO logs SELECT i, ${birth + 5}, i, 'INFO', 'codex_core',
+        'app_server.request{rpc.method="thread/read" rpc.request_id=' || i || ' app_server.connection_id=2 app_server.client_name="codex-tui"}: handled',
+        printf('019fffff-0000-7000-8000-%012d', 100+(i%24)), 'pid:2147483601:noise' FROM n;`);
+    request(10002, 'thread/resume', main, 2, restart + 1);
+    assert.equal(await lookup(), 'catching-up', 'do not authorize a unique match from a partial historical prefix');
+    assert.equal((await lookup()).connectionId, 2, 'continue after the first 10,000 historical rows');
+    const before = getProbeDiagnostics().sqlite.count;
+    assert.equal((await lookup()).connectionId, 2);
+    assert.equal(getProbeDiagnostics().sqlite.count, before, 'completed history is reused');
+  }
+
+  {
+    const { db, request, finder, rollout } = fixture('corrected-method');
+    const a = rollout(main), b = rollout(side);
+    request(1, 'thread/start', main);
+    request(2, 'thread/read', side);
+    const client = finder();
+    assert.equal((await client.check(true))?.path, a);
+    executeSql(db, "UPDATE logs SET feedback_log_body=replace(feedback_log_body, 'thread/read', 'thread/resume') WHERE id=2;");
+    assert.equal((await client.check(true))?.path, b,
+      'same id, timestamp and thread with a corrected request method invalidates local and shared selection');
+  }
+
+  {
+    const { db, finder, rollout } = fixture('legacy-candidates');
+    rollout(main);
+    const file = rollout(side);
+    const row = (id, ts, nanos, thread) =>
+      `INSERT INTO logs VALUES (${id}, ${ts}, ${nanos}, 'INFO', 'codex_core::session', 'log', '${thread}', 'pid:${pid}:fixture');`;
+    executeSql(db, row(1, stamp - 1, 900000000, main) + row(2, stamp, 100000000, main) +
+      row(3, stamp, 800000000, side));
+    assert.equal((await finder().check(true))?.path, file, 'compare seconds and nanoseconds from the same row');
+    for (let i = 0; i < 8; i++) {
+      const id = child.slice(0, -2) + (10 + i);
+      const source = { subagent: { thread_spawn: { parent_thread_id: side, depth: 1 } } };
+      fs.writeFileSync(rollout(id), JSON.stringify({ type: 'session_meta', payload: { id, cwd: root, source } }) + '\n');
+      executeSql(db, row(4 + i, stamp + 1, i, id));
+    }
+    assert.equal((await finder().check(true))?.path, file, 'an entire page of newer child rows cannot hide a root');
+    const busy = finder();
+    const tree = await busy.getProcessTree();
+    tree.processIds = [...Array.from({ length: 32 }, (_, i) => String(1000000000 + i)), pid];
+    assert.equal((await busy.check(true))?.path, file, 'background jobs cannot crowd the owner out of the process query');
   }
 
   {

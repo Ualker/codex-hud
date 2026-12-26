@@ -61,8 +61,18 @@ function waitForPhase(children, seconds) {
   });
 }
 
-function checkpoint(children) {
-  return Promise.all(children.map(({ child, name }) => new Promise((resolve, reject) => {
+// Sample the kernel from the harness. The sampler never becomes a child of a
+// measured process or contributes to its subprocess count.
+const childCpu = args.includes('--child-cpu');
+function childCpuTotals(children) {
+  const samples = JSON.parse(execFileSync('python3', ['-I', '-B', path.join(repo, 'scripts/benchmark-child-cpu.py'),
+    ...children.map(({ child }) => String(child.pid))], { encoding: 'utf8', timeout: 10000 }));
+  assert.ok(samples.length === children.length && samples.every(value => Number.isFinite(value) && value >= 0));
+  return samples;
+}
+
+async function checkpoint(children) {
+  const result = await Promise.all(children.map(({ child, name }) => new Promise((resolve, reject) => {
     const timeout = setTimeout(failed, 15_000);
     function finish() {
       clearTimeout(timeout);
@@ -75,6 +85,11 @@ function checkpoint(children) {
     child.once('message', received);
     child.send('checkpoint', error => { if (error) failed(); });
   })));
+  if (childCpu) {
+    const samples = childCpuTotals(children);
+    result.forEach((entry, i) => { entry.reapedChildCpuMs = samples[i]; });
+  }
+  return result;
 }
 
 function phaseSummary(current, previous = []) {
@@ -88,6 +103,7 @@ function phaseSummary(current, previous = []) {
   const counters = (field, keys) => Object.fromEntries(keys.map(key => [key, delta(item => item[field][key] ?? 0)]));
   return {
     durationMs: Number(durationMs.toFixed(1)), cpuMs,
+    ...(childCpu && { reapedChildCpuMs: delta(item => item.reapedChildCpuMs) }),
     cpuPercentPerHud: Number((100 * cpuMs / (durationMs * current.length)).toFixed(3)),
     rssEndMiB: Number(current.reduce((sum, item) => sum + item.rssMiB, 0).toFixed(2)),
     stdoutWrites: delta(item => item.stdoutWrites),
@@ -165,7 +181,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(CODEX_|CMUX_|TMUX|NODE_OPTIONS|NODE_COMPILE_CACHE)/.test(key)));
 const report = { fixtureVersion: 5, node: process.version, platform: `${process.platform}/${process.arch}`, seconds, idleSeconds, wakeSeconds,
   mode, active, concurrentStart, backgroundLogs, daemon, reconnect, historyMiB, historyRows, journalMode: 'wal',
-  note: 'RSS is summed per process and includes shared pages. CPU excludes subprocesses. Phase durations are per-HUD means. Totals include startup and shutdown. The timed workload starts after every HUD binds.', runs: [] };
+  note: 'RSS is summed per process and includes shared pages. cpuMs excludes subprocesses. Optional reapedChildCpuMs samples exited children up to each checkpoint and before shutdown. Phase durations are per-HUD means. Totals include startup and shutdown. The timed workload starts after every HUD binds.', runs: [] };
 let succeeded = false;
 try {
   for (const count of instances) {
@@ -325,10 +341,12 @@ try {
       await verifyBindings(tmux, children);
       for (const item of children) assert.match(item.output(), /project-/, 'real HUDs must render fixture sessions');
       clearInterval(writer);
+      const childTimes = childCpu && childCpuTotals(children);
       await Promise.all(children.map(({ child }) => stopChild(child)));
       for (const { child, name } of children) assert.equal(child.exitCode, 0, `${name} did not shut down cleanly`);
       const metrics = children.map((item, index) => ({ ...JSON.parse(fs.readFileSync(item.metrics, 'utf8')), view: item.view, active: index < activeInstances,
         bindingSource: diagnostics[index].binding.source,
+        ...(childTimes && { reapedChildCpuMs: childTimes[index] }),
         ...(idleSeconds > 0 ? { activePhase: activeMetrics[index], idlePhase: idleMetrics[index], idleCadence: idleCadences[index] } : {}) }));
       assert.ok(metrics.every(item => item.probes.ps?.count > 0 && item.probes.sqlite?.count > 0),
         'benchmark must exercise process binding and SQLite, not just render frames');
@@ -340,6 +358,7 @@ try {
       report.runs.push({ instances: count, activeInstances, overviewInstances: children.filter(item => item.view === 'overview').length,
         appendBatches, backgroundRows, phases, cpuMs: sum('cpuMs'), rssSumMiB: sum('rssMiB'),
         peakRssSumMiB: sum('peakRssMiB'), stdoutWrites: sum('stdoutWrites'),
+        ...(childTimes && { reapedChildCpuMs: sum('reapedChildCpuMs') }),
         worstEventLoopP95Ms: Math.max(...metrics.map(item => item.eventLoopP95Ms)),
         worstEventLoopMaxMs: Math.max(...metrics.map(item => item.eventLoopMaxMs)), wakeLatencyMs, subprocesses, metrics });
     } finally {

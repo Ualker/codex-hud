@@ -101,6 +101,28 @@ function matchesConnectLine(connection: DaemonConnection, connectedAt: number, r
   return first.method === 'thread/resume' && !!resumeId && first.threadId === resumeId;
 }
 
+/** A later /resume is not the initial reconnect, even on the same thread. */
+function reconnectThread(connection: DaemonConnection, daemonStartedAtMs: number): string | null {
+  const first = connection.initial ?? connection.events[0];
+  const client = connection.client?.toLowerCase();
+  if ((client && !client.includes('tui')) || first?.method !== 'thread/resume' ||
+    connection.firstMs < daemonStartedAtMs - START_SLACK_MS ||
+    connection.firstMs > daemonStartedAtMs + 30_000 ||
+    first.atMs < connection.firstMs || first.atMs - connection.firstMs > 30_000) return null;
+  return first.threadId;
+}
+
+/** Older shared ledgers also carry the owner's OS birth and first resume.
+ * An explicit connect line in this generation remains independent proof. */
+export function isRecoveredOwner(
+  connection: DaemonConnection, daemonStartedAtMs: number | undefined, connects: ReadonlyMap<string, number>
+): boolean {
+  const owner = connection.owner;
+  if (!owner || daemonStartedAtMs === undefined || owner.startMs >= daemonStartedAtMs - START_SLACK_MS) return false;
+  const at = connects.get(owner.pid);
+  return at === undefined || !matchesConnectLine(connection, at, owner.resumeId);
+}
+
 function mergeOwner(a: DaemonConnection['owner'], b: DaemonConnection['owner']): DaemonConnection['owner'] {
   if (a === undefined) return b;
   if (b === undefined) return a;
@@ -529,6 +551,29 @@ export class DaemonLedger {
     }
   }
 
+  /** A second reader can resume the same root one poll after the first.
+   * Reconcile after both ingestion and peer merges, before reusing a pair. */
+  revokeDuplicateReconnects(daemonStartedAtMs: number): boolean {
+    const resumes = new Map<string, DaemonConnection[]>();
+    for (const connection of this.connections.values()) {
+      const thread = reconnectThread(connection, daemonStartedAtMs);
+      if (!thread) continue;
+      const group = resumes.get(thread);
+      if (group) group.push(connection);
+      else resumes.set(thread, [connection]);
+    }
+    let revoked = false;
+    for (const group of resumes.values()) {
+      if (group.length < 2) continue;
+      for (const connection of group) {
+        if (!isRecoveredOwner(connection, daemonStartedAtMs, this.connectedAtMs)) continue;
+        delete connection.owner;
+        revoked = true;
+      }
+    }
+    return revoked;
+  }
+
   /**
    * Expire old unowned connections. Callers retain connections identified
    * for surviving TUIs: request silence is not evidence of process exit.
@@ -753,15 +798,8 @@ export async function mapReconnectedClients(
     if (threads.size === 1 && !threads.has(null)) unique.add(pid);
     const ids: number[] = [];
     for (const [id, connection] of connections) {
-      const first = connection.initial ?? connection.events[0];
-      const client = (connection.client ?? '').toLowerCase();
-      if (client && !client.includes('tui')) continue;
-      if (first?.method === 'thread/resume' && first.threadId && threads.has(first.threadId) &&
-        connection.firstMs >= daemonStartedAtMs - START_SLACK_MS &&
-        connection.firstMs <= daemonStartedAtMs + 30_000 &&
-        first.atMs - connection.firstMs >= 0 && first.atMs - connection.firstMs <= 30_000) {
-        ids.push(id);
-      }
+      const thread = reconnectThread(connection, daemonStartedAtMs);
+      if (thread && threads.has(thread)) ids.push(id);
     }
     candidates.set(pid, ids);
   }

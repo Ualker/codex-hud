@@ -74,12 +74,30 @@ try {
  // readers do not do this second pass and their historical metric stays comparable.
  const agent = new AgentActivityCollector({inactivityTimeoutMs:900000});
  agent.setRootSession({path:file,sessionId:'root',timestamp:at,modifiedAt:at,size:fs.statSync(file).size});
- const startAgent=performance.now();
- const activity=await agent.collect();
- if(activity.rootTrackingError)throw new Error('The benchmark root did not validate');
- const firstAgent=performance.now();
- await agent.collect();
- report.agents={coldMs:Number((firstAgent-startAgent).toFixed(2)),unchangedMs:Number((performance.now()-firstAgent).toFixed(2))};
+ // Measure responsiveness separately from total wall time. A background
+ // parser can keep the render thread free while consuming CPU and memory.
+ const agentDelay=monitorEventLoopDelay({resolution:1});
+ agentDelay.enable();
+ await delay(5);
+ const agentRss=process.memoryUsage().rss;
+ let peakAgentRss=agentRss;
+ const sample=setInterval(()=>{peakAgentRss=Math.max(peakAgentRss,process.memoryUsage().rss);},5);
+ try {
+  const agentCpu=process.cpuUsage(),startAgent=performance.now();
+  const activity=await agent.collect();
+  const firstAgent=performance.now(),usedAgent=process.cpuUsage(agentCpu);
+  if(activity.rootTrackingError)throw new Error('The benchmark root did not validate');
+  await delay(3);
+  agentDelay.disable();
+  const warmAgent=performance.now();
+  await agent.collect();
+  report.agents={coldMs:Number((firstAgent-startAgent).toFixed(2)),unchangedMs:Number((performance.now()-warmAgent).toFixed(2)),
+   cpuMs:(usedAgent.user+usedAgent.system)/1000,peakRssDeltaMiB:Math.round((peakAgentRss-agentRss)/1048576),
+   eventLoopP95Ms:Number((agentDelay.percentile(95)/1e6).toFixed(2)),eventLoopMaxMs:Number((agentDelay.max/1e6).toFixed(2))};
+ } finally {
+  agentDelay.disable();
+  clearInterval(sample);
+ }
 }finally{fs.rmSync(dir,{recursive:true,force:true});}
 report.subprocesses=subprocesses;
 console.log(JSON.stringify(report,null,2));

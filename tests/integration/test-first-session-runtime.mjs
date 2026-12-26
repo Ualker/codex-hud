@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { getSessionsDir } from '../../dist/utils/codex-path.js';
 import { createSessionWatcher } from '../../dist/collectors/file-watcher.js';
+import { recordTuiStart } from '../helpers/attached-wrapper.mjs';
 import { canonicalSessionMeta, readTmuxPaneIdentity, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hf-')));
 const home = path.join(root, 'home'), codexHome = path.join(home, '.codex'), socket = path.join(root, 'tmux');
@@ -47,11 +48,18 @@ try {
     assert.ok(next.binding.lastCheckAt);
     assert.equal(next.binding.sessionId, expected);
     assert.equal(next.binding.paneId, main);
-    if (expected) assert.equal(snapshot('bound').ownerPid, next.pid);
+    assert.equal(snapshot('bound').ownerPid, next.pid);
+    if (!expected) assert.equal(snapshot('bound').freshPrompt, true);
   };
   const capture = () => tmux(['capture-pane', '-p', '-t', hud]);
   await until(() => capture().includes('Waiting for a Codex session'), 'renderer survives missing default sessions');
   await until(() => Boolean(tmux(['show-option', '-qv', '-t', session, '@codex_hud_diagnostics'])), 'diagnostics published');
+  assert.throws(() => execFileSync(path.join(process.cwd(), 'bin/codex-hud'), ['--reload', '--target', session],
+    { env, stdio: 'pipe', timeout: 16000 }), /old HUD .* has been replaced.*--doctor --strict/,
+  'an unbound process is not a ready prompt');
+  assert.equal(snapshot('diagnostics').binding.source, 'unbound');
+  assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), mainPid);
+  recordTuiStart(codexHome, mainPid);
   reload(null);
   const id = '019f3333-3333-7333-8333-333333333333';
   fs.mkdirSync(path.join(codexHome, 'shell_snapshots'), { recursive: true });
@@ -60,6 +68,7 @@ try {
   const today = new Date();
   const date = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')];
   const file = writeRolloutFile(codexHome, { sessionId: id, relativeDir: date.join('/'), timestampLabel: `${date.join('-')}T00-00-00`, records: [canonicalSessionMeta({ id, cwd: root, timestamp: today.toISOString() }), taskStarted()] });
+  recordTuiStart(codexHome, mainPid, id);
   await until(() => seen.includes(file), 'watcher detects first sessions directory and rollout');
   await until(() => {
     const value = tmux(['show-option', '-qv', '-t', session, '@codex_hud_bound']);

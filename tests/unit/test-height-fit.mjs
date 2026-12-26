@@ -172,6 +172,9 @@ const policy = () =>
     'an explicit CODEX_HUD_HEIGHT reads as non-adaptive'
   );
   assert.equal(parsePaneHeightSettings('@codex_hud_height_adaptive 1\n@codex_hud_height_min 9\n@codex_hud_height_max 3\n'), null);
+  assert.deepEqual(parsePaneHeightSettings('@codex_hud_height_adaptive 0\n@codex_hud_height_min 15\n@codex_hud_collapsed 15\n'),
+    { adaptive: false, minRows: 15, maxRows: 12, collapsedFrom: 15 },
+    'a fixed height above the adaptive ceiling must still be restorable');
 }
 
 console.log('test-height-fit: PASS');

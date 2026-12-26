@@ -10,7 +10,6 @@ import {
   remainingBar,
   getContextColor,
   inlineSeparator,
-  padEnd,
   icons,
   getSpinnerFrame,
   sanitizeTerminalText,
@@ -38,6 +37,8 @@ import {
 } from '../../utils/format-age.js';
 import { osc8Link, fileUrl } from '../../utils/hyperlinks.js';
 import { buildContextUsage } from '../../context-usage.js';
+import { isChinese, text } from '../locale.js';
+import { renderPagedRows, wrapOverlayText } from '../viewport.js';
 
 export type ToolDetailsMode = 'off' | 'targets' | 'full';
 
@@ -122,10 +123,10 @@ function renderAgentRow(
   return truncateAnsi(color(plain), width);
 }
 
-function renderAgentActivityRow(row: AgentActivityRow, width: number, nowMs: number): string {
+function renderAgentActivityRow(row: AgentActivityRow, width: number, nowMs: number, showActivity: boolean): string {
   const safeLabel = sanitizeTerminalText(row.label) || 'agent';
   if (row.status === 'tracking-error') {
-    return renderAgentRow(icons.cross, safeLabel, ' tracking error', theme.error, width);
+    return renderAgentRow(icons.cross, safeLabel, text(' tracking error', ' 跟踪异常'), theme.error, width);
   }
   // Unknown upstream statuses or a missing/invalid timer degrade to a visible
   // error row. Throwing here would fail renderHud every frame and blank the
@@ -135,7 +136,7 @@ function renderAgentActivityRow(row: AgentActivityRow, width: number, nowMs: num
     !row.elapsedStartedAt ||
     !Number.isFinite(row.elapsedStartedAt.getTime())
   ) {
-    return renderAgentRow(icons.cross, safeLabel, ' display error', theme.error, width);
+    return renderAgentRow(icons.cross, safeLabel, text(' display error', ' 显示异常'), theme.error, width);
   }
 
   const spinner = getSpinnerFrame();
@@ -143,27 +144,38 @@ function renderAgentActivityRow(row: AgentActivityRow, width: number, nowMs: num
   const descendants = row.activeDescendantCount > 0
     ? ` ${icons.descendant}${row.activeDescendantCount}`
     : '';
-  return renderAgentRow(
-    spinner,
-    safeLabel,
-    ` ${elapsed}${descendants}`,
-    theme.agentRunning,
-    width
-  );
+  const suffix = ` ${elapsed}${descendants}`;
+  // Elapsed time and silence answer different questions. Do not imply that
+  // a quiet agent has stalled, or sacrifice its name just to show two clocks.
+  if (showActivity && row.lastActivityAt && Number.isFinite(row.lastActivityAt.getTime())) {
+    const age = formatAgentElapsed(row.lastActivityAt, nowMs);
+    const minimumWidth = visualLength(spinner + suffix) + 1 + Math.min(visualLength(safeLabel), 12);
+    const note = [
+      text(` · last activity ${age} ago`, ` · 最近活动 ${age} 前`),
+      text(` · ${age} ago`, ` · ${age} 前`),
+      text(` ${age} ago`, ` ${age} 前`),
+    ].find(clue => visualLength(clue) + minimumWidth <= width);
+    if (note) {
+      const status = renderAgentRow(spinner, safeLabel, suffix, theme.agentRunning, width - visualLength(note));
+      return status + colors.dim(note);
+    }
+  }
+  return renderAgentRow(spinner, safeLabel, suffix, theme.agentRunning, width);
 }
 
 export function renderAgentLines(
   agentActivity: AgentActivity | undefined,
   width: number,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  showActivity = false
 ): string[] {
   if (!agentActivity) {
     return [];
   }
   if (agentActivity.rootTrackingError) {
-    return [renderAgentRow(icons.cross, 'agent', ' tracking error', theme.error, width)];
+    return [renderAgentRow(icons.cross, 'agent', text(' tracking error', ' 跟踪异常'), theme.error, width)];
   }
-  return agentActivity.rows.map((row) => renderAgentActivityRow(row, width, nowMs));
+  return agentActivity.rows.map((row) => renderAgentActivityRow(row, width, nowMs, showActivity));
 }
 
 /**
@@ -204,7 +216,7 @@ export function renderAgentSummaryLine(
   const descendantSuffix = descendants > 0 ? ` ${icons.descendant}${descendants}` : '';
   return truncateAnsi(
     theme.agentRunning(
-      `${spinner} ${rows.length} agents ${elapsed}${descendantSuffix}`
+      `${spinner} ${rows.length} ${text('agents', '个子代理')} ${elapsed}${descendantSuffix}`
     ),
     width
   );
@@ -230,13 +242,13 @@ export function renderBindingHintLine(
   }
   const binding = data.bindingInfo;
   if (!data.codexExited && !data.session && (binding?.waitingReason || binding?.error)) {
-    const reason = binding.error ? 'Session lookup failed'
-      : binding.waitingReason === 'Connection logs unavailable' ? 'Connection logs unavailable'
-      : binding.waitingReason === 'Catching up on connection history' ? 'Reading connection history'
-      : binding.waitingReason?.startsWith('Multiple') ? 'Multiple connections match'
-      : 'Verifying session ownership';
+    const reason = binding.error ? text('Session lookup failed', '会话查找失败')
+      : binding.waitingReason === 'Connection logs unavailable' ? text('Connection logs unavailable', '无法读取连接日志')
+      : binding.waitingReason === 'Catching up on connection history' ? text('Reading connection history', '正在读取连接历史')
+      : binding.waitingReason?.startsWith('Multiple') ? text('Multiple connections match', '匹配到多个连接')
+      : text('Verifying session ownership', '正在核对会话归属');
     const short = `${icons.pending} ${reason}`;
-    const full = short + ' · retrying · i info';
+    const full = short + text(' · retrying · i info', ' · 正在重试 · i 详情');
     return theme.warning(truncate(visualLength(full) <= width ? full : short + ' · i', width));
   }
   // With Codex gone, both texts below become lies: nothing is starting and
@@ -244,10 +256,10 @@ export function renderBindingHintLine(
   // the pane kept saying "Waiting for a Codex session…".
   const message =
     data.codexExited === true
-      ? 'Codex exited · run codex to restart'
+      ? text('Codex exited · run codex to restart', 'Codex 已退出 · 运行 codex 重启')
       : data.session
-        ? 'Session ready · no turns yet'
-        : 'Waiting for a Codex session…';
+        ? text('Session ready · no turns yet', '会话就绪 · 等待首条消息')
+        : text('Waiting for a Codex session…', '等待 Codex 会话…');
   return truncateAnsi(colors.dim(`${icons.pending} ${message}`), width);
 }
 
@@ -280,8 +292,8 @@ const COMPLETION_VISIBLE_MS = 8000;
 
 /** Codex's error codes in the words a user would act on. */
 const TURN_ERROR_LABELS: Record<string, string> = {
-  usage_limit_exceeded: 'usage limit',
-  server_overloaded: 'model at capacity',
+  usage_limit_exceeded: text('usage limit', '额度用尽'),
+  server_overloaded: text('model at capacity', '模型繁忙'),
 };
 
 const MAX_TURN_ERROR_REASON_LENGTH = 48;
@@ -314,31 +326,31 @@ function turnPhasePresentation(
   switch (activity.phase) {
     case 'awaiting-approval':
       return {
-        label: 'Approval needed',
+        label: text('Approval needed', '等待审批'),
         icon: icons.pause,
         color: theme.warning,
       };
     case 'thinking':
       return {
-        label: 'Thinking',
+        label: text('Thinking', '思考中'),
         icon: getSpinnerFrame(),
         color: theme.toolRunning,
       };
     case 'running-tool':
       return {
-        label: 'Running tool',
+        label: text('Running tool', '正在执行'),
         icon: getSpinnerFrame(),
         color: theme.toolRunning,
       };
     case 'responding':
       return {
-        label: 'Responding',
+        label: text('Responding', '回复中'),
         icon: getSpinnerFrame(),
         color: theme.info,
       };
     case 'aborted':
       return {
-        label: 'Turn aborted',
+        label: text('Turn aborted', '回合已取消'),
         icon: icons.cross,
         color: theme.error,
       };
@@ -347,7 +359,7 @@ function turnPhasePresentation(
       // search for, never as a completion.
       const reason = describeTurnError(activity.lastTurnError);
       return {
-        label: reason ? `Turn failed · ${reason}` : 'Turn failed',
+        label: text('Turn failed', '回合失败') + (reason ? ` · ${reason}` : ''),
         icon: icons.cross,
         color: theme.error,
       };
@@ -356,7 +368,7 @@ function turnPhasePresentation(
       // Backed by a confirmed error banner on the main pane; the freshness
       // suffix alongside says how long the turn has been silent.
       return {
-        label: 'Turn likely interrupted',
+        label: text('Turn likely interrupted', '回合可能已中断'),
         icon: icons.cross,
         color: theme.error,
       };
@@ -365,17 +377,23 @@ function turnPhasePresentation(
       // Not an error — quitting is normal — but "Idle · waiting for you"
       // would be a lie, so say what happened and the one-word way back.
       return {
-        label: 'Codex exited · run codex to restart',
+        label: text('Codex exited · run codex to restart', 'Codex 已退出 · 运行 codex 重启'),
         icon: icons.pending,
         color: colors.dim,
       };
     case 'idle':
       return {
-        label: 'Idle · waiting for you',
+        label: text('Idle · waiting for you', '空闲 · 等待输入'),
         icon: icons.check,
         color: theme.value,
       };
   }
+}
+
+function turnCallCount(tools: NonNullable<ToolActivity['turn']>, scope: 'this' | 'last' | ''): string {
+  const number = `${tools.partial ? icons.atLeast : ''}${tools.calls}`;
+  if (isChinese) return `${scope === 'this' ? '本轮' : scope ? '上轮' : ''}调用 ${number} 次`;
+  return `${number} tool ${plural(tools.calls, 'call')}${scope ? ' ' + scope + ' turn' : ''}`;
 }
 
 export function renderTurnActivityLine(
@@ -386,7 +404,7 @@ export function renderTurnActivityLine(
   tools?: ToolActivity['turn'],
   activeAgents = 0
 ): string | null {
-  const pending = pendingQuestions > 0 ? theme.warning(`${pendingQuestions} to answer`) : '';
+  const pending = pendingQuestions > 0 ? theme.warning(text(`${pendingQuestions} to answer`, `${pendingQuestions} 项待答`)) : '';
   if (!activity) return pending || null;
   const presentation = turnPhasePresentation(activity);
   const durationMs = activity.lastTurnDurationMs;
@@ -406,7 +424,8 @@ export function renderTurnActivityLine(
   // A phase often starts with the latest event. Only show a second clock
   // when the displayed ages differ or the phase has no clock of its own.
   const eventAge = !justCompleted && eventAgeMs >= 5000 ? formatAge(eventAgeMs) : '';
-  const freshness = eventAge && eventAge !== elapsed ? colors.dim(` · event ${eventAge} ago`) : '';
+  const freshness = eventAge && eventAge !== elapsed
+    ? colors.dim(text(` · event ${eventAge} ago`, ` · 最近活动 ${eventAge} 前`)) : '';
   // The last turn's wall time is parsed from every task_complete but never
   // reached the screen: it is the anchor for "how long does a turn here
   // usually take". Idle is where that question gets asked, and the cell is
@@ -425,13 +444,13 @@ export function renderTurnActivityLine(
       : '';
   const lastTurn =
     hasDuration && activity.phase === 'idle' && !justCompleted
-      ? colors.dim(` · last turn ${formatToolDuration(durationMs)}${ttftPart}`)
+      ? colors.dim(` · ${text('last turn', '上轮')} ${formatToolDuration(durationMs)}${ttftPart}`)
       : hasDuration && activity.phase === 'failed'
-        ? colors.dim(` · after ${formatToolDuration(durationMs)}`)
+        ? colors.dim(` · ${text('after', '耗时')} ${formatToolDuration(durationMs)}`)
         : '';
-  const label = pending && activity.phase === 'idle' ? 'Idle' : presentation.label;
+  const label = pending && activity.phase === 'idle' ? text('Idle', '空闲') : presentation.label;
   const base = justCompleted
-    ? theme.success(`${icons.check} Completed in ${formatToolDuration(durationMs)} · Idle`)
+    ? theme.success(`${icons.check} ${text('Completed in', '已完成，耗时')} ${formatToolDuration(durationMs)} · ${text('Idle', '空闲')}`)
     : presentation.color(`${presentation.icon} ${label}${elapsed ? ' ' + elapsed : ''}`);
   const questions = pending && visualLength(base) + 3 + visualLength(pending) > width
     ? theme.warning(`Q${pendingQuestions}`) : pending;
@@ -445,24 +464,23 @@ export function renderTurnActivityLine(
   }
   if (freshness && visualLength(line) > width) line = status;
   if (tools?.calls && activity.phase !== 'exited') {
-    const scope = activity.phase !== 'idle' ? ' this turn'
-      : justCompleted || (lastTurn && line.includes(lastTurn)) ? '' : ' last turn';
-    const number = `${tools.partial ? icons.atLeast : ''}${tools.calls}`;
-    const count = `${number} tool ${plural(tools.calls, 'call')}${scope}`;
+    const scope = activity.phase !== 'idle' ? 'this'
+      : justCompleted || (lastTurn && line.includes(lastTurn)) ? '' : 'last';
+    const count = turnCallCount(tools, scope);
     const room = width - visualLength(line) - visualLength(count) - 3;
     if (room >= 0) {
       // Do not shift the count column as elapsed time crosses 9s → 10s.
-      const pad = (elapsed ? Math.max(0, 3 - elapsed.length) : 0)
-        + (freshness && line.includes(freshness) ? Math.max(0, 3 - eventAge.length) : 0)
-        + Math.max(0, 2 - number.length);
-      line += colors.dim(' · ' + ' '.repeat(Math.min(room, pad)) + count);
+      const timerPad = (elapsed ? Math.max(0, 3 - elapsed.length) : 0)
+        + (freshness && line.includes(freshness) ? Math.max(0, 3 - eventAge.length) : 0);
+      const countPad = Number(tools.calls < 10 && !tools.partial && !isChinese && room > timerPad);
+      line += ' '.repeat(Math.min(room, timerPad)) + inlineSeparator() + colors.dim(' '.repeat(countPad) + count);
     }
   }
   // Agents may outlive a turn. This count describes what is still active,
   // since the active tree cannot establish how many agents ran in the past.
   if (justCompleted && activeAgents > 0) {
-    const agents = ` · ${activeAgents} active ${plural(activeAgents, 'agent')}`;
-    if (visualLength(line) + agents.length <= width) line += colors.dim(agents);
+    const agents = text(` · ${activeAgents} active ${plural(activeAgents, 'agent')}`, ` · ${activeAgents} 个活跃子代理`);
+    if (visualLength(line) + visualLength(agents) <= width) line += colors.dim(agents);
   }
   return truncateAnsi(line, width);
 }
@@ -477,23 +495,23 @@ function plural(count: number, noun: string): string {
 }
 
 const COLLECTOR_LABELS: Record<string, string> = {
-  git: 'git status',
-  rollout: 'session log',
-  agents: 'agent tracking',
-  session: 'session binding',
-  publication: 'overview sync',
-  environment: 'project scan',
-  config: 'Codex config',
-  overview: 'session overview',
-  renderer: 'HUD display',
+  git: text('git status', 'Git 状态'),
+  rollout: text('session log', '会话日志'),
+  agents: text('agent tracking', '子代理跟踪'),
+  session: text('session binding', '会话绑定'),
+  publication: text('overview sync', '总览同步'),
+  environment: text('project scan', '项目扫描'),
+  config: text('Codex config', 'Codex 配置'),
+  overview: text('session overview', '会话总览'),
+  renderer: text('HUD display', 'HUD 显示'),
 };
 
 const COLLECTOR_ERROR_HINTS = {
-  'missing-file': 'file missing',
-  'access-denied': 'permission denied',
-  'invalid-log': 'invalid log',
-  'read-limit': 'log record too large',
-  truncated: 'log changed',
+  'missing-file': text('file missing', '文件缺失'),
+  'access-denied': text('permission denied', '权限不足'),
+  'invalid-log': text('invalid log', '日志损坏'),
+  'read-limit': text('log record too large', '日志记录过大'),
+  truncated: text('log changed', '日志已变更'),
 };
 
 export function renderHealthLine(
@@ -502,7 +520,10 @@ export function renderHealthLine(
   nowMs: number = Date.now()
 ): string | null {
   const warnings: string[] = [];
-  if ((data.pendingBytes ?? 0) >= 1024 * 1024) warnings.push(`Catching up · ${Math.ceil(data.pendingBytes! / 1024 / 1024)} MiB queued`);
+  if (data.pendingBytes && data.pendingBytes >= 1024 * 1024) {
+    const backlog = Math.ceil(data.pendingBytes / 1024 / 1024);
+    warnings.push(text(`Catching up · ${backlog} MiB queued`, `正在追赶日志 · 剩余 ${backlog} MiB`));
+  }
   for (const [name, health] of Object.entries(
     data.collectorHealth ?? {}
   )) {
@@ -512,18 +533,18 @@ export function renderHealthLine(
     const label = COLLECTOR_LABELS[name] ?? name;
     if (health.status === 'error') {
       if (name === 'publication') {
-        warnings.push('Overview sync pending · retrying');
+        warnings.push(text('Overview sync pending · retrying', '总览同步待确认 · 正在重试'));
         continue;
       }
       const hint = health.errorKind ? COLLECTOR_ERROR_HINTS[health.errorKind] : undefined;
-      const detail = hint ?? (name === 'agents' ? 'see --doctor' : undefined);
-      warnings.push(`${label} unavailable${detail ? ` (${detail})` : ''}`);
+      const detail = hint ?? (name === 'agents' ? text('see --doctor', '查看 --doctor') : undefined);
+      warnings.push(label + text(' unavailable', '不可用') + (detail ? ` (${detail})` : ''));
     } else if (health.status === 'stale') {
       // A stale collector has succeeded before, so it always carries a
       // timestamp; `pending` covers the never-succeeded case and stays silent.
       const age = health.lastSuccessAt
-        ? `${formatAge(nowMs - health.lastSuccessAt.getTime())} old`
-        : 'not refreshing';
+        ? formatAge(nowMs - health.lastSuccessAt.getTime()) + text(' old', ' 前更新')
+        : text('not refreshing', '未刷新');
       warnings.push(`${label} ${age}`);
     }
   }
@@ -543,13 +564,12 @@ export function renderHealthLine(
     if (nested) {
       const types = Object.keys(mergeUnknownCounters(protocolHealth.unknownTopLevelTypes,
         protocolHealth.unknownResponseTypes, protocolHealth.unknownEventTypes)).length;
-      warnings.push(hudDetailsExpanded() ? nested : `Protocol compatibility · ${types} ${plural(types, 'type')} · d details`);
+      warnings.push(hudDetailsExpanded() ? nested : text(`Protocol compatibility · ${types} ${plural(types, 'type')} · d details`,
+        `协议兼容性 · ${types} 种未知类型 · d 详情`));
     }
     if (protocolHealth.malformedLines > 0) {
       const count = protocolHealth.malformedLines;
-      warnings.push(
-        `${count} unreadable session-log ${plural(count, 'line')}`
-      );
+      warnings.push(text(`${count} unreadable session-log ${plural(count, 'line')}`, `${count} 行会话日志无法解析`));
     }
   }
 
@@ -557,7 +577,7 @@ export function renderHealthLine(
     return null;
   }
   return truncateAnsi(
-    theme.warning(`${healthIcon()} ${warnings.join(' · ')} · i info`),
+    theme.warning(`${healthIcon()} ${warnings.join(' · ')} · i ${text('info', '详情')}`),
     width
   );
 }
@@ -724,7 +744,7 @@ function executionDisplayHead(call: ToolCall): string | undefined {
   return head ? sanitizeTerminalText(head) : undefined;
 }
 
-function toolDisplayDetail(call: ToolCall, mode: ToolDetailsMode): string | undefined {
+export function toolDisplayDetail(call: ToolCall, mode: ToolDetailsMode): string | undefined {
   if (mode === 'off') return undefined;
   if (mode === 'full') return call.summary ?? call.target;
   return isExecutionTool(call.name) ? executionDisplayHead(call) : call.target ?? call.summary;
@@ -882,14 +902,21 @@ function renderToolCallDetail(
 /** A single, turn-scoped call can share the phase row. Keep the two clocks
  * distinct and leave history, unscoped calls and errors on their own rows. */
 export function renderTurnWithTool(
-  state: string | null, tools: ToolActivity | undefined, width: number, now: number, cwd: string
+  activity: TurnActivity | undefined, tools: ToolActivity | undefined, width: number, now: number, cwd: string
 ): string | null {
-  if (!state || !tools?.turn?.calls || tools.runningCalls?.length !== 1 ||
+  if (activity?.phase !== 'running-tool' || !tools?.turn?.calls || tools.runningCalls?.length !== 1 ||
       tools.recentCalls.length !== 1 || toolDetailsMode() === 'off' || !Number.isFinite(width)) return null;
-  const column = Math.max(Math.floor(width * 0.45), visualLength(state) + 3);
-  const room = width - column;
+  // Keep the command next to the phase. Reserve only the extra digit in
+  // the elapsed clock; the lower-priority call count comes after the work.
+  const state = renderTurnActivityLine(activity, width, now);
+  if (!state) return null;
+  const base = state + ' '.repeat(Math.max(0, 3 - formatAge(now - activity.since.getTime()).length));
+  const count = turnCallCount(tools.turn, 'this');
+  const room = width - visualLength(base) - 3;
   if (room < 24) return null;
-  return padEnd(state, column) + renderToolCallDetail(tools.runningCalls[0], room, now, false, cwd, true);
+  const available = room - visualLength(count) - 3;
+  const detail = renderToolCallDetail(tools.runningCalls[0], available >= 24 ? available : room, now, false, cwd, true);
+  return base + inlineSeparator() + detail + (visualLength(detail) <= available ? inlineSeparator() + colors.dim(count) : '');
 }
 
 /** Share a group only when the visible operation and outcome agree. */
@@ -1164,24 +1191,33 @@ export function renderTodosLine(
   return truncateAnsi(parts.join(inlineSeparator()), width);
 }
 
-/** Render every plan step for the paginated Plan overlay (`P`). */
-export function renderPlanLines(
-  planProgress: PlanProgress | undefined,
-  width: number = Number.POSITIVE_INFINITY
-): string[] {
-  if (!planProgress || planProgress.steps.length === 0) {
-    return [];
+/** Page by physical rows so long steps remain readable in a fixed-height pane. */
+export function renderPlanPage(plan: PlanProgress | undefined, page: number, width: number, height: number): string[] {
+  const rows: string[] = [];
+  let focusRow: number | undefined;
+  for (const [index, step] of (plan?.steps ?? []).entries()) {
+    const current = step.status === 'in_progress';
+    if (current) focusRow ??= rows.length;
+    const done = step.status === 'completed';
+    const marker = current ? getSpinnerFrame() : done ? icons.check : icons.pending;
+    const style = current ? colors.bold : done ? theme.planStepCompleted : theme.planStepPending;
+    const prefix = `${marker} ${index + 1}. `;
+    const indent = visualLength(prefix);
+    if (width < indent + 2) {
+      rows.push(...wrapOverlayText(prefix + step.step, width).map(style));
+      continue;
+    }
+    const lines = wrapOverlayText(step.step, width - indent);
+    for (const [line, content] of lines.entries()) {
+      const label = line ? ' '.repeat(indent) : current ? theme.planProgress(prefix) : style(prefix);
+      rows.push(label + style(content));
+    }
   }
-  return planProgress.steps.map((step, index) => {
-    const num = `${index + 1}.`;
-    const safeText = sanitizeTerminalText(step.step);
-    if (step.status === 'completed') {
-      return truncateAnsi(theme.planStepCompleted(`${icons.check} ${num} ${safeText}`), width);
-    }
-    if (step.status === 'in_progress') {
-      return truncateAnsi(`${theme.planProgress(getSpinnerFrame())} ${colors.bold(`${num} ${safeText}`)}`, width);
-    }
-    return truncateAnsi(theme.planStepPending(`${icons.pending} ${num} ${safeText}`), width);
+  const context = plan?.totalSteps
+    ? text(`${plan.completedSteps}/${plan.totalSteps} done`, `已完成 ${plan.completedSteps}/${plan.totalSteps}`) : undefined;
+  if (!rows.length) rows.push(text('No active plan', '暂无计划'));
+  return renderPagedRows(text('Plan steps', '计划步骤'), 'P', rows, page, width, height, {
+    focusRow, context, shortTitle: text('Plan', '计划'),
   });
 }
 

@@ -26,6 +26,7 @@ import { isProcessAlive } from './codex-liveness.js';
 import {
   isInteractiveCodexCommand,
   isManagedDaemonCommand,
+  isRecoveredOwner,
   mapConnectionsToClients,
   mapReconnectedClients,
   type DaemonClient,
@@ -525,94 +526,68 @@ interface ThreadCandidate {
   lastTs: number;
 }
 
-/**
- * Threads recently logged by the given processes, newest first.
- * A null result means the databases were unreadable or their owners could
- * not be distinguished. An empty array means the query found no threads.
- */
+interface ThreadPage {
+  rows: ThreadCandidate[];
+  next?: () => Promise<ThreadPage | null>;
+}
+
+/** Choose the live log database before walking older pages. An exhausted
+ * writer must never let the next page come from an unrelated copy. */
 async function findThreadCandidatesForProcesses(
   processIds: string[], sinceMs: number, ownerPid: string, databases: readonly string[]
-): Promise<ThreadCandidate[] | null> {
-  const validProcessIds = processIds.filter((processId) => /^\d+$/.test(processId)).slice(0, 32);
-  if (validProcessIds.length === 0) {
-    return [];
-  }
-
-  const processFilter = validProcessIds
-    .map((processId) => `process_uuid LIKE '${escapeSqlString(`pid:${processId}:%`)}'`)
-    .join(' OR ');
+): Promise<ThreadPage | null> {
+  const prioritized = processIds.includes(ownerPid) ? [ownerPid, ...processIds] : processIds;
+  const validProcessIds = [...new Set(prioritized)].filter(pid => /^\d+$/.test(pid)).slice(0, 32);
+  if (!validProcessIds.length) return { rows: [] };
+  const processFilter = validProcessIds.map(pid => `process_uuid LIKE 'pid:${pid}:%'`).join(' OR ');
   const sinceSeconds = Math.max(0, Math.floor(sinceMs / 1000));
-  // The TUI's agents overview logs a row for every thread it lists, other
-  // panes' included; none of them says what this process runs (a Train2 pane
-  // bound a neighbour's session this way).
-  const listingFilter = `target NOT LIKE 'codex_tui::app::agents_overview%'`;
-  // Materializing the ts window first pins the plan to the ts index. On the
-  // flat query SQLite instead scans the whole thread_id index to avoid the
-  // GROUP BY sort, which walks every logged row ever written (measured
-  // ~40-140ms per probe on a 273MB logs db vs ~14ms materialized). This
-  // probe runs continuously, so the difference is real CPU.
-  const sql = `
-WITH recent_logs AS MATERIALIZED (
-  SELECT thread_id, ts, ts_nanos
-  FROM logs
-  WHERE ts >= ${sinceSeconds}
-    AND (${processFilter})
-    AND ${listingFilter}
-)
-SELECT thread_id, max(ts) AS last_ts
-FROM recent_logs
-WHERE thread_id IS NOT NULL
-  AND thread_id != ''
+  // The TUI's agents overview includes other panes' threads.
+  const filter = `ts >= ${sinceSeconds} AND (${processFilter})
+    AND target NOT LIKE 'codex_tui::app::agents_overview%'`;
+  // Take one complete timestamp from a real row. MAX(ts) and MAX(ts_nanos)
+  // can otherwise come from different seconds. Keep nanoseconds inside SQL
+  // and only export milliseconds, within the numeric range of JS sqlite.
+  const latest = 'MAX(ts * 1000000000 + COALESCE(ts_nanos, 0))';
+  async function read(dbPath: string, offset = 0): Promise<ThreadPage | null> {
+    // Materializing the time range avoids a full scan of the thread index.
+    // SQLite before 3.35 does not understand AS MATERIALIZED.
+    const sql = (materialized: boolean) => `
+${materialized ? `WITH recent_logs AS MATERIALIZED (
+  SELECT rowid AS log_row, thread_id, ts, ts_nanos FROM logs WHERE ${filter}
+)` : ''}
+SELECT thread_id, ${latest} / 1000000 AS last_ms
+FROM ${materialized ? 'recent_logs' : 'logs'}
+WHERE ${materialized ? '' : filter + ' AND '}thread_id IS NOT NULL AND thread_id != ''
 GROUP BY thread_id
-ORDER BY max(ts) DESC, max(ts_nanos) DESC
-LIMIT ${MAX_THREAD_CANDIDATES}
-`.trim();
-  // AS MATERIALIZED needs sqlite >= 3.35; an older sqlite3 CLI fallback
-  // rejects it as a syntax error, so keep the flat query as a second try.
-  const legacySql = `
-SELECT thread_id, max(ts) AS last_ts
-FROM logs
-WHERE ts >= ${sinceSeconds}
-  AND (${processFilter})
-  AND ${listingFilter}
-  AND thread_id IS NOT NULL
-  AND thread_id != ''
-GROUP BY thread_id
-ORDER BY max(ts) DESC, max(ts_nanos) DESC
-LIMIT ${MAX_THREAD_CANDIDATES}
-`.trim();
+ORDER BY ${latest} DESC, MAX(${materialized ? 'log_row' : 'rowid'}) DESC
+LIMIT ${MAX_THREAD_CANDIDATES} OFFSET ${offset}`.trim();
+    const output = await querySqlite(dbPath, [sql(true)], 'metadata') ??
+      await querySqlite(dbPath, [sql(false)], 'metadata');
+    if (output === null) return null;
+    const lines = output ? output.split('\n') : [];
+    const rows: ThreadCandidate[] = [];
+    for (const line of lines) {
+      const [threadId, lastMs] = line.split('\x1f');
+      const lastTs = Number(lastMs);
+      if (threadId && isThreadId(threadId) && Number.isFinite(lastTs)) rows.push({ threadId, lastTs });
+    }
+    return { rows, next: lines.length === MAX_THREAD_CANDIDATES ? () => read(dbPath, offset + lines.length) : undefined };
+  }
 
   let sawSuccessfulQuery = false;
-  const matches: { dbPath: string; candidates: ThreadCandidate[] }[] = [];
+  const matches: { dbPath: string; page: ThreadPage }[] = [];
   for (const dbPath of databases) {
-    const output =
-      (await querySqlite(dbPath, [sql], 'metadata')) ??
-      (await querySqlite(dbPath, [legacySql], 'metadata'));
-    if (output === null) {
-      continue;
-    }
-
+    const page = await read(dbPath);
+    if (!page) continue;
     sawSuccessfulQuery = true;
-    const candidates: ThreadCandidate[] = [];
-    for (const line of output.split('\n')) {
-      if (!line) {
-        continue;
-      }
-      const [threadId, lastTsRaw] = line.split('\x1f');
-      const lastTs = Number(lastTsRaw) * 1000;
-      if (threadId && isThreadId(threadId) && Number.isFinite(lastTs)) {
-        candidates.push({ threadId, lastTs });
-      }
-    }
-
-    if (candidates.length) matches.push({ dbPath, candidates });
+    if (page.rows.length || page.next) matches.push({ dbPath, page });
   }
-  if (!matches.length) return sawSuccessfulQuery ? [] : null;
-  if (matches.length === 1) return matches[0].candidates;
+  if (!matches.length) return sawSuccessfulQuery ? { rows: [] } : null;
+  if (matches.length === 1) return matches[0].page;
   const index = await uniqueOpenDatabase(matches.map(({ dbPath }) => ({
     daemonPid: ownerPid, dbPath, dbIdentity: readSqliteRevision(dbPath)?.identity,
   })));
-  return matches[index]?.candidates ?? null;
+  return matches[index]?.page ?? null;
 }
 
 /**
@@ -784,6 +759,7 @@ interface DaemonLink {
   tuiPid: string;
   tuiStartedAt?: number;
   inferred?: boolean;
+  evidence?: 'connect-line' | 'reconnect' | 'startup-timing' | 'unverified-start';
   connectionId: number;
   threadId: string | null;
   selection?: { rowId: number; threadId: string | null; freshKey?: string };
@@ -997,7 +973,12 @@ export class SessionFinder {
       let alive = isProcessAlive(link.ledger.daemonPid) && isProcessAlive(link.tuiPid);
       if (alive && (force || now - this.lastFullResolveAt >= this.fullResolveIntervalMs) &&
         (link.tuiStartedAt !== undefined || link.ledger.ownerStartedAt !== undefined)) {
-        const births = await getProcessStartTimesMs([link.tuiPid, link.ledger.daemonPid]);
+        // Active daemon checks immediately need the same clients again for
+        // pairing. Claim them together so staggered HUDs share that one set
+        // and BSD ps does not first walk the system for just two PIDs.
+        const pids = process.platform === 'darwin' && !this.deepIdle && link.ledger.scope === 'daemon'
+          ? [...link.tree.daemonPids, ...link.tree.tuiPids] : [link.tuiPid, link.ledger.daemonPid];
+        const births = await getProcessStartTimesMs(pids);
         alive = (link.tuiStartedAt === undefined || births.get(link.tuiPid) === link.tuiStartedAt) &&
           (link.ledger.ownerStartedAt === undefined || births.get(link.ledger.daemonPid) === link.ledger.ownerStartedAt);
       }
@@ -1027,6 +1008,13 @@ export class SessionFinder {
           this.bindingWaitReason = CATCHING_UP;
           return this.currentSession;
         }
+      } else if (ledger && link.evidence === 'reconnect' &&
+        !ledger.connections.get(link.connectionId)?.owner) {
+        // A second resume of the same root disproves this connection.
+        // Do not show a subsequent /new from it while discovery catches up.
+        this.clearSelection();
+        currentExists = false;
+        force = true;
       } else if (current && isTemporaryThread(link, current.sessionId)) {
         // A late request or peer snapshot can disprove a tentative binding.
         // Re-resolve now, even if no replacement thread is known yet.
@@ -1461,7 +1449,7 @@ export class SessionFinder {
       (launchMs ?? now) - 60_000
     );
     if (
-      candidates?.length === 0 && !this.boundViaProcess &&
+      candidates && !candidates.rows.length && !candidates.next && !this.boundViaProcess &&
       !this.historicalPaneProbeDone && launchMs !== undefined &&
       Number.isFinite(launchMs) && historicalSince < sinceMs
     ) {
@@ -1472,33 +1460,40 @@ export class SessionFinder {
       }
     }
 
-    if (candidates === null || candidates.length === 0) {
-      // Nothing in the pane's own tree logs threads while a managed daemon
-      // runs: the pane's Codex is a daemon client that is not paired yet.
-      return { threadId: null, keepCurrent: this.boundViaProcess };
+    // A busy fan-out can fill the entire first page with subagents.
+    // Keep the first tentative match only if no established root is found.
+    let tentative: string | null = null;
+    while (candidates) {
+      const annotated = await this.annotateCandidates(
+        candidates.rows.filter(row => !isTemporaryThread(this.daemonLink, row.threadId))
+      );
+      const chosen = this.chooseThread(annotated.filter(row => !isUnpersistedFork(this.daemonLink, row.threadId, row.rank)));
+      if (chosen && annotated.some(row => row.threadId === chosen && row.rank >= THREAD_RANK_ROLLOUT)) {
+        return { threadId: chosen, keepCurrent: this.boundViaProcess };
+      }
+      tentative ??= chosen;
+      if (!candidates.next) break;
+      candidates = await candidates.next();
     }
-
-    const annotated = await this.annotateCandidates(
-      candidates.filter(row => !isTemporaryThread(this.daemonLink, row.threadId))
-    );
-    const chosen = this.chooseThread(annotated.filter(row => !isUnpersistedFork(this.daemonLink, row.threadId, row.rank)));
-    return { threadId: chosen, keepCurrent: this.boundViaProcess };
+    return { threadId: tentative, keepCurrent: this.boundViaProcess };
   }
 
   // The legacy process path has no connection ledger. A single match
   // cannot change rank as the time window advances. Revalidate the PID set
   // and the entire database version first. Ambiguous or multi-database
   // selections always need fresh ranking and open-handle evidence.
-  private async recentProcessThreads(processIds: string[], sinceMs: number, ownerPid: string, databases: string[]) {
+  private async recentProcessThreads(
+    processIds: string[], sinceMs: number, ownerPid: string, databases: string[]
+  ): Promise<ThreadPage | null> {
     const revision = databases.length === 1 ? databaseRevisions(databases) : null;
     const pids = processIds.join(',');
     const last = this.singleCandidate;
     if (last && revision === last.revision && pids === last.pids && sinceMs >= last.sinceMs &&
-        last.row.lastTs >= Math.floor(sinceMs / 1000) * 1000) return [last.row];
-    const rows = await findThreadCandidatesForProcesses(processIds, sinceMs, ownerPid, databases);
-    this.singleCandidate = revision && rows?.length === 1 && revision === databaseRevisions(databases)
-      ? { revision, pids, sinceMs, row: rows[0] } : undefined;
-    return rows;
+        last.row.lastTs >= Math.floor(sinceMs / 1000) * 1000) return { rows: [last.row] };
+    const page = await findThreadCandidatesForProcesses(processIds, sinceMs, ownerPid, databases);
+    this.singleCandidate = revision && page?.rows.length === 1 && !page.next && revision === databaseRevisions(databases)
+      ? { revision, pids, sinceMs, row: page.rows[0] } : undefined;
+    return page;
   }
 
   private retireConnection(): void {
@@ -1645,12 +1640,13 @@ export class SessionFinder {
         this.daemonLink.tuiStartedAt === tuiStartedAt &&
         this.daemonLink.processUuid === ledger.processUuid ? this.daemonLink : null;
       let fixed: Map<string, number> | undefined;
-      if (previous && !previous.inferred) {
+      if (previous && !previous.inferred && ledger.connections.get(previous.connectionId)?.owner) {
         fixed = new Map([[tuiPid, previous.connectionId]]);
       } else if (daemonStartedAtMs !== undefined) {
         const history = await readReconnectHistory(ledger, clients, now, fileConnects);
+        if (history === 'catching-up') return history;
         if (history) {
-          fixed = await mapReconnectedClients(clients, ledger.connections, history.previous, daemonStartedAtMs,
+          fixed = await mapReconnectedClients(clients, ledger.connections, [...history.previous.values()], daemonStartedAtMs,
             events => this.selectConnectionEvent(events), history.transcripts);
         }
       }
@@ -1666,6 +1662,8 @@ export class SessionFinder {
       if (match) return 'ambiguous';
       match = {
         tuiPid, tuiStartedAt, connectionId, inferred: inferred.has(tuiPid),
+        evidence: inferred.has(tuiPid) ? (tuiStartedAt === undefined ? 'unverified-start' : 'startup-timing')
+          : isRecoveredOwner(ledger.connections.get(connectionId)!, daemonStartedAtMs, connects) ? 'reconnect' : 'connect-line',
         threadId: previous?.connectionId === connectionId ? previous.threadId : null,
         sinceMs, processUuid: ledger.processUuid, ledger, tree, ownershipRevision: ledger.revision,
         retainedConnections: new Set(pairs.values()),
@@ -1938,7 +1936,7 @@ export class SessionFinder {
       source: this.freshSessionKey ? 'session-ready' : !sessionId ? 'unbound' : link
         ? (link.ledger.scope === 'daemon' ? 'daemon-connection' : 'in-process-connection') :
         this.boundViaProcess ? 'process' : snapshot ? 'pane-snapshot' : 'cwd-fallback',
-      daemonConnectionId: link?.connectionId, daemonProcessUuid: link?.processUuid,
+      evidence: link?.evidence, daemonConnectionId: link?.connectionId, daemonProcessUuid: link?.processUuid,
       daemonStartedAt: link?.ledger.ownerStartedAt, tuiStartedAt: link?.tuiStartedAt,
       tuiPid: link ? Number(link.tuiPid) : undefined,
       daemonLogPath: link?.ledger.realPath, daemonLogRowId: link?.selection?.rowId,

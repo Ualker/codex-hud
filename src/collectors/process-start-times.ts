@@ -185,24 +185,26 @@ async function refreshStarts(
       targets = unclaimed(rows, now);
       if (!targets.size) return false;
 
-      // Allow a short window for readers with different, overlapping cold
-      // sets (one daemon, many TUIs) to register before claiming a batch.
-      if (!registered && [...targets].some(pid => rows.get(pid)?.birth === undefined)) {
+      // Where each additional PID could cost one BSD ps process, batch
+      // requests arriving together instead of prefetching a minute of idle
+      // participants. A stale fact becomes a pending request only on demand.
+      const demandOnly = process.platform === 'darwin' && rows.size >= DARWIN_PARALLELISM &&
+        targets.size <= DARWIN_SINGLE_PID_LIMIT;
+      if (!registered && ((demandOnly && targets.size < DARWIN_PARALLELISM) ||
+        [...targets].some(pid => rows.get(pid)?.birth === undefined))) {
         registered = true;
-        const before = rows.size;
+        let changed = false;
         for (const pid of targets) {
-          if (!rows.has(pid)) rows.set(pid, { pid, checked: 0, requested: now });
+          if (rows.has(pid) && rows.get(pid)?.birth === undefined) continue;
+          rows.set(pid, { pid, checked: 0, requested: now });
+          changed = true;
         }
         targets.clear();
-        return rows.size !== before;
+        return changed;
       }
-      // A bulk ps can refresh extra participants cheaply. If the request
-      // already fills the Darwin workers, add only cold requests registered
-      // by concurrent readers. Smaller requests can still pool their peers.
-      const prefetch = !useSinglePidProbes(targets.size);
       for (const row of rows.values()) {
         if (targets.size >= 128) break;
-        if (!prefetch && row.birth !== undefined) continue;
+        if (demandOnly && row.birth !== undefined) continue;
         if (!row.probe && !starts.has(row.pid) &&
           (row.birth === undefined || now - row.checked > START_TTL_MS) && isProcessAlive(row.pid)) targets.add(row.pid);
       }

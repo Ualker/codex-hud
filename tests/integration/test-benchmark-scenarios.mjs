@@ -34,14 +34,22 @@ function benchmark(...args) {
 
 const quiet = benchmark('--instances', '1', '--mode', 'single', '--active', '0', '--concurrent-start');
 assert.equal(quiet.report.concurrentStart, true);
+assert.equal(quiet.run.reapedChildCpuMs, undefined, 'optional subprocess CPU sampling is disabled by default');
 assert.equal(quiet.run.overviewInstances, 0);
 assert.equal(quiet.run.appendBatches, 0);
 assert.equal(quiet.run.metrics[0].bindingSource, 'in-process-connection');
 assert.equal(quiet.run.phases.startup.sqliteWorker.activeEnd, backend === 'cli' ? 0 : 1);
 
 const { report, run } = benchmark('--instances', '2', '--mode', 'mixed', '--active', '1',
-  '--reconnect', '--idle-seconds', '1', '--wake-seconds', '6', '--history-rows', '4096');
+  '--reconnect', '--idle-seconds', '1', '--wake-seconds', '6', '--history-rows', '4096', '--child-cpu');
 assert.equal(report.historyRows, 4096);
+assert.ok(run.reapedChildCpuMs > 0, 'process binding must run and reap real subprocesses');
+assert.ok(run.metrics.every(metric => metric.reapedChildCpuMs >= 0));
+const reaped = Object.values(run.phases).reduce((sum, phase) => {
+  assert.ok(phase.reapedChildCpuMs >= 0);
+  return sum + phase.reapedChildCpuMs;
+}, 0);
+assert.ok(reaped <= run.reapedChildCpuMs + 0.05, 'rounded phase CPU cannot double count children');
 assert.equal(report.daemon, true);
 assert.equal(report.concurrentStart, true);
 assert.equal(run.overviewInstances, 1);

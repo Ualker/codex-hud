@@ -83,6 +83,32 @@ try {
     assert.ok(busyCollector.getDiagnostics().parsedLastRefresh <= 8);
   }
   assert.ok(drained, 'an existing backlog must advance even while eight peers append continuously');
+  // An LRU turn must not drop unfinished cursors. The first file ends in a
+  // completion beyond the four-MiB batch. All other files keep changing.
+  const longTurn = filler.repeat(Math.ceil(4.25 * 1024 * 1024 / filler.length)) + encode([taskComplete()]);
+  for (const size of [20, 21, 32, 64]) {
+    rows.length = 0;
+    const id = 'long-' + size;
+    fs.appendFileSync(add(id), longTurn);
+    const peers = Array.from({ length: size - 1 }, (_, i) => add('peer-' + i));
+    const busy = new OverviewCollector({ shared: false, now: () => now });
+    const observed = new Set();
+    let complete = false;
+    for (let round = 0; round < 2 * Math.ceil(size / 8) + 2; round++) {
+      for (const peer of peers) fs.appendFileSync(peer, encode([taskComplete()]));
+      now += 1000;
+      const snapshot = await busy.refresh();
+      assert.ok(busy.getDiagnostics().parserCount <= 20);
+      assert.ok(busy.getDiagnostics().parsedLastRefresh <= 8);
+      for (const row of snapshot.sessions) if (row.turnActivity) observed.add(row.id);
+      const row = snapshot.sessions.find(row => row.id === id);
+      complete = row.turnActivity?.phase === 'idle';
+      assert.equal(row.refreshing, !complete, 'partial results stay marked at ' + size + ' rows');
+      if (complete && observed.size === size) break;
+    }
+    assert.equal(observed.size, size);
+    assert.ok(complete, 'a long turn drains under sustained writes at ' + size + ' rows');
+  }
   console.log('test-overview-budget-and-namespace: PASS');
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in oldEnv)) delete process.env[key];

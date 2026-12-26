@@ -55,6 +55,13 @@ for (const [w, h] of [[39, 4], [50, 5]]) {
   assert.match(result.frame, /Log only · no live HUD/);
   assert.match(result.target, /log/);
 }
+for (const width of [48, 60, 80, 150]) {
+  const title = 'History report';
+  const snapshot = { ...selectedLog, uiNoticeShort: 'no live HUD',
+    overview: { ...selectedLog.overview, sessions: [sessions[0], { ...log, title }] } };
+  const { target } = paint(width, 1, snapshot);
+  assert.match(target, /History report.*no live HUD/, target);
+}
 const busy = paint(48, 3, { ...selectedLog, collectorHealth: { overview: { status: 'error' } },
   rateLimits: { primary: { used_percent: 100, window_minutes: 300, resets_at: Math.round(Date.now() / 1000) + 3600 } } });
 assert.match(busy.frame, /Log only/);

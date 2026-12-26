@@ -13,9 +13,11 @@
 
 제어 명령은 현재 tmux pane의 세션을 우선합니다. tmux 밖에서는 현재 디렉터리의 후보가 하나일 때만 자동 선택합니다. 여러 후보가 있으면 `--target 세션이름` 또는 `--target %pane번호`를 지정하세요. 클릭 전환은 화면의 `[view]` 버튼에서만 가능합니다. `Last call`은 마지막 모델 요청, `Total`은 세션 누계입니다.
 
-## Windows WSL 지원
+이 포크는 macOS와 Linux를 지원합니다. Windows / WSL은 미검증입니다.
 
-Windows 지원은 Ubuntu WSL을 통해 `feature/windows-support-dual-entry` branch에서 제공됩니다. macOS/Linux 사용자는 `main`을, Windows (WSL) 사용자는 해당 feature branch를 사용하세요.
+`b` 키로 이전 세션에 돌아가고 `v` 키로 HUD를 접거나 복원합니다. `CODEX_HUD_LANG=zh`로 중국어 UI를 선택할 수 있습니다. `codex-hud --doctor --share`는 공유용 통계만 로컬에 출력합니다.
+
+[Configuration](./docs/CONFIGURATION.md) · [Troubleshooting](./docs/TROUBLESHOOTING.md) · [Changelog](./CHANGELOG.md)
 
 > Claude Code의 [claude-hud](https://github.com/jarrodwatts/claude-hud)에서 영감을 받았습니다.
 
@@ -66,21 +68,6 @@ cd codex-hud
 codex
 ```
 
-### Windows (WSL) — upstream / legacy (`feature/windows-support-dual-entry`)
-
-```powershell
-git clone https://github.com/fwyc0573/codex-hud.git
-cd codex-hud
-git switch feature/windows-support-dual-entry
-.\bin\codex-hud-install.ps1
-
-# 새 PowerShell 또는 cmd 창을 열고 확인:
-codex --self-check
-
-# WSL HUD로 실행:
-codex
-```
-
 ### 관리 명령어
 
 첫 설치 후 다음 명령어가 셸에 추가됩니다:
@@ -89,7 +76,7 @@ codex
 |--------|------|
 | `codex-hud-sync` | 현재 체크아웃을 다시 빌드하고 별칭 갱신 |
 | `codex-hud-upgrade` | 현재 추적 브랜치를 격리 빌드한 뒤 성공하면 fast-forward하고 별칭 갱신 |
-| `codex-hud-uninstall` | 별칭을 제거하고 HUD 세션 중지 |
+| `codex-hud-uninstall` | HUD pane과 등록을 제거하고 기본 pane은 유지 |
 | `codex-hud --doctor --strict [--json]` | 현재 tmux 서버, 설치 경로 및 Codex 데이터 범위의 HUD를 검사합니다. 문제가 있거나 검사할 HUD가 없으면 종료 코드 1을 반환합니다 |
 
 ## HUD에 무엇이 표시되나요?
@@ -197,7 +184,7 @@ enabled = true
 | Linux | 지원됨 |
 | macOS (Apple Silicon) | 지원됨 |
 | macOS (Intel) | 테스트 대기 |
-| Windows (WSL) | `feature/windows-support-dual-entry`에서 지원됨 |
+| Windows (WSL) | 이 포크에서는 미검증 |
 
 ## 개발
 

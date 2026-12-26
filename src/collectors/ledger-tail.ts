@@ -11,6 +11,8 @@ const request = `(feedback_log_body LIKE 'app_server.request{%app_server.connect
 const turn = `(target IN ('codex_core::session::turn', 'codex_core::session::world_state')
   AND feedback_log_body LIKE 'session_loop%codex.turn_input%')`;
 const connect = "feedback_log_body LIKE 'connected app-server%'";
+export const ledgerPredicateForHistory = `${request} OR ${connect}`;
+export const ledgerEvidence = `${ledgerPredicateForHistory} OR ${turn}`;
 
 export function ledgerPredicate(pid: string, managed: boolean): string {
   const owner = `process_uuid LIKE 'pid:${pid}:%'`;

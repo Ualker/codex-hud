@@ -15,7 +15,10 @@ const env = {
   TMUX_TMPDIR: path.join(root, 'tmux'), TMPDIR: path.join(root, 'tmp'), XDG_STATE_HOME: path.join(root, 'state'),
 };
 for (const dir of [home, env.TMUX_TMPDIR, env.TMPDIR, path.join(root, 'bin')]) fs.mkdirSync(dir);
-fs.writeFileSync(path.join(home, '.zshrc'), '# codex-hud alias\n');
+const rc = path.join(home, '.zshrc');
+const configureAlias = target => fs.writeFileSync(rc, execFileSync('bash', ['-c',
+  'source "$1"; managed_alias_line codex-hud "$2" zsh "# codex-hud alias"', 'fixture',
+  path.join(repo, 'scripts/shell-rc.sh'), target], { env }));
 fs.writeFileSync(path.join(root, 'bin/codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 const tmux = (...args) => execFileSync('tmux', args, { env, cwd: root, stdio: 'pipe' });
 function doctor(args = [], overrides = {}, program = wrapper) {
@@ -25,6 +28,11 @@ function doctor(args = [], overrides = {}, program = wrapper) {
 }
 let serverStarted = false;
 try {
+  fs.writeFileSync(rc, '# codex-hud alias\n');
+  const markerOnly = doctor();
+  assert.equal(markerOnly.status, 1, markerOnly.text);
+  assert.match(markerOnly.text, /alias is missing or targets another checkout/);
+  configureAlias(wrapper);
   const fresh = doctor();
   assert.equal(fresh.status, 0, fresh.text);
   assert.match(fresh.text, /Self-check passed/);
@@ -38,6 +46,16 @@ try {
   fs.symlinkSync(path.join(repo, 'node_modules'), path.join(copy, 'node_modules'), 'dir');
   const check = (args = []) => doctor(args, {}, path.join(copy, 'bin/codex-hud'));
   const build = () => JSON.parse(check(['--json']).stdout).hud;
+  assert.match(check().text, /alias is missing or targets another checkout/);
+  configureAlias(path.join(copy, 'bin/codex-hud'));
+  fs.unlinkSync(path.join(copy, 'node_modules'));
+  const missing = check();
+  assert.equal(missing.status, 1, missing.text);
+  assert.match(missing.text, /Cannot load HUD dependencies/);
+  const broken = JSON.parse(check(['--json']).stdout);
+  assert.equal(broken.hud.buildPending, false);
+  assert.ok(broken.errors.some(message => message.includes('Cannot load HUD dependencies')));
+  fs.symlinkSync(path.join(repo, 'node_modules'), path.join(copy, 'node_modules'), 'dir');
   const source = path.join(copy, 'src/index.ts');
   const future = new Date(Date.now() + 60_000);
   fs.utimesSync(source, future, future);
@@ -52,6 +70,7 @@ try {
   const after = build();
   assert.equal(after.buildPending, true);
   assert.equal(after.buildId, before.buildId, 'pending edits do not change the installed runtime');
+  configureAlias(wrapper);
   assert.match(fresh.text, /No HUD diagnostics logged/);
   const freshJson = JSON.parse(doctor(['--json']).stdout);
   assert.deepEqual(freshJson.errors, [], 'a stopped tmux server is healthy in JSON mode too');
@@ -59,7 +78,8 @@ try {
   const watched = doctor(['--watch', '1']);
   assert.equal(watched.status, 0, watched.text);
   assert.match(watched.stdout, /0\/0 fresh.*baseline\n.*no comparable new samples/);
-  for (const args of [['--watch', '0'], ['--watch', 'abc'], ['--watch', '1', '--json'], ['--watch', '--json']]) {
+  for (const args of [['--watch', '0'], ['--watch', 'abc'], ['--watch', '1', '--json'], ['--watch', '--json'],
+    ['--share', '--json'], ['--json', '--share'], ['--strict', '--share'], ['--share', '--watch']]) {
     const invalid = doctor(args);
     assert.notEqual(invalid.status, 0);
     assert.match(invalid.text, /Usage/);
@@ -127,13 +147,32 @@ esac
   assert.equal(diagnostics({ ...legacy, build: { ...legacy.build, id: healthy.hud.buildId } }).buildStatus, 'current');
   const runtime = diagnostics({
     pid: panePid, build: { root: healthy.hud.root, id: '0'.repeat(64) }, binding: { sessionId: 'self' },
-    resources: { rssBytes: 1024 * 1024 }, probes: { psStart: { count: 2, totalMs: 1200, maxMs: 900 } },
+    resources: { rssBytes: 1024 * 1024 }, probes: {
+      psStart: { count: 2, totalMs: 1200, maxMs: 900 }, PRIVATE_PROBE: { count: 1, totalMs: 999 },
+    },
+    collectors: { PRIVATE_NAME: { status: 'error', errorSummary: 'PRIVATE_DETAIL' }, git: { status: 'fresh' } },
+    sqlite: { statements: 10, failures: 1, overBudget: 0, recent: { slowQueries: { PRIVATE_SQL: 10 } } },
+    rollout: '/private/PRIVATE_PATH',
   });
   assert.equal(runtime.buildStatus, 'outdated');
   const live = JSON.parse(doctor(['--json']).stdout).summary;
   assert.equal(live.builds.outdated, 1);
   assert.equal(live.bound, 1);
   assert.equal(live.rssBytes, 1024 * 1024);
+  const shared = doctor(['--share']);
+  assert.equal(shared.status, 0, shared.text);
+  const compact = JSON.parse(shared.stdout);
+  assert.equal(compact.sessions.bound, 1);
+  assert.equal(compact.resources.rssBytes, 1024 * 1024);
+  assert.equal(compact.probes.psStart.count, 2);
+  assert.equal(compact.sqlite.failures, 1);
+  assert.deepEqual(compact.collectors, { fresh: 1, pending: 0, stale: 0, error: 1 });
+  for (const fragment of ['PRIVATE_', 'fixture', 'self', root, repo, healthy.namespace, 'tmuxSession', 'panes']) {
+    assert.ok(!shared.text.includes(fragment), 'redacted report leaked ' + fragment);
+  }
+  const deniedReport = doctor(['--share'], { PATH: blockedBin + path.delimiter + env.PATH });
+  assert.ok(JSON.parse(deniedReport.stdout).errorCount >= 1);
+  assert.doesNotMatch(deniedReport.text, /Permission denied/);
   const diagnosticText = doctor().text;
   assert.match(diagnosticText, /psStart 2x 600\/900/);
   assert.match(diagnosticText, /--reload --all-dirs --outdated --dry-run/);
@@ -177,6 +216,10 @@ esac
   assert.equal(fs.statSync(fallback).mode & 0o777, 0o644);
   assert.equal(fs.statSync(path.dirname(fallback)).mode & 0o777, 0o755);
   assert.match(doctor([], { CODEX_HUD_LOG_FILE: 'OFF' }).text, /logging is disabled/);
+  fs.writeFileSync(path.join(copy, 'dist/doctor.js'), "console.log('sensitive legacy report');\n");
+  const legacyShare = check(['--share']);
+  assert.equal(legacyShare.status, 1);
+  assert.equal(legacyShare.stdout, '', 'never invoke a legacy doctor that ignores --share');
   console.log('test-doctor-paths: PASS');
 } finally {
   if (serverStarted) tmux('kill-server');

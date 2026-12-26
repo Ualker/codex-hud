@@ -7,6 +7,8 @@
  * `targets` tool-details mode.
  */
 
+import { redactedPrefix } from './display-text.js';
+
 const WRAPPER_COMMANDS = new Set([
   'sudo',
   'doas',
@@ -550,7 +552,9 @@ function redirectionSpan(tokens: string[], index: number): number {
 }
 
 function segmentHead(segment: string, depth: number): string | undefined {
-  const tokens = tokenize(segment);
+  // Once the assignment is split off, a fragment of its value can look
+  // like a program or script name and has lost the key that marked it private.
+  const tokens = tokenize(redactedPrefix(segment));
   let index = 0;
 
   while (index < tokens.length) {

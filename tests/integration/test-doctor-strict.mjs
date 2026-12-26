@@ -74,6 +74,12 @@ try {
   const foreign = launch('another-checkout', foreignEntry);
   publish(foreign, { build: { root: other } });
   set(foreign.name, 'root', other);
+  // A final asynchronous diagnostic from a retiring renderer must not make
+  // the preserved main session a deployment target again.
+  const retired = 'codex-hud-retired';
+  tmux('new-session', '-d', '-s', retired, 'exec sleep 180');
+  set(retired, 'unmanaged', '1');
+  set(retired, 'diagnostics', encode({ namespace, build: { root: checkout } }));
   assert.equal(strict([], true).checked, 2, 'two clients of the same thread are valid');
   publish(b, {}, { sessionId: null, source: 'session-ready', awaitingSessionId: true }, { freshPrompt: true });
   const text = command('--strict');
