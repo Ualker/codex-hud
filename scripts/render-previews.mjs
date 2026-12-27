@@ -12,6 +12,7 @@ const outputDirectory = path.resolve(option('--output-dir', fileURLToPath(new UR
 process.env.CODEX_HUD_THEME = option('--theme', 'default');
 process.env.CODEX_HUD_HIGH_CONTRAST = option('--high-contrast', '0');
 process.env.CODEX_HUD_ASCII = '0';
+delete process.env.COLORFGBG;
 // Locale strings are resolved when the renderer loads. Render the Chinese
 // README examples in their own process with the same dimensions and palette.
 const chinese = process.argv.includes('--zh');
@@ -222,8 +223,11 @@ const { state, data: stats } = statuslineFixture();
 const idle = structuredClone(state);
 idle.thread.agent.state = 'ready';
 idle.thread.usage.context = { used_percentage: 22, used_tokens: 110000, context_window_size: 500000 };
-const wide = renderStatusline(state, stats, 96);
-const left = renderStatusline(state, stats, 44);
+const active = { ...stats, startedAt: stats.now - 42000, plan: { done: 4, total: 7 } };
+const wide = renderStatusline(state, active, 96);
+const persistent = structuredClone(state);
+persistent.thread.model = { ...state.thread.model, display_name: 'GPT-6.3 Astra', reasoning_level: 'persistent' };
+const left = renderStatusline(persistent, stats, 44);
 const right = renderStatusline(idle, { now: stats.now, branch: 'dev', details: true }, 44);
 function paint({ value, color, background, bold }) {
   const rgb = hex => hex.slice(1).match(/../g).map(s => parseInt(s, 16)).join(';');
@@ -241,4 +245,9 @@ const frame = [...wide, [{ value: '─'.repeat(96), color: '#30363D' }], ...spli
 writePreview(chinese ? 'native-zh' : 'native', chinese ? 'Codex HUD / 原生状态栏 / 宽屏与分屏示例' :
   'Codex HUD / native status line / wide and split examples', frame.map(row => row.map(paint).join('')).join('\n'), 96, frame.length);
 
-if (!chinese) execFileSync(process.execPath, [...process.argv.slice(1), '--zh'], { stdio: 'inherit' });
+if (!chinese) {
+  const pale = renderStatusline(persistent, active, 110, { color: true, ascii: false, light: true });
+  writePreview('native-light', 'Codex HUD / native status line / light terminal',
+    pale.map(row => row.map(paint).join('')).join('\n'), 110, pale.length, true);
+  execFileSync(process.execPath, [...process.argv.slice(1), '--zh'], { stdio: 'inherit' });
+}

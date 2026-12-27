@@ -11,7 +11,8 @@ export function registration(command: string, popup: boolean, socket?: string) {
     // it. Each renderer reports the display settings of its own window.
     env_vars: ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_LANG',
       'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS',
-      ...(socket ? [] : ['CODEX_HUD_ASCII', 'NO_COLOR', 'TERM'])],
+      ...(socket ? [] : ['CODEX_HUD_ASCII', 'CODEX_HUD_THEME', 'CODEX_HUD_TMUX_STYLE',
+        'CODEX_HUD_HIGH_CONTRAST', 'COLORFGBG', 'NO_COLOR', 'TERM'])],
   };
 }
 

@@ -9,7 +9,7 @@ import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { validThreadId } from './snapshot.js';
-import type { terminalStyle } from '../render/colors.js';
+import type { TerminalStyle } from '../render/colors.js';
 
 const exec = promisify(execFile);
 const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
@@ -18,7 +18,7 @@ export type Pane = {
   session: string; sid: string; main: string; hud: string; thread: string;
   pid: number; tui: number; started: number; owner: number; tty: string;
   width: number; zoom: boolean; mode: boolean; active: boolean; busy: boolean;
-  marker: string; hideTitles: boolean; style?: typeof terminalStyle; problem?: string;
+  marker: string; hideTitles: boolean; style?: TerminalStyle; problem?: string;
 };
 
 const format = ['session_name', 'session_id', 'pane_id', '@codex_hud_main_pane', '@codex_hud_pane',
@@ -48,6 +48,9 @@ export function parsePanes(rows: string): Pane[] {
       const style = d.terminalStyle;
       if (typeof style?.color === 'boolean' && typeof style.ascii === 'boolean') {
         pane.style = { color: style.color, ascii: style.ascii };
+        for (const key of ['light', 'highContrast', 'chinese'] as const) {
+          if (typeof style[key] === 'boolean') pane.style[key] = style[key];
+        }
       }
       pane.busy = Boolean(b.approvalNeeded || b.likelyInterrupted);
       if (issues.length) pane.problem = issues[0].code;

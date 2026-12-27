@@ -39,7 +39,7 @@ In an existing managed tmux session, press the prefix (normally `Ctrl+b`), relea
 
 ![Native footer with wide, split and idle layouts using sample data](./doc/fig/native.svg)
 
-The footer uses up to three rows during work and two when the thread and its agents are idle. On narrow terminals it favors the model, state, context used and quota remaining. Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).
+The footer uses up to three rows during work and two when the thread and its agents are idle. Narrow splits prioritize the model version, reasoning level and state. `CTX` shows context used. `5h` and `7d` show the remaining allowance. Set `CODEX_HUD_THEME=blue-purple-light` for [light terminals](./doc/fig/native-light.svg). Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).
 
 ## Find a task and act on it
 

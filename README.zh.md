@@ -47,7 +47,7 @@ codex-hud --switch classic --all
 
 ![原生底栏的宽屏、窄屏与空闲布局，使用示例数据](./doc/fig/native-zh.svg)
 
-工作时最多三行，空闲且没有活跃子代理时收成两行。窗口变窄时优先保留模型、状态、上下文用量和剩余额度。使用 Nerd Font 可以看到完整图标。图标显示成方框时，用 `CODEX_HUD_ASCII=1 codex-hud --native`。底栏显示详情提示时，按 tmux 前缀再按 `Shift+S` 查看。详见[数据来源和快捷键条件](./docs/CONFIGURATION.md)。
+工作时最多三行，空闲且没有活跃子代理时收成两行。分屏时优先保留模型版本、推理档位和状态。第二行的 `CTX` 是已用比例，`5h` 和 `7d` 是剩余额度。浅色终端可设 `CODEX_HUD_THEME=blue-purple-light`（[效果预览](./doc/fig/native-light.svg)）。图标显示成方框时可使用 Nerd Font，或运行 `CODEX_HUD_ASCII=1 codex-hud --native`。底栏显示详情提示时，按 tmux 前缀再按 `Shift+S` 查看。详见[数据来源和快捷键条件](./docs/CONFIGURATION.md)。
 
 ## 看进度，处理待办
 

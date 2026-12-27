@@ -124,6 +124,14 @@ for (const width of [25, 32, 70]) {
 const sessions = Array.from('ABCDEFGH', id => ({ id, title: `Task ${id}`, cwd: '/work/demo', projectName: 'demo',
   tmuxSession: `hud-${id}`, tmuxPane: `%${id.charCodeAt(0)}`, turnActivity: { phase: 'idle', since: now, lastActivityAt: now } }));
 const input = { ...task, displayMode: 'overview', overviewSelfSessionId: 'H', overview: { namespace: 'test', updatedAt: now, sessions } };
+for (const [id, hint] of [['H', 'Enter single session'], ['B', 'Enter open']]) {
+  const [heading] = paint({ ...input, overviewSelectionId: id }, 140, 6).lines;
+  assert.ok(heading.includes(hint), heading);
+  const button = visualLength(heading.split('[view]')[0]) + 1;
+  assert.equal(headerControlAt(button, 1), 'view');
+  assert.equal(headerControlAt(button + 7, 1), 'help');
+  assert.equal(displayedOverviewRow()?.id, id);
+}
 const pending = { ...sessions[1], tmuxPane: '%106', turnActivity: alerts.turnActivity, pendingQuestionCount: 2 };
 const urgent = { ...input, overviewSelectionId: pending.id, overview: { ...input.overview, sessions: [pending] },
   rateLimits: blocked.rateLimits, uiNotice: 'Long transient notice that cannot replace the quota' };

@@ -117,7 +117,7 @@ class Thread {
           popup = owner ? new Popup(undefined, owner) : undefined;
         }
         const visible = route?.hideTitles ? { ...snapshot, thread: { ...snapshot.thread, name: undefined } } : snapshot;
-        data.details = popup?.publish(visible, data);
+        data.details = popup?.publish(visible, data, route?.style?.chinese);
       }
       catch { report('details popup'); }
     }

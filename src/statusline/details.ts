@@ -1,20 +1,20 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { text } from '../render/locale.js';
+import { isChinese } from '../render/locale.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { writePrivateState } from '../utils/state-dir.js';
-import { label, measurements, validThreadId, type Reading, type Snapshot } from './snapshot.js';
+import { label, measurements, statusName, validThreadId, type Reading, type Snapshot } from './snapshot.js';
 
-export function detailLines(state: Snapshot, reading: Reading): string[] {
+export function detailLines(state: Snapshot, reading: Reading, chinese = isChinese): string[] {
   const { thread, app } = state;
   const { model, permissions, approval, usage } = thread;
   const { percent, cache, quotas, capacity, used } = measurements(state, reading.now);
   const rows: string[] = [];
   function add(en: string, zh: string, value: unknown) {
     const safe = typeof value === 'number' && Number.isFinite(value) ? String(value) : label(value);
-    if (safe) rows.push(text(en, zh) + '  ' + safe);
+    if (safe) rows.push((chinese ? zh : en) + '  ' + safe);
   }
-  add('Status', '状态', thread.agent.state);
+  add('Status', '状态', statusName(thread.agent.state, chinese));
   add('Model', '模型', model.display_name);
   add('Reasoning', '推理', model.reasoning_level);
   add('Tier', '服务档位', model.service_tier_display_name || model.service_tier);
@@ -73,7 +73,7 @@ export class Popup {
     this.file = this.last = undefined;
   }
 
-  publish(state: Snapshot, reading: Reading): boolean {
+  publish(state: Snapshot, reading: Reading, chinese = isChinese): boolean {
     const uid = process.getuid?.();
     const id = state.thread.id;
     if (uid === undefined || !validThreadId(id)) {
@@ -83,7 +83,7 @@ export class Popup {
     const dir = this.dir;
     const file = join(dir, id.toLowerCase() + this.suffix);
     if (file !== this.file) this.close();
-    const contents = JSON.stringify(detailLines(state, reading));
+    const contents = JSON.stringify(detailLines(state, reading, chinese));
     // Switching back within the heartbeat interval must republish immediately.
     const current = this.file === file && existsSync(file);
     if (current && this.last === contents && reading.now - this.writtenAt < 15000) return true;

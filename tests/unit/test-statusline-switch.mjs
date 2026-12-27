@@ -42,11 +42,11 @@ assert.deepEqual(picker(menu(['  Select a status line provider', '› 1. Codex H
 const { state, data } = statuslineFixture();
 const namespace = getCodexDataNamespace();
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
-function row(pane, overrides = {}, owner = 100) {
+function row(pane, overrides = {}, owner = 100, terminalStyle = { ascii: true, color: false }) {
   const sessionId = state.thread.id;
   const bound = { ownerPid: owner, sessionId, tmuxSession: 'lab', namespace };
   const d = { namespace, pid: 100, updatedAt: new Date().toISOString(), mainPane: pane,
-    terminalStyle: { ascii: true, color: false }, binding: { sessionId, paneId: pane,
+    terminalStyle, binding: { sessionId, paneId: pane,
     tuiPid: 200, tuiStartedAt: 1000, daemonProcessUuid: 'pid:123:abc', reliability: 'verified', lastCheckAt: Date.now(), ...overrides } };
   return ['lab', '$1', pane, pane, '%3', process.cwd(), namespace, '120', '/dev/pts/2', '117', '2', '0', '0', '1', '0',
     '', encode(bound), encode(d), '1'].join('\t');
@@ -56,6 +56,13 @@ assert.equal(pane.problem, undefined);
 assert.equal(pane.width, 117);
 assert(pane.hideTitles);
 assert.deepEqual(pane.style, { ascii: true, color: false });
+const lightStyle = { ascii: false, color: true, chinese: true, light: true, highContrast: true };
+assert.deepEqual(parsePanes(row('%1', {}, 100, { ...lightStyle, debug: 42 }))[0].style, lightStyle);
+assert.deepEqual(parsePanes(row('%1', {}, 100, { ...pane.style, light: 'false', chinese: '0' }))[0].style, pane.style);
+for (const key of ['COLORFGBG', 'CODEX_HUD_THEME', 'CODEX_HUD_HIGH_CONTRAST']) {
+  assert(registration(process.execPath, true).env_vars.includes(key));
+  assert(!registration(process.execPath, true, '/socket').env_vars.includes(key));
+}
 assert(!registration(process.execPath, true, '/socket').env_vars.includes('NO_COLOR'));
 assert(registration(process.execPath, true).env_vars.includes('NO_COLOR'));
 assert(parsePanes(row('%1', {}, 333))[0].problem);

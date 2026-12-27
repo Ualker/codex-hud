@@ -3,6 +3,8 @@
  * Use the terminal foreground for content and one accent for live activity.
  */
 
+import { isChinese } from './locale.js';
+
 // ANSI escape codes
 const ESC = '\x1b[';
 const RESET = `${ESC}0m`;
@@ -13,7 +15,6 @@ const NO_COLOR = process.env.NO_COLOR;
 const COLOR_ENABLED =
   (NO_COLOR === undefined || NO_COLOR === '') && process.env.TERM !== 'dumb';
 const ASCII_MODE = process.env.CODEX_HUD_ASCII === '1';
-export const terminalStyle = { color: COLOR_ENABLED, ascii: ASCII_MODE };
 const HIGH_CONTRAST = process.env.CODEX_HUD_HIGH_CONTRAST === '1';
 
 function ansi(code: string, text: string): string {
@@ -78,6 +79,20 @@ function detectTerminalTone(): 'dark' | 'light' | undefined {
 }
 
 const terminalTone = detectTerminalTone();
+
+// The daemon can serve light and dark terminals in different languages.
+// Send resolved display settings with each pane's diagnostics.
+export interface TerminalStyle {
+  color: boolean;
+  ascii: boolean;
+  light?: boolean;
+  highContrast?: boolean;
+  chinese?: boolean;
+}
+export const terminalStyle: TerminalStyle = {
+  color: COLOR_ENABLED, ascii: ASCII_MODE, highContrast: HIGH_CONTRAST, chinese: isChinese,
+  light: themeName === 'blue-purple-light' || (themeName !== 'blue-purple' && terminalTone === 'light'),
+};
 
 // Soft background highlight preserves semantic foreground colors and avoids
 // colliding with progress-bar tracks (▁) or OSC 8 link underlines. When the

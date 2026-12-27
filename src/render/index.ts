@@ -62,6 +62,8 @@ const STATUS_HINT = text(`[view] [?] help · ${toggle} view · t tools · d deta
   `[view] [?] 帮助 · ${toggle} 切换 · t 工具 · d 详情 · r 改名 · i 信息`);
 const OVERVIEW_HINT = text('[view] [?] help · / search · j/k select · Enter open · p pin · i info',
   '[view] [?] 帮助 · / 搜索 · j/k 选择 · Enter 打开 · p 置顶 · i 信息');
+const SELF_HINT = text('[view] [?] · Enter single session · / search · j/k select · i info',
+  '[view] [?] · Enter 单会话 · / 搜索 · j/k 选择 · i 信息');
 let headerButtons: { start: number; width: number; hasHelp: boolean } | undefined;
 let peerButton: { row: number; start: number; width: number } | undefined;
 type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession' | 'tmuxPane'>;
@@ -197,7 +199,10 @@ function applyStatusHint(lines: string[], width: number, height: number, hint: s
   const firstLine = lines[0] ?? '';
   const controls = hint === '[view]' ? hint : compactHeaderControls(width);
   if (!controls) return lines;
-  let shownHint = !notice && visualLength(firstLine) + 1 + visualLength(hint) <= width ? hint : controls;
+  const room = width - visualLength(firstLine) - 1;
+  const action = hint === SELF_HINT ? text('[view] [?] · Enter single session', '[view] [?] · Enter 单会话') : controls;
+  let shownHint = !notice && visualLength(hint) <= room ? hint :
+    !notice && visualLength(action) <= room ? action : controls;
   const nextLines = [...lines];
   // Transient feedback must not erase the access badge or a jump target.
   // Use an empty row first, otherwise use spare cells on the shortest row.
@@ -223,7 +228,9 @@ function applyStatusHint(lines: string[], width: number, height: number, hint: s
   const statusLen = visualLength(shownHint);
   if (shownHint && visualLength(nextLines[0]) + 1 + statusLen <= width) {
     headerButtons = { start: width - statusLen + 1, width: statusLen, hasHelp: shownHint.startsWith('[view] [?]') };
-    nextLines[0] = padEnd(nextLines[0], width - statusLen) + colors.dim(shownHint);
+    const buttons = shownHint.startsWith('[view] [?]') ? '[view] [?]' : '[view]';
+    nextLines[0] = padEnd(nextLines[0], width - statusLen) + colors.bold(buttons) +
+      (shownHint.length > buttons.length ? colors.dim(shownHint.slice(buttons.length)) : '');
   }
   return nextLines;
 }
@@ -380,6 +387,10 @@ export function renderToStdout(data: HudData): RenderedFrame {
   }
   const prepared = renderHud(data, options);
   const fitted = fitLinesToViewport(prepared, maxLines, width);
+  if (hint === OVERVIEW_HINT && options.measure?.overviewRows?.some(row =>
+    row.selected && row.session.id === data.overviewSelfSessionId && row.line < fitted.length)) {
+    hint = SELF_HINT;
+  }
   const { peerSummaryRow: peerRow, peerSummaryColumn = 0, peerSummaryWidth: peerWidth } = options.measure!;
   peerButton = peerRow !== undefined && peerWidth && peerRow < fitted.length && fitted[peerRow] === prepared[peerRow]
     ? { row: peerRow + 1, start: peerSummaryColumn + 1, width: peerWidth } : undefined;
