@@ -79,6 +79,10 @@ routes.reset([]);
 const blocked = routeForFrame(routes, route.thread);
 const inFlight = routes.refresh();
 assert.equal(await blocked, undefined, 'a stalled tmux read cannot hold the footer open');
+// Subsequent requests are served without another timer, even on a slow host.
+const queued = Promise.all(Array.from({ length: 12 }, (_, i) => routeForFrame(routes, 'thread-' + i)));
+const nextTick = new Promise(resolve => setImmediate(() => resolve('stalled')));
+assert.deepEqual(await Promise.race([queued, nextTick]), Array(12).fill(undefined));
 finish([{ ...route, width: 35 }]);
 await inFlight;
 assert.equal((await routeForFrame(routes, route.thread)).width, 35, 'late width appears on the next redraw');

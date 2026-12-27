@@ -30,13 +30,17 @@ The footer consumes the displayed thread's snapshot. Local Git and matching sess
 
 原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。共享 Daemon 时，每个窗格分别使用自己的语言、主题、对比度、颜色及 ASCII 设置。窄屏会先隐藏目录或分支，尽量保留完整推理档位。额度剩余不超过 25% 时用橙色提醒，不超过 10% 时改用红色。
 
-The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher leaves the Details binding to the user. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). The provider removes its file on thread change or normal exit. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
+The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher leaves the Details binding to the user. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). A new thread in the same terminal replaces the previous file. On normal exit the provider removes only its own publications. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
 
 在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装详情快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时仅删除自己发布的版本。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
 
-Managed providers share a 750 ms pane map for the same checkout, Codex data root and tmux socket. They reuse Git status from the same real directory for up to 3.5 seconds. Otherwise one reader checks HEAD without scanning the worktree. The embedded provider queries its own branch. A retiring provider checks the identity of its last popup file before cleanup.
+With [MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning), the Codex daemon can reuse one provider process for compatible sessions in the same directory. No extra setting is needed. Usage and quotas come from each request. Each thread has separate history, output speed and Details. A provider retains up to 64 views and releases a view after two minutes without reads. Legacy clients can still use `initialize`.
 
-同一安装目录、Codex 数据目录和 tmux 服务下的原生底栏共享 750 毫秒内的窗格信息。同一实际目录可复用 3.5 秒内的 Git 状态，缺失时由一个进程查询 HEAD，无需扫描工作区。独立启动的内嵌底栏单独查询分支。
+支持 MCP 服务发现的 Codex 可以让同目录、启动配置匹配的会话共用底栏进程，无需额外设置。用量和额度取自当次请求，历史、输出速度和详情按线程隔离。每个进程最多保留 64 个视图，两分钟未收到读取请求就释放对应视图。旧版客户端仍可用 `initialize`。
+
+Managed providers share a 750 ms pane map for the same checkout, Codex data root and tmux socket. Queued frames share a single 30 ms wait for a slow refresh. A Git status for the same real directory is reusable for 3.5 seconds. Otherwise one reader checks HEAD without scanning the worktree. The embedded provider queries its own branch.
+
+同一安装目录、Codex 数据目录和 tmux 服务下的原生底栏共享 750 毫秒内的窗格信息。刷新较慢时，同一进程排队的请求合计最多等 30 毫秒。同一实际目录可复用 3.5 秒内的 Git 状态，缺失时由一个进程查询 HEAD，无需扫描工作区。独立启动的内嵌底栏单独查询分支。
 
 <a id="hot-switch"></a>
 ## Switch a running HUD / 运行中切换

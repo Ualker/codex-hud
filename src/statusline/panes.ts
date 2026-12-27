@@ -76,7 +76,7 @@ export async function listPanes(socket: string): Promise<Pane[]> {
   return parsePanes(stdout);
 }
 
-// One asynchronous tmux inventory per server per second, shared by MCP workers.
+// One asynchronous tmux inventory per socket and TTL, shared by MCP workers.
 // Cache only routing information. No screen contents, paths or conversation text.
 export type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style'>;
 const routeTtlMs = 750;
@@ -93,16 +93,29 @@ export function paneRoutes(socket: string) {
   { ttlMs: routeTtlMs, staleAfterMs: 3500, errorRetryMs: 250 });
 }
 
+// All frames on this connection share one grace period per in-flight lookup.
+// Otherwise a stalled tmux would cost another 30 ms for each queued thread.
+const gracePeriods = new WeakMap<Promise<Route[]>, Promise<void>>();
+async function waitForResize(refresh: Promise<Route[]>) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([refresh, new Promise<void>(resolve => { timer = setTimeout(resolve, 30); })]);
+  } finally { clearTimeout(timer); }
+}
+
 // An idle Codex can wait a whole redraw interval before asking again. Use
 // a just-finished resize on this frame, but never wait out a stuck tmux call.
 export async function routeForFrame(routes: AsyncSnapshotCache<Route[]>, thread: string): Promise<Route | undefined> {
   const last = routes.getHealth().lastSuccessAt?.getTime();
   const age = last ? Date.now() - last : Infinity;
   if (age < 0 || age >= routeTtlMs) {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([routes.refresh(), new Promise<void>(resolve => { timer = setTimeout(resolve, 30); })]);
-    } finally { clearTimeout(timer); }
+    const refresh = routes.refresh();
+    let grace = gracePeriods.get(refresh);
+    if (!grace) {
+      grace = waitForResize(refresh);
+      gracePeriods.set(refresh, grace);
+    }
+    await grace;
   }
   return routes.getHealth().status === 'fresh' ? routes.get().find(p => p.thread === thread) : undefined;
 }

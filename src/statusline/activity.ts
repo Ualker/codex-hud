@@ -17,22 +17,9 @@ export interface Activity {
   startedAt?: number;
 }
 
-/** Keep one cursor per displayed thread. A late read from a previous thread
- * can finish, but can never advance the next thread's cursor or agent tree. */
-export class ActivityTracker {
-  private current?: { id: string; read: () => Promise<Activity> };
-
-  async read(threadId: string): Promise<Activity> {
-    if (!validThreadId(threadId)) {
-      this.current = undefined;
-      return {};
-    }
-    if (this.current?.id !== threadId) this.current = { id: threadId, read: readerFor(threadId) };
-    return this.current.read();
-  }
-}
-
-function readerFor(threadId: string): () => Promise<Activity> {
+/** One cursor per view. Late reads can only advance this thread's parser. */
+export function createActivityReader(threadId: string): () => Promise<Activity> {
+  if (!validThreadId(threadId)) return async () => ({});
   const parser = new RolloutParser(1, true);
   const agents = new AgentActivityCollector({
     inactivityTimeoutMs: parseAgentInactivityTimeoutMs(process.env[AGENT_INACTIVITY_TIMEOUT_ENV]),

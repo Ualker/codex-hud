@@ -1,29 +1,11 @@
 import { once } from 'node:events';
-import { BRANCH_TTL_MS, footerBranch } from '../collectors/git.js';
 import { closeSync, constants, openSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
-import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import { WriteStream } from 'node:tty';
-import { isRecord } from '../protocol/tool-call.js';
-import { terminalStyle } from '../render/colors.js';
-import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
-import { ActivityTracker, type Activity } from './activity.js';
 import { Popup } from './details.js';
-import { paneRoutes, routeForFrame, type Route } from './panes.js';
-import { providerBuild } from './registration.js';
-import { renderStatusline, toUiTree } from './render.js';
-import { OutputRate, type Reading, type Snapshot } from './snapshot.js';
-
-const uri = 'ui://codex-hud/footer';
-const version: string = createRequire(import.meta.url)('../../package.json').version;
-const resource = { name: 'Codex HUD', mimeType: 'application/json', uri };
-const tool = {
-  name: 'statusline', title: resource.name,
-  description: 'Display the active Codex thread in the terminal footer.',
-  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  _meta: { 'openai/ui': { entrypoints: [{ type: 'statusline', resourceUri: uri }] } },
-};
+import { respond } from './mcp.js';
+import { paneRoutes } from './panes.js';
+import { FooterViews } from './views.js';
 
 // MCP stdio is piped. In embedded mode the controlling tty is the actual
 // Codex pane. Keep one handle for the lifetime of this process.
@@ -61,115 +43,12 @@ function report(source: string) {
 }
 
 const details = process.argv.includes('--popup');
-let popup: Popup | undefined;
-let popupOwner: number | undefined;
 
-class Thread {
-  private wasIdle = false;
-  private readonly rate = new OutputRate();
-  private readonly activity: AsyncSnapshotCache<Activity>;
-  private readonly git: AsyncSnapshotCache<string | undefined>;
-
-  constructor(readonly id: string, readonly cwd: string) {
-    const tracker = new ActivityTracker();
-    this.activity = new AsyncSnapshotCache<Activity>({}, () => tracker.read(id), { ttlMs: 200, staleAfterMs: 6000, errorRetryMs: 3000 });
-    this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => footerBranch(cwd, !!routes), { ttlMs: BRANCH_TTL_MS });
-  }
-
-  render(snapshot: Snapshot, route?: Route) {
-    // Respond from the current snapshot immediately. Slow reads never hold
-    // the MCP request open or populate another thread's cache.
-    const now = Date.now();
-    const idle = snapshot.thread.agent.state === 'ready';
-    const health = this.activity.getHealth();
-    const transition = idle !== this.wasIdle;
-    this.wasIdle = idle;
-    if (transition || !idle || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || this.activity.get().agents?.length) {
-      void this.activity.refresh(transition).catch(() => report('thread history'));
-    }
-    void this.git.refresh().catch(() => report('Git branch'));
-    const current = health.status === 'fresh' ? this.activity.get() : {};
-    const data: Reading = {
-      ...current, now, tps: this.rate.update(snapshot.thread, now),
-      branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
-    };
-    if (details) {
-      const owner = routes ? route?.tui : process.ppid;
-      try {
-        if (owner !== popupOwner) {
-          popup?.close();
-          popupOwner = owner;
-          popup = owner ? new Popup(undefined, owner) : undefined;
-        }
-        const visible = route?.hideTitles ? { ...snapshot, thread: { ...snapshot.thread, name: undefined } } : snapshot;
-        data.details = popup?.publish(visible, data, route?.style?.chinese);
-      }
-      catch { report('details popup'); }
-    }
-    const columns = routes ? (route ? Math.max(1, route.width - 4) : 32) : footerWidth();
-    return toUiTree(renderStatusline(snapshot, data, columns, route?.style ?? terminalStyle));
-  }
-}
-
-let active: Thread | undefined;
-function isSnapshot(value: unknown): value is Snapshot {
-  if (!isRecord(value) || !isRecord(value.thread)) return false;
-  const { id, agent, model, workspace, usage } = value.thread;
-  return typeof id === 'string' && !!id && isRecord(agent) && typeof agent.state === 'string' &&
-    ['starting', 'thinking', 'working', 'waiting', 'ready'].includes(agent.state) &&
-    isRecord(model) && typeof model.display_name === 'string' && isRecord(workspace) &&
-    typeof workspace.cwd === 'string' && isAbsolute(workspace.cwd) && !workspace.cwd.includes('\0') &&
-    isRecord(usage) && isRecord(usage.context) &&
-    (value.account == null || (isRecord(value.account) && (value.account.rate_limits == null ||
-      (Array.isArray(value.account.rate_limits) && value.account.rate_limits.every(isRecord)))));
-}
-
-const invalid = { error: { code: -32602, message: 'Invalid statusline parameters' } };
-async function dispatch(method: string, params: Record<string, unknown>) {
-  switch (method) {
-    case 'initialize':
-      return { result: { protocolVersion: params.protocolVersion, capabilities: { resources: {}, tools: {} },
-        serverInfo: { name: 'codex-hud', version } } };
-    case 'ping': return { result: {} };
-    case 'tools/list': return { result: { tools: [tool] } };
-    case 'tools/call':
-      return params.name === tool.name
-        ? { result: { content: [{ type: 'text', text: 'Select Codex HUD in /statusline.' }] } } : invalid;
-    case 'resources/list': return { result: { resources: [resource] } };
-    case 'resources/templates/list': return { result: { resourceTemplates: [] } };
-    case 'resources/read': {
-      // Probe the exact loaded thread without publishing a synthetic snapshot.
-      if (params.uri === 'ui://codex-hud/ready' && socket && providerBuild) {
-        return { result: { contents: [{ uri: params.uri, text: providerBuild }] } };
-      }
-      if (params.uri !== uri || !isRecord(params._meta)) return invalid;
-      const state = params._meta['com.openai/codex-statusline-state'];
-      if (!isSnapshot(state)) return invalid;
-      const { id, workspace } = state.thread;
-      if (!active || active.id !== id || active.cwd !== workspace.cwd) active = new Thread(id, workspace.cwd);
-      const route = routes && await routeForFrame(routes, id).catch(() => {
-        report('tmux pane map');
-        return undefined;
-      });
-      const content = JSON.stringify(active.render(state, route));
-      return { result: { contents: [{ uri, mimeType: resource.mimeType, text: content }] } };
-    }
-    default: return { error: { code: -32601, message: 'Method not found' } };
-  }
-}
-
-async function respond(line: string) {
-  let request: unknown;
-  try { request = JSON.parse(line); }
-  catch { return { id: null, error: { code: -32700, message: 'Parse error' } }; }
-  if (!isRecord(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
-    return { id: null, error: { code: -32600, message: 'Invalid request' } };
-  }
-  const { id, method, params } = request;
-  if (id == null) return; // Notification
-  try { return { id, ...await dispatch(method, isRecord(params) ? params : {}) }; }
-  catch { return { id, error: { code: -32603, message: 'Cannot render statusline' } }; }
-}
+const views = new FooterViews({
+  routes, width: footerWidth, report,
+  popup: details ? owner => new Popup(undefined, owner) : undefined,
+});
+const render = views.render.bind(views);
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 process.stdout.on('error', error => {
@@ -177,7 +56,7 @@ process.stdout.on('error', error => {
   throw error;
 });
 if (details) {
-  process.on('exit', () => popup?.close());
+  process.on('exit', () => views.close());
   process.on('SIGTERM', () => process.exit(0));
   process.on('SIGINT', () => process.exit(0));
 }
@@ -185,7 +64,7 @@ if (details) {
 // readline can deliver an entire buffered chunk after pause(). Consume the
 // next message only after stdout drains, even during a burst of requests.
 for await (const line of input) {
-  const response = await respond(line);
+  const response = await respond(line, !!socket, render);
   if (response && !process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...response }) + '\n')) {
     await once(process.stdout, 'drain');
   }
