@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # codex-hud - Wrapper script for Codex CLI with HUD display
-# Launches Codex in a tmux session with a status bar pane
+# Launches Codex with a tmux companion pane or an opt-in native footer.
 #
 # Environment variables:
 #   CODEX_HUD_POSITION - HUD pane position: bottom (default), top
@@ -1351,6 +1351,40 @@ has_passthrough_command() {
     return 1
 }
 
+# Add the native MCP footer only to this interactive invocation. The embedded
+# app server shares this pane's controlling tty, including after a resize.
+native_statusline() {
+    local node_bin override popup="" arg skip=0
+    local mode=(--no-daemon)
+    node_bin=$(type -P node) || error "Node.js 20.19+ is required for the native status line."
+    node_version_supported || error "Node.js 20.19+ is required for the native status line."
+    build_hud
+    [[ -f "$HUD_DIR/dist/statusline/server.js" ]] || error "Build the native status line with npm run build."
+    if [[ -n "${TMUX:-}" ]] && tmux list-keys -T prefix 2>/dev/null | grep -Eq 'prefix +S +.*codex-statusline --watch'; then
+        popup=--popup
+    fi
+    for arg in "$@"; do
+        if [[ "$skip" == 1 ]]; then skip=0; continue; fi
+        if codex_option_takes_value "$arg"; then skip=1; continue; fi
+        case "$arg" in
+            --) break ;;
+            --no-daemon) mode=() ;;
+        esac
+    done
+    # TOML basic strings use the same path escaping as JSON. Avoid evaluating
+    # a shell command or writing the user's config, even for quoted paths.
+    override=$("$node_bin" -e '
+        const args = process.argv.slice(1).filter(Boolean);
+        const env = ["CODEX_HOME", "CODEX_SESSIONS_PATH", "CODEX_HUD_LANG", "CODEX_HUD_ASCII",
+            "CODEX_HUD_HIDE_TITLES", "CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS", "NO_COLOR", "TERM"];
+        console.log("mcp_servers.codex-hud={command=" + JSON.stringify(process.execPath) +
+            ",args=" + JSON.stringify(args) + ",env_vars=" + JSON.stringify(env) + "}");
+    ' -- "$HUD_DIR/dist/statusline/server.js" "$popup") || return 1
+    exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+        "$CODEX_CLI_PATH" "${mode[@]}" -c "$override" -c 'tui.alternate_screen="always"' \
+        -c 'tui.status_line_provider={server="codex-hud",tool="statusline"}' "$@"
+}
+
 # Main function
 main() {
     local codex_args=("$@")
@@ -1489,6 +1523,7 @@ codex-hud - Codex CLI with HUD display
 Usage: codex-hud [options] [codex options...]
 
   --label NAME         Short session title (also in overview)
+  --native             First option. Use the native full-screen MCP footer in this terminal
   --layout PRESET      standard or coexist (press c to switch)
   --tmux-style STYLE   default, blue-purple, or blue-purple-light for this session
   --doctor --json      Structured live diagnostics
@@ -2306,6 +2341,12 @@ fi
 
 # Check for special flags first
 case "${1:-}" in
+    --native)
+        shift
+        if has_passthrough_command "$@"; then main "$@"; exit $?; fi
+        resolve_codex_cli
+        native_statusline "$@"
+        ;;
     -h|--help)
         show_help
         exit 0

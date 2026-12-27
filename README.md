@@ -31,6 +31,14 @@ CODEX_HUD_LANG=zh codex-hud --new-session
 
 The HUD defaults to English. Interactive launches open a tmux split. Commands such as `codex exec` and `codex --version` keep their stdout and exit status. Use `codex help` for the CLI and `codex-hud --help` for wrapper options.
 
+## Use the native Codex footer
+
+Run `codex-hud --native` or `codex-hud --native resume`. With this repository's shell aliases, `codex --native` works too. Put `--native` first. The launcher selects the MCP footer for this invocation in the current terminal. It leaves `config.toml` and existing tmux panes alone. An ordinary `codex` launch keeps its usual behavior.
+
+![Native footer with wide, split and idle layouts using sample data](./doc/fig/native.svg)
+
+The footer uses up to three rows during work and two when the thread and its agents are idle. On narrow terminals it favors the model, state, context used and quota remaining. Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).
+
 ## Find a task and act on it
 
 Single view shows the task, model, directory, Git, context usage, tools and quota. Short panes keep exits, approvals, questions, failures and exhausted limits visible. Press `i` for the last five recorded tool failures, turn timing, recent binding changes, setting sources and collector health. Tool time counts overlapping calls once. Approval time covers waits observed by this HUD and can overlap tool time.

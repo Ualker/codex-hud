@@ -48,6 +48,7 @@ Use the same fixture, Node version and host load for both builds. Report wall ti
 | Area | Files |
 | --- | --- |
 | Boot, management, installation | `bin/codex-hud`, `bin/lib/`, `install.sh`, `uninstall.sh` |
+| Native MCP footer, measurements, activity and popup | `src/statusline/`, `tests/fixtures/statusline.mjs`, `tests/unit/test-statusline*.mjs`, `tests/integration/test-statusline.mjs` |
 | Ownership and history | `src/collectors/session-finder.ts`, `codex-daemon.ts`, `database-ledger.ts` |
 | Log records and agents | `src/protocol/`, `src/collectors/rollout.ts`, `agent-activity.ts`, `agent-jsonl-worker.ts` |
 | Scheduling and file changes | `src/index.ts`, `src/utils/idle-policy.ts`, `src/collectors/file-watcher.ts` |

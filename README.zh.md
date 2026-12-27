@@ -31,6 +31,14 @@ codex-hud --layout coexist --new-session
 
 默认界面为英文。交互式 Codex 使用 HUD，`codex exec`、`codex --version` 等指令保持原有标准输出和退出码。`codex help` 查看 Codex 帮助，`codex-hud --help` 查看启动器选项。
 
+## 在 Codex 输入框下显示 HUD
+
+运行 `CODEX_HUD_LANG=zh codex-hud --native`，或用 `codex-hud --native resume` 恢复会话。安装了本仓库别名时，也可以用 `codex --native`。把 `--native` 放在最前面。它只对本次启动启用原生 MCP 状态栏，不改 `config.toml`，也不创建 tmux 分屏。下次直接运行 `codex` 就回到原来的启动方式。
+
+![原生底栏的宽屏、窄屏与空闲布局，使用示例数据](./doc/fig/native-zh.svg)
+
+工作时最多三行，空闲且没有活跃子代理时收成两行。窗口变窄时优先保留模型、状态、上下文用量和剩余额度。使用 Nerd Font 可以看到完整图标。图标显示成方框时，用 `CODEX_HUD_ASCII=1 codex-hud --native`。底栏显示详情提示时，按 tmux 前缀再按 `Shift+S` 查看。详见[数据来源和快捷键条件](./docs/CONFIGURATION.md)。
+
 ## 看进度，处理待办
 
 单会话显示任务、模型、目录、Git、上下文、工具和额度。窄窗优先保留退出、审批、待答、失败及额度耗尽等状态。按 `i` 可查最近 5 条工具失败、回合耗时、归属变化、配置来源和采集健康。并行工具重叠的时间只算一次。审批只统计当前 HUD 观察到的等待，可能与工具耗时重叠。

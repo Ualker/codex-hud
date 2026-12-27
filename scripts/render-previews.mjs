@@ -71,6 +71,10 @@ function preview(name, title, value, columns = 140, rows = 6, light = false) {
     invalidateRenderedFrame();
     renderToStdout(value);
   } finally { process.stdout.write = write; }
+  writePreview(name, title, raw, columns, rows, light);
+}
+
+function writePreview(name, title, raw, columns, rows, light = false) {
   raw = raw.replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, ''); // terminal hyperlinks
   raw = raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, (sequence) => sequence.endsWith('m') ? sequence : '');
   const cell = 8.4;
@@ -90,7 +94,8 @@ function preview(name, title, value, columns = 140, rows = 6, light = false) {
   };
   for (const [row, line] of raw.split('\n').entries()) {
     let x = 20, color = foreground, bgColor = '', opacity = 1, weight = 400, underline = false, inverse = false;
-    for (const segment of line.split(/(\x1b\[[\d;]*m)/)) {
+    const parts = name.startsWith('native') ? /(\x1b\[[\d;]*m|[]|▮+)/ : /(\x1b\[[\d;]*m)/;
+    for (const segment of line.split(parts)) {
       if (segment.startsWith('\x1b[')) {
         const codes = segment.slice(2, -1).split(';').map(Number);
         for (let i = 0; i < codes.length; i++) {
@@ -124,7 +129,12 @@ function preview(name, title, value, columns = 140, rows = 6, light = false) {
         // spaces despite xml:space. Honor bold so the fixture matches the HUD.
         if (inverse) body += `<rect x="${x}" y="${61 + row * 23}" width="${length}" height="23" fill="${color}"/>`;
         else if (bgColor) body += `<rect x="${x}" y="${61 + row * 23}" width="${length}" height="23" fill="${bgColor}"/>`;
-        body += `<text x="${x}" y="${78 + row * 23}" fill="${inverse ? background : color}" opacity="${opacity}" font-weight="${weight}" text-decoration="${underline ? 'underline' : 'none'}" textLength="${length}" lengthAdjust="spacingAndGlyphs">${escape(segment).replaceAll(' ', '&#160;')}</text>`;
+        // Browsers often lack a Powerline font. Draw its four private-use
+        // glyphs on the same terminal cell grid as the text.
+        const y = 61 + row * 23;
+        const shape = nativeGlyph(segment, cell);
+        if (shape) body += `<path transform="translate(${x} ${y})" d="${shape}" fill="${color}"/>`;
+        else body += `<text x="${x}" y="${78 + row * 23}" fill="${inverse ? background : color}" opacity="${opacity}" font-weight="${weight}" text-decoration="${underline ? 'underline' : 'none'}" textLength="${length}" lengthAdjust="spacingAndGlyphs">${escape(segment).replaceAll(' ', '&#160;')}</text>`;
         x += length;
       }
     }
@@ -195,5 +205,40 @@ preview('agents', 'Codex HUD / agent tree', { ...data, agentPage: 0, agentActivi
       elapsedStartedAt: ago(30), lastActivityAt: ago(4), lastAction: 'tool-call', toolName: 'exec_command' },
   ],
 } }, 92, 5);
+
+function nativeGlyph(segment, cell) {
+  if (segment === '') return `M0 0h${cell}L0 23Z`;
+  if (segment === '') return `M0 0L${cell} 11.5 0 23Z`;
+  if (segment === '') return 'M-1 7h4l2 2h5v8H-1Z';
+  if (segment === '') return 'M1 6h2v7l4-3V7h2v4l-6 4v3H1ZM0 5h4v4H0ZM6 5h4v4H6ZM0 15h4v4H0Z';
+  if (/^▮+$/.test(segment)) return Array.from(segment, (_, i) => `M${i * cell + 0.6} 7h${cell - 1.2}v10h-${cell - 1.2}Z`).join('');
+}
+
+// Use the actual footer's layout decisions and colors, including the idle
+// collapse. These are offline examples, with no dependency on a local login.
+const { renderStatusline } = await import('../dist/statusline/render.js');
+const { statuslineFixture } = await import('../tests/fixtures/statusline.mjs');
+const { state, data: stats } = statuslineFixture();
+const idle = structuredClone(state);
+idle.thread.agent.state = 'ready';
+idle.thread.usage.context = { used_percentage: 22, used_tokens: 110000, context_window_size: 500000 };
+const wide = renderStatusline(state, stats, 96);
+const left = renderStatusline(state, stats, 44);
+const right = renderStatusline(idle, { now: stats.now, branch: 'dev', details: true }, 44);
+function paint({ value, color, background, bold }) {
+  const rgb = hex => hex.slice(1).match(/../g).map(s => parseInt(s, 16)).join(';');
+  const codes = [0];
+  if (bold) codes.push(1);
+  if (color) codes.push('38;2;' + rgb(color));
+  if (background) codes.push('48;2;' + rgb(background));
+  return '\x1b[' + codes.join(';') + 'm' + value;
+}
+const split = left.map((line, i) => {
+  const size = line.reduce((n, c) => n + visualLength(c.value), 0);
+  return [...line, { value: ' '.repeat(47 - size) + '│   ', color: '#495163' }, ...(right[i] ?? [])];
+});
+const frame = [...wide, [{ value: '─'.repeat(96), color: '#30363D' }], ...split];
+writePreview(chinese ? 'native-zh' : 'native', chinese ? 'Codex HUD / 原生状态栏 / 宽屏与分屏示例' :
+  'Codex HUD / native status line / wide and split examples', frame.map(row => row.map(paint).join('')).join('\n'), 96, frame.length);
 
 if (!chinese) execFileSync(process.execPath, [...process.argv.slice(1), '--zh'], { stdio: 'inherit' });
