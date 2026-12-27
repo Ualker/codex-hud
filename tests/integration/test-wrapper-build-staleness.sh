@@ -20,12 +20,14 @@ mkdir -p "$TEMP_ROOT/scripts"
 cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/build.mjs" "$ROOT_DIR/scripts/build-identity.mjs" "$ROOT_DIR/scripts/build-identity.d.mts" \
   "$ROOT_DIR/scripts/shell-rc.sh" "$ROOT_DIR/scripts/runtime-dependencies.mjs" "$TEMP_ROOT/scripts/"
 cp "$ROOT_DIR/install.sh" "$TEMP_ROOT/"
-touch "$TEMP_ROOT/node_modules/.package-lock.json"
 cp "$ROOT_DIR/package.json" "$TEMP_ROOT/package.json"
 cp "$ROOT_DIR/package-lock.json" "$TEMP_ROOT/package-lock.json"
-for dep in typescript @types chokidar @iarna; do
-  ln -s "$ROOT_DIR/node_modules/$dep" "$TEMP_ROOT/node_modules/$dep"
-done
+# Exercise adoption of a complete install without the HUD's own stamp.
+# Hard-coded package lists can silently miss a new runtime import.
+ln -s "$ROOT_DIR"/node_modules/* "$TEMP_ROOT/node_modules/"
+if [[ -f "$ROOT_DIR/node_modules/.package-lock.json" ]]; then
+  cp "$ROOT_DIR/node_modules/.package-lock.json" "$TEMP_ROOT/node_modules/"
+fi
 cp "$ROOT_DIR/tsconfig.json" "$TEMP_ROOT/tsconfig.json"
 : > "$TEMP_ROOT/src/index.ts"
 echo "console.log('0123456789abcdef')" > "$TEMP_ROOT/src/namespace.ts"
@@ -44,6 +46,9 @@ cat > "$FAKE_BIN_DIR/node" <<'FAKE'
 #!/usr/bin/env bash
 if [[ "${1:-}" == */dist/namespace.js || "${1:-}" == */scripts/build.mjs ]]; then
   echo "$*" >> "$HUD_TEST_LAUNCH_LOG"
+  exec "$HUD_TEST_REAL_NODE" "$@"
+fi
+if [[ "${1:-}" == */scripts/runtime-dependencies.mjs ]]; then
   exec "$HUD_TEST_REAL_NODE" "$@"
 fi
 if [[ "${1:-}" == "--version" ]]; then
@@ -101,7 +106,12 @@ export TMUX_REJECT_TARGET_0="1"
 # A normal launch now shares one process for both check and namespace.
 : > "$HUD_TEST_LAUNCH_LOG"
 "$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
-[[ "$(wc -l < "$HUD_TEST_LAUNCH_LOG")" -eq 1 ]]
+# Bash 3.2 does not reliably apply errexit to a bare [[ ... ]].
+if [[ "$(wc -l < "$HUD_TEST_LAUNCH_LOG")" -ne 1 ]]; then
+  echo "expected one build and namespace probe on warm launch" >&2
+  cat "$HUD_TEST_LAUNCH_LOG" "$TEMP_ROOT/wrapper.log" >&2
+  exit 1
+fi
 grep -q 'build.mjs check .* --namespace' "$HUD_TEST_LAUNCH_LOG"
 
 echo 'export const changed = true;' > "$TEMP_ROOT/src/collectors/session-finder.ts"
@@ -118,6 +128,6 @@ if ! grep -q '^npm run build$' "$npm_log"; then
 fi
 grep -q 'changed' "$TEMP_ROOT/dist/collectors/session-finder.js"
 "$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
-[[ "$(grep -c '^npm run build$' "$npm_log")" == 1 ]]
+[[ "$(grep -c '^npm run build$' "$npm_log")" == 1 ]] || { echo "expected exactly one rebuild" >&2; exit 1; }
 
 echo "test-wrapper-build-staleness: PASS"
