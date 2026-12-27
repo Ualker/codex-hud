@@ -96,6 +96,39 @@ try {
   assert.match(JSON.stringify(idle), /Ready/);
   assert.doesNotMatch(JSON.stringify(idle), /GPT-6|Cache|5h|7d|tok\/s|Working/);
   assert.deepEqual(responses.at(-1).result, {});
+
+  // A daemon can pool this process. Discovery is stateless, and neither
+  // resource reads nor a previous client's protocol version may be reused.
+  const version = '2026-07-28';
+  const protocol = 'io.modelcontextprotocol/protocolVersion';
+  const meta = { [protocol]: version };
+  const modern = [
+    msg(1, 'server/discover'), msg(2, 'tools/list', { _meta: meta }),
+    msg(3, 'resources/templates/list', { _meta: meta }),
+    msg(4, 'resources/read', { uri, _meta: { ...meta, 'com.openai/codex-statusline-state': state } }),
+    msg(5, 'resources/read', { uri, _meta: meta }),
+    msg(6, 'ping', { _meta: { [protocol]: 'unsupported' } }),
+    msg(7, 'tools/list', { _meta: { [protocol]: false } }),
+    msg(8, 'tools/list'), read(9, next),
+  ].join('\n') + '\n';
+  const replies = invoke(process.execPath, [script], { input: modern }).split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(replies.map(r => r.id), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  for (const { result } of replies.slice(0, 4)) {
+    assert.equal(result.resultType, 'complete');
+    assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].name, 'codex-hud');
+    assert.equal(result.cacheScope, 'private');
+  }
+  const discovery = replies[0].result;
+  assert.deepEqual(discovery.supportedVersions, [version]);
+  assert.deepEqual(discovery.capabilities, responses[0].result.capabilities);
+  assert.deepEqual(replies[1].result.tools, responses[1].result.tools);
+  assert.deepEqual(replies[2].result.resourceTemplates, []);
+  assert.equal(replies[3].result.ttlMs, 0);
+  assert.match(replies[3].result.contents[0].text, /GPT-6/);
+  assert.deepEqual(replies.slice(4, 7).map(r => r.error.code), [-32602, -32022, -32602]);
+  assert.deepEqual(replies[5].error.data, { supported: [version], requested: 'unsupported' });
+  assert.deepEqual(replies[7].result, responses[1].result);
+  assert.deepEqual(replies[8].result, responses[10].result);
   console.log('test-statusline: PASS (launcher, provider discovery, protocol errors, thread switch)');
 } finally {
   rmSync(home, { recursive: true, force: true });

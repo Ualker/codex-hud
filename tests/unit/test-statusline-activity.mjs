@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ActivityTracker } from '../../dist/statusline/activity.js';
+import { createActivityReader } from '../../dist/statusline/activity.js';
 import { RolloutParser } from '../../dist/collectors/rollout.js';
 import { dateDirectory } from '../../dist/collectors/rollout-discovery.js';
 import { releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
@@ -27,10 +27,10 @@ const event = payload => ({ type: 'event_msg', timestamp: at(2), payload });
 const start = (turnId, sec) => taskStarted({ turnId, timestamp: at(sec), startedAt: base + sec });
 const end = (turnId, sec) => taskComplete({ turnId, timestamp: at(sec), completedAt: base + sec });
 const append = (id, ...rows) => fs.appendFileSync(file(id), rows.map(r => JSON.stringify(r) + '\n').join(''));
-const tracker = new ActivityTracker();
+const readRoot = createActivityReader(root);
 try {
   fs.mkdirSync(dir, { recursive: true });
-  assert.deepEqual(await tracker.read(root), {}, 'no data before the exact rollout exists');
+  assert.deepEqual(await readRoot(), {}, 'no data before the exact rollout exists');
   const spawn = { parent_thread_id: root, agent_path: '/root/review' };
   append(kid, canonicalSessionMeta({ id: kid, timestamp: at(1), source: { subagent: { thread_spawn: spawn } } }),
     start('child', 2));
@@ -47,7 +47,7 @@ try {
     item({ type: 'custom_tool_call', call_id: 'c2', name: 'exec', input: 'await tools.mcp__git__status({})' }),
     item({ type: 'custom_tool_call_output', call_id: 'c2', output: 'Script completed' }));
   const expected = { agents: ['review'], plan: { done: 1, total: 2 }, mcps: 2, skills: 1, startedAt: (base + 1) * 1000 };
-  assert.deepEqual(await tracker.read(root), expected);
+  assert.deepEqual(await readRoot(), expected);
   const standard = new RolloutParser();
   standard.setRolloutPath(file(root), root);
   assert.equal((await standard.parse()).observed, undefined, 'pane collectors do not retain footer counters');
@@ -63,7 +63,7 @@ try {
     } }),
     item({ type: 'custom_tool_call_output', call_id: 'script', output: 'Script completed' }),
     event({ type: 'mcp_tool_call_begin', turn_id: 'first', call_id: 'c3', invocation: { server: 'docs', tool: 'read' } }));
-  assert.deepEqual(await tracker.read(root), { ...expected, skills: 3 }, 'counts survive eviction from recent calls');
+  assert.deepEqual(await readRoot(), { ...expected, skills: 3 }, 'counts survive eviction from recent calls');
 
   append(kid, end('child', 5));
   const complete = end('first', 6);
@@ -71,14 +71,14 @@ try {
   append(root, { ...event({ type: 'plan_update', turn_id: 'first',
     plan: [{ step: 'last', status: 'completed' }] }), timestamp: at(6) },
     complete);
-  assert.deepEqual(await tracker.read(root), { ttftMs: 1220 }, 'finished work clears counters and the timer');
+  assert.deepEqual(await readRoot(), { ttftMs: 1220 }, 'finished work clears counters and the timer');
   append(root, start('second', 6),
     event({ type: 'mcp_tool_call_end', turn_id: 'first', call_id: 'late', invocation: { server: 'late', tool: 'test' } }));
-  assert.deepEqual(await tracker.read(root), { ttftMs: 1220, startedAt: (base + 6) * 1000 }, 'the new turn gets its own timer');
+  assert.deepEqual(await readRoot(), { ttftMs: 1220, startedAt: (base + 6) * 1000 }, 'the new turn gets its own timer');
   const noTime = end('second', 10);
   noTime.payload.time_to_first_token_ms = -1;
   append(root, noTime);
-  assert.deepEqual(await tracker.read(root), {}, 'no synthetic latency or throughput');
+  assert.deepEqual(await readRoot(), {}, 'no synthetic latency or throughput');
 
   // A cold resume can sit far outside the directory lookup horizon.
   const old = path.join(sessions, '2020', '01', '01');
@@ -88,28 +88,28 @@ try {
   const db = path.join(home, 'state_5.sqlite');
   executeSql(db, "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT); INSERT INTO threads VALUES ('" +
     other + "', '" + file(other, old).replaceAll("'", "''") + "');");
-  const pair = await Promise.all([tracker.read(other), tracker.read(root)]);
+  const pair = await Promise.all([createActivityReader(other)(), readRoot()]);
   assert.deepEqual(pair, [{ ttftMs: 1220 }, {}], 'overlapping lookups never share state');
-  assert.deepEqual(await tracker.read('invalid'), {});
+  assert.deepEqual(await createActivityReader('invalid')(), {});
   const isolated = path.join(home, 'isolated');
   fs.mkdirSync(isolated);
   process.env.CODEX_SESSIONS_PATH = isolated;
-  assert.deepEqual(await tracker.read(other), {}, 'foreign index path is outside the selected namespace');
+  assert.deepEqual(await createActivityReader(other)(), {}, 'foreign index path is outside the selected namespace');
   delete process.env.CODEX_SESSIONS_PATH;
-  assert.deepEqual(await tracker.read(root), {});
+  assert.deepEqual(await readRoot(), {});
   fs.writeFileSync(file(root), JSON.stringify(canonicalSessionMeta({ id: other })) + '\n');
   append(root, start('first', 1), complete);
-  assert.deepEqual(await tracker.read(root), {}, 'same path but foreign session_meta');
+  assert.deepEqual(await readRoot(), {}, 'same path but foreign session_meta');
   fs.writeFileSync(file(root), '');
   append(root, canonicalSessionMeta({ id: root }), start('first', 1), complete);
-  assert.deepEqual(await tracker.read(root), { ttftMs: 1220 }, 'rebind after repair');
+  assert.deepEqual(await readRoot(), { ttftMs: 1220 }, 'rebind after repair');
   fs.unlinkSync(file(root));
-  assert.deepEqual(await tracker.read(root), {}, 'a disappeared file cannot leave stale metrics');
+  assert.deepEqual(await readRoot(), {}, 'a disappeared file cannot leave stale metrics');
   const outside = file(root, home);
   fs.writeFileSync(outside, [canonicalSessionMeta({ id: root }), start('first', 1), complete]
     .map(r => JSON.stringify(r) + '\n').join(''));
   fs.symlinkSync(outside, file(root));
-  assert.deepEqual(await tracker.read(root), {}, 'the default root also rejects a symlink to an outside rollout');
+  assert.deepEqual(await readRoot(), {}, 'the default root also rejects a symlink to an outside rollout');
 } finally {
   await releaseIdleSqliteWorker();
   cleanupAgentTestRoot(home);

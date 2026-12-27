@@ -1,0 +1,110 @@
+// Exercise interleaved requests to one provider with real popup files and
+// independent rollout cursors. Keep every path, including Details, private.
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { statuslineFixture } from '../fixtures/statusline.mjs';
+import { canonicalSessionMeta, cleanupAgentTestRoot, makeAgentTestRoot, taskStarted } from '../helpers/agent-rollout-fixture.mjs';
+
+const home = realpathSync(makeAgentTestRoot());
+const dir = join(home, 'details');
+Object.assign(process.env, { HOME: home, CODEX_HOME: home, XDG_STATE_HOME: home, XDG_CACHE_HOME: home,
+  PATH: home + ':' + process.env.PATH });
+for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'CODEX_HUD_HIDE_TITLES', 'CODEX_SESSIONS_PATH']) delete process.env[key];
+const { dateDirectory } = await import('../../dist/collectors/rollout-discovery.js');
+const { releaseIdleSqliteWorker } = await import('../../dist/collectors/sqlite.js');
+const { AsyncSnapshotCache } = await import('../../dist/utils/async-snapshot-cache.js');
+const { FooterViews } = await import('../../dist/statusline/views.js');
+const { Popup } = await import('../../dist/statusline/details.js');
+const warnings = [], panes = [];
+const routes = new AsyncSnapshotCache([], async () => panes.slice(), { ttlMs: 750 });
+const options = { width: () => 100, report: source => warnings.push(source), popup: owner => new Popup(dir, owner) };
+const shared = new FooterViews({ ...options, routes });
+const embedded = new FooterViews(options);
+const file = (state, pid) => join(dir, state.thread.id + '.' + pid + '.json');
+const details = (state, pid) => JSON.parse(readFileSync(file(state, pid), 'utf8')).join('\n');
+
+try {
+  const now = Date.now(), stamp = new Date(now).toISOString();
+  const folder = dateDirectory(join(home, 'sessions'), new Date(now));
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(home, 'git'), '#!/bin/sh\necho "branch-${PWD##*/}"\n', { mode: 0o755 });
+  const make = (index, label, hideTitles) => {
+    const { state } = statuslineFixture(now);
+    const { thread } = state;
+    const id = thread.id = thread.id.slice(0, -1) + index;
+    thread.name = 'title-' + label;
+    thread.model.display_name = 'model-' + label;
+    thread.workspace.cwd = join(home, label);
+    mkdirSync(thread.workspace.cwd);
+    panes.push({ thread: id, tui: 100 + index, width: 116, hideTitles,
+      style: { color: false, ascii: true, chinese: hideTitles } });
+    const rows = [canonicalSessionMeta({ id, timestamp: stamp }),
+      taskStarted({ turnId: 't', timestamp: stamp, startedAt: Math.floor(now / 1000) })];
+    if (index === 1) rows.push({ type: 'event_msg', timestamp: stamp,
+      payload: { type: 'plan_update', turn_id: 't', plan: [{ step: 'one', status: 'completed' }] } });
+    writeFileSync(join(folder, 'rollout-2026-01-01T00-00-00-' + id + '.jsonl'),
+      rows.map(r => JSON.stringify(r) + '\n').join(''));
+    return state;
+  };
+  const a = make(1, 'alpha', true), b = make(2, 'beta', false);
+  b.account.rate_limits[0].primary_limit.used_percent = 95;
+  b.thread.usage.total.output_tokens = 50000;
+  await routes.refresh();
+  const draw = async () => {
+    const first = await shared.render(a);
+    const second = await shared.render(b);
+    assert.match(JSON.stringify(first), /model-alpha/);
+    assert.match(JSON.stringify(second), /model-beta/);
+    return [details(a, 101), details(b, 102)];
+  };
+  await draw();
+  await delay(300);
+  a.thread.usage.total.output_tokens += 60;
+  let [left, right] = await draw();
+  assert.match(left, /tok\/s  [0-9.]+/);
+  assert.doesNotMatch(right, /tok\/s/);
+  for (let i = 0; i < 80; i++) {
+    [left, right] = await draw();
+    if (left.includes('任务进度') && left.includes('branch-alpha') && right.includes('branch-beta')) break;
+    await delay(50);
+  }
+  assert.match(left, /任务进度  1\/1/);
+  assert.match(left, /分支  branch-alpha/);
+  assert.match(left, /5h 剩余  64%/);
+  assert.doesNotMatch(left, /title-|beta/);
+  assert.match(right, /Branch  branch-beta/);
+  assert.match(right, /5h left  5%/);
+  assert.match(right, /title-beta/);
+  assert.doesNotMatch(right, /alpha|tok\/s|Plan/);
+
+  a.thread.workspace.cwd = b.thread.workspace.cwd;
+  await shared.render(a);
+  assert.doesNotMatch(details(a, 101), /branch-alpha|tok\/s/, 'changing cwd resets the old view');
+  assert.equal(details(b, 102), right);
+  panes[0].tui = 201;
+  await routes.refresh(true);
+  await shared.render(a);
+  assert(!existsSync(file(a, 101)) && existsSync(file(a, 201)));
+  panes.shift();
+  await routes.refresh(true);
+  await shared.render(a);
+  assert(!existsSync(file(a, 201)), 'withdraw Details on an unverified route');
+  assert.equal(details(b, 102), right);
+  shared.close();
+  assert.deepEqual(readdirSync(dir), []);
+
+  await embedded.render(a);
+  await embedded.render(b);
+  assert.deepEqual(readdirSync(dir), [b.thread.id + '.' + process.ppid + '.json']);
+  embedded.close();
+  assert.deepEqual(readdirSync(dir), []);
+  assert.deepEqual(warnings, []);
+  console.log('test-statusline-views: PASS (isolation, privacy, owner change and embedded switch)');
+} finally {
+  shared.close();
+  embedded.close();
+  await releaseIdleSqliteWorker();
+  cleanupAgentTestRoot(home);
+}
