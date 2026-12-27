@@ -123,7 +123,7 @@ install_toggle_binding() {
     [[ "$policy" != 0 ]] || return 1
     source "$SCRIPT_DIR/lib/tmux-session.sh"
     if [[ "$policy" == auto ]]; then
-        existing=$(hud_toggle_binding) || return 1
+        existing=$(hud_binding H) || return 1
         [[ "$existing" != user ]] || return 1
     fi
     tmux bind-key -T prefix H run-shell "$HUD_TOGGLE_COMMAND"
@@ -1800,7 +1800,7 @@ save_renderer_settings() {
     source "$SCRIPT_DIR/lib/tmux-session.sh"
     private=$(hud_command_privacy "$2") || return 1
     tmux set-option -q -t "$session" @codex_hud_hide_titles "$private" || return 1
-    upgrade_toggle_binding
+    upgrade_hud_bindings
 }
 
 # Only display allowlisted settings. A pane command can contain labels,

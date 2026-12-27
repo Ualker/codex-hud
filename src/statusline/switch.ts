@@ -4,7 +4,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { getProcessStartTimesMs } from '../collectors/process-start-times.js';
 import { Daemon } from './daemon.js';
 import { listPanes, type Pane } from './panes.js';
-import { commandVisible, composer, picker, setup, type Mode, type Screen } from './screen.js';
+import { commandVisible, composer, picker, promptProblem, setup, SwitchBlocked, type Mode, type Screen } from './screen.js';
 
 function tm(...args: string[]) {
   return execFileSync('tmux', ['-u', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000 }).replace(/\n$/, '');
@@ -29,11 +29,14 @@ class Client {
   async verify() {
     const p = this.pane;
     const live = (await listPanes(this.socket)).find(row => row.main === p.main);
-    if (!live || live.problem || live.busy || live.mode || !live.active ||
+    if (!live || live.problem ||
         live.sid !== p.sid || live.tui !== p.tui || live.started !== p.started || live.owner !== p.owner ||
         live.hud !== p.hud || live.pid !== p.pid || live.thread !== p.thread) {
-      throw new Error(live?.problem || 'changed binding, inactive main pane or pending input');
+      throw new Error(live?.problem || 'Changed HUD binding');
     }
+    if (live.mode) throw new SwitchBlocked('Leave tmux copy mode to switch.', '请先退出 tmux 复制模式。');
+    if (!live.active) throw new SwitchBlocked('Focus the Codex pane first.', '请先聚焦 Codex 主窗格。');
+    if (live.busy) throw new SwitchBlocked('Resolve pending input in Codex first.', '请先处理 Codex 中的待确认事项。');
     const times = await getProcessStartTimesMs([String(p.tui)]);
     if (times.get(String(p.tui)) !== p.started) throw new Error('Codex client generation changed');
     const hud = tm('display-message', '-pt', p.hud, '#{session_id} #{pane_dead} #{pane_pid} #{@codex_hud_supervisor}').split(' ');
@@ -180,15 +183,17 @@ async function run() {
       try {
         if (p.problem) throw new Error(p.problem);
         const live = await client.verify();
-        if (live.zoom && live.marker !== String(p.tui)) throw new Error('Manually zoomed, left unchanged');
+        if (live.zoom && live.marker !== String(p.tui)) throw new SwitchBlocked('Undo manual zoom first.', '请先取消手动缩放。');
         if (live.marker && !/^\d+$/.test(live.marker)) throw new Error('Unexpected native zoom marker');
-        const from = composer(client.screen());
-        if (!from) throw new Error('No empty Codex prompt with a recognizable footer');
+        const screen = client.screen();
+        const from = composer(screen);
+        if (!from) throw promptProblem(screen);
         const goal = mode === 'toggle' ? (from === 'classic' ? 'native' : 'classic') : mode;
         // Codex 0.180 hides the server/tool identity below 60 columns.
         // Refuse before typing anything if the picker cannot be authenticated.
-        if (from !== goal && live.width < (goal === 'native' ? 60 : 32)) {
-          throw new Error('Widen the Codex pane to show the provider menu before switching');
+        const minWidth = goal === 'native' ? 60 : 32;
+        if (from !== goal && live.width < minWidth) {
+          throw new SwitchBlocked('Widen Codex to ' + minWidth + ' columns.', '请把 Codex 窗格加宽到 ' + minWidth + ' 列。');
         }
         await daemon.checkThread(p.thread);
         await daemon.preference();
@@ -212,7 +217,16 @@ async function run() {
         console.log((dry ? 'Preview ' : 'Verified ') + p.main + ' ' + p.session + ' ' + from + ' -> ' + goal);
       } catch (error) {
         console.error('Blocked ' + p.main + ' ' + p.session + ' ' + errorText(error));
-        process.exitCode = 1;
+        // Only Prefix+N supplies a client. A delivered notice completes the
+        // key action. CLI failures and previews always keep a nonzero exit.
+        const tty = process.env.CODEX_HUD_SWITCH_CLIENT;
+        if (!dry && mode === 'toggle' && (target === p.main || target === p.hud) &&
+            tty?.startsWith('/dev/') && error instanceof SwitchBlocked) {
+          tm('display-message', '-d', '4500', '-c', tty, '-t', p.main,
+            'HUD · ' + (p.style?.chinese ? error.chinese : error.message));
+        } else {
+          process.exitCode = 1;
+        }
       }
     }
   } finally {

@@ -7,49 +7,47 @@ HUD_TOGGLE_COMMAND="if test '#{&&:#{window_zoomed_flag},#{?@codex_hud_native,1,0
 LEGACY_TOGGLE_COMMAND="tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
 # Use the target session's own installation. Quote tmux expansions for the
 # shell, including checkouts with spaces. Never take over a user's binding.
-HUD_NATIVE_COMMAND="test #{?@codex_hud_root,1,0} = 0 || PATH=#{q:@codex_hud_path} #{q:@codex_hud_root}/bin/codex-hud --switch toggle --target #{pane_id} >/dev/null 2>&1 || tmux display-message -t #{pane_id} 'HUD switch blocked. Check the prompt and run codex-hud --switch toggle --dry-run.'"
+NATIVE_PREFIX="test #{?@codex_hud_root,1,0} = 0 || PATH=#{q:@codex_hud_path}"
+NATIVE_ACTION="#{q:@codex_hud_root}/bin/codex-hud --switch toggle --target #{pane_id} >/dev/null 2>&1 || tmux display-message -t #{pane_id} 'HUD switch blocked. Check the prompt and run codex-hud --switch toggle --dry-run.'"
+LEGACY_NATIVE_COMMAND="$NATIVE_PREFIX $NATIVE_ACTION"
+HUD_NATIVE_COMMAND="$NATIVE_PREFIX CODEX_HUD_SWITCH_CLIENT=#{q:client_tty} $NATIVE_ACTION"
 
-native_binding() {
-    local rows row
-    rows=$(tmux list-keys -T prefix 2>/dev/null) || return 1
-    row=$(printf '%s\n' "$rows" | sed -nE 's/^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+N[[:space:]]+/\1/p')
-    if [[ -z "$row" ]]; then echo free
-    elif [[ "$row" == "run-shell -b \"$HUD_NATIVE_COMMAND\"" ]]; then echo hud
-    else echo user
-    fi
-}
-
-install_native_binding() {
-    [[ "$(native_binding)" == free ]] || return 0
-    tmux bind-key -T prefix N run-shell -b "$HUD_NATIVE_COMMAND"
-}
-
-hud_toggle_binding() {
-    local rows row
-    local prefix='^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+H[[:space:]]+(.+)$'
+hud_binding() {
+    local key="$1" rows row command
+    local prefix="^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+$key[[:space:]]+(.+)$"
     rows=$(tmux list-keys -T prefix 2>/dev/null) || return 1
     while IFS= read -r row; do
         [[ "$row" =~ $prefix ]] || continue
+        command="$key:${BASH_REMATCH[2]}"
         if [[ -n "${BASH_REMATCH[1]}" ]]; then
             echo user
-        elif [[ "${BASH_REMATCH[2]}" == "run-shell \"$HUD_TOGGLE_COMMAND\"" ]]; then
-            echo hud
-        elif [[ "${BASH_REMATCH[2]}" == "run-shell \"$LEGACY_TOGGLE_COMMAND\"" ||
-                "${BASH_REMATCH[2]}" == "run-shell \"$GUARDED_TOGGLE_COMMAND\"" ]]; then
-            echo legacy
         else
-            echo user
+            case "$command" in
+                "H:run-shell \"$HUD_TOGGLE_COMMAND\""|"N:run-shell -b \"$HUD_NATIVE_COMMAND\"") echo hud ;;
+                "H:run-shell \"$LEGACY_TOGGLE_COMMAND\""|"H:run-shell \"$GUARDED_TOGGLE_COMMAND\""|\
+                "N:run-shell -b \"$LEGACY_NATIVE_COMMAND\"") echo legacy ;;
+                *) echo user ;;
+            esac
         fi
         return
     done <<< "$rows"
     echo free
 }
 
-# Only migrate our exact older command. A user may have removed or replaced
-# the binding while this HUD was running.
-upgrade_toggle_binding() {
-    [[ "$(hud_toggle_binding)" == legacy ]] || return 0
-    tmux bind-key -T prefix H run-shell "$HUD_TOGGLE_COMMAND"
+# A reload may upgrade the exact installed command, but must never bring
+# back a key the user has unbound, or replace a different command.
+install_native_binding() {
+    local state
+    state=$(hud_binding N) || return 1
+    [[ "$state" == legacy || ( "$state" == free && "${1:-}" != reload ) ]] || return 0
+    tmux bind-key -T prefix N run-shell -b "$HUD_NATIVE_COMMAND"
+}
+
+upgrade_hud_bindings() {
+    if [[ "$(hud_binding H)" == legacy ]]; then
+        tmux bind-key -T prefix H run-shell "$HUD_TOGGLE_COMMAND" || return 1
+    fi
+    install_native_binding reload
 }
 
 # Decode one path emitted by Bash printf %q, never evaluate a pane command.

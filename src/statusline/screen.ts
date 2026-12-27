@@ -3,9 +3,30 @@
 export interface Screen { lines: string[]; x: number; y: number; cursor: boolean }
 export type Mode = 'classic' | 'native';
 
+const placeholder = '› Ask Codex to do anything';
+
+export class SwitchBlocked extends Error {
+  constructor(message: string, readonly chinese: string) { super(message); }
+}
+
+// Explain a refused switch without copying any part of the screen into tmux.
+// Selection mode can show the empty prompt while Enter still means copy.
+export function promptProblem({ lines, cursor, y }: Screen): SwitchBlocked {
+  if (!cursor && /\benter (?:copy & follow\s+·\s+esc clear|copy\+↓\s+·\s+esc)\b/.test(lines.at(-1) ?? '')) {
+    return new SwitchBlocked('Text selected. Press Esc to clear, then retry.',
+      '已选中文本，按 Esc 取消选择后再切换。');
+  }
+  if (cursor && lines[y]?.startsWith('› ') && lines[y] !== placeholder) {
+    return new SwitchBlocked('Draft preserved. Retry with an empty prompt.',
+      '已保留草稿，请在输入框为空时切换。');
+  }
+  return new SwitchBlocked('Close menus and focus an empty Codex prompt.',
+    '请关闭菜单并回到空的 Codex 输入框。');
+}
+
 export function composer(screen: Screen): Mode | 'failed' | undefined {
   const { lines, x, y, cursor } = screen;
-  if (!cursor || x !== 2 || lines[y] !== '› Ask Codex to do anything' || lines.length - y < 3 ||
+  if (!cursor || x !== 2 || lines[y] !== placeholder || lines.length - y < 3 ||
       lines.length - y > 7 || !/^[─ ]*$/.test(lines[y - 1]) || !/^[─ ]*$/.test(lines[y + 1])) return;
   const footer = lines.slice(y + 2);
   if (!/(?:for shortcuts|esc to interrupt|\? shortcuts|for agents)/.test(footer.at(-1) ?? '')) return;
