@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
+import { statuslinePane } from '../fixtures/statusline.mjs';
+import { getProcessStartTimesMs } from '../../dist/collectors/process-start-times.js';
 import { providerBuild, registration } from '../../dist/statusline/registration.js';
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), 'hud-rpc-')));
@@ -49,6 +54,54 @@ ws.on('connection', client => client.on('message', data => {
   }
 }));
 
+async function checkNotices() {
+  // tmux 3.2a rejects 'display-message -c TTY'. Capture the actual arguments
+  // and fail on any unexpected action, especially send-keys or layout changes.
+  const notice = join(home, 'notice');
+  writeFileSync(join(home, 'tmux'), `#!/bin/sh
+[ "$1" = -u ] && shift
+[ "$1" = -S ] && shift 2
+case "$1:$2:$3" in
+  display-message:-p:'#{socket_path}') echo /mock ;;
+  display-message:-p:'#{client_tty}') echo /dev/pts/2 ;;
+  list-keys:*) exit 0 ;;
+  list-panes:*) printf '%s\\n' "$ROW" ;;
+  display-message:-pt:%3) echo '$1 0 110 110' ;;
+  display-message:-pt:%1) printf '%s\\n' "$SCREEN" ;;
+  display-message:-d:*) printf '%s\\n' "$@" > "$CODEX_HOME/notice" ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  const cli = fileURLToPath(new URL('../../dist/statusline/switch.js', import.meta.url));
+  const starts = await getProcessStartTimesMs([String(process.pid)]);
+  const row = width => statuslinePane('%1', { tuiPid: process.pid, tuiStartedAt: starts.get(String(process.pid)) },
+    { width, terminalStyle: { ascii: true, color: false, chinese: true } });
+  const env = { ...process.env, PATH: home + ':' + process.env.PATH,
+    CODEX_HUD_SWITCH_CLIENT: '/dev/pts/2', ROW: row(117),
+    SCREEN: '$1 120 1 0 0 15 10\n› Ask Codex to do anything\n  enter copy & follow · esc clear' };
+  const invoke = (...args) => promisify(execFile)(process.execPath, [cli, 'toggle', '--target', '%1', ...args], { env });
+  const blocked = error => error.code === 1 && error.stderr.includes('Esc to clear');
+  await assert.rejects(invoke('--dry-run'), blocked);
+  delete env.CODEX_HUD_SWITCH_CLIENT;
+  await assert.rejects(invoke(), blocked);
+  assert(!existsSync(notice));
+  env.CODEX_HUD_SWITCH_CLIENT = '/dev/pts/2';
+  await invoke();
+  const args = ['display-message', '-d', '4500'];
+  const message = () => readFileSync(notice, 'utf8').trimEnd().split('\n');
+  assert.deepEqual(message(), [...args, '-t', '%1', 'HUD · 已选中文本，按 Esc 取消选择后再切换。']);
+  env.CODEX_HUD_SWITCH_CLIENT = '/dev/pts/3';
+  env.SCREEN = '$1 120 1 0 1 9 0\n› private draft';
+  const { stderr } = await invoke();
+  assert.doesNotMatch(stderr, /private/);
+  assert.deepEqual(message(), [...args, '-c', '/dev/pts/3', '-t', '%1', 'HUD · 已保留草稿，请在输入框为空时切换。']);
+  env.CODEX_HUD_SWITCH_CLIENT = '/dev/pts/2';
+  env.ROW = row(44);
+  env.SCREEN = '$1 120 1 0 1 2 1\n───\n› Ask Codex to do anything\n───\n  Ready · Fast\n  ? for shortcuts';
+  await invoke();
+  assert.deepEqual(message(), [...args, '-t', '%1', 'HUD · 请把 Codex 窗格加宽到 60 列。']);
+}
+
 const previous = process.env.CODEX_HOME;
 process.env.CODEX_HOME = home;
 let daemon;
@@ -59,6 +112,7 @@ try {
   const { Daemon } = await import('../../dist/statusline/daemon.js');
   daemon = new Daemon();
   await daemon.open();
+  await checkNotices();
   await assert.rejects(daemon.checkThread('approval'), /waiting for input/);
   await daemon.checkThread('active');
   const original = await daemon.preference();
@@ -122,4 +176,4 @@ try {
   else process.env.CODEX_HOME = previous;
   rmSync(home, { recursive: true });
 }
-console.log('test-statusline-switch: PASS (versioned registration, activation checks, approval guard, preference restoration)');
+console.log('test-statusline-switch: PASS (versioned registration, activation checks, approval guard, shortcut notices, preference restoration)');

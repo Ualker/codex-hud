@@ -4,11 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parsePanes, routeForFrame } from '../../dist/statusline/panes.js';
 import { AsyncSnapshotCache } from '../../dist/utils/async-snapshot-cache.js';
-import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
 import { commandVisible, composer, picker, promptProblem, setup } from '../../dist/statusline/screen.js';
 import { Popup } from '../../dist/statusline/details.js';
 import { registration } from '../../dist/statusline/registration.js';
-import { statuslineFixture } from '../fixtures/statusline.mjs';
+import { statuslineFixture, statuslinePane as row } from '../fixtures/statusline.mjs';
 
 const prompt = '› Ask Codex to do anything';
 const screen = { cursor: true, x: 2, y: 2, lines: ['history', '───', prompt, '───', '  Ready · Fast', '  ← for agents · ? for shortcuts'] };
@@ -97,32 +96,21 @@ assert.deepEqual(await Promise.race([queued, nextTick]), Array(12).fill(undefine
 finish([{ ...route, width: 35 }]);
 await inFlight;
 assert.equal((await routeForFrame(routes, route.thread)).width, 35, 'late width appears on the next redraw');
-const namespace = getCodexDataNamespace();
-const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
-function row(pane, overrides = {}, owner = 100, terminalStyle = { ascii: true, color: false }) {
-  const sessionId = state.thread.id;
-  const bound = { ownerPid: owner, sessionId, tmuxSession: 'lab', namespace };
-  const d = { namespace, pid: 100, updatedAt: new Date().toISOString(), mainPane: pane,
-    terminalStyle, binding: { sessionId, paneId: pane,
-    tuiPid: 200, tuiStartedAt: 1000, daemonProcessUuid: 'pid:123:abc', reliability: 'verified', lastCheckAt: Date.now(), ...overrides } };
-  return ['lab', '$1', pane, pane, '%3', process.cwd(), namespace, '120', '/dev/pts/2', '117', '2', '0', '0', '1', '0',
-    '', encode(bound), encode(d), '1'].join('\t');
-}
 const [pane] = parsePanes(row('%1'));
 assert.equal(pane.problem, undefined);
 assert.equal(pane.width, 117);
 assert(pane.hideTitles);
 assert.deepEqual(pane.style, { ascii: true, color: false });
 const lightStyle = { ascii: false, color: true, chinese: true, light: true, highContrast: true };
-assert.deepEqual(parsePanes(row('%1', {}, 100, { ...lightStyle, debug: 42 }))[0].style, lightStyle);
-assert.deepEqual(parsePanes(row('%1', {}, 100, { ...pane.style, light: 'false', chinese: '0' }))[0].style, pane.style);
+assert.deepEqual(parsePanes(row('%1', {}, { terminalStyle: { ...lightStyle, debug: 42 } }))[0].style, lightStyle);
+assert.deepEqual(parsePanes(row('%1', {}, { terminalStyle: { ...pane.style, light: 'false', chinese: '0' } }))[0].style, pane.style);
 for (const key of ['COLORFGBG', 'CODEX_HUD_THEME', 'CODEX_HUD_HIGH_CONTRAST']) {
   assert(registration(process.execPath, true).env_vars.includes(key));
   assert(!registration(process.execPath, true, '/socket').env_vars.includes(key));
 }
 assert(!registration(process.execPath, true, '/socket').env_vars.includes('NO_COLOR'));
 assert(registration(process.execPath, true).env_vars.includes('NO_COLOR'));
-assert(parsePanes(row('%1', {}, 333))[0].problem);
+assert(parsePanes(row('%1', {}, { owner: 333 }))[0].problem);
 assert(parsePanes(row('%1', { lastCheckAt: 10 }))[0].problem);
 assert(parsePanes(row('%1', { reliability: 'pending' }))[0].problem);
 assert(parsePanes([row('%1'), row('%2')].join('\n')).every(p => p.problem === 'ambiguous thread'));
