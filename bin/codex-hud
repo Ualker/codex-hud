@@ -1528,6 +1528,7 @@ Usage: codex-hud [options] [codex options...]
   --native             First option. Use the native full-screen MCP footer in this terminal
   --switch MODE        Hot-switch native|classic|toggle in the current HUD (Prefix+N)
                        Use --target SESSION or --all for this checkout and Codex home, --dry-run to preview
+  --reload-native      Refresh the registered MCP footer for loaded threads (supports --dry-run)
   --layout PRESET      standard or coexist (press c to switch)
   --tmux-style STYLE   default, blue-purple, or blue-purple-light for this session
   --doctor --json      Structured live diagnostics
@@ -2345,15 +2346,22 @@ fi
 
 # Check for special flags first
 case "${1:-}" in
-    --switch)
-        shift
+    --switch|--reload-native)
+        if [[ "$1" == --switch ]]; then
+            case "${2:-}" in
+                native|classic|toggle) shift ;;
+                *) error "Usage: codex-hud --switch native|classic|toggle [--target SESSION|--all] [--dry-run]" ;;
+            esac
+        elif (( $# > 2 )) || [[ -n "${2:-}" && "$2" != --dry-run ]]; then
+            error "Usage: codex-hud --reload-native [--dry-run]"
+        fi
         node_version_supported || error "Node.js 20.19+ is required for HUD switching."
         if [[ " $* " == *" --dry-run "* ]]; then
             runtime_update_pending && error "Build pending. Run ./install.sh --ensure-runtime first."
             exec "$(type -P node)" "$HUD_DIR/dist/statusline/switch.js" "$@"
         fi
         build_hud
-        if [[ "$(resolve_bind_toggle)" != 0 ]]; then
+        if [[ "${1:-}" != --reload-native && "$(resolve_bind_toggle)" != 0 ]]; then
             source "$SCRIPT_DIR/lib/tmux-session.sh"
             install_native_binding || warn "Could not install Prefix+N"
         fi

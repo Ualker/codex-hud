@@ -40,10 +40,12 @@ codex-hud --layout coexist --new-session
 ```bash
 codex-hud --switch native --all --dry-run
 codex-hud --switch native --target %15
+codex-hud --reload-native --dry-run
+codex-hud --reload-native
 codex-hud --switch classic --all
 ```
 
-把 `%15` 换成目标窗格编号或会话名。省略目标时使用当前会话。`--all` 只处理同一 tmux 服务、当前安装目录和 Codex 数据目录中的会话。[限制与回退](./docs/CONFIGURATION.md#hot-switch)。
+把 `%15` 换成目标窗格编号或会话名。切换时省略目标会使用当前会话，`--all` 只处理同一 tmux 服务、当前安装目录和 Codex 数据目录中的会话。升级后可用 `--reload-native` 刷新共享的底栏服务并逐个核对版本，保留草稿和当前布局。[限制与回退](./docs/CONFIGURATION.md#hot-switch)。
 
 ![原生底栏的宽屏、窄屏与空闲布局，使用示例数据](./doc/fig/native-zh.svg)
 

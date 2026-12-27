@@ -37,6 +37,8 @@ Run `codex-hud --native` or `codex-hud --native resume`. With this repository's 
 
 In an existing managed tmux session, press the prefix (normally `Ctrl+b`), release it, then press `Shift+N`. Alternatively use `codex-hud --switch native` or `codex-hud --switch classic`. The first switch registers a local MCP server and preserves the default provider. Start with an empty prompt and avoid typing during the switch. Preview all matching sessions with `codex-hud --switch native --all --dry-run`. See [scope and rollback](./docs/CONFIGURATION.md#hot-switch).
 
+After upgrading, use `codex-hud --reload-native --dry-run` to preview the registered provider update and `codex-hud --reload-native` to apply it to the shared daemon. This keeps drafts and the current layout in place.
+
 ![Native footer with wide, split and idle layouts using sample data](./doc/fig/native.svg)
 
 The footer uses up to three rows during work and two when the thread and its agents are idle. Narrow splits prioritize the model version, reasoning level and state. `CTX` shows context used. `5h` and `7d` show the remaining allowance. Set `CODEX_HUD_THEME=blue-purple-light` for [light terminals](./doc/fig/native-light.svg). Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).

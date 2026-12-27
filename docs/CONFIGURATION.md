@@ -46,6 +46,8 @@ codex-hud --switch native --all --dry-run
 codex-hud --switch native --target SESSION
 codex-hud --switch toggle
 codex-hud --switch classic --all
+codex-hud --reload-native --dry-run
+codex-hud --reload-native
 ```
 
 In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press the prefix then `Shift+N` from the main pane. The companion stays alive behind tmux zoom. Automatic height changes pause while the window is zoomed. Switching back restores the split. An unbound `N` is installed on launch or first switch unless key installation is disabled. `--target` accepts a session name or pane ID. `--all` covers matching sessions on this tmux server, checkout and Codex data root. A blocked target yields a nonzero exit status.
@@ -55,6 +57,10 @@ In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press th
 The first switch registers `[mcp_servers.codex-hud]` for this user and refreshes loaded threads. The switch uses the verified TUI's `/statusline` menu and restores the previous preference through version-checked configuration writes. A new client opened during selection may inherit the temporary setting. A later settings reload may restore the saved default. Repeat the switch if necessary. Keep the server registered while clients use it. Before uninstalling, return all clients to the default and remove the registration with `codex mcp remove codex-hud`.
 
 首次启用会在用户配置中注册 `[mcp_servers.codex-hud]` 并刷新已加载的线程。命令通过 `/statusline` 选择服务，随即检查配置版本并恢复原来的偏好。切换瞬间新开的客户端可能读到临时选择。原窗口以后重新读取配置时可能恢复为默认底栏，可再次切换。回退后保留服务注册。彻底卸载前先让所有使用它的客户端切回默认，再用官方 CLI 执行 `codex mcp remove codex-hud`。
+
+After an upgrade, use `--reload` for companion panes and `--reload-native` for the shared MCP provider. The latter requires an existing managed registration and verified panes. It checks the command, arguments, environment list and tmux socket against this installation. A version-checked write updates only `mcp_servers.codex-hud.args` with the build fingerprint. The daemon can then replace the provider across loaded threads. The command queries each verified thread for the build loaded at startup. It preserves drafts, zoom and the default provider. A preview checks registration and binding without writing settings or sending keys. Embedded `--native` launches use their own provider for the life of the process.
+
+升级后用 `--reload` 重载分屏，用 `--reload-native` 重载共享的 MCP 底栏。后者要求已有托管注册和已确认归属的窗格，会校验启动命令、参数、环境变量列表及 tmux 套接字。仅在配置版本匹配时更新 `mcp_servers.codex-hud.args` 中的构建标识，让 Daemon 为已加载的线程替换服务。随后逐个核对已验证线程实际加载的版本。此操作保留草稿、缩放和默认底栏，不支持单线程重载。`--dry-run` 仅预检注册与归属，不写配置、不发按键。独立 `--native` 启动的内嵌服务随进程更新。
 
 Use an empty, focused composer and pause typing. Drafts, approvals, ambiguous ownership, manual zoom, unsupported UI text or hidden server identifiers can block switching. If interrupted in a menu, check the screen and close the menu before retrying. A forced inline transcript (`--no-alt-screen`) needs a full-screen client for a multi-row footer. Width follows the verified pane. The companion supplies that window’s color and ASCII settings even if the daemon started with a different terminal. Details use both TUI PID and thread ID.
 

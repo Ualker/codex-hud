@@ -11,6 +11,7 @@ import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { ActivityTracker, type Activity } from './activity.js';
 import { Popup } from './details.js';
 import { paneRoutes } from './panes.js';
+import { providerBuild } from './registration.js';
 import { renderStatusline, toUiTree } from './render.js';
 import { OutputRate, type Reading, type Snapshot } from './snapshot.js';
 
@@ -141,8 +142,8 @@ function dispatch(method: string, params: Record<string, unknown>) {
     case 'resources/templates/list': return { result: { resourceTemplates: [] } };
     case 'resources/read': {
       // Probe the exact loaded thread without publishing a synthetic snapshot.
-      if (params.uri === 'ui://codex-hud/ready' && socket) {
-        return { result: { contents: [{ uri: params.uri, text: 'ready' }] } };
+      if (params.uri === 'ui://codex-hud/ready' && socket && providerBuild) {
+        return { result: { contents: [{ uri: params.uri, text: providerBuild }] } };
       }
       if (params.uri !== uri || !isRecord(params._meta)) return invalid;
       const state = params._meta['com.openai/codex-statusline-state'];

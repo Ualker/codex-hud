@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { registration } from './registration.js';
+import { managedRegistration, providerBuild } from './registration.js';
 import { isDeepStrictEqual } from 'node:util';
 import WebSocket from 'ws';
 import { getCodexHome } from '../utils/codex-path.js';
@@ -87,24 +87,35 @@ export class Daemon {
     }
   }
 
-  async prepare(threadId: string, socket: string, popup: boolean, node: string) {
+  async prepare(threads: string[], socket: string, popup: boolean, node: string,
+    action: 'switch' | 'reload' | 'preview') {
+    if (!threads.length) throw new Error('No verified HUD threads');
     const layer = await this.user();
     const existing = layer.config.mcp_servers?.[selection.server];
-    const server = registration(node, popup, socket);
-    if (existing && !isDeepStrictEqual(existing, server)) throw new Error('Different codex-hud MCP registration, left unchanged');
-    if (!existing) await this.write(serverKey, server, layer);
+    if (existing === undefined && action !== 'switch') throw new Error('No managed codex-hud MCP registration to reload');
+    const server = managedRegistration(node, popup, socket, existing);
+    const changed = !isDeepStrictEqual(existing, server);
+    const result = { changed, build: providerBuild };
+    if (action === 'preview') return result;
+    if (changed) {
+      if (existing === undefined) await this.write(serverKey, server, layer);
+      else await this.write(serverKey + '.args', server.args, layer);
+    }
     const probe = async () => {
-      const result = await this.request<{ contents: { text: string }[] }>('mcpServer/resource/read',
-        { server: selection.server, threadId, uri: 'ui://codex-hud/ready' });
-      if (result.contents[0]?.text !== 'ready') throw new Error('HUD provider not ready');
+      for (const threadId of threads) {
+        const reply = await this.request<{ contents: { text: string }[] }>('mcpServer/resource/read',
+          { server: selection.server, threadId, uri: 'ui://codex-hud/ready' });
+        if (reply.contents[0]?.text !== providerBuild) throw new Error('HUD provider still runs a different build');
+      }
     };
-    if (existing) {
-      try { await probe(); return; }
+    if (!changed) {
+      try { await probe(); return result; }
       catch (error) { if (this.refreshed) throw error; }
     }
     await this.request('config/mcpServer/reload');
     this.refreshed = true;
     await probe();
+    return result;
   }
 
   // The picker persists a global preference even for a single pane. Restore

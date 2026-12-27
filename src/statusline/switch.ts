@@ -131,16 +131,18 @@ class Client {
 async function run() {
   const [mode, ...args] = process.argv.slice(2);
   const dry = args.includes('--dry-run');
+  const reload = mode === '--reload-native';
   const opts = args.filter(a => a !== '--dry-run');
   const all = opts.length === 1 && opts[0] === '--all';
   const target = opts.length === 2 && opts[0] === '--target' ? opts[1] : undefined;
-  if ((mode !== 'classic' && mode !== 'native' && mode !== 'toggle') || (!all && opts.length && !target) || (mode === 'toggle' && all)) {
+  if (reload && opts.length) throw new Error('Usage: codex-hud --reload-native [--dry-run]');
+  if ((!reload && mode !== 'classic' && mode !== 'native' && mode !== 'toggle') || (!all && opts.length && !target) || (mode === 'toggle' && all)) {
     throw new Error('Usage: codex-hud --switch native|classic|toggle [--target SESSION|--all] [--dry-run]');
   }
   const socket = tm('display-message', '-p', '#{socket_path}');
   const current = target ?? (process.env.TMUX && process.env.TMUX_PANE);
-  const panes = (await listPanes(socket)).filter(p => all || !current || [p.session, p.main, p.hud, p.sid].includes(current));
-  if (!panes.length || (!all && panes.length !== 1)) throw new Error('Select an owned HUD with --target SESSION or --all');
+  const panes = (await listPanes(socket)).filter(p => reload || all || !current || [p.session, p.main, p.hud, p.sid].includes(current));
+  if (!panes.length || (!reload && !all && panes.length !== 1)) throw new Error('Select an owned HUD with --target SESSION or --all');
   const bind = tm('list-keys', '-T', 'prefix');
   const popup = /prefix\s+S\s+.*codex-statusline --watch/.test(bind);
   const node = process.argv0;
@@ -148,6 +150,16 @@ async function run() {
   const daemon = new Daemon();
   try {
     await daemon.open();
+    if (reload) {
+      // Config refresh applies to all loaded threads. Never send keys, touch
+      // zoom, install bindings or change the user's default status line here.
+      const bad = panes.find(p => p.problem);
+      if (bad) throw new Error('Unverified HUD ' + bad.main + ' (' + bad.problem + ')');
+      const { changed, build } = await daemon.prepare(panes.map(p => p.thread), socket, popup, node, dry ? 'preview' : 'reload');
+      console.log((dry ? 'Preview' : 'Verified') + ' native provider ' + build + ' (' + panes.length +
+        ' threads, registration ' + (changed ? 'update' : 'unchanged') + ')');
+      return;
+    }
     for (const p of panes) {
       const client = new Client(p, socket);
       try {
@@ -160,7 +172,7 @@ async function run() {
         await daemon.checkThread(p.thread);
         await daemon.preference();
         if (!dry) {
-          if (goal === 'native' && from !== goal) await daemon.prepare(p.thread, socket, popup, node);
+          if (goal === 'native') await daemon.prepare([p.thread], socket, popup, node, 'switch');
           await client.verify();
           if (from !== goal) {
             try { await client.select(daemon, from, goal); }
