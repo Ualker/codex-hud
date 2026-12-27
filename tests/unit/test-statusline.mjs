@@ -140,6 +140,10 @@ for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }]])
         assert.ok(depth <= 16);
         assert.ok(['col', 'row', 'text'].includes(item.type));
         if (item.props.background) assert.equal(item.type, 'row');
+        if (item.type === 'text') {
+          assert.equal(item.props.preserveWhitespace, true);
+          assert.equal(item.props.maxLines, undefined, 'Codex 0.180 trims the CTX separator when clamping text');
+        }
         for (const child of item.children) check(child, depth + 1);
       }
       check(ui, 1);

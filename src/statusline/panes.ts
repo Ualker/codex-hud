@@ -78,17 +78,31 @@ export async function listPanes(socket: string): Promise<Pane[]> {
 
 // One asynchronous tmux inventory per server per second, shared by MCP workers.
 // Cache only routing information. No screen contents, paths or conversation text.
-type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style'>;
+export type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style'>;
+const routeTtlMs = 750;
 export function paneRoutes(socket: string) {
   const key = 'footer-' + createHash('sha256').update(JSON.stringify([namespace, root, socket])).digest('hex').slice(0, 16);
-  const ttlMs = 750;
   const revive = (value: unknown): Route[] | null =>
     Array.isArray(value) && value.every(r =>
       isRecord(r) && typeof r.thread === 'string' && validThreadId(r.thread) &&
       Number.isSafeInteger(r.width) && Number(r.width) > 0 && Number.isSafeInteger(r.tui) && Number(r.tui) > 0 &&
       typeof r.hideTitles === 'boolean') ? value : null;
   return new AsyncSnapshotCache<Route[]>([], () =>
-    collectSharedSnapshot(key, ttlMs, revive, async () => (await listPanes(socket)).filter(p => !p.problem)
+    collectSharedSnapshot(key, routeTtlMs, revive, async () => (await listPanes(socket)).filter(p => !p.problem)
       .map(({ thread, width, tui, hideTitles, style }) => ({ thread, width, tui, hideTitles, style }))),
-  { ttlMs, staleAfterMs: 3500, errorRetryMs: 250 });
+  { ttlMs: routeTtlMs, staleAfterMs: 3500, errorRetryMs: 250 });
+}
+
+// An idle Codex can wait a whole redraw interval before asking again. Use
+// a just-finished resize on this frame, but never wait out a stuck tmux call.
+export async function routeForFrame(routes: AsyncSnapshotCache<Route[]>, thread: string): Promise<Route | undefined> {
+  const last = routes.getHealth().lastSuccessAt?.getTime();
+  const age = last ? Date.now() - last : Infinity;
+  if (age < 0 || age >= routeTtlMs) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([routes.refresh(), new Promise<void>(resolve => { timer = setTimeout(resolve, 30); })]);
+    } finally { clearTimeout(timer); }
+  }
+  return routes.getHealth().status === 'fresh' ? routes.get().find(p => p.thread === thread) : undefined;
 }

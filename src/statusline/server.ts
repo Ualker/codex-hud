@@ -10,7 +10,7 @@ import { terminalStyle } from '../render/colors.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { ActivityTracker, type Activity } from './activity.js';
 import { Popup } from './details.js';
-import { paneRoutes } from './panes.js';
+import { paneRoutes, routeForFrame, type Route } from './panes.js';
 import { providerBuild } from './registration.js';
 import { renderStatusline, toUiTree } from './render.js';
 import { OutputRate, type Reading, type Snapshot } from './snapshot.js';
@@ -76,7 +76,7 @@ class Thread {
     this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => footerBranch(cwd, !!routes), { ttlMs: BRANCH_TTL_MS });
   }
 
-  render(snapshot: Snapshot) {
+  render(snapshot: Snapshot, route?: Route) {
     // Respond from the current snapshot immediately. Slow reads never hold
     // the MCP request open or populate another thread's cache.
     const now = Date.now();
@@ -93,9 +93,6 @@ class Thread {
       ...current, now, tps: this.rate.update(snapshot.thread, now),
       branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
     };
-    void routes?.refresh().catch(() => { /* Expire stale routing on a stalled tmux server. */ });
-    const route = routes?.getHealth().status === 'fresh'
-      ? routes.get().find(p => p.thread === this.id) : undefined;
     if (details) {
       const owner = routes ? route?.tui : process.ppid;
       try {
@@ -128,7 +125,7 @@ function isSnapshot(value: unknown): value is Snapshot {
 }
 
 const invalid = { error: { code: -32602, message: 'Invalid statusline parameters' } };
-function dispatch(method: string, params: Record<string, unknown>) {
+async function dispatch(method: string, params: Record<string, unknown>) {
   switch (method) {
     case 'initialize':
       return { result: { protocolVersion: params.protocolVersion, capabilities: { resources: {}, tools: {} },
@@ -150,14 +147,18 @@ function dispatch(method: string, params: Record<string, unknown>) {
       if (!isSnapshot(state)) return invalid;
       const { id, workspace } = state.thread;
       if (!active || active.id !== id || active.cwd !== workspace.cwd) active = new Thread(id, workspace.cwd);
-      const content = JSON.stringify(active.render(state));
+      const route = routes && await routeForFrame(routes, id).catch(() => {
+        report('tmux pane map');
+        return undefined;
+      });
+      const content = JSON.stringify(active.render(state, route));
       return { result: { contents: [{ uri, mimeType: resource.mimeType, text: content }] } };
     }
     default: return { error: { code: -32601, message: 'Method not found' } };
   }
 }
 
-function respond(line: string) {
+async function respond(line: string) {
   let request: unknown;
   try { request = JSON.parse(line); }
   catch { return { id: null, error: { code: -32700, message: 'Parse error' } }; }
@@ -166,7 +167,7 @@ function respond(line: string) {
   }
   const { id, method, params } = request;
   if (id == null) return; // Notification
-  try { return { id, ...dispatch(method, isRecord(params) ? params : {}) }; }
+  try { return { id, ...await dispatch(method, isRecord(params) ? params : {}) }; }
   catch { return { id, error: { code: -32603, message: 'Cannot render statusline' } }; }
 }
 
@@ -184,7 +185,7 @@ if (details) {
 // readline can deliver an entire buffered chunk after pause(). Consume the
 // next message only after stdout drains, even during a burst of requests.
 for await (const line of input) {
-  const response = respond(line);
+  const response = await respond(line);
   if (response && !process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...response }) + '\n')) {
     await once(process.stdout, 'drain');
   }

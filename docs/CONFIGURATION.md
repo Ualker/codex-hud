@@ -62,9 +62,9 @@ After an upgrade, use `--reload` for companion panes and `--reload-native` for t
 
 升级后用 `--reload` 重载分屏，用 `--reload-native` 重载共享的 MCP 底栏。后者要求已有托管注册和已确认归属的窗格，会校验启动命令、参数、环境变量列表及 tmux 套接字。仅在配置版本匹配时更新 `mcp_servers.codex-hud.args` 中的构建标识，让 Daemon 为已加载的线程替换服务。随后逐个核对已验证线程实际加载的版本。此操作保留草稿、缩放和默认底栏，不支持单线程重载。`--dry-run` 仅预检注册与归属，不写配置、不发按键。独立 `--native` 启动的内嵌服务随进程更新。
 
-Use an empty, focused composer and pause typing. Drafts, approvals, ambiguous ownership, manual zoom, unsupported UI text or hidden server identifiers can block switching. If interrupted in a menu, check the screen and close the menu before retrying. A forced inline transcript (`--no-alt-screen`) needs a full-screen client for a multi-row footer. Width follows the verified pane. The companion supplies that window’s color and ASCII settings even if the daemon started with a different terminal. Details use both TUI PID and thread ID.
+Use an empty, focused composer and pause typing. Drafts, approvals, ambiguous ownership, manual zoom and unsupported UI text can block switching. Codex 0.180 needs at least 60 columns to show the server and tool identifiers when selecting the native provider. Returning to the default works from 32 columns. Once selected, the footer adapts to smaller widths. With the managed native footer visible, Prefix+H points to Prefix+N and leaves the hidden overview alone. If interrupted in a menu, check the screen and close the menu before retrying. A forced inline transcript (`--no-alt-screen`) needs a full-screen client for a multi-row footer. Details use both TUI PID and thread ID.
 
-请保持主窗格输入框为空并暂停键入。草稿、审批、归属不明、手动缩放、界面文案不匹配或过窄的菜单都可能阻止切换。若中途停在菜单，请确认界面后退出菜单再试。`--no-alt-screen` 启动的客户端需要重新以全屏模式打开才能显示多行。共享服务按已验证的窗格读取宽度、颜色及 ASCII 设置，详情缓存按客户端 PID 和线程 ID 隔离。
+请保持主窗格输入框为空并暂停键入。草稿、审批、归属不明、手动缩放或界面文案不匹配都可能阻止切换。Codex 0.180 选择原生底栏时需要至少 60 列才能核对服务和工具名，切回默认底栏支持 32 列起的窗口。切换成功后可以继续缩窄。原生底栏下按前缀再按 `Shift+H` 会提示切换方法，保留隐藏窗格的视图。若中途停在菜单，请确认界面后退出菜单再试。`--no-alt-screen` 启动的客户端需要重新以全屏模式打开才能显示多行。详情缓存按客户端 PID 和线程 ID 隔离。
 
 ## Data and privacy / 数据与隐私
 

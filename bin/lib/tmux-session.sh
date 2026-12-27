@@ -2,7 +2,8 @@
 # (tmux 3.7c). Installation and removal must agree on the complete command.
 # A pane ID survives respawn. Compare its own live supervisor PID and session
 # inside tmux before sending input. Double hashes defer expansion to the target.
-HUD_TOGGLE_COMMAND="test -z '#{@codex_hud_pane}' || tmux if-shell -F -t '#{@codex_hud_pane}' '##{&&:##{==:##{pane_pid},##{@codex_hud_supervisor}},##{==:##{session_id},#{session_id}}}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
+GUARDED_TOGGLE_COMMAND="test -z '#{@codex_hud_pane}' || tmux if-shell -F -t '#{@codex_hud_pane}' '##{&&:##{==:##{pane_pid},##{@codex_hud_supervisor}},##{==:##{session_id},#{session_id}}}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
+HUD_TOGGLE_COMMAND="if test '#{&&:#{window_zoomed_flag},#{?@codex_hud_native,1,0}}' = 1; then tmux display-message -t '#{pane_id}' 'Native HUD active. Use Prefix+N or codex-hud --switch classic.'; else $GUARDED_TOGGLE_COMMAND; fi"
 LEGACY_TOGGLE_COMMAND="tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
 # Use the target session's own installation. Quote tmux expansions for the
 # shell, including checkouts with spaces. Never take over a user's binding.
@@ -33,7 +34,8 @@ hud_toggle_binding() {
             echo user
         elif [[ "${BASH_REMATCH[2]}" == "run-shell \"$HUD_TOGGLE_COMMAND\"" ]]; then
             echo hud
-        elif [[ "${BASH_REMATCH[2]}" == "run-shell \"$LEGACY_TOGGLE_COMMAND\"" ]]; then
+        elif [[ "${BASH_REMATCH[2]}" == "run-shell \"$LEGACY_TOGGLE_COMMAND\"" ||
+                "${BASH_REMATCH[2]}" == "run-shell \"$GUARDED_TOGGLE_COMMAND\"" ]]; then
             echo legacy
         else
             echo user

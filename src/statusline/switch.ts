@@ -14,6 +14,15 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message.split('\n')[0] : 'switch failed';
 }
 
+// A screen capture and a later tmux command may straddle a pane replacement.
+// Recheck the destination in tmux's command queue for both input and layout.
+function paneGuard(p: Pane, extra: string[]) {
+  return ['#{pane_active}', '#{==:#{pane_in_mode},0}', '#{==:#{pane_dead},0}', '#{==:#{window_panes},2}',
+    '#{==:#{pane_pid},' + p.pid + '}', '#{==:#{session_id},' + p.sid + '}',
+    '#{==:#{@codex_hud_main_pane},' + p.main + '}', '#{==:#{@codex_hud_pane},' + p.hud + '}', ...extra]
+    .reduce((a, b) => '#{&&:' + a + ',' + b + '}');
+}
+
 class Client {
   constructor(readonly pane: Pane, private socket: string) {}
 
@@ -64,10 +73,8 @@ class Client {
     }
     const screen = this.screen();
     if (!matches(screen)) throw new Error('Screen changed, no key sent');
-    const tests = ['#{pane_active}', '#{==:#{pane_in_mode},0}', '#{==:#{pane_dead},0}',
-      '#{==:#{pane_pid},' + p.pid + '}', '#{==:#{session_id},' + p.sid + '}',
-      '#{==:#{cursor_x},' + screen.x + '}', '#{==:#{cursor_y},' + screen.y + '}'];
-    const guard = tests.reduce((a, b) => '#{&&:' + a + ',' + b + '}');
+    const guard = paneGuard(p, ['#{==:#{cursor_flag},' + Number(screen.cursor) + '}',
+      '#{==:#{cursor_x},' + screen.x + '}', '#{==:#{cursor_y},' + screen.y + '}']);
     const result = tm('if-shell', '-F', '-t', p.main, guard,
       'send-keys -t ' + p.main + ' ' + key + ' ; display-message -p sent', '');
     if (result !== 'sent') throw new Error('Pane changed before input');
@@ -120,11 +127,19 @@ class Client {
     const p = await this.verify();
     const native = goal === 'native';
     if (p.zoom && p.marker !== String(p.tui)) throw new Error('Preserved a manually zoomed window');
-    if (p.zoom !== native) tm('resize-pane', '-Z', '-t', p.main);
-    if (native) tm('set-option', '-t', p.sid, '@codex_hud_native', String(p.tui));
-    else tm('set-option', '-qu', '-t', p.sid, '@codex_hud_native');
+    if (p.marker && !/^\d+$/.test(p.marker)) throw new Error('Unexpected native zoom marker');
+    const guard = paneGuard(p, ['#{==:#{window_zoomed_flag},' + Number(p.zoom) + '}',
+      '#{==:#{@codex_hud_native},' + p.marker + '}']);
+    const commands = [];
+    if (p.zoom !== native) commands.push('resize-pane -Z -t ' + p.main);
+    commands.push(native ? 'set-option -t ' + p.main + ' @codex_hud_native ' + p.tui :
+      'set-option -qu -t ' + p.main + ' @codex_hud_native', 'display-message -p applied');
+    if (tm('if-shell', '-F', '-t', p.main, guard, commands.join(' ; '), '') !== 'applied') {
+      throw new Error('Pane or zoom changed before layout');
+    }
     await this.wait(s => composer(s) === goal, 'final footer');
-    if ((await this.verify()).zoom !== native) throw new Error('Layout changed during switch');
+    const final = await this.verify();
+    if (final.zoom !== native || final.marker !== (native ? String(p.tui) : '')) throw new Error('Layout changed during switch');
   }
 }
 
@@ -166,9 +181,15 @@ async function run() {
         if (p.problem) throw new Error(p.problem);
         const live = await client.verify();
         if (live.zoom && live.marker !== String(p.tui)) throw new Error('Manually zoomed, left unchanged');
+        if (live.marker && !/^\d+$/.test(live.marker)) throw new Error('Unexpected native zoom marker');
         const from = composer(client.screen());
         if (!from) throw new Error('No empty Codex prompt with a recognizable footer');
         const goal = mode === 'toggle' ? (from === 'classic' ? 'native' : 'classic') : mode;
+        // Codex 0.180 hides the server/tool identity below 60 columns.
+        // Refuse before typing anything if the picker cannot be authenticated.
+        if (from !== goal && live.width < (goal === 'native' ? 60 : 32)) {
+          throw new Error('Widen the Codex pane to show the provider menu before switching');
+        }
         await daemon.checkThread(p.thread);
         await daemon.preference();
         if (!dry) {

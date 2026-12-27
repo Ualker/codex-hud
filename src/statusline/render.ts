@@ -238,6 +238,8 @@ export function toUiTree(lines: Line[]) {
     children: lines.map(line => ({
       type: 'row', props: { gap: 0, wrap: 'nowrap' },
       children: line.filter(c => c.value).map(({ value, color, background, bold }) => {
+        // In Codex 0.180 setting maxLines on a text node trims both ends
+        // even with preserveWhitespace. Keep the separator cells intact.
         const element = { type: 'text', props: { color, preserveWhitespace: true, weight: bold ? 'bold' : undefined }, children: [value] };
         return background ? { type: 'row', props: { gap: 0, background }, children: [element] } : element;
       }),
