@@ -114,6 +114,35 @@ try {
   fs.appendFileSync(big, line(record('turn_context', { effort: 'medium' })));
   assert.equal((await largeParser.parse()).session.reasoningEffort, 'medium');
   assert.equal((await parserFor(big).parse()).session.reasoningEffort, 'medium');
+
+  // Capture the order emitted by a Codex 0.180 persistent turn, including
+  // the response-layer update that immediately follows the turn context.
+  const turns = path.join(root, 'effort.jsonl');
+  fs.writeFileSync(turns, line(record('session_meta', meta)));
+  const live = parserFor(turns);
+  for (const [selected, response, expected] of [
+    ['persistent', 'disabled', 'persistent'],
+    ['max', 'max', 'max'],
+    ['max', 'disabled', 'disabled'],
+    ['persistent', 'disabled', 'persistent'],
+    ['disabled', 'disabled', 'disabled'],
+  ]) {
+    fs.appendFileSync(turns, line(record('event_msg', {
+      type: 'thread_settings_applied', thread_settings: { reasoning_effort: selected },
+    })) + line(record('turn_context', { model: 'gpt-6.3-astra', effort: selected })));
+    const before = await live.parse();
+    assert.equal(before.session.reasoningEffort, selected);
+    fs.appendFileSync(turns, line(record('response_item', { type: 'configuration_update', reasoning: { effort: response } })));
+    for (const p of [live, parserFor(turns)]) assertConfigurationOnly(await p.parse(), before, expected);
+  }
+  fs.appendFileSync(turns, [filler(), record('turn_context', { effort: 'persistent' }),
+    record('response_item', { type: 'configuration_update', reasoning: { effort: 'disabled' } }),
+    ...Array.from({ length: 40 }, filler),
+    record('event_msg', { type: 'token_count', info: { last_token_usage: { total_tokens: 250 }, model_context_window: 1000 } }),
+  ].map(line).join(''));
+  const restored = await parserFor(turns).parse();
+  assert.equal(restored.partialHistory, true);
+  assert.equal(restored.session.reasoningEffort, 'persistent');
   console.log('test-rollout-configuration-update: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

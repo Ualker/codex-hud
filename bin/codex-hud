@@ -598,7 +598,7 @@ configure_session_attachments() {
     current=$(tmux show-options -Aqv -t "$session" update-environment) || return 1
     current=${current//$'\n'/ }
     updated="$current"
-    for name in CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_SOCKET_PATH CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
+    for name in CMUX_TUI_TERMINAL_ID CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_SOCKET_PATH CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
         case " $updated " in
             *" $name "*) ;;
             *) updated="${updated:+$updated }$name" ;;
@@ -905,8 +905,9 @@ set_fixed_hud_height() {
 
     if [[ -x "$resize_helper" ]]; then
         "$resize_helper" "$session_name" || true
-    else
-        tmux resize-pane -t "$hud_pane_id" -y "$height" 2>/dev/null || true
+    elif [[ "$hud_pane_id" =~ ^%[0-9]+$ && "$height" =~ ^[1-9][0-9]*$ ]]; then
+        tmux if-shell -F -t "$hud_pane_id" '#{==:#{window_zoomed_flag},0}' \
+            "resize-pane -t $hud_pane_id -y $height" '' 2>/dev/null || true
     fi
 
     local hook_cmd legacy_c legacy_utf8 reason hook

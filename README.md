@@ -56,9 +56,9 @@ Click the HUD to focus it. In the main pane, the tmux prefix followed by `H` swi
 | `?` / `i` | Open help or inspect the selected target. Page with `j/k`, arrows, wheel, space or page keys |
 | `Ctrl+T` / `[view]` | Toggle single view and overview |
 | `a` / `P` | Browse agents or the plan. Long steps wrap and the plan opens at the current step |
-| `j/k`, arrows, wheel, click | Select an overview row. `[me]` identifies your session |
+| `j/k`, arrows, wheel | Select an overview row. Clicking the `[me]` row opens single view immediately. Clicking another row selects it |
 | `/` | Search titles, labels, projects, session IDs and tmux targets. Preview with arrows, confirm with `Enter`, then press `Enter` again to open |
-| `Enter` / double-click | Open a live pane. Inspect log-only rows with `i`. Reselect a missing or changed target |
+| `Enter` / double-click | Press `Enter` on `[me]` for single view. Open other live sessions in their panes. Inspect log-only rows with `i`. Reselect a missing or changed target |
 | `b` / `B` | Return to the last session or pick from up to eight recent live destinations for this client. Use `j/k` and `Enter` or double-click |
 | `z` | Focus on the current task and urgent alerts. Press again, enter overview or reload to leave focus mode |
 | `f` / `n` / `N` | Show attention items for other live sessions or filter the overview. Approvals come first, then questions and problems. Move to the next or previous item |

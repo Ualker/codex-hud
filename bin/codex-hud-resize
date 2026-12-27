@@ -55,6 +55,8 @@ apply_resize() {
     # Validate again in the server queue. A move, respawn or later drag
     # after the snapshot must not resize another pane or persist a stale drag.
     local guard="#{&&:#{==:#{session_id},$session_id},#{==:#{@codex_hud_pane},$pane}}"
+    # Even resizing the hidden companion would cancel a native or manual zoom.
+    guard="#{&&:$guard,#{==:#{window_zoomed_flag},0}}"
     guard="#{&&:$guard,#{==:#{pane_pid},$pane_pid}}"
     guard="#{&&:$guard,#{==:#{pane_height},$current}}"
     guard="#{&&:$guard,#{==:#{window_height},$window_height}}"

@@ -30,6 +30,8 @@ for (const [name, script] of Object.entries({
       printf '%s|%s|%s\\n' "$CMUX_SOCKET_PATH" "$CMUX_SOCKET_CAPABILITY" "$CMUX_SOCKET_PASSWORD" > "$CMUX_ENV_LOG"
       cat "$TERMINALS_FILE";;
     focus-panel) echo "$*" >> "$FOCUS_LOG";;
+    --json) [ "$*" = "--json terminal list" ] || exit 1; cat "$TERMINALS_FILE";;
+    tab) echo "$*" >> "$FOCUS_LOG";;
     *) exit 1;; esac`,
 })) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + script + '\n', { mode: 0o755 });
 
@@ -174,6 +176,30 @@ try {
   delete process.env.HUD_TEST_RPC_OPTION;
   bind();
 
+  // cmux 2 has terminal IDs but no surface/workspace pair. Switching the
+  // source client instead would strand its session and duplicate the target.
+  await reattach(source, { CMUX_TUI_TERMINAL_ID: 'term_source' });
+  await reattach(target, { CMUX_TUI_TERMINAL_ID: 'term_target' });
+  assert.equal(format(main, '#{CMUX_TUI_TERMINAL_ID}|#{CMUX_SURFACE_ID}'), 'term_target|');
+  const cmuxClients = clients();
+  const live = { id: 'term_target', running: true, tab_ids: ['tab_target'] };
+  const setTerminals = (...rows) => fs.writeFileSync(env.TERMINALS_FILE, JSON.stringify(rows));
+  for (const rows of [[], [live, live], [{ ...live, running: false }], [{ ...live, tab_ids: ['tab_a', 'tab_b'] }]]) {
+    setTerminals(...rows);
+    assert.equal(await focusSession(target, 'target-thread'), false, 'missing or ambiguous cmux 2 terminal');
+    assert.deepEqual(clients(), cmuxClients);
+    assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
+  }
+  tmux('set-environment', '-t', target, 'CMUX_TUI_TERMINAL_ID', 'term_source');
+  setTerminals({ ...live, id: 'term_source' });
+  assert.equal(await focusSession(target, 'target-thread'), false, 'session env alone cannot override the client identity');
+  tmux('set-environment', '-t', target, 'CMUX_TUI_TERMINAL_ID', 'term_target');
+  setTerminals(live);
+  assert.equal(await focusSession(target, 'target-thread'), true, 'open the existing cmux 2 tab');
+  assert.deepEqual(clients(), cmuxClients);
+  const focused = action + 'tab tab_target focus\n';
+  assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), focused);
+
   // Both old tmux panes survive a move to ordinary terminals. Their renderer
   // environment still names cmux, but the live clients now use plain tmux.
   // Reusing older sessions removes only the old HUD-installed hook. A
@@ -209,7 +235,7 @@ try {
   assert.equal(await focusSession(target), true, 'Esc returns focus to the main pane under LANG=C');
   assert.equal(format(main, '#{pane_active}'), '1');
   assert.equal(format(main, '#{pane_pid}'), originalPid);
-  assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
+  assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), focused);
   console.log('test-cmux-reattach-navigation: PASS');
 } finally {
   try { tmux('kill-server'); } finally {

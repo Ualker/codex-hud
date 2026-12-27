@@ -40,7 +40,7 @@ for (const width of [110, 112]) {
       const entries = Array.from({ length: count }, (_, i) => frame(i).slice(1)).flat();
       assert.equal(entries.length, 6);
       for (const command of ['Prefix+键: switch view', 't: tool text', 'd: history/info', 'c: layout (coexist)',
-        'n/N: next/previous', 'Enter: open live HUD', '[me] current', 'p: pin', 'u unread', 'm toggle read',
+        'n/N: next/previous', 'Enter: open live HUD', '[me] single', 'p: pin', 'u unread', 'm toggle read',
         '1 running', '2 waiting', '3 completed', '4 live', '5 active', '0 all', 'g project/status',
         'r: rename this HUD', 'Ctrl+U: clear', 'Enter: save', 'Esc: close']) {
         assert.ok(entries.some(row => row.includes(command)), command);

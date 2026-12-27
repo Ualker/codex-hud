@@ -1520,6 +1520,10 @@ function overviewKey(input: string, direction: number): boolean {
         persistUi();
         showUiNotice(selected.pinned ? text('Unpinned', '已取消置顶') : text('Pinned', '已置顶'));
       }
+    } else if (selected.id === currentOverviewRowId()) {
+      // Opening [me] is a local view change, including before the scan
+      // discovers our tmux address. Focusing Codex would leave the list up.
+      toggleDisplayMode();
     } else if (!isLiveOverviewTarget(selected)) {
       const inactive = selected.tmuxSession
         ? text('Codex exited · no live HUD', 'Codex 已退出，无在线 HUD')
@@ -1740,17 +1744,13 @@ function setupKeyListener(): void {
         renderNow();
       }
       else if (click && !overlay && displayMode === 'overview') {
-        const row = overviewCache.get().sessions.find(item => item.id === click.id);
-        if (!row) {
-          // Support selecting the provisional self row during initial overview scan.
-          if (click.id === currentOverviewRowId()) {
-            overviewView.selectedId = click.id;
-            uiNoticeUntil = 0;
-            renderNow();
-          }
+        if (click.id === currentOverviewRowId()) {
+          overviewView.selectedId = click.id;
+          toggleDisplayMode();
           return;
         }
-        if (row.tmuxSession !== click.tmuxSession || row.tmuxPane !== click.tmuxPane) return;
+        const row = overviewCache.get().sessions.find(item => item.id === click.id);
+        if (!row || row.tmuxSession !== click.tmuxSession || row.tmuxPane !== click.tmuxPane) return;
         const now = Date.now();
         const isDoubleClick = previousClick?.id === row.id && previousClick.tmuxSession === row.tmuxSession &&
           previousClick.tmuxPane === row.tmuxPane && now >= previousClick.at && now - previousClick.at <= 500;

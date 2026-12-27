@@ -81,7 +81,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   const sessions: KeyGroup = [
     text('Sessions', '会话'),
     text('B: history · wheel / 2x click', 'B: 最近会话 · 方向键、双击、滚轮'),
-    text('p: pin (*) · [me] current', 'p: 置顶 (*) · [me] 当前'),
+    text('p: pin (*) · [me] single', 'p: 置顶 (*) · [me] 单会话'),
     text('u unread (+) · m toggle read', 'u 未读 (+) · m 标记已读/未读'),
   ];
   const filters: KeyGroup = [

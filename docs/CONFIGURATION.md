@@ -44,9 +44,9 @@ codex-hud --switch toggle
 codex-hud --switch classic --all
 ```
 
-In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press the prefix then `Shift+N` from the main pane. The companion stays alive behind tmux zoom. Switching back restores the split. An unbound `N` is installed on launch or first switch unless key installation is disabled. `--target` accepts a session name or pane ID. `--all` covers matching sessions on this tmux server, checkout and Codex data root. A blocked target yields a nonzero exit status.
+In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press the prefix then `Shift+N` from the main pane. The companion stays alive behind tmux zoom. Automatic height changes pause while the window is zoomed. Switching back restores the split. An unbound `N` is installed on launch or first switch unless key installation is disabled. `--target` accepts a session name or pane ID. `--all` covers matching sessions on this tmux server, checkout and Codex data root. A blocked target yields a nonzero exit status.
 
-在使用共享 Daemon 的双窗格会话中，从主窗格按 `Ctrl+b` 再按 `Shift+N`。首次切换或启动时在按键空闲且允许绑定时注册。旧 HUD 在后台保留，切回时恢复分屏。`--target` 可指定会话名或窗格编号。`--all` 按 tmux 服务、安装目录和 Codex 数据目录筛选，跨工作目录生效。有窗口受阻时返回非零退出码。
+在使用共享 Daemon 的双窗格会话中，从主窗格按 `Ctrl+b` 再按 `Shift+N`。首次切换或启动时在按键空闲且允许绑定时注册。旧 HUD 在后台保留，窗格放大期间暂停自动调高或调低，切回时恢复分屏。`--target` 可指定会话名或窗格编号。`--all` 按 tmux 服务、安装目录和 Codex 数据目录筛选，跨工作目录生效。有窗口受阻时返回非零退出码。
 
 The first switch registers `[mcp_servers.codex-hud]` for this user and refreshes loaded threads. The switch uses the verified TUI's `/statusline` menu and restores the previous preference through version-checked configuration writes. A new client opened during selection may inherit the temporary setting. A later settings reload may restore the saved default. Repeat the switch if necessary. Keep the server registered while clients use it. Before uninstalling, return all clients to the default and remove the registration with `codex mcp remove codex-hud`.
 

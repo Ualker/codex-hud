@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { getSessionsDir } from '../../dist/utils/codex-path.js';
 import { createSessionWatcher } from '../../dist/collectors/file-watcher.js';
+import { visualLength } from '../../dist/render/colors.js';
 import { recordTuiStart } from '../helpers/attached-wrapper.mjs';
 import { canonicalSessionMeta, readTmuxPaneIdentity, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hf-')));
@@ -92,6 +93,26 @@ try {
   assert.notEqual(refreshed.pid, current.pid);
   assert.equal(refreshed.binding.sessionId, id);
   assert.equal(snapshot('bound').ownerPid, refreshed.pid);
+  // Exercise both ways of opening the bound row in an actual HUD PTY.
+  tmux(['select-pane', '-t', hud]);
+  for (const input of ['Enter', 'click']) {
+    tmux(['send-keys', '-t', hud, 'C-t']);
+    await until(() => capture().split('\n').some(line => line.startsWith('> ') && line.includes('[me]')),
+      'overview highlights the bound session');
+    await delay(150); // Separate intentional Enter from a single pasted Ctrl+T, Enter sequence.
+    if (input === 'Enter') tmux(['send-keys', '-t', hud, 'Enter']);
+    else {
+      const lines = capture().split('\n');
+      const row = lines.findIndex(line => line.includes('[me]'));
+      const col = visualLength(lines[row].split('[me]')[0]) + 2;
+      tmux(['send-keys', '-l', '-t', hud, `\x1b[<0;${col};${row + 1}M\x1b[<0;${col};${row + 1}m`]);
+    }
+    await until(() => capture().includes('View: single') && snapshot('ui').preferences.mode === 'single',
+      input + ' on [me] must open single view');
+    assert.equal(tmux(['display-message', '-p', '-t', session, '#{pane_id}']), hud);
+    assert.equal(snapshot('bound').sessionId, id);
+  }
+  tmux(['select-pane', '-t', main]);
   const report = JSON.parse(execFileSync(path.join(process.cwd(), 'bin/codex-hud'), ['--doctor', '--strict', '--json'],
     { env: { ...env, PATH: root + path.delimiter + env.PATH }, timeout: 15000, encoding: 'utf8' }));
   assert.equal(report.strict.ok, true, JSON.stringify(report.strict));
