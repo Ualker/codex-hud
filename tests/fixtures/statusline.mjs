@@ -1,3 +1,5 @@
+import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
+
 // Offline snapshot used both by the rendering tests and the README previews.
 export function statuslineFixture(now = Date.UTC(2026, 11, 27, 10)) {
   return {
@@ -21,4 +23,17 @@ export function statuslineFixture(now = Date.UTC(2026, 11, 27, 10)) {
     },
     data: { now, branch: 'main', agents: ['review', 'tests'], mcps: 3, skills: 1, ttftMs: 1200, tps: 48.6, details: true },
   };
+}
+
+// One list-panes row in the format consumed by parsePanes.
+export function statuslinePane(pane, overrides = {}, { owner = 100, width = 117, terminalStyle = { ascii: true, color: false } } = {}) {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
+  const namespace = getCodexDataNamespace();
+  const sessionId = statuslineFixture().state.thread.id;
+  const bound = { ownerPid: owner, sessionId, tmuxSession: 'lab', namespace };
+  const d = { namespace, pid: 100, updatedAt: new Date().toISOString(), mainPane: pane,
+    terminalStyle, binding: { sessionId, paneId: pane,
+    tuiPid: 200, tuiStartedAt: 1000, daemonProcessUuid: 'pid:123:abc', reliability: 'verified', lastCheckAt: Date.now(), ...overrides } };
+  return ['lab', '$1', pane, pane, '%3', process.cwd(), namespace, '120', '/dev/pts/2', width, '2', '0', '0', '1', '0',
+    '', encode(bound), encode(d), '1'].join('\t');
 }

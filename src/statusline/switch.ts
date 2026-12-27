@@ -222,7 +222,10 @@ async function run() {
         const tty = process.env.CODEX_HUD_SWITCH_CLIENT;
         if (!dry && mode === 'toggle' && (target === p.main || target === p.hud) &&
             tty?.startsWith('/dev/') && error instanceof SwitchBlocked) {
-          tm('display-message', '-d', '4500', '-c', tty, '-t', p.main,
+          // tmux 3.2a advertises -c but does not parse its argument.
+          // Use the invoking client directly when it is still current.
+          const recipient = tm('display-message', '-p', '#{client_tty}') === tty ? [] : ['-c', tty];
+          tm('display-message', '-d', '4500', ...recipient, '-t', p.main,
             'HUD · ' + (p.style?.chinese ? error.chinese : error.message));
         } else {
           process.exitCode = 1;
