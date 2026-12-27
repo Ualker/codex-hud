@@ -3,7 +3,6 @@ import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -12,7 +11,8 @@ import { statuslinePane } from '../fixtures/statusline.mjs';
 import { getProcessStartTimesMs } from '../../dist/collectors/process-start-times.js';
 import { providerBuild, registration } from '../../dist/statusline/registration.js';
 
-const home = realpathSync(mkdtempSync(join(tmpdir(), 'hud-rpc-')));
+// macOS runner TMPDIR plus Codex's fixed suffix exceeds the Unix socket limit.
+const home = realpathSync(mkdtempSync('/tmp/hud-rpc-'));
 const socket = join(home, 'app-server-control', 'app-server-control.sock');
 const server = createServer();
 const ws = new WebSocketServer({ server });
