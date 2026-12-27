@@ -109,7 +109,13 @@ try {
   foreground.publish(state, data);
   background.close();
   assert.deepEqual(readdirSync(dir).sort(), [name(state), separate].sort(), 'rapid return to a live provider');
+  const replacement = new Popup(dir);
+  const newer = { ...data, branch: 'new-version' };
+  replacement.publish(state, newer);
   foreground.close();
+  assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, newer),
+    'a retiring provider cannot remove its live replacement for the same thread and TUI');
+  replacement.close();
   assert.deepEqual(readdirSync(dir), [separate], 'only this Codex PID can be retired');
   assert.equal(foreground.publish({ thread: { id: '../bad' } }, data), false);
 } finally {

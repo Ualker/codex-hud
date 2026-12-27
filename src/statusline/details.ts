@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isChinese } from '../render/locale.js';
 import { sessionTitle } from '../utils/privacy.js';
@@ -51,6 +51,13 @@ export function detailLines(state: Snapshot, reading: Reading, chinese = isChine
   return rows;
 }
 
+// Atomic publication changes the inode. A retiring provider can outlive its
+// replacement, including when both use the very same thread and TUI.
+function publication(file: string): string | undefined {
+  const stat = lstatSync(file, { throwIfNoEntry: false, bigint: true });
+  if (stat?.isFile()) return [stat.dev, stat.ino, stat.ctimeNs].join('/');
+}
+
 // Wire format consumed by the existing tmux codex-statusline --watch popup.
 // Only publish on a launcher-confirmed binding. No prompts, tool args or raw JSON.
 export class Popup {
@@ -59,6 +66,7 @@ export class Popup {
   // Codex process, whose tty identifies this pane to codex-statusline.
   private readonly suffix: string;
   private file?: string;
+  private version?: string;
   private last?: string;
   private writtenAt = 0;
 
@@ -69,8 +77,8 @@ export class Popup {
   }
 
   close() {
-    if (this.file) rmSync(this.file, { force: true });
-    this.file = this.last = undefined;
+    if (this.file && this.version && publication(this.file) === this.version) rmSync(this.file, { force: true });
+    this.file = this.last = this.version = undefined;
   }
 
   publish(state: Snapshot, reading: Reading, chinese = isChinese): boolean {
@@ -85,8 +93,9 @@ export class Popup {
     if (file !== this.file) this.close();
     const contents = JSON.stringify(detailLines(state, reading, chinese));
     // Switching back within the heartbeat interval must republish immediately.
-    const current = this.file === file && existsSync(file);
-    if (current && this.last === contents && reading.now - this.writtenAt < 15000) return true;
+    const current = this.file === file && this.version && publication(file) === this.version;
+    const age = reading.now - this.writtenAt;
+    if (current && this.last === contents && age >= 0 && age < 15000) return true;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = lstatSync(dir);
     if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) {
@@ -101,8 +110,9 @@ export class Popup {
     }
     writePrivateState(file, contents);
     this.file = file;
+    this.version = publication(file);
     this.last = contents;
     this.writtenAt = reading.now;
-    return true;
+    return this.version !== undefined;
   }
 }

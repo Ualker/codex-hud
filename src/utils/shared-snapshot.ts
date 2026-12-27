@@ -12,6 +12,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { readPrivateState, resolveHudStateFile, writePrivateState } from './state-dir.js';
 
 interface SharedEnvelope {
@@ -49,7 +50,7 @@ const disposable = [
   /^shared-footer-[a-f0-9]{16}\.json(?:\.collecting)?$/,
   /^shared-sqlite-[a-f0-9]{20}\.json$/,
   /^shared-(?:process-history|ledger-tail)-v1-[a-f0-9]{20}\.json(?:\.collecting)?$/,
-  /^shared-git-[a-f0-9]{12}\.json$/,
+  /^shared-git-[a-f0-9]{12}(?:-head)?\.json(?:\.collecting)?$/,
   /^shared-(?:process-starts|overview-history)-[a-f0-9]{16}\.json$/,
   /^shared-process-starts-[a-f0-9]{16}(?:-[a-f0-9]{16})?\.json\.collecting$/,
   /^shared-overview-v\d+-[a-f0-9]{16}-[a-f0-9]{12}(?:-private)?\.json(?:\.collecting)?$/,
@@ -128,5 +129,34 @@ export function writeSharedSnapshot(
     pruneOldSnapshots(path.dirname(filePath));
   } catch {
     // An unavailable cache never prevents collecting locally.
+  }
+}
+
+/** Multiple clients may miss the cache on the same frame. Wait for the
+ * elected reader, with a finite fallback if it crashed or cannot publish. */
+export async function collectSharedSnapshot<T>(key: string, ttlMs: number,
+  revive: (raw: unknown) => T | null, collect: () => Promise<T>): Promise<T> {
+  const read = () => readSharedSnapshot(key, ttlMs, revive);
+  const cached = read();
+  if (cached !== null) return cached;
+  const release = claimSharedRefresh(key);
+  if (!release) return collect();
+  try {
+    // A previous owner can publish and release between our read and claim.
+    if (release === 'busy') {
+      for (const delay of [20, 40, 80, 160, 320, 640]) {
+        await pause(delay);
+        const fresh = read();
+        if (fresh !== null) return fresh;
+      }
+    } else {
+      const raced = read();
+      if (raced !== null) return raced;
+    }
+    const result = await collect();
+    writeSharedSnapshot(key, result);
+    return result;
+  } finally {
+    if (typeof release === 'function') release();
   }
 }

@@ -2,11 +2,11 @@ import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { setTimeout as pause } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
 import { isRecord } from '../protocol/tool-call.js';
 import { bindingIssues, recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
+import { collectSharedSnapshot } from '../utils/shared-snapshot.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { validThreadId } from './snapshot.js';
 import type { TerminalStyle } from '../render/colors.js';
@@ -80,26 +80,15 @@ export async function listPanes(socket: string): Promise<Pane[]> {
 // Cache only routing information. No screen contents, paths or conversation text.
 type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style'>;
 export function paneRoutes(socket: string) {
-  const key = 'footer-' + namespace;
-  return new AsyncSnapshotCache<Route[]>([], async () => {
-    const read = () => readSharedSnapshot<Route[]>(key, 750, value =>
-      isRecord(value) && value.socket === socket && Array.isArray(value.routes) && value.routes.every(r =>
-        isRecord(r) && typeof r.thread === 'string' && validThreadId(r.thread) &&
-        Number.isSafeInteger(r.width) && Number.isSafeInteger(r.tui) && typeof r.hideTitles === 'boolean')
-        ? value.routes : null);
-    const cached = read();
-    if (cached) return cached;
-    const release = claimSharedRefresh(key);
-    if (release === 'busy') {
-      await pause(100);
-      const refreshed = read();
-      if (refreshed) return refreshed;
-    }
-    try {
-      const routes = (await listPanes(socket)).filter(p => !p.problem)
-        .map(({ thread, width, tui, hideTitles, style }) => ({ thread, width, tui, hideTitles, style }));
-      writeSharedSnapshot(key, { socket, routes });
-      return routes;
-    } finally { if (typeof release === 'function') release(); }
-  }, { ttlMs: 750, staleAfterMs: 3500, errorRetryMs: 250 });
+  const key = 'footer-' + createHash('sha256').update(JSON.stringify([namespace, root, socket])).digest('hex').slice(0, 16);
+  const ttlMs = 750;
+  const revive = (value: unknown): Route[] | null =>
+    Array.isArray(value) && value.every(r =>
+      isRecord(r) && typeof r.thread === 'string' && validThreadId(r.thread) &&
+      Number.isSafeInteger(r.width) && Number(r.width) > 0 && Number.isSafeInteger(r.tui) && Number(r.tui) > 0 &&
+      typeof r.hideTitles === 'boolean') ? value : null;
+  return new AsyncSnapshotCache<Route[]>([], () =>
+    collectSharedSnapshot(key, ttlMs, revive, async () => (await listPanes(socket)).filter(p => !p.problem)
+      .map(({ thread, width, tui, hideTitles, style }) => ({ thread, width, tui, hideTitles, style }))),
+  { ttlMs, staleAfterMs: 3500, errorRetryMs: 250 });
 }

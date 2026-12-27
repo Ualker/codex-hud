@@ -32,7 +32,11 @@ The footer consumes the displayed thread's snapshot. Local Git and matching sess
 
 The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher leaves the Details binding to the user. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). The provider removes its file on thread change or normal exit. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
 
-在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装详情快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时删除。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装详情快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时仅删除自己发布的版本。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+
+Managed providers share a 750 ms pane map for the same checkout, Codex data root and tmux socket. They reuse Git status from the same real directory for up to 3.5 seconds. Otherwise one reader checks HEAD without scanning the worktree. The embedded provider queries its own branch. A retiring provider checks the identity of its last popup file before cleanup.
+
+同一安装目录、Codex 数据目录和 tmux 服务下的原生底栏共享 750 毫秒内的窗格信息。同一实际目录可复用 3.5 秒内的 Git 状态，缺失时由一个进程查询 HEAD，无需扫描工作区。独立启动的内嵌底栏单独查询分支。
 
 <a id="hot-switch"></a>
 ## Switch a running HUD / 运行中切换

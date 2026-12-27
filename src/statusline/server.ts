@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { BRANCH_TTL_MS, footerBranch } from '../collectors/git.js';
 import { closeSync, constants, openSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { createRequire } from 'node:module';
@@ -58,20 +59,6 @@ function report(source: string) {
   process.stderr.write('Codex HUD: ' + source + ' unavailable. Omitting optional data.\n');
 }
 
-// Only need HEAD, never enumerate untracked files or run worktree filters.
-function branch(cwd: string): Promise<string | undefined> {
-  return new Promise((resolve, reject) => {
-    execFile('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'],
-      { cwd, timeout: 1200, maxBuffer: 8192, env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' } },
-      (error, stdout, stderr) => {
-        if (!error) resolve(stdout.trim());
-        else if (error.code === 1) resolve('detached');
-        else if (stderr.includes('not a git repository')) resolve(undefined);
-        else reject(error);
-      });
-  });
-}
-
 const details = process.argv.includes('--popup');
 let popup: Popup | undefined;
 let popupOwner: number | undefined;
@@ -85,7 +72,7 @@ class Thread {
   constructor(readonly id: string, readonly cwd: string) {
     const tracker = new ActivityTracker();
     this.activity = new AsyncSnapshotCache<Activity>({}, () => tracker.read(id), { ttlMs: 200, staleAfterMs: 6000, errorRetryMs: 3000 });
-    this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => branch(cwd), { ttlMs: 3500 });
+    this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => footerBranch(cwd, !!routes), { ttlMs: BRANCH_TTL_MS });
   }
 
   render(snapshot: Snapshot) {
@@ -183,13 +170,6 @@ function respond(line: string) {
 }
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-input.on('line', line => {
-  const response = respond(line);
-  if (response && !process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...response }) + '\n')) {
-    input.pause();
-    process.stdout.once('drain', () => input.resume());
-  }
-});
 process.stdout.on('error', error => {
   if ((error as NodeJS.ErrnoException).code === 'EPIPE') process.exit(0);
   throw error;
@@ -198,4 +178,13 @@ if (details) {
   process.on('exit', () => popup?.close());
   process.on('SIGTERM', () => process.exit(0));
   process.on('SIGINT', () => process.exit(0));
+}
+
+// readline can deliver an entire buffered chunk after pause(). Consume the
+// next message only after stdout drains, even during a burst of requests.
+for await (const line of input) {
+  const response = respond(line);
+  if (response && !process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...response }) + '\n')) {
+    await once(process.stdout, 'drain');
+  }
 }
