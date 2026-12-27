@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-binding-owner-'));
-const socketDir = path.join(root, 'tmux');
-fs.mkdirSync(socketDir);
+// tmux appends /tmux-<uid>/default, which can overflow a macOS runner's TMPDIR.
+const socketDir = fs.mkdtempSync('/tmp/hud-binding-');
 const env = { ...process.env, TMUX_TMPDIR: socketDir, SHELL: '/bin/sh' };
 delete env.TMUX;
 delete env.TMUX_PANE;
@@ -85,5 +82,5 @@ try {
 } finally {
   for (const child of children) if (child.exitCode === null) child.kill('SIGKILL');
   try { tmux(['kill-server']); } catch {}
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(socketDir, { recursive: true, force: true });
 }
