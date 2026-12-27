@@ -222,7 +222,7 @@ export async function addDirectoryFiles(dir: string, paths: Set<string>): Promis
  * Find all rollout files in a date directory
  */
 function findRolloutsInDir(dirPath: string, options: {
-  strict?: boolean; sinceMs?: number; sessionId?: string;
+  strict?: boolean; sinceMs?: number; sessionId?: string; root?: string;
 } = {}): SessionFile[] {
   const { strict, sinceMs = -Infinity, sessionId } = options;
   const results: SessionFile[] = [];
@@ -233,7 +233,7 @@ function findRolloutsInDir(dirPath: string, options: {
 
   try {
     const files = fs.readdirSync(dirPath);
-    const root = customSessionsRoot();
+    const root = options.root ?? customSessionsRoot();
 
     for (const file of files) {
       if (!file.startsWith('rollout-') || !file.endsWith('.jsonl')) {
@@ -399,7 +399,8 @@ export function findActiveRollouts(
  */
 export function findRolloutBySessionId(
   sessionId: string,
-  maxDaysBack: number = 7
+  maxDaysBack: number = 7,
+  root?: string
 ): SessionFile | null {
   const sessionsDir = getSessionsDir();
 
@@ -419,7 +420,7 @@ export function findRolloutBySessionId(
     const day = date.getDate().toString().padStart(2, '0');
 
     const dayDir = path.join(sessionsDir, year, month, day);
-    const match = findRolloutsInDir(dayDir, { sessionId })
+    const match = findRolloutsInDir(dayDir, { sessionId, root })
       .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime() ||
         b.modifiedAt.getTime() - a.modifiedAt.getTime())[0];
     if (match) {

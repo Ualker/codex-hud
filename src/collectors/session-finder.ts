@@ -692,6 +692,19 @@ async function queryThreadFactsFromState(
   return { facts, complete };
 }
 
+/** A statusline snapshot already identifies the displayed thread. Resolve its
+ * actual file, including resumed sessions, without guessing from cwd or mtime. */
+export async function findDisplayedRollout(threadId: string): Promise<SessionFile | null> {
+  if (!isThreadId(threadId)) return null;
+  const { facts } = await queryThreadFactsFromState([threadId], databaseCandidates('state'));
+  const indexed = facts.get(threadId)?.rolloutPath;
+  const root = getSessionsDir();
+  // Fresh threads can appear on disk before their state index row commits.
+  if (!indexed) return findRolloutBySessionId(threadId, 1, root);
+  const file = scopedRolloutPath(indexed, root);
+  return file ? buildSessionFile(file, threadId) : null;
+}
+
 function isLogBackedSession(session: SessionFile | null): boolean {
   return Boolean(session?.metadata && session.path.startsWith(LOG_SESSION_PATH_PREFIX));
 }

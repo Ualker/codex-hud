@@ -50,6 +50,8 @@ import { retainRateLimitWindows } from './rate-limit-windows.js';
  * Result of parsing a rollout file
  */
 export interface RolloutParseResult {
+  /** Optional native footer counters. Only observed activity, never installed inventory. */
+  observed?: { mcps?: number; skills?: number; ttftMs?: number; hasPlan?: boolean };
   pendingQuestionCount: number;
   session: SessionInfo | null;
   toolActivity: ToolActivity;
@@ -182,6 +184,7 @@ function rememberFailure(state: ToolLedger, turnId: string | undefined, call: To
 
 /** CommandExecution events and their enclosing output may arrive in different reads. */
 interface ExecutionState extends ToolLedger {
+  observed?: { servers: Set<string>; skills: Set<string>; ttftMs?: number; hasPlan?: boolean };
   questions: PendingQuestions;
   plans: PendingPlans;
   /** Presence marks a command seen in this call. Keep its first nonzero exit. */
@@ -189,8 +192,18 @@ interface ExecutionState extends ToolLedger {
   namedSandbox?: { mode: string; profile: PermissionProfilePayload };
 }
 
-function emptyExecutionState(): ExecutionState {
-  return { failures: [], commandFailures: new Map(), questions: new PendingQuestions(), plans: new PendingPlans() };
+function emptyExecutionState(observe = false): ExecutionState {
+  return {
+    failures: [], commandFailures: new Map(), questions: new PendingQuestions(), plans: new PendingPlans(),
+    observed: observe ? { servers: new Set(), skills: new Set() } : undefined,
+  };
+}
+
+/** A mere mention of SKILL.md in a script or its output isn't a load. */
+function observeSkillRead(skills: Set<string>, command?: string): void {
+  if (!command || command.length > 4096) return;
+  const name = /^cat\s+(?:--\s+)?(["']?)[\w~./-]*\/([\w.:-]{1,80})\/SKILL\.md\1$/.exec(command.trim())?.[2];
+  if (name) skills.add(name);
 }
 
 export function computeNextOffset(
@@ -1242,6 +1255,12 @@ export async function parseRolloutFile(
   };
 
   const buildResult = (): RolloutParseResult => ({
+    ...(executionState.observed && { observed: {
+      mcps: executionState.observed.servers.size || undefined,
+      skills: executionState.observed.skills.size || undefined,
+      ttftMs: executionState.observed.ttftMs,
+      hasPlan: executionState.observed.hasPlan,
+    } }),
     pendingQuestionCount: reconcilePendingQuestions(executionState.questions, session),
     session,
     toolActivity: {
@@ -1275,7 +1294,7 @@ export async function parseRolloutFile(
 
   if (!fs.existsSync(rolloutPath)) {
     runningCalls.clear();
-    executionState = emptyExecutionState();
+    executionState = emptyExecutionState(!!executionState.observed);
     return {
       result: buildResult(),
       newOffset: 0,
@@ -1296,7 +1315,7 @@ export async function parseRolloutFile(
   protocolHealth.malformedLines += batch.malformedLines;
   if (batch.truncated) {
     runningCalls.clear();
-    executionState = emptyExecutionState();
+    executionState = emptyExecutionState(!!executionState.observed);
     previous = null;
     session = null;
     sessionModel = undefined;
@@ -1318,7 +1337,7 @@ export async function parseRolloutFile(
   // Within a turn Codex emits a CommandExecution between the script call
   // and its output. This can be the only evidence of a nonzero exit when
   // the wrapper reports "Script completed". Track each script separately.
-  const { commandFailures } = executionState;
+  const { commandFailures, observed } = executionState;
   if (executionState.turn && batch.malformedLines) executionState.turn.partial = true;
   if (executionState.timeline && batch.malformedLines) executionState.timeline.partial = true;
 
@@ -1387,7 +1406,10 @@ export async function parseRolloutFile(
 
   const applyPlan = (event: PlanEvent, timestamp: Date): void => {
     const steps = executionState.plans.apply(event);
-    if (steps) planProgress = createPlanProgress(steps, timestamp);
+    if (steps) {
+      planProgress = createPlanProgress(steps, timestamp);
+      if (observed) observed.hasPlan = true;
+    }
   };
 
   const completeToolCall = (
@@ -1408,6 +1430,8 @@ export async function parseRolloutFile(
     if (confirmsPlan) applyPlan({ kind: 'output', call: callId, failed, result: completion.result }, timestamp);
     if (!runningCall) return;
     closeToolCall(runningCall, timestamp.getTime(), completion, execExitCode);
+    if (observed && executionState.turn && !failed && runsShellCommand(runningCall.name) &&
+        completion.result?.exitCode === 0) observeSkillRead(observed.skills, runningCall.summary);
     runningCalls.delete(callId);
 
     rememberCall(runningCall, 'output', timestamp);
@@ -1583,6 +1607,14 @@ export async function parseRolloutFile(
         continue;
       }
 
+      if (observed && executionState.turn && payload.type === 'message' && payload.role === 'user' &&
+          acceptsProgress(turnActivity, responseTurnId(payload))) {
+        for (const text of messageTexts(payload)) {
+          const name = /^\s*<skill>\s*<name>([\w.:-]{1,80})<\/name>/.exec(text)?.[1];
+          if (name) observed.skills.add(name);
+        }
+      }
+
       if (
         isToolCallPayload(payload) &&
         (payload.name || payload.type === 'tool_search_call')
@@ -1594,6 +1626,10 @@ export async function parseRolloutFile(
           payload.call_id ?? payload.id ?? `call_${timestamp.getTime()}`;
         if (runningCalls.has(callId)) continue;
         addToolCall(toolName, callId, timestamp, details);
+        if (observed && executionState.turn) {
+          const server = /^mcp__([\w.-]+?)__[\w.-]+$/.exec(toolName)?.[1];
+          if (server) observed.servers.add(server);
+        }
         const itemTurnId = responseTurnId(payload);
         turnActivity = transitionTurn(
           turnActivity,
@@ -1656,6 +1692,7 @@ export async function parseRolloutFile(
       if (plan) {
         executionState.plans.clear();
         planProgress = createPlanProgress(plan, timestamp);
+        if (observed) observed.hasPlan = true;
       }
     } else if (payload.type === 'item_completed') {
       // Unified items enrich the still-open call but never create another
@@ -1666,7 +1703,11 @@ export async function parseRolloutFile(
         if (item.type === 'CommandExecution') {
           const call = resolveActiveCall(runningCalls, toolActivity.recentCalls, callId, item.id,
             candidate => canObserveCommand(candidate.name));
-          if (call) recordCommandExecution(commandFailures, commandEvidence(item), call);
+          if (call) {
+            const evidence = commandEvidence(item);
+            if (observed && executionState.turn && evidence.exitCode === 0) observeSkillRead(observed.skills, evidence.command);
+            recordCommandExecution(commandFailures, evidence, call);
+          }
         } else if (item.type === 'Extension' && item.kind === 'web.search') {
           const call = resolveActiveCall(runningCalls, toolActivity.recentCalls, callId, item.id,
             candidate => candidate.name.toLowerCase() === 'web__run');
@@ -1689,6 +1730,11 @@ export async function parseRolloutFile(
       if (!payload.turn_id || payload.turn_id !== turnActivity?.turnId ||
           !acceptsProgress(turnActivity, payload.turn_id) || !executionState.turn) {
         executionState.plans.clear();
+        if (observed) {
+          observed.servers.clear();
+          observed.skills.clear();
+          observed.hasPlan = false;
+        }
         executionState.turn = {
           calls: 0,
           partial: recordIndex < (batch.historyRecords ?? 0) || batch.malformedLines > 0,
@@ -1732,6 +1778,12 @@ export async function parseRolloutFile(
           error: turnError,
         }
       );
+      if (observed) {
+        // TurnActivity resets on the next task_started. Keep the most recent
+        // completion measurement for the footer until that task finishes.
+        const ms = turnActivity.lastTimeToFirstTokenMs;
+        observed.ttftMs = ms != null && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+      }
       finishRunningCalls(completedAt, turnError ? 'error' : 'completed');
     } else if (payload.type === 'turn_aborted') {
       const abortedAt = new Date(turnTimestampMs(payload.completed_at) ?? timestamp.getTime());
@@ -1809,6 +1861,7 @@ export async function parseRolloutFile(
         continue;
       }
 
+      if (observed && executionState.turn) observed.servers.add(mcpName.split('/')[0]);
       lastToolActivityTime = timestamp;
       // Some clients emit the correlated generic output before the MCP
       // result. Enrich its recent entry instead of counting a second call.
@@ -1905,7 +1958,7 @@ export class RolloutParser {
   private fileVersion: FileVersion | null = null;
   private parseInFlight: Promise<RolloutParseResult | null> | null = null;
 
-  constructor(private maxRecentCalls: number = 10) {}
+  constructor(private maxRecentCalls: number = 10, private readonly observeExtensions = false) {}
 
   /**
    * Set the rollout file to parse
@@ -1926,7 +1979,7 @@ export class RolloutParser {
     this.lastOffset = 0;
     this.cachedResult = null;
     this.runningCalls = new Map();
-    this.executionState = emptyExecutionState();
+    this.executionState = emptyExecutionState(this.observeExtensions);
     this.fileVersion = null;
   }
 
@@ -1986,6 +2039,11 @@ export class RolloutParser {
       stagedCalls,
       this.cachedResult,
       { ...this.executionState, commandFailures: new Map(this.executionState.commandFailures),
+        observed: this.executionState.observed && {
+          ...this.executionState.observed,
+          servers: new Set(this.executionState.observed.servers),
+          skills: new Set(this.executionState.observed.skills),
+        },
         turn: this.executionState.turn && { ...this.executionState.turn },
         timeline: this.executionState.timeline && new ToolTimeline(this.executionState.timeline.startedAtMs, this.executionState.timeline),
         failures: [...this.executionState.failures],

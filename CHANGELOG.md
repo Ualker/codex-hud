@@ -1,5 +1,9 @@
 # Changelog / 更新记录
 
+## 2026-12-27
+
+- Add `codex-hud --native` for an adaptive MCP footer in the current Codex terminal. The default launcher and existing tmux sessions keep their behavior. / 新增 `codex-hud --native`，在 Codex 输入框下显示随宽度调整的原生状态栏，默认启动方式和已有 tmux 会话保持原样。
+
 ## 2026-12-26
 
 - Separate daemon generations, keep per-database recovery progress and reject conflicting PID evidence. / 区分同秒重启的进程，分别保留日志库分页进度，PID 复用且证据冲突时等待复核。

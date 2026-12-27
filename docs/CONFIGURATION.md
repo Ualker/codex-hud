@@ -12,6 +12,28 @@ CODEX_HUD_ANIMATION=0 CODEX_HUD_HIGH_CONTRAST=1 codex-hud --layout coexist
 CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session
 ```
 
+## Native Codex footer / 原生底栏
+
+`codex-hud --native [resume]` uses the local Codex CLI status line provider (tested with 0.180.0 on macOS). Pass `--native` first. The launcher registers and selects the local stdio tool `codex-hud/statusline` through per-run `-c` arguments. It starts an embedded server with `--no-daemon` so the provider can read the current terminal width. Full-screen mode allows three rows. Explicit `--no-alt-screen` can cut the footer down to one. This mode needs no companion pane and does not support pane controls such as overview, reload or the visibility toggle.
+
+在本机用 `codex-hud --native` 启动，恢复会话用 `codex-hud --native resume`。在 macOS 的 Codex CLI 0.180.0 上验证过。启动器通过本次进程的 `-c` 参数指定 MCP 服务和底栏，不会启用已有的其他状态栏服务。内嵌模式 `--no-daemon` 可以读取当前窗格宽度。默认启用全屏，显式加 `--no-alt-screen` 可能只剩一行。此模式没有独立窗格，总览、隐藏和重载命令只用于原来的 tmux HUD。
+
+| Field | Meaning | 口径 |
+| --- | --- | --- |
+| `CTX` | Codex's used percentage and reported token counts | CLI 报告的已用百分比和原始用量。保留空间可能使百分比与直接相除的结果不同 |
+| `5h`, `7d` | Remaining allowance, followed by time to reset when known | 同一额度池中各窗口的剩余比例和重置倒计时。已过期或来源不明确的值会隐藏 |
+| `Cache` | Cached input divided by total thread input | 本会话累计缓存读取占累计输入的比例 |
+| `tok/s`, `TTFT` | Estimated output per elapsed second between observed counts, and the last reported time to first token | 按工作期间累计输出量的变化估算速度，包含等待工具的时间。完成时可保留末次估算。首字延迟取最近一次完成事件的实测值 |
+| `Agents`, `Plan`, `MCP`, `Skills` | Active children, plan progress, distinct MCP servers and skills observed in the current turn | 活跃子代理、计划进度和本轮记录中识别出的服务、技能去重数。日志不全时可能少计，未观察到就省略 |
+
+The footer consumes the displayed thread's snapshot. Local Git and matching session logs enrich it asynchronously. A missing log never selects a different thread by directory. The provider honors `CODEX_HOME`, `CODEX_SESSIONS_PATH`, `CODEX_HUD_LANG`, `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS`, `CODEX_HUD_ASCII`, `NO_COLOR` and `CODEX_HUD_HIDE_TITLES`.
+
+原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。支持本页列出的语言、ASCII 符号、禁用颜色、隐藏标题、会话路径和子代理超时设置。
+
+The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher installs no binding. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). The provider removes its file on thread change or normal exit. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
+
+在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时删除。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+
 ## Data and privacy / 数据与隐私
 
 The wrapper resolves the data roots for new sessions and checks their identity on reload. To switch accounts, launch a new Codex session with the desired data directories. An invalid explicit directory blocks launch. A missing default sessions tree can be created by the first turn.

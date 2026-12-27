@@ -1,0 +1,104 @@
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { text } from '../render/locale.js';
+import { sessionTitle } from '../utils/privacy.js';
+import { writePrivateState } from '../utils/state-dir.js';
+import { label, measurements, validThreadId, type Reading, type Snapshot } from './snapshot.js';
+
+export function detailLines(state: Snapshot, reading: Reading): string[] {
+  const { thread, app } = state;
+  const { model, permissions, approval, usage } = thread;
+  const { percent, cache, quotas, capacity, used } = measurements(state, reading.now);
+  const rows: string[] = [];
+  function add(en: string, zh: string, value: unknown) {
+    const safe = typeof value === 'number' && Number.isFinite(value) ? String(value) : label(value);
+    if (safe) rows.push(text(en, zh) + '  ' + safe);
+  }
+  add('Status', '状态', thread.agent.state);
+  add('Model', '模型', model.display_name);
+  add('Reasoning', '推理', model.reasoning_level);
+  add('Tier', '服务档位', model.service_tier_display_name || model.service_tier);
+  add('Provider', '提供方', model.provider);
+  add('Directory', '工作目录', thread.workspace.cwd);
+  add('Branch', '分支', reading.branch);
+  if (reading.plan) add('Plan', '任务进度', reading.plan.done + '/' + reading.plan.total);
+  add('Agents', '活跃子代理', reading.agents?.join(', '));
+  add('MCP servers used', '本轮调用的 MCP 服务数', reading.mcps);
+  add('Skills loaded', '本轮加载的技能数', reading.skills);
+  if (percent != null) add('Context used', '上下文已用', percent + '%');
+  add('Tokens in context', '上下文用量', used);
+  add('Window', '上下文窗口', capacity);
+  for (const q of quotas) add(q.name + ' left', q.name + ' 剩余', q.left + '%' + (q.reset ? '  ↻ ' + q.reset : ''));
+  add('Est. tok/s', '估算输出速度 tok/s', reading.tps?.toFixed(1));
+  add('Last TTFT (ms)', '最近首字延迟 ms', reading.ttftMs);
+  if (cache != null) add('Cache hit', '累计缓存命中', cache + '%');
+  add('Total input', '累计输入', usage.total?.total_input_tokens);
+  add('Cache read', '缓存读', usage.total?.cache_read_input_tokens);
+  add('Cache write', '缓存写', usage.total?.cache_write_input_tokens);
+  add('Other input', '其他输入', usage.total?.other_input_tokens);
+  add('Total output', '累计输出', usage.total?.output_tokens);
+  add('Est. cost (USD)', '估算费用 USD', usage.cost?.total_cost_usd);
+  add('Credits', '点数', usage.cost?.total_credits);
+  add('Permissions', '权限', permissions?.display_name);
+  add('File system', '文件系统', permissions?.file_system?.type);
+  add('Network', '网络', permissions?.network);
+  add('Approval', '审批', approval?.policy);
+  add('Reviewer', '审批方', approval?.reviewer);
+  add('Codex', 'Codex', app?.cli_version);
+  add('Profile', '配置档', state.config?.profile);
+  add('Thread', '会话名', sessionTitle(thread.name ?? undefined));
+  add('Thread ID', '线程 ID', thread.id);
+  return rows;
+}
+
+// Wire format consumed by the existing tmux codex-statusline --watch popup.
+// Only publish on a launcher-confirmed binding. No prompts, tool args or raw JSON.
+export class Popup {
+  // Embedded Codex keeps the previous thread's MCP child alive after /new.
+  // Only the foreground child receives reads. Key the popup by their shared
+  // Codex process, whose tty identifies this pane to codex-statusline.
+  private readonly suffix = '.' + process.ppid + '.json';
+  private file?: string;
+  private last?: string;
+  private writtenAt = 0;
+
+  constructor(private readonly dir = '/tmp/codex-statusline-' + process.getuid?.()) {}
+
+  close() {
+    if (this.file) rmSync(this.file, { force: true });
+    this.file = this.last = undefined;
+  }
+
+  publish(state: Snapshot, reading: Reading): boolean {
+    const uid = process.getuid?.();
+    const id = state.thread.id;
+    if (uid === undefined || !validThreadId(id)) {
+      this.close();
+      return false;
+    }
+    const dir = this.dir;
+    const file = join(dir, id.toLowerCase() + this.suffix);
+    if (file !== this.file) this.close();
+    const contents = JSON.stringify(detailLines(state, reading));
+    // Switching back within the heartbeat interval must republish immediately.
+    const current = this.file === file && existsSync(file);
+    if (current && this.last === contents && reading.now - this.writtenAt < 15000) return true;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) {
+      throw new Error('Unsafe Codex status directory');
+    }
+    if (!current) {
+      for (const name of readdirSync(dir)) {
+        if (name.endsWith(this.suffix) && validThreadId(name.slice(0, -this.suffix.length)) && join(dir, name) !== file) {
+          rmSync(join(dir, name), { force: true });
+        }
+      }
+    }
+    writePrivateState(file, contents);
+    this.file = file;
+    this.last = contents;
+    this.writtenAt = reading.now;
+    return true;
+  }
+}

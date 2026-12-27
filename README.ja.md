@@ -70,6 +70,10 @@ cd codex-hud
 codex
 ```
 
+### Codex の入力欄の下に表示する
+
+`codex-hud --native` または `codex-hud --native resume` で、その起動時だけ MCP ステータスラインを使えます。tmux の分割や設定ファイルの変更は不要です。[表示例](./doc/fig/native.svg) と [設定](./docs/CONFIGURATION.md) を参照してください。
+
 ### 管理コマンド
 
 初回インストール後、以下のコマンドがシェルに追加されます：
