@@ -217,18 +217,12 @@ async function run() {
         console.log((dry ? 'Preview ' : 'Verified ') + p.main + ' ' + p.session + ' ' + from + ' -> ' + goal);
       } catch (error) {
         console.error('Blocked ' + p.main + ' ' + p.session + ' ' + errorText(error));
-        // Only Prefix+N supplies a client. A delivered notice completes the
-        // key action. CLI failures and previews always keep a nonzero exit.
-        const tty = process.env.CODEX_HUD_SWITCH_CLIENT;
+        process.exitCode = 1;
+        // The key's if-shell callback displays this fixed text on its own client.
         if (!dry && mode === 'toggle' && (target === p.main || target === p.hud) &&
-            tty?.startsWith('/dev/') && error instanceof SwitchBlocked) {
-          // tmux 3.2a advertises -c but does not parse its argument.
-          // Use the invoking client directly when it is still current.
-          const recipient = tm('display-message', '-p', '#{client_tty}') === tty ? [] : ['-c', tty];
-          tm('display-message', '-d', '4500', ...recipient, '-t', p.main,
+            process.env.CODEX_HUD_SWITCH_KEY === '1' && error instanceof SwitchBlocked) {
+          tm('set-option', '-t', p.sid, '@codex_hud_switch_notice',
             'HUD · ' + (p.style?.chinese ? error.chinese : error.message));
-        } else {
-          process.exitCode = 1;
         }
       }
     }
