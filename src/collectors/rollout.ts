@@ -1600,7 +1600,10 @@ export async function parseRolloutFile(
 
       if (payload.type === 'configuration_update') {
         const effort = stringValue(payload.reasoning?.effort);
-        if (effort) {
+        // Codex 0.180 emits response effort "disabled" immediately after
+        // selecting persistent. The HUD shows the selected thread mode.
+        // A later turn_context or thread_settings_applied can still leave it.
+        if (effort && !(sessionReasoningEffort === 'persistent' && effort === 'disabled')) {
           sessionReasoningEffort = effort;
           if (session) session.reasoningEffort = effort;
         }

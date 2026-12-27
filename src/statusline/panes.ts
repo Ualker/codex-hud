@@ -2,14 +2,14 @@ import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { setTimeout as pause } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
 import { isRecord } from '../protocol/tool-call.js';
 import { bindingIssues, recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
+import { collectSharedSnapshot } from '../utils/shared-snapshot.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { validThreadId } from './snapshot.js';
-import type { terminalStyle } from '../render/colors.js';
+import type { TerminalStyle } from '../render/colors.js';
 
 const exec = promisify(execFile);
 const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
@@ -18,7 +18,7 @@ export type Pane = {
   session: string; sid: string; main: string; hud: string; thread: string;
   pid: number; tui: number; started: number; owner: number; tty: string;
   width: number; zoom: boolean; mode: boolean; active: boolean; busy: boolean;
-  marker: string; hideTitles: boolean; style?: typeof terminalStyle; problem?: string;
+  marker: string; hideTitles: boolean; style?: TerminalStyle; problem?: string;
 };
 
 const format = ['session_name', 'session_id', 'pane_id', '@codex_hud_main_pane', '@codex_hud_pane',
@@ -48,6 +48,9 @@ export function parsePanes(rows: string): Pane[] {
       const style = d.terminalStyle;
       if (typeof style?.color === 'boolean' && typeof style.ascii === 'boolean') {
         pane.style = { color: style.color, ascii: style.ascii };
+        for (const key of ['light', 'highContrast', 'chinese'] as const) {
+          if (typeof style[key] === 'boolean') pane.style[key] = style[key];
+        }
       }
       pane.busy = Boolean(b.approvalNeeded || b.likelyInterrupted);
       if (issues.length) pane.problem = issues[0].code;
@@ -75,28 +78,31 @@ export async function listPanes(socket: string): Promise<Pane[]> {
 
 // One asynchronous tmux inventory per server per second, shared by MCP workers.
 // Cache only routing information. No screen contents, paths or conversation text.
-type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style'>;
+export type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style'>;
+const routeTtlMs = 750;
 export function paneRoutes(socket: string) {
-  const key = 'footer-' + namespace;
-  return new AsyncSnapshotCache<Route[]>([], async () => {
-    const read = () => readSharedSnapshot<Route[]>(key, 750, value =>
-      isRecord(value) && value.socket === socket && Array.isArray(value.routes) && value.routes.every(r =>
-        isRecord(r) && typeof r.thread === 'string' && validThreadId(r.thread) &&
-        Number.isSafeInteger(r.width) && Number.isSafeInteger(r.tui) && typeof r.hideTitles === 'boolean')
-        ? value.routes : null);
-    const cached = read();
-    if (cached) return cached;
-    const release = claimSharedRefresh(key);
-    if (release === 'busy') {
-      await pause(100);
-      const refreshed = read();
-      if (refreshed) return refreshed;
-    }
+  const key = 'footer-' + createHash('sha256').update(JSON.stringify([namespace, root, socket])).digest('hex').slice(0, 16);
+  const revive = (value: unknown): Route[] | null =>
+    Array.isArray(value) && value.every(r =>
+      isRecord(r) && typeof r.thread === 'string' && validThreadId(r.thread) &&
+      Number.isSafeInteger(r.width) && Number(r.width) > 0 && Number.isSafeInteger(r.tui) && Number(r.tui) > 0 &&
+      typeof r.hideTitles === 'boolean') ? value : null;
+  return new AsyncSnapshotCache<Route[]>([], () =>
+    collectSharedSnapshot(key, routeTtlMs, revive, async () => (await listPanes(socket)).filter(p => !p.problem)
+      .map(({ thread, width, tui, hideTitles, style }) => ({ thread, width, tui, hideTitles, style }))),
+  { ttlMs: routeTtlMs, staleAfterMs: 3500, errorRetryMs: 250 });
+}
+
+// An idle Codex can wait a whole redraw interval before asking again. Use
+// a just-finished resize on this frame, but never wait out a stuck tmux call.
+export async function routeForFrame(routes: AsyncSnapshotCache<Route[]>, thread: string): Promise<Route | undefined> {
+  const last = routes.getHealth().lastSuccessAt?.getTime();
+  const age = last ? Date.now() - last : Infinity;
+  if (age < 0 || age >= routeTtlMs) {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      const routes = (await listPanes(socket)).filter(p => !p.problem)
-        .map(({ thread, width, tui, hideTitles, style }) => ({ thread, width, tui, hideTitles, style }));
-      writeSharedSnapshot(key, { socket, routes });
-      return routes;
-    } finally { if (typeof release === 'function') release(); }
-  }, { ttlMs: 750, staleAfterMs: 3500, errorRetryMs: 250 });
+      await Promise.race([routes.refresh(), new Promise<void>(resolve => { timer = setTimeout(resolve, 30); })]);
+    } finally { clearTimeout(timer); }
+  }
+  return routes.getHealth().status === 'fresh' ? routes.get().find(p => p.thread === thread) : undefined;
 }

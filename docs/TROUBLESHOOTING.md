@@ -34,6 +34,10 @@ To save a report, use `codex-hud --doctor --share > hud-summary.json`. The repor
 
 ## A reload failed / 重载失败
 
+For a native footer that still shows an older layout, run `codex-hud --reload-native --dry-run` and then `codex-hud --reload-native`. A different registration, checkout or socket blocks the update. Check the original launch environment and leave any custom registration intact.
+
+原生底栏仍显示旧布局时，先运行 `codex-hud --reload-native --dry-run`，再运行 `codex-hud --reload-native`。发现不同注册、安装目录或套接字时会停止。请核对启动环境，保留已有自定义配置。
+
 1. Run `codex-hud --list`. Identify the exact session and use `codex-hud --reload --target SESSION --dry-run`. Check its directory, privacy setting, Node version, `PATH` comparison and build IDs. A preview leaves the running process unchanged.
 2. If a preflight or ownership check failed, keep the main pane open. Correct the reported dependency, checkout or data directory. A failed check after replacement may mean the new renderer started but has yet to establish ownership. Check its PID, build and binding with `--doctor --json` before trying again.
 3. For a closed HUD split, use `codex-hud --reload --target SESSION` from the verified directory. This also works when the original launch command is too old for cross-directory replay. Check `--doctor --strict` and repeat the outdated preview.

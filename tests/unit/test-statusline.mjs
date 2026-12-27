@@ -21,6 +21,54 @@ assert.match(narrow[0], /high .*main.*Working/);
 assert.doesNotMatch(narrow[0], /codex-hud|tok\/s/);
 assert.match(narrow[1], /38% .*5h 64% .*7d 42%/);
 assert.match(narrow[2], /Agents 2.*MCP 3.*Skills 1.*48.6 tok\/s/);
+const persistent = structuredClone(state);
+persistent.thread.model = { display_name: 'GPT-6.3 Astra', reasoning_level: 'persistent', service_tier: 'priority' };
+for (const cols of [32, 35, 40, 44, 52, 68, 96]) {
+  const [model] = plain(renderStatusline(persistent, data, cols));
+  assert.match(model, /GPT-6\.3.* persistent.*Working/, cols + ' cols: ' + model);
+  if (cols >= 44) assert.match(model, /GPT-6\.3 Astra persistent/);
+}
+assert.match(usage, /38% used.*5h left.*7d left/);
+const progressing = { ...data, startedAt: data.now - 42000, plan: { done: 2, total: 3 } };
+assert.match(plain(renderStatusline(state, progressing, 112))[2], /Agents 2.*Plan 2\/3.*Turn 42s/);
+const zh = { ascii: false, color: true, chinese: true };
+const translated = plain(renderStatusline(persistent, progressing, 126, zh));
+assert.match(translated[0], /GPT-6\.3 Astra persistent.*工作中.*缓存/);
+assert.match(translated[1], /已用.*5h 剩余.*7d 剩余/);
+assert.match(translated[2], /子代理 2.*计划 2\/3.*本轮 42s.*详情/);
+assert.match(detailLines(state, data, true).join(' '), /状态  工作中.*模型  GPT-6\.2/);
+assert.doesNotMatch(plain(renderStatusline(state, data, 106, { color: false, ascii: false })).join(' '), /[^\x20-\x7e]/);
+const exhausted = structuredClone(state);
+exhausted.account.rate_limits[0].secondary_limit.used_percent = 100;
+for (const cols of [8, 16, 20, 24, 44, 80, 117]) {
+  const text = plain(renderStatusline(exhausted, data, cols))[1];
+  assert.match(text, /7d .*?0%/, cols + ' cols: ' + text);
+  assert.doesNotMatch(text, /…/);
+}
+const nearlyEmpty = structuredClone(state);
+nearlyEmpty.thread.usage.context.used_percentage = 1;
+assert.equal(renderStatusline(nearlyEmpty, data, 128)[1].find(c => c.value.startsWith('▮')).value, '▮');
+const warning = renderStatusline(exhausted, data, 128)[1].find(c => c.value === '0%');
+assert.notEqual(warning.color, wide[1].find(c => c.value === '42%').color);
+function luminance(hex) {
+  const [r, g, b] = hex.slice(1).match(/../g).map(part => parseInt(part, 16) / 255)
+    .map(n => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+for (const light of [true, false]) {
+  const style = { color: true, ascii: false, light };
+  for (const snapshot of [state, exhausted]) {
+    const lines = renderStatusline(snapshot, progressing, 128, style);
+    for (const { value, color, background } of lines.flat()) {
+      if (!color || !/[a-z0-9%]/i.test(value)) continue;
+      const a = luminance(color), b = luminance(background ?? (light ? '#ffffff' : '#0d1117'));
+      const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      assert.ok(contrast >= 4.5, value + ' contrast ' + contrast);
+    }
+  }
+  const high = renderStatusline(state, progressing, 128, { ...style, highContrast: true });
+  assert.equal(high[1][0].color, undefined, 'use terminal foreground for metadata');
+}
 const idle = structuredClone(state);
 idle.thread.agent.state = 'ready';
 assert.equal(renderStatusline(idle, data, 90).length, 3, 'keep active agents visible');
@@ -61,14 +109,21 @@ try {
   foreground.publish(state, data);
   background.close();
   assert.deepEqual(readdirSync(dir).sort(), [name(state), separate].sort(), 'rapid return to a live provider');
+  const replacement = new Popup(dir);
+  const newer = { ...data, branch: 'new-version' };
+  replacement.publish(state, newer);
   foreground.close();
+  assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, newer),
+    'a retiring provider cannot remove its live replacement for the same thread and TUI');
+  replacement.close();
   assert.deepEqual(readdirSync(dir), [separate], 'only this Codex PID can be retired');
   assert.equal(foreground.publish({ thread: { id: '../bad' } }, data), false);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
 for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }]]) {
-  for (const style of [{ ascii: false, color: true }, { ascii: true, color: false }]) {
+  for (const style of [{ ascii: false, color: true }, { ascii: true, color: false },
+    { ascii: true, color: true }, { ...zh, light: true }, { ...zh, color: false }]) {
     for (let columns = 1; columns <= 160; columns++) {
       const lines = renderStatusline(s, d, columns, style);
       for (const line of plain(lines)) {
@@ -85,6 +140,10 @@ for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }]])
         assert.ok(depth <= 16);
         assert.ok(['col', 'row', 'text'].includes(item.type));
         if (item.props.background) assert.equal(item.type, 'row');
+        if (item.type === 'text') {
+          assert.equal(item.props.preserveWhitespace, true);
+          assert.equal(item.props.maxLines, undefined, 'Codex 0.180 trims the CTX separator when clamping text');
+        }
         for (const child of item.children) check(child, depth + 1);
       }
       check(ui, 1);

@@ -50,6 +50,11 @@ export function label(value: unknown): string {
   return typeof value === 'string' ? sanitizeTerminalText(sanitizeDisplayText(value, 256) ?? '') : '';
 }
 
+const states = { starting: '启动中', thinking: '思考中', working: '工作中', waiting: '等待中', ready: '就绪' };
+export function statusName(state: Snapshot['thread']['agent']['state'], chinese: boolean): string {
+  return chinese ? states[state] : state[0].toUpperCase() + state.slice(1);
+}
+
 export function validCount(n: unknown): n is number {
   return typeof n === 'number' && Number.isFinite(n) && n >= 0;
 }

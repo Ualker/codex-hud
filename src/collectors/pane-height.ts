@@ -127,12 +127,15 @@ export async function applyPaneHeightMeasured(
   const box = '#{pane_height}/#{pane_top}/#{pane_left}/#{pane_width}';
   const main = '#{P:#{?#{==:#{@codex_hud_main_pane},#{pane_id}},' + box + ',}}';
   const { collapsed } = options;
-  const layout = ['#{window_height}', box, main, '#{@codex_hud_height_adaptive}',
+  // Resizing a hidden split cancels tmux zoom. Include zoom in the guard
+  // too, in case the user switches to the native footer after this read.
+  const layout = ['#{window_zoomed_flag}', '#{window_height}', box, main, '#{@codex_hud_height_adaptive}',
     '#{@codex_hud_manual_height}', '#{@codex_hud_collapsed}',
     ...(collapsed === undefined ? [] : ['#{P:' + box + '.}'])].join('|');
   const snapshot = (await tmux(['display-message', '-p', '-t', target, layout]))?.trim();
   if (!snapshot || !/^[0-9/|.]+$/.test(snapshot)) return { applied: false };
-  const [window, hud, codex, adaptive, manual, saved, boxes] = snapshot.split('|');
+  const [zoomed, window, hud, codex, adaptive, manual, saved, boxes] = snapshot.split('|');
+  if (zoomed !== '0') return { applied: false };
   const windowRows = Number(window);
   if (!Number.isSafeInteger(windowRows) || !hud || (collapsed !== false && (windowRows < 3 || !codex))) return { applied: false };
   const [height, top, left, width] = hud.split('/').map(Number);

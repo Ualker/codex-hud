@@ -65,6 +65,12 @@ try {
   const binding = tmux(['list-keys', '-T', 'prefix']).split('\n')
     .find((line) => /^bind-key\s+-T\s+prefix\s+H\s/.test(line));
   assert.ok(binding, 'the wrapper must install Prefix+H');
+  const migrate = (script) => execFileSync('bash', ['-ec', 'source "$1"; ' + script,
+    'binding', path.join(project, 'bin/lib/tmux-session.sh')], { env, encoding: 'utf8' }).trim();
+  assert.equal(migrate('hud_toggle_binding'), 'hud');
+  assert.equal(migrate('tmux bind-key -T prefix H run-shell "$GUARDED_TOGGLE_COMMAND"; hud_toggle_binding; upgrade_toggle_binding; hud_toggle_binding'),
+    'legacy\nhud', 'only the exact previous guarded binding migrates');
+  assert.ok(tmux(['list-keys', '-T', 'prefix']).split('\n').includes(binding));
   const commandFile = path.join(root, 'toggle.conf');
   const command = binding.replace(/^bind-key\s+-T\s+prefix\s+H\s+/, '');
   assert.match(command, /^run-shell\s/, 'the binding must retain its format-expansion layer');
@@ -79,6 +85,14 @@ try {
   assert.deepEqual(fs.readFileSync(input), Buffer.from([0x14]));
   assert.equal(tmux(['display-message', '-p', '-t', session, '#{pane_id}']), main,
     'toggling must keep focus in the main pane');
+  tmux(['set-option', '-t', session, '@codex_hud_native', '1234']);
+  tmux(['resize-pane', '-Z', '-t', main]);
+  executeBinding(main);
+  await delay(150);
+  assert.deepEqual(fs.readFileSync(input), Buffer.from([0x14]), 'a native footer must not toggle the hidden companion');
+  assert.equal(tmux(['display-message', '-pt', main, '#{window_zoomed_flag}']), '1');
+  tmux(['resize-pane', '-Z', '-t', main]);
+  tmux(['set-option', '-qu', '-t', session, '@codex_hud_native']);
 
   const otherInput = path.join(root, 'other-input');
   const other = tmux(['new-session', '-d', '-s', 'without-hud', '-P', '-F', '#{pane_id}',

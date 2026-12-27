@@ -597,7 +597,7 @@ configure_session_attachments() {
     current=$(tmux show-options -Aqv -t "$session" update-environment) || return 1
     current=${current//$'\n'/ }
     updated="$current"
-    for name in CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_SOCKET_PATH CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
+    for name in CMUX_TUI_TERMINAL_ID CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_SOCKET_PATH CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
         case " $updated " in
             *" $name "*) ;;
             *) updated="${updated:+$updated }$name" ;;
@@ -904,8 +904,9 @@ set_fixed_hud_height() {
 
     if [[ -x "$resize_helper" ]]; then
         "$resize_helper" "$session_name" || true
-    else
-        tmux resize-pane -t "$hud_pane_id" -y "$height" 2>/dev/null || true
+    elif [[ "$hud_pane_id" =~ ^%[0-9]+$ && "$height" =~ ^[1-9][0-9]*$ ]]; then
+        tmux if-shell -F -t "$hud_pane_id" '#{==:#{window_zoomed_flag},0}' \
+            "resize-pane -t $hud_pane_id -y $height" '' 2>/dev/null || true
     fi
 
     local hook_cmd legacy_c legacy_utf8 reason hook
@@ -1031,6 +1032,7 @@ HUD_PASSTHROUGH_ENV_VARS=(
     CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS
     CODEX_HUD_CLEAR_SCROLLBACK
     CHOKIDAR_INTERVAL
+    COLORFGBG
     NO_COLOR
 )
 
@@ -1519,6 +1521,7 @@ Usage: codex-hud [options] [codex options...]
   --native             First option. Use the native full-screen MCP footer in this terminal
   --switch MODE        Hot-switch native|classic|toggle in the current HUD (Prefix+N)
                        Use --target SESSION or --all for this checkout and Codex home, --dry-run to preview
+  --reload-native      Refresh the registered MCP footer for loaded threads (supports --dry-run)
   --layout PRESET      standard or coexist (press c to switch)
   --tmux-style STYLE   default, blue-purple, or blue-purple-light for this session
   --doctor --json      Structured live diagnostics
@@ -2336,15 +2339,22 @@ fi
 
 # Check for special flags first
 case "${1:-}" in
-    --switch)
-        shift
+    --switch|--reload-native)
+        if [[ "$1" == --switch ]]; then
+            case "${2:-}" in
+                native|classic|toggle) shift ;;
+                *) error "Usage: codex-hud --switch native|classic|toggle [--target SESSION|--all] [--dry-run]" ;;
+            esac
+        elif (( $# > 2 )) || [[ -n "${2:-}" && "$2" != --dry-run ]]; then
+            error "Usage: codex-hud --reload-native [--dry-run]"
+        fi
         node_version_supported || error "Node.js 20.19+ is required for HUD switching."
         if [[ " $* " == *" --dry-run "* ]]; then
             runtime_update_pending && error "Build pending. Run ./install.sh --ensure-runtime first."
             exec "$(type -P node)" "$HUD_DIR/dist/statusline/switch.js" "$@"
         fi
         build_hud
-        if [[ "$(resolve_bind_toggle)" != 0 ]]; then
+        if [[ "${1:-}" != --reload-native && "$(resolve_bind_toggle)" != 0 ]]; then
             source "$SCRIPT_DIR/lib/tmux-session.sh"
             install_native_binding || warn "Could not install Prefix+N"
         fi

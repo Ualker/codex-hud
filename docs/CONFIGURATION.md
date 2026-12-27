@@ -26,13 +26,17 @@ CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session
 | `tok/s`, `TTFT` | Estimated output per elapsed second between observed counts, and the last reported time to first token | 按工作期间累计输出量的变化估算速度，包含等待工具的时间。完成时可保留末次估算。首字延迟取最近一次完成事件的实测值 |
 | `Agents`, `Plan`, `MCP`, `Skills` | Active children, plan progress, distinct MCP servers and skills observed in the current turn | 活跃子代理、计划进度和本轮记录中识别出的服务、技能去重数。日志不全时可能少计，未观察到就省略 |
 
-The footer consumes the displayed thread's snapshot. Local Git and matching session logs enrich it asynchronously. A missing log never selects a different thread by directory. The provider honors `CODEX_HOME`, `CODEX_SESSIONS_PATH`, `CODEX_HUD_LANG`, `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS`, `CODEX_HUD_ASCII`, `NO_COLOR` and `CODEX_HUD_HIDE_TITLES`.
+The footer consumes the displayed thread's snapshot. Local Git and matching session logs enrich it asynchronously. A missing log never selects a different thread by directory. The provider honors `CODEX_HOME`, `CODEX_SESSIONS_PATH`, `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` and `CODEX_HUD_HIDE_TITLES`. A managed pane supplies its own language, terminal theme, contrast, color and ASCII settings even when other panes share the daemon. Narrow splits drop the project or branch before the reasoning level. Low allowances turn amber at 25% left and red at 10% left.
 
-原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。支持本页列出的语言、ASCII 符号、禁用颜色、隐藏标题、会话路径和子代理超时设置。
+原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。共享 Daemon 时，每个窗格分别使用自己的语言、主题、对比度、颜色及 ASCII 设置。窄屏会先隐藏目录或分支，尽量保留完整推理档位。额度剩余不超过 25% 时用橙色提醒，不超过 10% 时改用红色。
 
 The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher leaves the Details binding to the user. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). The provider removes its file on thread change or normal exit. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
 
-在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装详情快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时删除。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装详情快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时仅删除自己发布的版本。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+
+Managed providers share a 750 ms pane map for the same checkout, Codex data root and tmux socket. They reuse Git status from the same real directory for up to 3.5 seconds. Otherwise one reader checks HEAD without scanning the worktree. The embedded provider queries its own branch. A retiring provider checks the identity of its last popup file before cleanup.
+
+同一安装目录、Codex 数据目录和 tmux 服务下的原生底栏共享 750 毫秒内的窗格信息。同一实际目录可复用 3.5 秒内的 Git 状态，缺失时由一个进程查询 HEAD，无需扫描工作区。独立启动的内嵌底栏单独查询分支。
 
 <a id="hot-switch"></a>
 ## Switch a running HUD / 运行中切换
@@ -42,19 +46,25 @@ codex-hud --switch native --all --dry-run
 codex-hud --switch native --target SESSION
 codex-hud --switch toggle
 codex-hud --switch classic --all
+codex-hud --reload-native --dry-run
+codex-hud --reload-native
 ```
 
-In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press the prefix then `Shift+N` from the main pane. The companion stays alive behind tmux zoom. Switching back restores the split. An unbound `N` is installed on launch or first switch unless key installation is disabled. `--target` accepts a session name or pane ID. `--all` covers matching sessions on this tmux server, checkout and Codex data root. A blocked target yields a nonzero exit status.
+In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press the prefix then `Shift+N` from the main pane. The companion stays alive behind tmux zoom. Automatic height changes pause while the window is zoomed. Switching back restores the split. An unbound `N` is installed on launch or first switch unless key installation is disabled. `--target` accepts a session name or pane ID. `--all` covers matching sessions on this tmux server, checkout and Codex data root. A blocked target yields a nonzero exit status.
 
-在使用共享 Daemon 的双窗格会话中，从主窗格按 `Ctrl+b` 再按 `Shift+N`。首次切换或启动时在按键空闲且允许绑定时注册。旧 HUD 在后台保留，切回时恢复分屏。`--target` 可指定会话名或窗格编号。`--all` 按 tmux 服务、安装目录和 Codex 数据目录筛选，跨工作目录生效。有窗口受阻时返回非零退出码。
+在使用共享 Daemon 的双窗格会话中，从主窗格按 `Ctrl+b` 再按 `Shift+N`。首次切换或启动时在按键空闲且允许绑定时注册。旧 HUD 在后台保留，窗格放大期间暂停自动调高或调低，切回时恢复分屏。`--target` 可指定会话名或窗格编号。`--all` 按 tmux 服务、安装目录和 Codex 数据目录筛选，跨工作目录生效。有窗口受阻时返回非零退出码。
 
 The first switch registers `[mcp_servers.codex-hud]` for this user and refreshes loaded threads. The switch uses the verified TUI's `/statusline` menu and restores the previous preference through version-checked configuration writes. A new client opened during selection may inherit the temporary setting. A later settings reload may restore the saved default. Repeat the switch if necessary. Keep the server registered while clients use it. Before uninstalling, return all clients to the default and remove the registration with `codex mcp remove codex-hud`.
 
 首次启用会在用户配置中注册 `[mcp_servers.codex-hud]` 并刷新已加载的线程。命令通过 `/statusline` 选择服务，随即检查配置版本并恢复原来的偏好。切换瞬间新开的客户端可能读到临时选择。原窗口以后重新读取配置时可能恢复为默认底栏，可再次切换。回退后保留服务注册。彻底卸载前先让所有使用它的客户端切回默认，再用官方 CLI 执行 `codex mcp remove codex-hud`。
 
-Use an empty, focused composer and pause typing. Drafts, approvals, ambiguous ownership, manual zoom, unsupported UI text or hidden server identifiers can block switching. If interrupted in a menu, check the screen and close the menu before retrying. A forced inline transcript (`--no-alt-screen`) needs a full-screen client for a multi-row footer. Width follows the verified pane. The companion supplies that window’s color and ASCII settings even if the daemon started with a different terminal. Details use both TUI PID and thread ID.
+After an upgrade, use `--reload` for companion panes and `--reload-native` for the shared MCP provider. The latter requires an existing managed registration and verified panes. It checks the command, arguments, environment list and tmux socket against this installation. A version-checked write updates only `mcp_servers.codex-hud.args` with the build fingerprint. The daemon can then replace the provider across loaded threads. The command queries each verified thread for the build loaded at startup. It preserves drafts, zoom and the default provider. A preview checks registration and binding without writing settings or sending keys. Embedded `--native` launches use their own provider for the life of the process.
 
-请保持主窗格输入框为空并暂停键入。草稿、审批、归属不明、手动缩放、界面文案不匹配或过窄的菜单都可能阻止切换。若中途停在菜单，请确认界面后退出菜单再试。`--no-alt-screen` 启动的客户端需要重新以全屏模式打开才能显示多行。共享服务按已验证的窗格读取宽度、颜色及 ASCII 设置，详情缓存按客户端 PID 和线程 ID 隔离。
+升级后用 `--reload` 重载分屏，用 `--reload-native` 重载共享的 MCP 底栏。后者要求已有托管注册和已确认归属的窗格，会校验启动命令、参数、环境变量列表及 tmux 套接字。仅在配置版本匹配时更新 `mcp_servers.codex-hud.args` 中的构建标识，让 Daemon 为已加载的线程替换服务。随后逐个核对已验证线程实际加载的版本。此操作保留草稿、缩放和默认底栏，不支持单线程重载。`--dry-run` 仅预检注册与归属，不写配置、不发按键。独立 `--native` 启动的内嵌服务随进程更新。
+
+Use an empty, focused composer and pause typing. Drafts, approvals, ambiguous ownership, manual zoom and unsupported UI text can block switching. Codex 0.180 needs at least 60 columns to show the server and tool identifiers when selecting the native provider. Returning to the default works from 32 columns. Once selected, the footer adapts to smaller widths. With the managed native footer visible, Prefix+H points to Prefix+N and leaves the hidden overview alone. If interrupted in a menu, check the screen and close the menu before retrying. A forced inline transcript (`--no-alt-screen`) needs a full-screen client for a multi-row footer. Details use both TUI PID and thread ID.
+
+请保持主窗格输入框为空并暂停键入。草稿、审批、归属不明、手动缩放或界面文案不匹配都可能阻止切换。Codex 0.180 选择原生底栏时需要至少 60 列才能核对服务和工具名，切回默认底栏支持 32 列起的窗口。切换成功后可以继续缩窄。原生底栏下按前缀再按 `Shift+H` 会提示切换方法，保留隐藏窗格的视图。若中途停在菜单，请确认界面后退出菜单再试。`--no-alt-screen` 启动的客户端需要重新以全屏模式打开才能显示多行。详情缓存按客户端 PID 和线程 ID 隔离。
 
 ## Data and privacy / 数据与隐私
 
@@ -97,6 +107,7 @@ Automatic titles, tool summaries, provider errors and failure notifications shar
 | `CODEX_HUD_ANIMATION` | `1` | Set `0` for static activity glyphs. text status still updates | 设为 `0` 固定活动图标，保留文字状态变化 |
 | `CODEX_HUD_MODE` | `single` | Initial display mode: `single` or `overview` | 初始显示模式：`single` 或 `overview` |
 | `CODEX_HUD_THEME` | follows `CODEX_HUD_TMUX_STYLE` | `default`, `blue-purple` for dark terminals, or `blue-purple-light` for light terminals. Honors `NO_COLOR` | HUD 强调色可选 `default`、深色终端用的 `blue-purple` 和浅色终端用的 `blue-purple-light`，支持 `NO_COLOR` |
+| `COLORFGBG` | terminal setting | The last color index hints at the terminal background. Explicit dark or light themes take precedence. | 默认按终端报告的背景色序号选择明暗，显式选择的深浅主题优先 |
 | `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` uses the terminal foreground for activity, model and auxiliary text. selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` | `1` 用终端前景色显示活动、模型和辅助文字，取消淡化。概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
 | `CODEX_HUD_HIDE_TITLES` | `0` | `1` hides prompt-derived session titles and uses separate overview snapshots without those titles. explicit `--label` values remain visible. Persists on reload. set `0` explicitly to disable | `1` 隐藏提示词生成的会话标题，使用不含这些标题的独立总览缓存。手动 `--label` 保留。重载沿用，显式设为 `0` 关闭 |
 | `CODEX_HUD_LOG_FILE` | per-user default | Append HUD diagnostics (watcher/render/tracking errors) to this file. Defaults to `~/Library/Logs/codex-hud/hud.log` on macOS, `$XDG_STATE_HOME/codex-hud/hud.log` elsewhere. set `off` to discard them | 将 HUD 诊断信息（watcher/渲染/追踪错误）追加写入该文件。macOS 默认 `~/Library/Logs/codex-hud/hud.log`，其他平台为 `$XDG_STATE_HOME/codex-hud/hud.log`。设为 `off` 则丢弃 |

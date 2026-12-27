@@ -78,6 +78,8 @@ In JSON, `hud.buildPending` reports whether the source needs a build. `hud.build
 
 Single view reads a short `@codex_hud_attention` signal on the same tmux call that publishes diagnostics. Signals require a matching pane and live owner, namespace and age under 30 seconds. A thread counts once, excluding the current one. No peer logs are opened by this check. The overview saves up to 128 hashed thread/turn receipts for seven days in `@codex_hud_read` on its own tmux session. Startup reads preferences and receipts together in one tmux call. Each is decoded separately so a corrupt value cannot reset the other. Search text stays local to the renderer.
 
+Clicking the `[me]` row or pressing `Enter` on it opens single view in the same HUD. For another session in cmux 2, the target tmux client must match the terminal ID recorded on attach. The HUD focuses its only live tab. A missing or ambiguous match leaves both clients in place.
+
 `b` returns to the previous live session. `B` shows the client’s recent destinations (up to eight, less than 24 hours old). A confirmed search keeps its session and pane identity. Navigation verifies the source client and destination before switching. If a pane disappears, choose again. `z` is temporary and clears on entering overview or restarting the renderer. `v` can release the one-row lock after a layout change so the user can resize manually.
 
 In single view `f` opens a temporary list of other live HUDs that need attention. Dismiss it to restore the normal search, selection and filter. The normal overview’s `f` includes log-only issues. `u` filters unread rows, `m` toggles a mark and `n/N` cycle through actionable rows within the current filter and search. The receipt limit applies after merging previous records. Manual marks and unread completions take priority over working and read rows.
@@ -102,7 +104,7 @@ The normal worker timeout is 30 seconds after the last completed read. In deep i
 
 Codex 0.164.0 `additional_tools` records are recognized as tool definitions. They do not trigger compatibility warnings or count as tool executions; other unknown record types still produce diagnostics.
 
-Codex 0.165.0 `configuration_update` records update the displayed reasoning effort without changing tool or turn activity. The setting also survives a HUD reload with a large session log; invalid consumed fields and other unknown record types still produce diagnostics.
+Codex `configuration_update` records update the displayed reasoning effort without changing tool or turn activity. For a `persistent` turn, Codex 0.180 can also report `disabled` on a response. The HUD keeps the selected mode until the thread or turn changes it. A regular `disabled` selection remains visible. These settings survive a reload with a large session log.
 
 Codex 0.172.0 supports a `granular` approval policy with separate switches for different approvals. The HUD reads this form from global configuration, explicit CLI config overrides, `turn_context` and `thread_settings_applied`. Effective granular policies appear as `Approval: granular`. An unrecognized policy in a session record displays as unknown while the same record still updates its model and sandbox. A repeated managed permission profile keeps the explicit sandbox name last recorded for that exact filesystem and network policy.
 
@@ -216,6 +218,8 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 单会话复用发布诊断的 tmux 调用读取 `@codex_hud_attention`。只有 pane、存活进程和数据范围匹配，且年龄不到 30 秒的信号会进入汇总。排除自身，同一线程只计一次。这项检查不读取其他会话日志。总览在当前 tmux 会话的 `@codex_hud_read` 中最多保留 128 份会话和回合摘要、读状态与时间，7 天有效。启动时一次读取偏好与回执，分别解码，单项损坏不影响另一项。搜索词仅留在进程内。
 
+点击 `[me]` 所在行或选中后按 `Enter`，当前 HUD 就会打开单会话页。在 cmux 2 中打开其他会话时，HUD 先核对目标 tmux 客户端与连接时记录的终端标识。只有目标终端正在运行且能确定唯一标签时才切换到该标签。匹配失败时，两个客户端均保持原来的连接。
+
 `b` 返回上一在线会话，`B` 列出本客户端最近 24 小时内访问的在线目标，最多 8 条。搜索确认后保留目标会话和窗格身份，跳转前核对来源客户端和目标，失效时要求重新选择。`z` 专注状态不写入偏好，进入总览或重载后自动清除。`v` 收起后即使布局变化也允许解除锁定并手动调整高度。
 
 单会话按 `f` 临时查看其他需要处理的在线 HUD，退出后恢复普通总览的搜索、选中项和筛选。普通总览的 `f` 仍包含只有日志的待处理项。`u` 只看未读，`m` 切换读状态，`n/N` 在当前搜索和筛选范围内循环选择下一项或上一项待处理会话。先合并历史回执再限制数量，优先保留手动标记和新完成的未读项。
@@ -240,7 +244,7 @@ Unix 上关闭同一文件的另一个描述符，可能释放进程内其他线
 
 Codex 0.164.0 的 `additional_tools` 记录已按工具定义识别，不触发兼容警告，也不计为工具执行；其他未知记录类型仍保留诊断提示。
 
-Codex 0.165.0 的 `configuration_update` 记录会更新显示的推理强度，不改变工具或任务状态。会话日志较大时，重载 HUD 也能恢复该设置；已消费字段格式异常及其他未知记录类型仍保留诊断提示。
+Codex 的 `configuration_update` 记录会更新显示的推理强度，不改变工具或任务状态。Codex 0.180 在 `persistent` 回合中可能另外记录响应级的 `disabled`。HUD 保留用户选中的 `persistent`，直到线程或回合切换档位。明确选择的 `disabled` 仍照常显示。重载后也能从长日志恢复这些设置。
 
 Codex 0.172.0 的 `granular` 策略可以按审批类别设置开关。HUD 支持读取全局配置、CLI 显式配置参数、`turn_context` 和 `thread_settings_applied` 中的这种写法。生效的细粒度策略显示为 `Approval: granular`。会话记录遇到未知审批策略时，审批栏显示未知，模型与沙箱仍按该条记录更新。后续记录重复相同的托管权限配置时，HUD 会保留与该文件系统和网络策略对应的明确沙箱名称。
 

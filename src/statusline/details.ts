@@ -1,20 +1,20 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { text } from '../render/locale.js';
+import { isChinese } from '../render/locale.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { writePrivateState } from '../utils/state-dir.js';
-import { label, measurements, validThreadId, type Reading, type Snapshot } from './snapshot.js';
+import { label, measurements, statusName, validThreadId, type Reading, type Snapshot } from './snapshot.js';
 
-export function detailLines(state: Snapshot, reading: Reading): string[] {
+export function detailLines(state: Snapshot, reading: Reading, chinese = isChinese): string[] {
   const { thread, app } = state;
   const { model, permissions, approval, usage } = thread;
   const { percent, cache, quotas, capacity, used } = measurements(state, reading.now);
   const rows: string[] = [];
   function add(en: string, zh: string, value: unknown) {
     const safe = typeof value === 'number' && Number.isFinite(value) ? String(value) : label(value);
-    if (safe) rows.push(text(en, zh) + '  ' + safe);
+    if (safe) rows.push((chinese ? zh : en) + '  ' + safe);
   }
-  add('Status', '状态', thread.agent.state);
+  add('Status', '状态', statusName(thread.agent.state, chinese));
   add('Model', '模型', model.display_name);
   add('Reasoning', '推理', model.reasoning_level);
   add('Tier', '服务档位', model.service_tier_display_name || model.service_tier);
@@ -51,6 +51,13 @@ export function detailLines(state: Snapshot, reading: Reading): string[] {
   return rows;
 }
 
+// Atomic publication changes the inode. A retiring provider can outlive its
+// replacement, including when both use the very same thread and TUI.
+function publication(file: string): string | undefined {
+  const stat = lstatSync(file, { throwIfNoEntry: false, bigint: true });
+  if (stat?.isFile()) return [stat.dev, stat.ino, stat.ctimeNs].join('/');
+}
+
 // Wire format consumed by the existing tmux codex-statusline --watch popup.
 // Only publish on a launcher-confirmed binding. No prompts, tool args or raw JSON.
 export class Popup {
@@ -59,6 +66,7 @@ export class Popup {
   // Codex process, whose tty identifies this pane to codex-statusline.
   private readonly suffix: string;
   private file?: string;
+  private version?: string;
   private last?: string;
   private writtenAt = 0;
 
@@ -69,11 +77,11 @@ export class Popup {
   }
 
   close() {
-    if (this.file) rmSync(this.file, { force: true });
-    this.file = this.last = undefined;
+    if (this.file && this.version && publication(this.file) === this.version) rmSync(this.file, { force: true });
+    this.file = this.last = this.version = undefined;
   }
 
-  publish(state: Snapshot, reading: Reading): boolean {
+  publish(state: Snapshot, reading: Reading, chinese = isChinese): boolean {
     const uid = process.getuid?.();
     const id = state.thread.id;
     if (uid === undefined || !validThreadId(id)) {
@@ -83,10 +91,11 @@ export class Popup {
     const dir = this.dir;
     const file = join(dir, id.toLowerCase() + this.suffix);
     if (file !== this.file) this.close();
-    const contents = JSON.stringify(detailLines(state, reading));
+    const contents = JSON.stringify(detailLines(state, reading, chinese));
     // Switching back within the heartbeat interval must republish immediately.
-    const current = this.file === file && existsSync(file);
-    if (current && this.last === contents && reading.now - this.writtenAt < 15000) return true;
+    const current = this.file === file && this.version && publication(file) === this.version;
+    const age = reading.now - this.writtenAt;
+    if (current && this.last === contents && age >= 0 && age < 15000) return true;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = lstatSync(dir);
     if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) {
@@ -101,8 +110,9 @@ export class Popup {
     }
     writePrivateState(file, contents);
     this.file = file;
+    this.version = publication(file);
     this.last = contents;
     this.writtenAt = reading.now;
-    return true;
+    return this.version !== undefined;
   }
 }

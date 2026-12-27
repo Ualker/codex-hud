@@ -10,14 +10,21 @@ export function composer(screen: Screen): Mode | 'failed' | undefined {
   const footer = lines.slice(y + 2);
   if (!/(?:for shortcuts|esc to interrupt|\? shortcuts|for agents)/.test(footer.at(-1) ?? '')) return;
   if (/^Status line (?:failed|unavailable)/.test(footer[0].trim())) return 'failed';
-  if (footer.length >= 3 && /^\s*CTX /.test(footer[1])) return 'native';
-  if (footer.length === 2 && /|✦|/.test(footer[0])) return 'failed';
+  if (footer.length >= 3 && /^\s*CTX (?:已用 )?(?:[▮#-]+ )?(?:\d{1,3}%|—|-)(?:\s|$)/.test(footer[1])) return 'native';
+  if (/|✦|/.test(footer[0])) return 'failed';
   if (footer.length === 2 && !/Initializing status line/.test(footer[0])) return 'classic';
+  // A long directory wraps across two or three lines in the default footer.
+  const rows = footer.slice(0, -1);
+  if (rows.length >= 2 && rows.length <= 3 && rows.every(s => /^  \S/.test(s)) &&
+      / · ~?\//.test(rows.map(s => s.trim()).join(' '))) return 'classic';
 }
 
 export function commandVisible({ lines, x, y, cursor }: Screen): boolean {
-  return cursor && x === 13 && lines[y] === '› /statusline' &&
-    lines.slice(Math.max(0, y - 4), y).some(s => /^› \/statusline\s+configure which items appear/i.test(s));
+  if (!cursor || x !== 13 || lines[y] !== '› /statusline') return false;
+  const hints = lines.slice(Math.max(0, y - 5), y).filter(s => !/^[─ ]*$/.test(s));
+  const start = hints.map(s => s.startsWith('› ')).lastIndexOf(true);
+  return start >= 0 && /^› \/statusline\s+configure which items appear in the status line$/i
+    .test(hints.slice(start).map(s => s.trim()).join(' '));
 }
 
 function menu(screen: Screen) {
@@ -25,16 +32,23 @@ function menu(screen: Screen) {
 }
 
 export function setup(screen: Screen): boolean {
-  return !!menu(screen) && screen.lines.includes('› Choose a status line provider');
+  return !!menu(screen) && screen.lines.filter(s => s.startsWith('› ')).at(-1) === '› Choose a status line provider';
 }
 
 export function picker(screen: Screen): { selected: number; native: number; classic: number } | undefined {
   if (!menu(screen)) return;
-  const start = screen.lines.map(s => s.trim()).lastIndexOf('Select a status line provider');
+  const title = 'Select a status line provider';
+  const headings = screen.lines.map(s => s.trim());
+  // At 32 columns Codex breaks the title before "provider". Only join
+  // the heading. A truncated server identity must still block selection.
+  const start = headings.map((line, i) => line === title || (i > 0 && headings[i - 1] + ' ' + line === title))
+    .lastIndexOf(true);
   if (start < 0) return;
-  const rows = screen.lines.slice(start + 1, -1).filter(s => s.trim());
-  const native = rows.findIndex(s => /^[› ]\s*\d+\. Codex HUD(?: \(current\))?\s+codex-hud \/ statusline\s*$/.test(s));
-  const classic = rows.findIndex(s => /^[› ]\s*\d+\. Default status line(?: \(current\))?\s*$/.test(s));
-  const selected = rows.findIndex(s => s.startsWith('› '));
-  if (selected >= 0 && classic >= 0) return { native, classic, selected };
+  // Discovery notices wrap independently and are never selectable.
+  const rows = screen.lines.slice(start + 1, -1).filter(s => /^[› ]\s*\d+\. /.test(s));
+  const native = rows.filter(s => /^[› ]\s*\d+\. Codex HUD(?: \(current\))?\s+codex-hud \/ statusline\s*$/.test(s));
+  const classic = rows.filter(s => /^[› ]\s*\d+\. Default status line(?: \(current\))?\s*$/.test(s));
+  const selected = rows.filter(s => /^›\s+\d+\. /.test(s));
+  if (native.length > 1 || classic.length !== 1 || selected.length !== 1) return;
+  return { native: rows.indexOf(native[0]), classic: rows.indexOf(classic[0]), selected: rows.indexOf(selected[0]) };
 }

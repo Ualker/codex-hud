@@ -105,6 +105,18 @@ exec "$REAL_TMUX" "$@"
   assert.equal(pane(main, 'pane_height'), '4', 'automatic growth leaves room for typing');
   assert.equal(pane(small, '@codex_hud_height'), '4');
   assert.equal(pane(small, '@codex_hud_fit_height'), '12', 'remember the target for a taller window');
+  // A hidden companion can still publish a smaller preferred height. A plain
+  // resize-pane on it would unzoom the main pane and expose two HUDs.
+  tmux('resize-pane', '-Z', '-t', main);
+  assert.deepEqual(await applyPaneHeightMeasured(session, small, 3, 4), { applied: false });
+  assert.equal(pane(main, 'window_zoomed_flag'), '1');
+  set('manual_height', '3');
+  execFileSync('bin/codex-hud-resize', [session, 'client-resized'], { env });
+  assert.equal(pane(main, 'window_zoomed_flag'), '1', 'a resize hook must preserve a zoomed main pane');
+  assert.equal(pane(small, '@codex_hud_height'), '4');
+  tmux('set-option', '-u', '-t', session, '@codex_hud_manual_height');
+  tmux('resize-pane', '-Z', '-t', main);
+  assert.equal(pane(small, 'pane_height'), '4');
   tmux('resize-window', '-t', session, '-y', '24');
   tmux('resize-pane', '-t', small, '-y', '5');
   const other = tmux('split-window', '-v', '-b', '-d', '-t', main, '-l', '11', '-P', '-F', '#{pane_id}', 'sleep 30');

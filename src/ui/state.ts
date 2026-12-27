@@ -331,17 +331,18 @@ async function execCmux(args: string[], env: NodeJS.ProcessEnv, maxBuffer?: numb
   throw lastError;
 }
 
-/** Fallback when surface.tty drifted: read immutable CMUX_SURFACE_ID from the outer tmux client process env. */
-async function readClientSurfaceId(pid: string): Promise<string | undefined> {
+/** A switch-client can overwrite the session environment, but not the attaching client's original identity. */
+async function readClientCmuxId(pid: string, kind: 'surface' | 'terminal'): Promise<string | undefined> {
   if (!/^\d+$/.test(pid)) return undefined;
   try {
     const { stdout } = await exec('ps', ['eww', '-p', pid, '-o', 'command='], { timeout: 1500, maxBuffer: 1024 * 1024 });
+    const prefix = kind === 'terminal' ? 'CMUX_TUI_TERMINAL_ID=' : 'CMUX_SURFACE_ID=';
     let panelId: string | undefined;
     for (const token of stdout.split(/\s+/)) {
-      if (token.startsWith('CMUX_SURFACE_ID=')) {
-        const value = token.slice('CMUX_SURFACE_ID='.length);
+      if (token.startsWith(prefix)) {
+        const value = token.slice(prefix.length);
         if (value) return value;
-      } else if (!panelId && token.startsWith('CMUX_PANEL_ID=')) {
+      } else if (kind === 'surface' && !panelId && token.startsWith('CMUX_PANEL_ID=')) {
         const value = token.slice('CMUX_PANEL_ID='.length);
         if (value) panelId = value;
       }
@@ -352,15 +353,18 @@ async function readClientSurfaceId(pid: string): Promise<string | undefined> {
   }
 }
 
-/** A tmux client belongs to the outer terminal's TTY, not the HUD pane's PTY. */
-async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promise<boolean>, signal: AbortSignal) {
-  const clientArgs = ['-u', 'list-clients', '-t', pane, '-F', '#{client_pid}\t#{client_tty}\t#{CMUX_SURFACE_ID}\t#{client_created}'];
-  const client = await exec('tmux', clientArgs, { timeout: 1500 });
-  const clients = client.stdout.trimEnd().split('\n');
-  const [pid, tty, surface, created] = clients[0].split('\t');
-  if (clients.length !== 1 || !pid || !tty?.startsWith('/dev/')) return false;
-
-  const cmuxEnv = await resolveCmuxExecEnv(pane);
+async function cmuxFocusArgs(cmuxEnv: NodeJS.ProcessEnv, pid: string, tty: string, surface: string, terminal?: string) {
+  if (terminal) {
+    if (await readClientCmuxId(pid, 'terminal') !== terminal) return;
+    const { stdout } = await execCmux(['--json', 'terminal', 'list'], cmuxEnv, 4 * 1024 * 1024);
+    const rows = JSON.parse(stdout);
+    if (!Array.isArray(rows)) return;
+    const matches = rows.filter(row => row?.id === terminal);
+    const tabs = matches[0]?.tab_ids;
+    if (matches.length !== 1 || matches[0].running !== true || !Array.isArray(tabs) || tabs.length !== 1 ||
+        typeof tabs[0] !== 'string' || !/^tab_[a-zA-Z0-9_-]+$/.test(tabs[0])) return;
+    return ['tab', tabs[0], 'focus'];
+  }
   const result = await execCmux(['rpc', 'debug.terminals', '{}'], cmuxEnv, 4 * 1024 * 1024);
   const { terminals }: { terminals: CmuxTerminal[] } = JSON.parse(result.stdout);
   // Moving a tab to another workspace preserves its surface ID and client TTY.
@@ -372,7 +376,7 @@ async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promis
       target = ttyMatches[0];
     }
   } else if (ttyMatches.length === 0) {
-    const clientSurface = await readClientSurfaceId(pid);
+    const clientSurface = await readClientCmuxId(pid, 'surface');
     if (clientSurface) {
       const surfaceMatches = terminals.filter(
         terminal => terminal.runtime_surface_ready === true && terminal.surface_id === clientSurface
@@ -380,12 +384,25 @@ async function focusCmuxTerminal(pane: string, bindingStillCurrent: () => Promis
       if (surfaceMatches.length === 1) target = surfaceMatches[0];
     }
   }
-  if (!target || !target.workspace_id) return false;
+  if (!target || !target.workspace_id) return;
+  const args = ['focus-panel', '--panel', target.surface_id, '--workspace', target.workspace_id];
+  if (target.window_id) args.push('--window', target.window_id);
+  return args;
+}
+
+/** A tmux client belongs to the outer terminal's TTY, not the HUD pane's PTY. */
+async function focusCmuxTerminal(pane: string, terminal: string | undefined, bindingStillCurrent: () => Promise<boolean>, signal: AbortSignal) {
+  const clientArgs = ['-u', 'list-clients', '-t', pane, '-F', '#{client_pid}\t#{client_tty}\t#{CMUX_SURFACE_ID}\t#{client_created}'];
+  const client = await exec('tmux', clientArgs, { timeout: 1500 });
+  const clients = client.stdout.trimEnd().split('\n');
+  const [pid, tty, surface, created] = clients[0].split('\t');
+  if (clients.length !== 1 || !pid || !tty?.startsWith('/dev/')) return false;
+  const cmuxEnv = await resolveCmuxExecEnv(pane);
+  const args = await cmuxFocusArgs(cmuxEnv, pid, tty, surface, terminal);
+  if (!args) return false;
   // The RPC may overlap a detach, TTY reuse, /resume or a HUD restart.
   const [latestClient, sameBinding] = await Promise.all([exec('tmux', clientArgs, { timeout: 1500 }), bindingStillCurrent()]);
   if (latestClient.stdout !== client.stdout || !sameBinding || signal.aborted) return false;
-  const args = ['focus-panel', '--panel', target.surface_id, '--workspace', target.workspace_id];
-  if (target.window_id) args.push('--window', target.window_id);
   await execCmux(args, cmuxEnv, undefined, signal);
   return { key: clientKey(pid, created) };
 }
@@ -394,9 +411,9 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
   // One tmux observation ties the advertised owner, main pane and outer tab together.
   const format = ['#{session_name}', '#{session_id}', '#{@codex_hud_main_pane}', '#{pane_dead}', '#{window_active}',
     '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}', `#{${DIAGNOSTICS_OPTION}}`,
-    '#{@codex_hud_pane}', `#{${historyOption}}`].join('\t');
+    '#{@codex_hud_pane}', `#{${historyOption}}`, '#{CMUX_TUI_TERMINAL_ID}'].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
-  const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = '', hud = '', history = ''] =
+  const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = '', hud = '', history = '', terminal] =
     stdout.trimEnd().split('\t');
   if (name !== tmuxSession || !/^\$\d+$/.test(session) || main !== pane || dead !== '0') return null;
   let ownerPid: number | undefined, ownerStartedAt: number | undefined;
@@ -418,7 +435,7 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
           bindingIssues({ session: tmuxSession, main: pane, namespace: value.namespace }, runtime, value).length) return null;
     }
   }
-  return { session, active, workspace, surface, ownerPid, ownerStartedAt, hud, history, encoded: expected ? encoded : '',
+  return { session, active, workspace, surface, terminal, ownerPid, ownerStartedAt, hud, history, encoded: expected ? encoded : '',
     diagnostics: expected && ownerPid !== undefined ? diagnostics : '' };
 }
 
@@ -436,11 +453,11 @@ async function readSender() {
   const source = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
   const format = ['#{client_name}', '#{CMUX_SURFACE_ID}', '#{CMUX_WORKSPACE_ID}', '#{client_pid}',
     '#{client_created}', '#{session_id}', '#{session_name}', '#{@codex_hud_main_pane}', '#{@codex_hud_pane}',
-    `#{${historyOption}}`, '#{session_attached_list}', '#{L:1}', '#{@codex_hud_bound}'].join('\t');
+    `#{${historyOption}}`, '#{session_attached_list}', '#{L:1}', '#{@codex_hud_bound}', '#{CMUX_TUI_TERMINAL_ID}'].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'list-clients', ...(source ? ['-t', source] : []), '-F', format], { timeout: 1500 });
   const clients = stdout.trimEnd().split('\n');
   if (clients.length !== 1 || !clients[0]) return;
-  const [client, surface, workspace, pid, created, session, name, main, hud, history = '', attached, loop, bound = ''] =
+  const [client, surface, workspace, pid, created, session, name, main, hud, history = '', attached, loop, bound = '', terminal] =
     clients[0].split('\t');
   const key = clientKey(pid, created);
   if (!key || !/^[\w./-]+$/.test(client) || !/^\$\d+$/.test(session) ||
@@ -463,7 +480,7 @@ async function readSender() {
     binding.namespace === getCodexDataNamespace() && hudBindingRowId(binding) === id && main === process.env.CODEX_HUD_MAIN_PANE &&
     hud === process.env.TMUX_PANE && /^%\d+$/.test(main) && /^%\d+$/.test(hud)
     ? { id, tmuxSession: name, tmuxPane: hud, main } : undefined;
-  return { client, surface, workspace, key, session, history, address, checks };
+  return { client, surface, workspace, terminal, key, session, history, address, checks };
 }
 
 function trail(sender: NonNullable<Awaited<ReturnType<typeof readSender>>>, id?: string): HistoryEntry[] {
@@ -547,12 +564,14 @@ export async function focusSession(
         const [current, live] = await Promise.all([readFocusTarget(pane, tmuxSession, expectedSessionId), readSender()]);
         if (signal.aborted || !current || !live || live.session !== source.session || live.key !== source.key ||
             live.client !== source.client || live.surface !== source.surface || live.workspace !== source.workspace ||
+            live.terminal !== source.terminal || current.terminal !== initial.terminal ||
             current.session !== initial.session || current.ownerPid !== initial.ownerPid ||
             current.ownerStartedAt !== initial.ownerStartedAt || current.hud !== initial.hud) return;
         return current;
       };
-      if (initial.surface || initial.workspace || source.surface || source.workspace) {
-        const cmux = await focusCmuxTerminal(pane, async () => !!await verify(), signal);
+      if (initial.terminal || source.terminal || initial.surface || initial.workspace || source.surface || source.workspace) {
+        if (source.terminal && !initial.terminal) return false;
+        const cmux = await focusCmuxTerminal(pane, initial.terminal, async () => !!await verify(), signal);
         if (!cmux) return false;
         destinationClient = cmux.key;
       } else {

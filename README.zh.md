@@ -40,14 +40,16 @@ codex-hud --layout coexist --new-session
 ```bash
 codex-hud --switch native --all --dry-run
 codex-hud --switch native --target %15
+codex-hud --reload-native --dry-run
+codex-hud --reload-native
 codex-hud --switch classic --all
 ```
 
-把 `%15` 换成目标窗格编号或会话名。省略目标时使用当前会话。`--all` 只处理同一 tmux 服务、当前安装目录和 Codex 数据目录中的会话。[限制与回退](./docs/CONFIGURATION.md#hot-switch)。
+把 `%15` 换成目标窗格编号或会话名。切换时省略目标会使用当前会话，`--all` 只处理同一 tmux 服务、当前安装目录和 Codex 数据目录中的会话。升级后可用 `--reload-native` 刷新共享的底栏服务并逐个核对版本，保留草稿和当前布局。[限制与回退](./docs/CONFIGURATION.md#hot-switch)。
 
 ![原生底栏的宽屏、窄屏与空闲布局，使用示例数据](./doc/fig/native-zh.svg)
 
-工作时最多三行，空闲且没有活跃子代理时收成两行。窗口变窄时优先保留模型、状态、上下文用量和剩余额度。使用 Nerd Font 可以看到完整图标。图标显示成方框时，用 `CODEX_HUD_ASCII=1 codex-hud --native`。底栏显示详情提示时，按 tmux 前缀再按 `Shift+S` 查看。详见[数据来源和快捷键条件](./docs/CONFIGURATION.md)。
+工作时最多三行，空闲且没有活跃子代理时收成两行。分屏时优先保留模型版本、推理档位和状态。第二行的 `CTX` 是已用比例，`5h` 和 `7d` 是剩余额度。浅色终端可设 `CODEX_HUD_THEME=blue-purple-light`（[效果预览](./doc/fig/native-light.svg)）。图标显示成方框时可使用 Nerd Font，或运行 `CODEX_HUD_ASCII=1 codex-hud --native`。底栏显示详情提示时，按 tmux 前缀再按 `Shift+S` 查看。详见[数据来源和快捷键条件](./docs/CONFIGURATION.md)。
 
 ## 看进度，处理待办
 
@@ -64,9 +66,9 @@ codex-hud --switch classic --all
 | `?` / `i` | 查看帮助或当前目标详情。用 `j/k`、方向键、滚轮、空格或翻页键浏览 |
 | `Ctrl+T` / `[view]` | 在单会话和总览之间切换 |
 | `a` / `P` | 浏览子代理或完整的计划。长步骤会换行，首次打开定位当前步骤 |
-| `j/k`、方向键、滚轮、单击 | 选择总览行。`[me]` 是当前会话 |
+| `j/k`、方向键、滚轮 | 选择总览行。单击 `[me]` 所在行直接回到单会话页，单击其他行选中它 |
 | `/` | 搜索标题、标签、项目、会话 ID 或 tmux 目标。用上下键预览，按 `Enter` 确认，再按一次打开 |
-| `Enter` / 双击 | 打开选中的在线窗格。纯日志可按 `i` 查看。目标消失或换绑后需要重新选择 |
+| `Enter` / 双击 | 选中 `[me]` 后按回车回到单会话页。其他在线会话会打开对应窗格。纯日志按 `i` 查看。目标消失或换绑后需要重新选择 |
 | `b` / `B` | 返回上次访问的会话，或打开本客户端最近访问的在线会话，最多 8 条。用 `j/k` 选择，`Enter` 或双击打开 |
 | `z` | 临时专注当前任务和紧急提醒。再按一次、进入总览或重载即可退出 |
 | `f` / `n` / `N` | 单会话中查看其他在线会话的待办，总览中筛选待办。先审批、再待答和异常，同级等待最久的排在前面。用 `n/N` 前后切换 |

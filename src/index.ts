@@ -18,9 +18,9 @@ import { installFatalHandlers } from './utils/fatal-error.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import * as crypto from 'crypto';
 import {
-  collectGitStatusAsync,
+  GIT_CACHE_TTL_MS,
+  sharedGitStatus,
   emptyGitStatus,
 } from './collectors/git.js';
 import { SessionFinder } from './collectors/session-finder.js';
@@ -58,11 +58,6 @@ import { getSqliteDiagnostics, recentSqliteActivity } from './utils/sqlite-probe
 import { sampleCpu } from './utils/runtime-samples.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
 import {
-  claimSharedRefresh,
-  readSharedSnapshot,
-  writeSharedSnapshot,
-} from './utils/shared-snapshot.js';
-import {
   applyPaneHeightMeasured,
   readPaneHeightSettings,
 } from './collectors/pane-height.js';
@@ -96,7 +91,6 @@ import { currentBuildId } from '../scripts/build-identity.mjs';
 import type {
   HudData,
   CodexConfig,
-  GitStatus,
   HudDisplayMode,
   SessionOverview,
   CollectorHealth,
@@ -134,7 +128,6 @@ function checkBuildFreshness(): void {
 // Refresh intervals come from the cadence policy (utils/idle-policy.ts);
 // this is only the fallback used when a render tick itself throws.
 const RENDER_ERROR_RETRY_INTERVAL = 1500;
-const GIT_CACHE_TTL_MS = 5000;
 // Account-wide rate limits change only when some session on this machine
 // completes a turn, so a slow poll is enough; deep idle stretches it further.
 const ACCOUNT_LIMITS_DEEP_IDLE_INTERVAL_MS = 5 * 60_000;
@@ -487,45 +480,9 @@ const CODEX_DATA_NAMESPACE = getCodexDataNamespace();
 const accountQuota = new AccountQuota(CODEX_DATA_NAMESPACE, () => sessionFinder.getCurrentSession()?.path);
 
 // One `git status` per repository per cadence across HUDs, not per HUD.
-function gitShareKey(cwd: string): string {
-  return `git-${crypto.createHash('md5').update(cwd).digest('hex').slice(0, 12)}`;
-}
-function reviveGitStatus(raw: unknown): GitStatus | null {
-  if (typeof raw !== 'object' || raw === null) {
-    return null;
-  }
-  const status = raw as Record<string, unknown>;
-  return typeof status.isGitRepo === 'boolean' &&
-    typeof status.isDirty === 'boolean' &&
-    (status.branch === null || typeof status.branch === 'string')
-    ? (raw as GitStatus)
-    : null;
-}
 const gitCache = new AsyncSnapshotCache(
   emptyGitStatus(),
-  async () => {
-    const cwd = HUD_CWD;
-    const shareKey = gitShareKey(HUD_CWD_REAL);
-    const shared = readSharedSnapshot(shareKey, GIT_CACHE_TTL_MS, reviveGitStatus);
-    if (shared) {
-      return shared;
-    }
-    const release = claimSharedRefresh(shareKey);
-    try {
-      if (release === 'busy') {
-        for (const delay of [20, 40, 80]) {
-          await new Promise(resolve => setTimeout(resolve, delay));
-          const freshShared = readSharedSnapshot(shareKey, GIT_CACHE_TTL_MS, reviveGitStatus);
-          if (freshShared) return freshShared;
-        }
-      }
-      const fresh = await collectGitStatusAsync(cwd);
-      writeSharedSnapshot(shareKey, fresh);
-      return fresh;
-    } finally {
-      if (typeof release === 'function') release();
-    }
-  },
+  () => sharedGitStatus(HUD_CWD, HUD_CWD_REAL),
   {
     ttlMs: GIT_CACHE_TTL_MS,
     // The cadence policy legitimately stretches git refreshes to GIT_SLOW_MS
@@ -1520,6 +1477,10 @@ function overviewKey(input: string, direction: number): boolean {
         persistUi();
         showUiNotice(selected.pinned ? text('Unpinned', '已取消置顶') : text('Pinned', '已置顶'));
       }
+    } else if (selected.id === currentOverviewRowId()) {
+      // Opening [me] is a local view change, including before the scan
+      // discovers our tmux address. Focusing Codex would leave the list up.
+      toggleDisplayMode();
     } else if (!isLiveOverviewTarget(selected)) {
       const inactive = selected.tmuxSession
         ? text('Codex exited · no live HUD', 'Codex 已退出，无在线 HUD')
@@ -1740,17 +1701,13 @@ function setupKeyListener(): void {
         renderNow();
       }
       else if (click && !overlay && displayMode === 'overview') {
-        const row = overviewCache.get().sessions.find(item => item.id === click.id);
-        if (!row) {
-          // Support selecting the provisional self row during initial overview scan.
-          if (click.id === currentOverviewRowId()) {
-            overviewView.selectedId = click.id;
-            uiNoticeUntil = 0;
-            renderNow();
-          }
+        if (click.id === currentOverviewRowId()) {
+          overviewView.selectedId = click.id;
+          toggleDisplayMode();
           return;
         }
-        if (row.tmuxSession !== click.tmuxSession || row.tmuxPane !== click.tmuxPane) return;
+        const row = overviewCache.get().sessions.find(item => item.id === click.id);
+        if (!row || row.tmuxSession !== click.tmuxSession || row.tmuxPane !== click.tmuxPane) return;
         const now = Date.now();
         const isDoubleClick = previousClick?.id === row.id && previousClick.tmuxSession === row.tmuxSession &&
           previousClick.tmuxPane === row.tmuxPane && now >= previousClick.at && now - previousClick.at <= 500;

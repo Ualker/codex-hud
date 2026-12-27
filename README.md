@@ -37,9 +37,11 @@ Run `codex-hud --native` or `codex-hud --native resume`. With this repository's 
 
 In an existing managed tmux session, press the prefix (normally `Ctrl+b`), release it, then press `Shift+N`. Alternatively use `codex-hud --switch native` or `codex-hud --switch classic`. The first switch registers a local MCP server and preserves the default provider. Start with an empty prompt and avoid typing during the switch. Preview all matching sessions with `codex-hud --switch native --all --dry-run`. See [scope and rollback](./docs/CONFIGURATION.md#hot-switch).
 
+After upgrading, use `codex-hud --reload-native --dry-run` to preview the registered provider update and `codex-hud --reload-native` to apply it to the shared daemon. This keeps drafts and the current layout in place.
+
 ![Native footer with wide, split and idle layouts using sample data](./doc/fig/native.svg)
 
-The footer uses up to three rows during work and two when the thread and its agents are idle. On narrow terminals it favors the model, state, context used and quota remaining. Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).
+The footer uses up to three rows during work and two when the thread and its agents are idle. Narrow splits prioritize the model version, reasoning level and state. `CTX` shows context used. `5h` and `7d` show the remaining allowance. Set `CODEX_HUD_THEME=blue-purple-light` for [light terminals](./doc/fig/native-light.svg). Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).
 
 ## Find a task and act on it
 
@@ -56,9 +58,9 @@ Click the HUD to focus it. In the main pane, the tmux prefix followed by `H` swi
 | `?` / `i` | Open help or inspect the selected target. Page with `j/k`, arrows, wheel, space or page keys |
 | `Ctrl+T` / `[view]` | Toggle single view and overview |
 | `a` / `P` | Browse agents or the plan. Long steps wrap and the plan opens at the current step |
-| `j/k`, arrows, wheel, click | Select an overview row. `[me]` identifies your session |
+| `j/k`, arrows, wheel | Select an overview row. Clicking the `[me]` row opens single view immediately. Clicking another row selects it |
 | `/` | Search titles, labels, projects, session IDs and tmux targets. Preview with arrows, confirm with `Enter`, then press `Enter` again to open |
-| `Enter` / double-click | Open a live pane. Inspect log-only rows with `i`. Reselect a missing or changed target |
+| `Enter` / double-click | Press `Enter` on `[me]` for single view. Open other live sessions in their panes. Inspect log-only rows with `i`. Reselect a missing or changed target |
 | `b` / `B` | Return to the last session or pick from up to eight recent live destinations for this client. Use `j/k` and `Enter` or double-click |
 | `z` | Focus on the current task and urgent alerts. Press again, enter overview or reload to leave focus mode |
 | `f` / `n` / `N` | Show attention items for other live sessions or filter the overview. Approvals come first, then questions and problems. Move to the next or previous item |

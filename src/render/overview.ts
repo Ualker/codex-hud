@@ -610,8 +610,13 @@ export function renderOverviewLayout(
       : isSelected && !HAS_SELECTION_BACKGROUND
         ? (text: string) => theme.info(colors.bold(text))
         : theme.projectName;
+    // Only the actual self marker is actionable. A project can itself be named "[me]".
+    const self = session.id === data.overviewSelfSessionId ? prefixes[index] : '';
+    const projectCell = self && project.startsWith(self)
+      ? theme.info(colors.bold(self)) + (project === self ? '' : projectStyle(project.slice(self.length)))
+      : projectStyle(project);
     const parts = [
-      ...(projectColumnWidth ? [padEnd(projectStyle(project), projectColumnWidth)] : []),
+      ...(projectColumnWidth ? [padEnd(projectCell, projectColumnWidth)] : []),
       ...(titleColumnWidth ? [padEnd(titleStyle(fittedTitles[index]), titleColumnWidth)] : []),
       ...(showModel ? [padEnd(modelDisplays[index], modelColumnWidth)] : []),
       padEnd(phaseLabels[index], phaseColumnWidth),

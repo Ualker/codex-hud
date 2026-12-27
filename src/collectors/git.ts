@@ -4,8 +4,12 @@
  */
 
 import { execFile } from 'child_process';
+import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
 import type { GitStatus } from '../types.js';
 import { startProbe } from '../utils/probe-latency.js';
+import { collectSharedSnapshot, readSharedSnapshot } from '../utils/shared-snapshot.js';
+import { isRecord } from '../protocol/tool-call.js';
 
 const GIT_STATUS_ARGS = [
   'status',
@@ -15,6 +19,8 @@ const GIT_STATUS_ARGS = [
 ];
 const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
+export const GIT_CACHE_TTL_MS = 5000;
+export const BRANCH_TTL_MS = 3500;
 
 export function emptyGitStatus(): GitStatus {
   return {
@@ -43,6 +49,49 @@ function isNotRepositoryError(stderr: string): boolean {
     stderr.includes('not a git repository') ||
     stderr.includes('must be run in a work tree')
   );
+}
+
+function gitShareKey(directory: string): string {
+  return 'git-' + createHash('md5').update(directory).digest('hex').slice(0, 12);
+}
+
+function isGitStatus(raw: unknown): raw is GitStatus {
+  return isRecord(raw) && typeof raw.isGitRepo === 'boolean' && typeof raw.isDirty === 'boolean' &&
+    (raw.branch === null || typeof raw.branch === 'string') &&
+    ['ahead', 'behind', 'modified', 'added', 'deleted', 'untracked'].every(k => Number.isSafeInteger(raw[k]));
+}
+
+const reviveGitStatus = (value: unknown) => isGitStatus(value) ? value : null;
+
+export function sharedGitStatus(cwd: string, directory: string): Promise<GitStatus> {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) return collectGitStatusAsync(cwd);
+  return collectSharedSnapshot(gitShareKey(directory), GIT_CACHE_TTL_MS, reviveGitStatus, () => collectGitStatusAsync(cwd));
+}
+
+// The native footer should never trigger a worktree scan. Use a fresh
+// companion snapshot if available and share only the cheap HEAD probe otherwise.
+function readHead(cwd: string): Promise<{ branch: string | null }> {
+  return new Promise((resolve, reject) => {
+    execFile('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'],
+      { cwd, timeout: 1200, maxBuffer: 8192, env: gitEnvironment() },
+      (error, stdout, stderr) => {
+        if (!error) resolve({ branch: stdout.trim() });
+        else if (error.code === 1) resolve({ branch: 'detached' });
+        else if (isNotRepositoryError(stderr)) resolve({ branch: null });
+        else reject(error);
+      });
+  });
+}
+
+export async function footerBranch(cwd: string, managed: boolean): Promise<string | undefined> {
+  if (!managed || process.env.GIT_DIR || process.env.GIT_WORK_TREE) return (await readHead(cwd)).branch ?? undefined;
+  const key = gitShareKey(await realpath(cwd));
+  const full = readSharedSnapshot(key, BRANCH_TTL_MS, reviveGitStatus);
+  if (full) return full.branch ?? undefined;
+  const head = await collectSharedSnapshot(key + '-head', BRANCH_TTL_MS, raw =>
+    isRecord(raw) && (raw.branch === null || typeof raw.branch === 'string') ? { branch: raw.branch } : null,
+    () => readHead(cwd));
+  return head.branch ?? undefined;
 }
 
 /**

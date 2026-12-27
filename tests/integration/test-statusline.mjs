@@ -64,6 +64,11 @@ try {
   delete next.account;
   const msg = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params });
   const read = (id, state) => msg(id, 'resources/read', { uri, _meta: { 'com.openai/codex-statusline-state': state } });
+  const ready = msg(82, 'resources/read', { uri: 'ui://codex-hud/ready' }) + '\n';
+  const expectedBuild = JSON.parse(readFileSync(join(root, 'dist/.codex-hud-build.json'))).id;
+  const exact = JSON.parse(invoke(process.execPath, [script, '--tmux', '/fake/socket', '--build', '0'.repeat(64)], { input: ready }));
+  assert.equal(exact.result.contents[0].text, expectedBuild, 'report the loaded build even with a stale registration');
+  assert.equal(JSON.parse(invoke(process.execPath, [script], { input: ready })).error.code, -32602);
   const input = [
     msg(1, 'initialize', { protocolVersion: '2025-06-18' }), msg(undefined, 'notifications/initialized'),
     msg(2, 'tools/list'), msg(3, 'resources/list'), msg(4, 'resources/templates/list'),
