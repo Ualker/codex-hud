@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { parsePanes, routeForFrame } from '../../dist/statusline/panes.js';
 import { AsyncSnapshotCache } from '../../dist/utils/async-snapshot-cache.js';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
-import { commandVisible, composer, picker, setup } from '../../dist/statusline/screen.js';
+import { commandVisible, composer, picker, promptProblem, setup } from '../../dist/statusline/screen.js';
 import { Popup } from '../../dist/statusline/details.js';
 import { registration } from '../../dist/statusline/registration.js';
 import { statuslineFixture } from '../fixtures/statusline.mjs';
@@ -30,6 +30,17 @@ assert.equal(composer(footer(['  GPT-6.3 Astra persistent | Ready', '  CTX —  
 assert.equal(composer(footer(['  GPT-6.3 Astra persistent | Ready', '  CTX 已用 ▮▮▮▮ 28%'])), 'native');
 assert.equal(composer({ ...screen, lines: [...screen.lines.slice(0, -1), '  New activity · enter copy & follow · esc clear'] }), undefined);
 assert(!commandVisible(screen));
+const selecting = { ...screen, cursor: false, lines: [...screen.lines.slice(0, -1),
+  '  New activity · ⌃c copy · enter copy & follow · esc clear          Persistent (1h)'] };
+assert.equal(composer(selecting), undefined);
+assert.match(promptProblem(selecting).message, /Esc to clear/);
+assert.match(promptProblem(selecting).chinese, /取消选择/);
+assert.match(promptProblem({ ...selecting, lines: ['enter copy+↓ · esc'] }).message, /Esc to clear/);
+const draft = { ...screen, lines: screen.lines.map(s => s === prompt ? '› my private draft' : s) };
+assert.equal(composer(draft), undefined);
+assert.match(promptProblem(draft).message, /Draft preserved/);
+assert.doesNotMatch(promptProblem(draft).message, /private/);
+assert.doesNotMatch(promptProblem({ ...selecting, lines: [...selecting.lines, 'menu'] }).message, /Esc/);
 const command = { cursor: true, x: 13, y: 2,
   lines: ['› /statusline  configure which items appear in the status line', '─', '› /statusline'] };
 assert(commandVisible(command));

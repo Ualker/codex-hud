@@ -67,10 +67,17 @@ try {
   assert.ok(binding, 'the wrapper must install Prefix+H');
   const migrate = (script) => execFileSync('bash', ['-ec', 'source "$1"; ' + script,
     'binding', path.join(project, 'bin/lib/tmux-session.sh')], { env, encoding: 'utf8' }).trim();
-  assert.equal(migrate('hud_toggle_binding'), 'hud');
-  assert.equal(migrate('tmux bind-key -T prefix H run-shell "$GUARDED_TOGGLE_COMMAND"; hud_toggle_binding; upgrade_toggle_binding; hud_toggle_binding'),
+  assert.equal(migrate('hud_binding H'), 'hud');
+  assert.equal(migrate('tmux bind-key -T prefix H run-shell "$GUARDED_TOGGLE_COMMAND"; hud_binding H; upgrade_hud_bindings; hud_binding H'),
     'legacy\nhud', 'only the exact previous guarded binding migrates');
   assert.ok(tmux(['list-keys', '-T', 'prefix']).split('\n').includes(binding));
+  assert.equal(migrate('hud_binding N'), 'hud');
+  assert.equal(migrate('tmux bind-key -T prefix N run-shell -b "$LEGACY_NATIVE_COMMAND"; hud_binding N; upgrade_hud_bindings; hud_binding N'),
+    'legacy\nhud', 'upgrade only our old Prefix+N binding');
+  assert.equal(migrate('tmux bind-key -r -T prefix N run-shell -b "$LEGACY_NATIVE_COMMAND"; upgrade_hud_bindings; hud_binding N'),
+    'user', 'do not take over a repeatable custom key');
+  assert.equal(migrate('tmux unbind-key -T prefix N; upgrade_hud_bindings; hud_binding N; install_native_binding; hud_binding N'),
+    'free\nhud', 'reload preserves a removed key and a subsequent opt-in can install it');
   const commandFile = path.join(root, 'toggle.conf');
   const command = binding.replace(/^bind-key\s+-T\s+prefix\s+H\s+/, '');
   assert.match(command, /^run-shell\s/, 'the binding must retain its format-expansion layer');
