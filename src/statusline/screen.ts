@@ -44,11 +44,18 @@ export function picker(screen: Screen): { selected: number; native: number; clas
   const start = headings.map((line, i) => line === title || (i > 0 && headings[i - 1] + ' ' + line === title))
     .lastIndexOf(true);
   if (start < 0) return;
-  // Discovery notices wrap independently and are never selectable.
-  const rows = screen.lines.slice(start + 1, -1).filter(s => /^[› ]\s*\d+\. /.test(s));
+  const body = screen.lines.slice(start + 1, -1);
+  const rows = body.filter(s => /^[› ]\s*\d+\. /.test(s));
   const native = rows.filter(s => /^[› ]\s*\d+\. Codex HUD(?: \(current\))?\s+codex-hud \/ statusline\s*$/.test(s));
   const classic = rows.filter(s => /^[› ]\s*\d+\. Default status line(?: \(current\))?\s*$/.test(s));
   const selected = rows.filter(s => /^›\s+\d+\. /.test(s));
   if (native.length > 1 || classic.length !== 1 || selected.length !== 1) return;
-  return { native: rows.indexOf(native[0]), classic: rows.indexOf(classic[0]), selected: rows.indexOf(selected[0]) };
+  // Codex can show Default immediately, then replace the menu and move
+  // the cursor while tmux is checking Enter. Allow only Escape until then.
+  const pending = body.some(s => /^\s*Discovering MCP status line\b/.test(s));
+  return {
+    native: pending ? -1 : rows.indexOf(native[0]),
+    classic: pending ? -1 : rows.indexOf(classic[0]),
+    selected: rows.indexOf(selected[0]),
+  };
 }

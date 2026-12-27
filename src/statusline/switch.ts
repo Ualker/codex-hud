@@ -100,7 +100,7 @@ class Client {
       this.key('Escape', s => !!picker(s));
       await this.wait(setup, 'status line settings');
       this.key('Escape', setup);
-      throw new Error('Codex HUD not listed');
+      throw new Error(menu.classic < 0 ? 'Provider discovery timed out' : 'Codex HUD not listed');
     }
     let index = menu.selected;
     const selected = (s: Screen) => {

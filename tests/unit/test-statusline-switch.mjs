@@ -48,8 +48,17 @@ assert.equal(picker(menu(choose)).native, -1, 'discovery is still pending');
 assert.equal(picker(menu([...choose, '  2. Codex HUD'])).native, -1, 'unqualified provider');
 assert.deepEqual(picker(menu(['  Select a status line', '  provider', '› 1. Codex HUD (current)',
   '  2. Default status line'])), { native: -1, classic: 1, selected: 0 }, 'allow a verified return on a 32-column split');
-assert.deepEqual(picker(menu(['  Select a status line provider', '  Discovering MCP status line', '  providers…',
-  '  1. statusline (current)', '› 2. Default status line'])), { native: -1, classic: 1, selected: 1 });
+for (const notice of [['  Discovering MCP status line providers…'], ['  Discovering MCP status line', '  providers…']]) {
+  assert.deepEqual(picker(menu(['  Select a status line provider', ...notice,
+    '  1. statusline (current)', '› 2. Default status line'])), { native: -1, classic: -1, selected: 1 },
+    'do not send Enter on the temporary Default row while discovery can move the selection');
+  assert.deepEqual(picker(menu(['  Select a status line', '  provider', ...notice,
+    '› 1. Codex HUD (current)  codex-hud / statusline', '  2. Default status line'])),
+    { native: -1, classic: -1, selected: 0 }, 'neither target is stable during discovery');
+}
+assert.deepEqual(picker(menu(['  Discovering MCP status line providers…', '  Select a status line provider',
+  '  1. statusline (current)', '› 2. Default status line'])), { native: -1, classic: 1, selected: 1 },
+  'a discovery message in scrollback does not block the current menu');
 assert.equal(picker(menu([...choose, '  2. Codex HUD     impostor / statusline'])).native, -1);
 assert.equal(picker(menu([...choose, '› 2. Codex HUD   codex-hud / statusline'])), undefined);
 assert.equal(picker(menu([...choose, '  2. Codex HUD   codex-hud / statusline',
