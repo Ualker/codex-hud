@@ -4,6 +4,25 @@
 # inside tmux before sending input. Double hashes defer expansion to the target.
 HUD_TOGGLE_COMMAND="test -z '#{@codex_hud_pane}' || tmux if-shell -F -t '#{@codex_hud_pane}' '##{&&:##{==:##{pane_pid},##{@codex_hud_supervisor}},##{==:##{session_id},#{session_id}}}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
 LEGACY_TOGGLE_COMMAND="tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
+# Use the target session's own installation. Quote tmux expansions for the
+# shell, including checkouts with spaces. Never take over a user's binding.
+HUD_NATIVE_COMMAND="test #{?@codex_hud_root,1,0} = 0 || PATH=#{q:@codex_hud_path} #{q:@codex_hud_root}/bin/codex-hud --switch toggle --target #{pane_id} >/dev/null 2>&1 || tmux display-message -t #{pane_id} 'HUD switch blocked. Check the prompt and run codex-hud --switch toggle --dry-run.'"
+
+native_binding() {
+    local rows row
+    rows=$(tmux list-keys -T prefix 2>/dev/null) || return 1
+    row=$(printf '%s\n' "$rows" | sed -nE 's/^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+N[[:space:]]+/\1/p')
+    if [[ -z "$row" ]]; then echo free
+    elif [[ "$row" == "run-shell -b \"$HUD_NATIVE_COMMAND\"" ]]; then echo hud
+    else echo user
+    fi
+}
+
+install_native_binding() {
+    [[ "$(native_binding)" == free ]] || return 0
+    tmux bind-key -T prefix N run-shell -b "$HUD_NATIVE_COMMAND"
+}
+
 hud_toggle_binding() {
     local rows row
     local prefix='^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+H[[:space:]]+(.+)$'

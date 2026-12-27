@@ -30,9 +30,31 @@ The footer consumes the displayed thread's snapshot. Local Git and matching sess
 
 原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。支持本页列出的语言、ASCII 符号、禁用颜色、隐藏标题、会话路径和子代理超时设置。
 
-The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher installs no binding. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). The provider removes its file on thread change or normal exit. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
+The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher leaves the Details binding to the user. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). The provider removes its file on thread change or normal exit. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
 
-在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时删除。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装详情快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时删除。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+
+<a id="hot-switch"></a>
+## Switch a running HUD / 运行中切换
+
+```bash
+codex-hud --switch native --all --dry-run
+codex-hud --switch native --target SESSION
+codex-hud --switch toggle
+codex-hud --switch classic --all
+```
+
+In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press the prefix then `Shift+N` from the main pane. The companion stays alive behind tmux zoom. Switching back restores the split. An unbound `N` is installed on launch or first switch unless key installation is disabled. `--target` accepts a session name or pane ID. `--all` covers matching sessions on this tmux server, checkout and Codex data root. A blocked target yields a nonzero exit status.
+
+在使用共享 Daemon 的双窗格会话中，从主窗格按 `Ctrl+b` 再按 `Shift+N`。首次切换或启动时在按键空闲且允许绑定时注册。旧 HUD 在后台保留，切回时恢复分屏。`--target` 可指定会话名或窗格编号。`--all` 按 tmux 服务、安装目录和 Codex 数据目录筛选，跨工作目录生效。有窗口受阻时返回非零退出码。
+
+The first switch registers `[mcp_servers.codex-hud]` for this user and refreshes loaded threads. The switch uses the verified TUI's `/statusline` menu and restores the previous preference through version-checked configuration writes. A new client opened during selection may inherit the temporary setting. A later settings reload may restore the saved default. Repeat the switch if necessary. Keep the server registered while clients use it. Before uninstalling, return all clients to the default and remove the registration with `codex mcp remove codex-hud`.
+
+首次启用会在用户配置中注册 `[mcp_servers.codex-hud]` 并刷新已加载的线程。命令通过 `/statusline` 选择服务，随即检查配置版本并恢复原来的偏好。切换瞬间新开的客户端可能读到临时选择。原窗口以后重新读取配置时可能恢复为默认底栏，可再次切换。回退后保留服务注册。彻底卸载前先让所有使用它的客户端切回默认，再用官方 CLI 执行 `codex mcp remove codex-hud`。
+
+Use an empty, focused composer and pause typing. Drafts, approvals, ambiguous ownership, manual zoom, unsupported UI text or hidden server identifiers can block switching. If interrupted in a menu, check the screen and close the menu before retrying. A forced inline transcript (`--no-alt-screen`) needs a full-screen client for a multi-row footer. Width follows the verified pane. The companion supplies that window’s color and ASCII settings even if the daemon started with a different terminal. Details use both TUI PID and thread ID.
+
+请保持主窗格输入框为空并暂停键入。草稿、审批、归属不明、手动缩放、界面文案不匹配或过窄的菜单都可能阻止切换。若中途停在菜单，请确认界面后退出菜单再试。`--no-alt-screen` 启动的客户端需要重新以全屏模式打开才能显示多行。共享服务按已验证的窗格读取宽度、颜色及 ASCII 设置，详情缓存按客户端 PID 和线程 ID 隔离。
 
 ## Data and privacy / 数据与隐私
 

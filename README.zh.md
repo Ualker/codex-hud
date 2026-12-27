@@ -35,6 +35,16 @@ codex-hud --layout coexist --new-session
 
 运行 `CODEX_HUD_LANG=zh codex-hud --native`，或用 `codex-hud --native resume` 恢复会话。安装了本仓库别名时，也可以用 `codex --native`。把 `--native` 放在最前面。它只对本次启动启用原生 MCP 状态栏，不改 `config.toml`，也不创建 tmux 分屏。下次直接运行 `codex` 就回到原来的启动方式。
 
+**已有 tmux 会话**里按前缀键（默认 `Ctrl+b`），松开后按 `Shift+N`，即可在旧分屏和原生底栏间切换。首次切换会注册 `codex-hud` MCP 服务，保留默认底栏设置。请先清空输入框，切换期间暂停键入。终端较窄看不到服务标识时请先加宽。
+
+```bash
+codex-hud --switch native --all --dry-run
+codex-hud --switch native --target %15
+codex-hud --switch classic --all
+```
+
+把 `%15` 换成目标窗格编号或会话名。省略目标时使用当前会话。`--all` 只处理同一 tmux 服务、当前安装目录和 Codex 数据目录中的会话。[限制与回退](./docs/CONFIGURATION.md#hot-switch)。
+
 ![原生底栏的宽屏、窄屏与空闲布局，使用示例数据](./doc/fig/native-zh.svg)
 
 工作时最多三行，空闲且没有活跃子代理时收成两行。窗口变窄时优先保留模型、状态、上下文用量和剩余额度。使用 Nerd Font 可以看到完整图标。图标显示成方框时，用 `CODEX_HUD_ASCII=1 codex-hud --native`。底栏显示详情提示时，按 tmux 前缀再按 `Shift+S` 查看。详见[数据来源和快捷键条件](./docs/CONFIGURATION.md)。

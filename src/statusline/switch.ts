@@ -1,0 +1,193 @@
+import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { setTimeout as pause } from 'node:timers/promises';
+import { getProcessStartTimesMs } from '../collectors/process-start-times.js';
+import { Daemon } from './daemon.js';
+import { listPanes, type Pane } from './panes.js';
+import { commandVisible, composer, picker, setup, type Mode, type Screen } from './screen.js';
+
+function tm(...args: string[]) {
+  return execFileSync('tmux', ['-u', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000 }).replace(/\n$/, '');
+}
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message.split('\n')[0] : 'switch failed';
+}
+
+class Client {
+  constructor(readonly pane: Pane, private socket: string) {}
+
+  async verify() {
+    const p = this.pane;
+    const live = (await listPanes(this.socket)).find(row => row.main === p.main);
+    if (!live || live.problem || live.busy || live.mode || !live.active ||
+        live.sid !== p.sid || live.tui !== p.tui || live.started !== p.started || live.owner !== p.owner ||
+        live.hud !== p.hud || live.pid !== p.pid || live.thread !== p.thread) {
+      throw new Error(live?.problem || 'changed binding, inactive main pane or pending input');
+    }
+    const times = await getProcessStartTimesMs([String(p.tui)]);
+    if (times.get(String(p.tui)) !== p.started) throw new Error('Codex client generation changed');
+    const hud = tm('display-message', '-pt', p.hud, '#{session_id} #{pane_dead} #{pane_pid} #{@codex_hud_supervisor}').split(' ');
+    if (hud[0] !== p.sid || hud[1] !== '0' || !hud[2] || hud[2] !== hud[3]) throw new Error('HUD supervisor changed');
+    return live;
+  }
+
+  screen(): Screen {
+    const p = this.pane;
+    const output = tm('display-message', '-pt', p.main,
+      '#{session_id} #{pane_pid} #{pane_active} #{pane_in_mode} #{cursor_flag} #{cursor_x} #{cursor_y}',
+      ';', 'capture-pane', '-pt', p.main).split('\n');
+    const [sid, pid, active, mode, cursor, x, y] = output.shift()!.split(' ');
+    if (sid !== p.sid || pid !== String(p.pid) || active !== '1' || mode !== '0') throw new Error('Main pane changed');
+    while (output.at(-1) === '') output.pop();
+    return { x: Number(x), y: Number(y), cursor: cursor === '1', lines: output };
+  }
+
+  async wait(matches: (s: Screen) => boolean, step: string, limit = 3500) {
+    const end = Date.now() + limit;
+    do {
+      const screen = this.screen();
+      if (matches(screen)) return screen;
+      await pause(90);
+    } while (Date.now() < end);
+    throw new Error('Did not confirm ' + step);
+  }
+
+  // Never send Enter or Esc based on a timer. Check the foreground TUI,
+  // recapture the menu, then guard the exact pane in tmux's command queue.
+  key(key: '/statusline' | 'Enter' | 'Down' | 'Up' | 'Escape', matches: (s: Screen) => boolean) {
+    const p = this.pane;
+    const [tty, stat, ...exe] = execFileSync('ps', ['-p', String(p.tui), '-o', 'tty=,stat=,comm='],
+      { encoding: 'utf8', timeout: 1800 }).trim().split(/\s+/);
+    if ('/dev/' + tty !== p.tty || !stat?.includes('+') || !/(^|\/)codex$/.test(exe.join(' '))) {
+      throw new Error('Codex is no longer in the foreground');
+    }
+    const screen = this.screen();
+    if (!matches(screen)) throw new Error('Screen changed, no key sent');
+    const tests = ['#{pane_active}', '#{==:#{pane_in_mode},0}', '#{==:#{pane_dead},0}',
+      '#{==:#{pane_pid},' + p.pid + '}', '#{==:#{session_id},' + p.sid + '}',
+      '#{==:#{cursor_x},' + screen.x + '}', '#{==:#{cursor_y},' + screen.y + '}'];
+    const guard = tests.reduce((a, b) => '#{&&:' + a + ',' + b + '}');
+    const result = tm('if-shell', '-F', '-t', p.main, guard,
+      'send-keys -t ' + p.main + ' ' + key + ' ; display-message -p sent', '');
+    if (result !== 'sent') throw new Error('Pane changed before input');
+  }
+
+  async select(daemon: Daemon, source: string, goal: Mode) {
+    const previous = await daemon.preference();
+    this.key('/statusline', screen => composer(screen) === source);
+    await this.wait(commandVisible, 'the /statusline command');
+    this.key('Enter', commandVisible);
+    await this.wait(setup, 'status line settings');
+    this.key('Enter', setup);
+    // The picker shows Default while asynchronous discovery is still running.
+    const screen = await this.wait(s => (picker(s)?.[goal] ?? -1) >= 0, 'provider selection', 9000)
+      .catch(error => {
+        const current = this.screen();
+        if (!picker(current)) throw error;
+        return current;
+      });
+    const menu = picker(screen)!;
+    const target = menu[goal];
+    if (target < 0) {
+      this.key('Escape', s => !!picker(s));
+      await this.wait(setup, 'status line settings');
+      this.key('Escape', setup);
+      throw new Error('Codex HUD not listed');
+    }
+    let index = menu.selected;
+    const selected = (s: Screen) => {
+      const row = picker(s);
+      return row?.[goal] === target && row.selected === index;
+    };
+    while (index !== target) {
+      this.key(index < target ? 'Down' : 'Up', selected);
+      index += Math.sign(target - index);
+      await this.wait(selected, 'target provider');
+    }
+    await this.verify();
+    this.key('Enter', selected);
+    try {
+      await this.wait(setup, 'saved selection', 7000);
+    } finally {
+      await daemon.restore(previous, goal === 'native');
+    }
+    this.key('Escape', setup);
+    await this.wait(s => composer(s) === goal, goal + ' footer', 9000);
+  }
+
+  async layout(goal: Mode) {
+    const p = await this.verify();
+    const native = goal === 'native';
+    if (p.zoom && p.marker !== String(p.tui)) throw new Error('Preserved a manually zoomed window');
+    if (p.zoom !== native) tm('resize-pane', '-Z', '-t', p.main);
+    if (native) tm('set-option', '-t', p.sid, '@codex_hud_native', String(p.tui));
+    else tm('set-option', '-qu', '-t', p.sid, '@codex_hud_native');
+    await this.wait(s => composer(s) === goal, 'final footer');
+    if ((await this.verify()).zoom !== native) throw new Error('Layout changed during switch');
+  }
+}
+
+async function run() {
+  const [mode, ...args] = process.argv.slice(2);
+  const dry = args.includes('--dry-run');
+  const opts = args.filter(a => a !== '--dry-run');
+  const all = opts.length === 1 && opts[0] === '--all';
+  const target = opts.length === 2 && opts[0] === '--target' ? opts[1] : undefined;
+  if ((mode !== 'classic' && mode !== 'native' && mode !== 'toggle') || (!all && opts.length && !target) || (mode === 'toggle' && all)) {
+    throw new Error('Usage: codex-hud --switch native|classic|toggle [--target SESSION|--all] [--dry-run]');
+  }
+  const socket = tm('display-message', '-p', '#{socket_path}');
+  const current = target ?? (process.env.TMUX && process.env.TMUX_PANE);
+  const panes = (await listPanes(socket)).filter(p => all || !current || [p.session, p.main, p.hud, p.sid].includes(current));
+  if (!panes.length || (!all && panes.length !== 1)) throw new Error('Select an owned HUD with --target SESSION or --all');
+  const bind = tm('list-keys', '-T', 'prefix');
+  const popup = /prefix\s+S\s+.*codex-statusline --watch/.test(bind);
+  const node = process.argv0;
+  if (!node.startsWith('/') || realpathSync(node) !== process.execPath) throw new Error('Expected an absolute Node.js executable');
+  const daemon = new Daemon();
+  try {
+    await daemon.open();
+    for (const p of panes) {
+      const client = new Client(p, socket);
+      try {
+        if (p.problem) throw new Error(p.problem);
+        const live = await client.verify();
+        if (live.zoom && live.marker !== String(p.tui)) throw new Error('Manually zoomed, left unchanged');
+        const from = composer(client.screen());
+        if (!from) throw new Error('No empty Codex prompt with a recognizable footer');
+        const goal = mode === 'toggle' ? (from === 'classic' ? 'native' : 'classic') : mode;
+        await daemon.checkThread(p.thread);
+        await daemon.preference();
+        if (!dry) {
+          if (goal === 'native' && from !== goal) await daemon.prepare(p.thread, socket, popup, node);
+          await client.verify();
+          if (from !== goal) {
+            try { await client.select(daemon, from, goal); }
+            catch (error) {
+              // A forced-inline client may show just the ribbon. Keep the
+              // companion visible and undo only a confirmed failed selection.
+              if (from === 'classic' && composer(client.screen()) === 'failed') {
+                await client.verify();
+                await client.select(daemon, 'failed', 'classic');
+              }
+              throw error;
+            }
+          }
+          await client.layout(goal);
+        }
+        console.log((dry ? 'Preview ' : 'Verified ') + p.main + ' ' + p.session + ' ' + from + ' -> ' + goal);
+      } catch (error) {
+        console.error('Blocked ' + p.main + ' ' + p.session + ' ' + errorText(error));
+        process.exitCode = 1;
+      }
+    }
+  } finally {
+    daemon.close();
+  }
+}
+
+run().catch(error => {
+  console.error('Codex HUD switch: ' + errorText(error));
+  process.exitCode = 1;
+});

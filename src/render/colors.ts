@@ -13,6 +13,7 @@ const NO_COLOR = process.env.NO_COLOR;
 const COLOR_ENABLED =
   (NO_COLOR === undefined || NO_COLOR === '') && process.env.TERM !== 'dumb';
 const ASCII_MODE = process.env.CODEX_HUD_ASCII === '1';
+export const terminalStyle = { color: COLOR_ENABLED, ascii: ASCII_MODE };
 const HIGH_CONTRAST = process.env.CODEX_HUD_HIGH_CONTRAST === '1';
 
 function ansi(code: string, text: string): string {

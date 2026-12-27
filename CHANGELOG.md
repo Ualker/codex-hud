@@ -1,5 +1,9 @@
 # Changelog / 更新记录
 
+## 2026-12-28
+
+- Switch an existing tmux HUD with `Prefix+N` or `--switch native|classic`. Verify the original client and footer before changing the layout. / 为现有 tmux 会话增加原生底栏热切换，核对客户端和底栏后再切换布局，支持按会话预检和回退。
+
 ## 2026-12-27
 
 - Add `codex-hud --native` for an adaptive MCP footer in the current Codex terminal. The default launcher and existing tmux sessions keep their behavior. / 新增 `codex-hud --native`，在 Codex 输入框下显示随宽度调整的原生状态栏，默认启动方式和已有 tmux 会话保持原样。

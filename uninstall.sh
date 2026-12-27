@@ -182,6 +182,9 @@ kill_sessions() {
         case "$(hud_toggle_binding)" in
             hud|legacy) tmux unbind-key -T prefix H 2>/dev/null || true ;;
         esac
+        if [[ "$(native_binding)" == hud ]]; then
+            tmux unbind-key -T prefix N 2>/dev/null || true
+        fi
     fi
 }
 

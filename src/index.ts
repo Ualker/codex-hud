@@ -1,5 +1,6 @@
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
 import { attentionFor, peerAttention, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
+import { terminalStyle } from './render/colors.js';
 import { COLLECTOR_TICK_MS, RefreshMetrics, type RefreshReason } from './utils/refresh-metrics.js';
 import { syncInputStats } from './utils/regular-file.js';
 import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, type PreferenceSources,
@@ -1222,7 +1223,7 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
     collectors: data.collectorHealth, protocol: data.protocolHealth,
     quota: { source: data.rateLimitsSource, observedAt: data.rateLimitsObservedAt,
       windows: windows.length ? windows : undefined },
-    cadence: plan, preferences: uiPreferences, mainPane: process.env.CODEX_HUD_MAIN_PANE,
+    cadence: plan, preferences: uiPreferences, terminalStyle, mainPane: process.env.CODEX_HUD_MAIN_PANE,
     resources: {
       rssBytes: process.memoryUsage.rss(),
       refresh: { ...refreshMetrics.snapshot(), ...getRenderStats(), ...syncInputStats() },
