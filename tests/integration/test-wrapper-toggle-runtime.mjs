@@ -27,6 +27,51 @@ async function waitFor(check, message) {
   }
   assert.fail(message);
 }
+
+// Two clients on one session. Hold the command until the second client
+// presses a key, so the last active client is not the one that pressed N.
+async function checkNoticeRecipient() {
+  const socket = tmux(['display-message', '-p', '#{socket_path}']);
+  const outer = (...args) => tmux(['-S', path.join(root, 'outer'), '-f', '/dev/null', ...args]);
+  const screen = target => outer('capture-pane', '-pt', target);
+  const pane = tmux(['new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'notices', 'exec sleep 60']);
+  tmux(['set-option', '-t', pane, '@codex_hud_root', root]);
+  tmux(['set-option', '-t', pane, '@codex_hud_path', env.PATH]);
+  tmux(['bind-key', '-T', 'prefix', 'Y', 'set-option', '-p', '@second', 'ready']);
+  const option = key => tmux(['show-options', '-pqvt', pane, key]);
+  fs.writeFileSync(path.join(bin, 'codex-hud'), `#!/bin/sh
+set -eu
+[ "$CODEX_HUD_SWITCH_KEY" = 1 ] && [ "$*" = "--switch toggle --target ${pane}" ] || exit 2
+tmux set-option -pt "$4" @first ready
+tmux wait-for -L hold
+tmux wait-for -U hold
+tmux set-option -t "$4" @codex_hud_switch_notice 'HUD test message'
+exit 1
+`, { mode: 0o700 });
+  tmux(['wait-for', '-L', 'hold']);
+  try {
+    for (const name of ['one', 'two']) {
+      outer('new-session', '-d', '-s', name, '-x', '130', '-y', '20',
+        'exec env -u TMUX -u TMUX_PANE tmux -u -S ' + quote(socket) + ' attach -t notices');
+    }
+    await waitFor(() => tmux(['list-clients', '-t', pane, '-F', '#{client_tty}']).split('\n').length === 2, 'both clients attached');
+    outer('send-keys', '-t', 'one', 'C-b', 'N');
+    await waitFor(() => option('@first') === 'ready', 'shortcut must target its own pane');
+    outer('send-keys', '-t', 'two', 'C-b', 'Y');
+    await waitFor(() => option('@second') === 'ready', 'other client is now active');
+    tmux(['split-window', '-t', pane, '-h', 'exec sleep 60']);
+    tmux(['wait-for', '-U', 'hold']);
+    await waitFor(() => screen('one').includes('HUD test message'), 'show the notice on the initiating terminal');
+    assert.doesNotMatch(screen('two'), /HUD test message/);
+    assert.equal(tmux(['show-options', '-qvt', pane, '@codex_hud_switch_notice']), '', 'consume the temporary notice');
+    fs.writeFileSync(path.join(bin, 'codex-hud'), '#!/bin/sh\nexit 1\n');
+    outer('send-keys', '-t', 'two', 'C-b', 'N');
+    await waitFor(() => screen('two').includes('HUD switch blocked.'), 'use the fallback for an unexpected failure');
+  } finally {
+    try { outer('kill-server'); } catch {}
+  }
+}
+
 const helper = path.join(root, 'reader.cjs');
 fs.writeFileSync(helper, `
   const fs = require('node:fs');
@@ -117,7 +162,8 @@ try {
   executeBinding(main);
   await delay(150);
   assert.equal(fs.existsSync(replaced), false, 'a reused HUD pane must receive no control keystrokes');
-  console.log('test-wrapper-toggle-runtime: PASS (Ctrl+T delivered, focus preserved, other session untouched)');
+  await checkNoticeRecipient();
+  console.log('test-wrapper-toggle-runtime: PASS (Ctrl+T delivered, focus preserved, other session untouched, targeted notice)');
 } finally {
   started?.stdin.destroy();
   try { tmux(['kill-server']); } catch {}

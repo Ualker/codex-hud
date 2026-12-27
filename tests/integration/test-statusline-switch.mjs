@@ -55,20 +55,19 @@ ws.on('connection', client => client.on('message', data => {
 }));
 
 async function checkNotices() {
-  // tmux 3.2a rejects 'display-message -c TTY'. Capture the actual arguments
-  // and fail on any unexpected action, especially send-keys or layout changes.
+  // Only a shortcut can hand a fixed message back to the originating session.
+  // Reject all unexpected actions, especially sending keys or changing layout.
   const notice = join(home, 'notice');
   writeFileSync(join(home, 'tmux'), `#!/bin/sh
 [ "$1" = -u ] && shift
 [ "$1" = -S ] && shift 2
 case "$1:$2:$3" in
   display-message:-p:'#{socket_path}') echo /mock ;;
-  display-message:-p:'#{client_tty}') echo /dev/pts/2 ;;
   list-keys:*) exit 0 ;;
   list-panes:*) printf '%s\\n' "$ROW" ;;
   display-message:-pt:%3) echo '$1 0 110 110' ;;
   display-message:-pt:%1) printf '%s\\n' "$SCREEN" ;;
-  display-message:-d:*) printf '%s\\n' "$@" > "$CODEX_HOME/notice" ;;
+  set-option:-t:'$1') printf '%s\\n' "$@" > "$CODEX_HOME/notice" ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 });
@@ -77,29 +76,26 @@ esac
   const row = width => statuslinePane('%1', { tuiPid: process.pid, tuiStartedAt: starts.get(String(process.pid)) },
     { width, terminalStyle: { ascii: true, color: false, chinese: true } });
   const env = { ...process.env, PATH: home + ':' + process.env.PATH,
-    CODEX_HUD_SWITCH_CLIENT: '/dev/pts/2', ROW: row(117),
+    CODEX_HUD_SWITCH_KEY: '1', ROW: row(117),
     SCREEN: '$1 120 1 0 0 15 10\n› Ask Codex to do anything\n  enter copy & follow · esc clear' };
   const invoke = (...args) => promisify(execFile)(process.execPath, [cli, 'toggle', '--target', '%1', ...args], { env });
   const blocked = error => error.code === 1 && error.stderr.includes('Esc to clear');
   await assert.rejects(invoke('--dry-run'), blocked);
-  delete env.CODEX_HUD_SWITCH_CLIENT;
+  delete env.CODEX_HUD_SWITCH_KEY;
   await assert.rejects(invoke(), blocked);
   assert(!existsSync(notice));
-  env.CODEX_HUD_SWITCH_CLIENT = '/dev/pts/2';
-  await invoke();
-  const args = ['display-message', '-d', '4500'];
+  env.CODEX_HUD_SWITCH_KEY = '1';
+  await assert.rejects(invoke(), blocked);
+  const args = ['set-option', '-t', '$1', '@codex_hud_switch_notice'];
   const message = () => readFileSync(notice, 'utf8').trimEnd().split('\n');
-  assert.deepEqual(message(), [...args, '-t', '%1', 'HUD · 已选中文本，按 Esc 取消选择后再切换。']);
-  env.CODEX_HUD_SWITCH_CLIENT = '/dev/pts/3';
+  assert.deepEqual(message(), [...args, 'HUD · 已选中文本，按 Esc 取消选择后再切换。']);
   env.SCREEN = '$1 120 1 0 1 9 0\n› private draft';
-  const { stderr } = await invoke();
-  assert.doesNotMatch(stderr, /private/);
-  assert.deepEqual(message(), [...args, '-c', '/dev/pts/3', '-t', '%1', 'HUD · 已保留草稿，请在输入框为空时切换。']);
-  env.CODEX_HUD_SWITCH_CLIENT = '/dev/pts/2';
+  await assert.rejects(invoke(), e => e.code === 1 && /Draft preserved/.test(e.stderr) && !/private/.test(e.stderr));
+  assert.deepEqual(message(), [...args, 'HUD · 已保留草稿，请在输入框为空时切换。']);
   env.ROW = row(44);
   env.SCREEN = '$1 120 1 0 1 2 1\n───\n› Ask Codex to do anything\n───\n  Ready · Fast\n  ? for shortcuts';
-  await invoke();
-  assert.deepEqual(message(), [...args, '-t', '%1', 'HUD · 请把 Codex 窗格加宽到 60 列。']);
+  await assert.rejects(invoke(), e => e.code === 1 && /60 columns/.test(e.stderr));
+  assert.deepEqual(message(), [...args, 'HUD · 请把 Codex 窗格加宽到 60 列。']);
 }
 
 const previous = process.env.CODEX_HOME;

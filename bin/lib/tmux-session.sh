@@ -7,10 +7,13 @@ HUD_TOGGLE_COMMAND="if test '#{&&:#{window_zoomed_flag},#{?@codex_hud_native,1,0
 LEGACY_TOGGLE_COMMAND="tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''"
 # Use the target session's own installation. Quote tmux expansions for the
 # shell, including checkouts with spaces. Never take over a user's binding.
-NATIVE_PREFIX="test #{?@codex_hud_root,1,0} = 0 || PATH=#{q:@codex_hud_path}"
-NATIVE_ACTION="#{q:@codex_hud_root}/bin/codex-hud --switch toggle --target #{pane_id} >/dev/null 2>&1 || tmux display-message -t #{pane_id} 'HUD switch blocked. Check the prompt and run codex-hud --switch toggle --dry-run.'"
-LEGACY_NATIVE_COMMAND="$NATIVE_PREFIX $NATIVE_ACTION"
-HUD_NATIVE_COMMAND="$NATIVE_PREFIX CODEX_HUD_SWITCH_CLIENT=#{q:client_tty} $NATIVE_ACTION"
+NATIVE_ACTION="#{q:@codex_hud_root}/bin/codex-hud --switch toggle --target #{pane_id} >/dev/null 2>&1"
+NATIVE_FALLBACK="HUD switch blocked. Check the prompt and run codex-hud --switch toggle --dry-run."
+LEGACY_NATIVE_COMMAND="test #{?@codex_hud_root,1,0} = 0 || PATH=#{q:@codex_hud_path} $NATIVE_ACTION || tmux display-message -t #{pane_id} '$NATIVE_FALLBACK'"
+# The background if-shell keeps the invoking client. Consume the session's
+# notice there, even if focus moved between the main and HUD panes.
+HUD_NATIVE_COMMAND="test #{?@codex_hud_root,1,0} = 1 && ! PATH=#{q:@codex_hud_path} CODEX_HUD_SWITCH_KEY=1 $NATIVE_ACTION"
+HUD_NATIVE_NOTICE="display-message -d 4500 '#{?@codex_hud_switch_notice,#{@codex_hud_switch_notice},$NATIVE_FALLBACK}' ; set-option -qu @codex_hud_switch_notice"
 
 hud_binding() {
     local key="$1" rows row command
@@ -23,7 +26,7 @@ hud_binding() {
             echo user
         else
             case "$command" in
-                "H:run-shell \"$HUD_TOGGLE_COMMAND\""|"N:run-shell -b \"$HUD_NATIVE_COMMAND\"") echo hud ;;
+                "H:run-shell \"$HUD_TOGGLE_COMMAND\""|"N:if-shell -b \"$HUD_NATIVE_COMMAND\" \"$HUD_NATIVE_NOTICE\"") echo hud ;;
                 "H:run-shell \"$LEGACY_TOGGLE_COMMAND\""|"H:run-shell \"$GUARDED_TOGGLE_COMMAND\""|\
                 "N:run-shell -b \"$LEGACY_NATIVE_COMMAND\"") echo legacy ;;
                 *) echo user ;;
@@ -40,7 +43,7 @@ install_native_binding() {
     local state
     state=$(hud_binding N) || return 1
     [[ "$state" == legacy || ( "$state" == free && "${1:-}" != reload ) ]] || return 0
-    tmux bind-key -T prefix N run-shell -b "$HUD_NATIVE_COMMAND"
+    tmux bind-key -T prefix N if-shell -b "$HUD_NATIVE_COMMAND" "$HUD_NATIVE_NOTICE"
 }
 
 upgrade_hud_bindings() {
