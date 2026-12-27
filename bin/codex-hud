@@ -1246,6 +1246,7 @@ create_session() {
     local toggle_key=""
     if install_toggle_binding "$bind_toggle"; then
         toggle_key="Prefix+H"
+        install_native_binding || warn "Could not install Prefix+N"
     fi
     # NODE_COMPILE_CACHE persists V8 code caches across HUD restarts (Node 22+;
     # older releases ignore the variable), shaving module compilation off the
@@ -1378,15 +1379,7 @@ native_statusline() {
             --no-daemon) mode=() ;;
         esac
     done
-    # TOML basic strings use the same path escaping as JSON. Avoid evaluating
-    # a shell command or writing the user's config, even for quoted paths.
-    override=$("$node_bin" -e '
-        const args = process.argv.slice(1).filter(Boolean);
-        const env = ["CODEX_HOME", "CODEX_SESSIONS_PATH", "CODEX_HUD_LANG", "CODEX_HUD_ASCII",
-            "CODEX_HUD_HIDE_TITLES", "CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS", "NO_COLOR", "TERM"];
-        console.log("mcp_servers.codex-hud={command=" + JSON.stringify(process.execPath) +
-            ",args=" + JSON.stringify(args) + ",env_vars=" + JSON.stringify(env) + "}");
-    ' -- "$HUD_DIR/dist/statusline/server.js" "$popup") || return 1
+    override=$("$node_bin" "$HUD_DIR/dist/statusline/registration.js" "$popup") || return 1
     exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
         "$CODEX_CLI_PATH" "${mode[@]}" -c "$override" -c 'tui.alternate_screen="always"' \
         -c 'tui.status_line_provider={server="codex-hud",tool="statusline"}' "$@"
@@ -1531,6 +1524,8 @@ Usage: codex-hud [options] [codex options...]
 
   --label NAME         Short session title (also in overview)
   --native             First option. Use the native full-screen MCP footer in this terminal
+  --switch MODE        Hot-switch native|classic|toggle in the current HUD (Prefix+N)
+                       Use --target SESSION or --all for this checkout and Codex home, --dry-run to preview
   --layout PRESET      standard or coexist (press c to switch)
   --tmux-style STYLE   default, blue-purple, or blue-purple-light for this session
   --doctor --json      Structured live diagnostics
@@ -2348,6 +2343,22 @@ fi
 
 # Check for special flags first
 case "${1:-}" in
+    --switch)
+        shift
+        node_version_supported || error "Node.js 20.19+ is required for HUD switching."
+        if [[ " $* " == *" --dry-run "* ]]; then
+            runtime_update_pending && error "Build pending. Run ./install.sh --ensure-runtime first."
+            exec "$(type -P node)" "$HUD_DIR/dist/statusline/switch.js" "$@"
+        fi
+        build_hud
+        if [[ "$(resolve_bind_toggle)" != 0 ]]; then
+            source "$SCRIPT_DIR/lib/tmux-session.sh"
+            install_native_binding || warn "Could not install Prefix+N"
+        fi
+        mkdir -p "$HUD_DIR/.cache"
+        with_file_lock "$HUD_DIR/.cache/statusline.lock" "$(type -P node)" "$HUD_DIR/dist/statusline/switch.js" "$@"
+        exit 0
+        ;;
     --native)
         shift
         if has_passthrough_command "$@"; then main "$@"; exit $?; fi

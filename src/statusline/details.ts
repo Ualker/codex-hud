@@ -57,12 +57,16 @@ export class Popup {
   // Embedded Codex keeps the previous thread's MCP child alive after /new.
   // Only the foreground child receives reads. Key the popup by their shared
   // Codex process, whose tty identifies this pane to codex-statusline.
-  private readonly suffix = '.' + process.ppid + '.json';
+  private readonly suffix: string;
   private file?: string;
   private last?: string;
   private writtenAt = 0;
 
-  constructor(private readonly dir = '/tmp/codex-statusline-' + process.getuid?.()) {}
+  constructor(private readonly dir = '/tmp/codex-statusline-' + process.getuid?.(), owner = process.ppid) {
+    // A managed daemon parents many unrelated MCP children. Use the verified
+    // foreground TUI for that pane, never the shared daemon PID.
+    this.suffix = '.' + owner + '.json';
+  }
 
   close() {
     if (this.file) rmSync(this.file, { force: true });

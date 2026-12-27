@@ -46,6 +46,7 @@ export function claimSharedRefresh(name: string): (() => void) | 'busy' | undefi
 // Only disposable, short-lived snapshots. Connection ledgers, notification
 // claims and trend histories have their own retention semantics.
 const disposable = [
+  /^shared-footer-[a-f0-9]{16}\.json(?:\.collecting)?$/,
   /^shared-sqlite-[a-f0-9]{20}\.json$/,
   /^shared-(?:process-history|ledger-tail)-v1-[a-f0-9]{20}\.json(?:\.collecting)?$/,
   /^shared-git-[a-f0-9]{12}\.json$/,

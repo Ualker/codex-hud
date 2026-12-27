@@ -74,6 +74,8 @@ codex
 
 `codex-hud --native` 또는 `codex-hud --native resume`을 실행하면 해당 세션에서만 MCP 상태 표시줄을 사용합니다. tmux 창을 나누거나 설정 파일을 변경할 필요가 없습니다. [화면 예시](./doc/fig/native.svg)와 [설정](./docs/CONFIGURATION.md)을 참고하세요.
 
+기존 tmux 세션에서 입력란을 비운 뒤 접두 키를 놓고 `Shift+N`을 누르면 표시를 전환할 수 있습니다. 처음 전환할 때 MCP 서버를 등록하고 기존 기본 설정을 유지합니다. [자세히](./docs/CONFIGURATION.md#hot-switch)
+
 ### 관리 명령어
 
 첫 설치 후 다음 명령어가 셸에 추가됩니다:

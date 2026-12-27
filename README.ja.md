@@ -74,6 +74,8 @@ codex
 
 `codex-hud --native` または `codex-hud --native resume` で、その起動時だけ MCP ステータスラインを使えます。tmux の分割や設定ファイルの変更は不要です。[表示例](./doc/fig/native.svg) と [設定](./docs/CONFIGURATION.md) を参照してください。
 
+管理中の tmux では入力欄が空のときにプレフィックスを離してから `Shift+N` を押すと表示を切り替えられます。初回に MCP サーバーを登録し、既定の設定を維持します。[詳細](./docs/CONFIGURATION.md#hot-switch)
+
 ### 管理コマンド
 
 初回インストール後、以下のコマンドがシェルに追加されます：

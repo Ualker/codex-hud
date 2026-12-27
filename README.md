@@ -35,6 +35,8 @@ The HUD defaults to English. Interactive launches open a tmux split. Commands su
 
 Run `codex-hud --native` or `codex-hud --native resume`. With this repository's shell aliases, `codex --native` works too. Put `--native` first. The launcher selects the MCP footer for this invocation in the current terminal. It leaves `config.toml` and existing tmux panes alone. An ordinary `codex` launch keeps its usual behavior.
 
+In an existing managed tmux session, press the prefix (normally `Ctrl+b`), release it, then press `Shift+N`. Alternatively use `codex-hud --switch native` or `codex-hud --switch classic`. The first switch registers a local MCP server and preserves the default provider. Start with an empty prompt and avoid typing during the switch. Preview all matching sessions with `codex-hud --switch native --all --dry-run`. See [scope and rollback](./docs/CONFIGURATION.md#hot-switch).
+
 ![Native footer with wide, split and idle layouts using sample data](./doc/fig/native.svg)
 
 The footer uses up to three rows during work and two when the thread and its agents are idle. On narrow terminals it favors the model, state, context used and quota remaining. Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).

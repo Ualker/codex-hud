@@ -5,9 +5,11 @@ import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import { WriteStream } from 'node:tty';
 import { isRecord } from '../protocol/tool-call.js';
+import { terminalStyle } from '../render/colors.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { ActivityTracker, type Activity } from './activity.js';
 import { Popup } from './details.js';
+import { paneRoutes } from './panes.js';
 import { renderStatusline, toUiTree } from './render.js';
 import { OutputRate, type Reading, type Snapshot } from './snapshot.js';
 
@@ -41,7 +43,9 @@ function terminal() {
 }
 
 const reported = new Set<string>();
-const tty = terminal();
+const socket = process.argv[2] === '--tmux' ? process.argv[3] : undefined;
+const routes = socket ? paneRoutes(socket) : undefined;
+const tty = socket ? undefined : terminal();
 function footerWidth(): number {
   // Node caches the size and refreshes only stdout/stderr on SIGWINCH.
   // MCP children are a different process group and don't get that signal.
@@ -68,8 +72,9 @@ function branch(cwd: string): Promise<string | undefined> {
   });
 }
 
-const popup = process.argv.includes('--popup') ? new Popup() : undefined;
-const style = { ascii: process.env.CODEX_HUD_ASCII === '1', color: !process.env.NO_COLOR && process.env.TERM !== 'dumb' };
+const details = process.argv.includes('--popup');
+let popup: Popup | undefined;
+let popupOwner: number | undefined;
 
 class Thread {
   private wasIdle = false;
@@ -100,11 +105,24 @@ class Thread {
       ...current, now, tps: this.rate.update(snapshot.thread, now),
       branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
     };
-    if (popup) {
-      try { data.details = popup.publish(snapshot, data); }
+    void routes?.refresh().catch(() => { /* Expire stale routing on a stalled tmux server. */ });
+    const route = routes?.getHealth().status === 'fresh'
+      ? routes.get().find(p => p.thread === this.id) : undefined;
+    if (details) {
+      const owner = routes ? route?.tui : process.ppid;
+      try {
+        if (owner !== popupOwner) {
+          popup?.close();
+          popupOwner = owner;
+          popup = owner ? new Popup(undefined, owner) : undefined;
+        }
+        const visible = route?.hideTitles ? { ...snapshot, thread: { ...snapshot.thread, name: undefined } } : snapshot;
+        data.details = popup?.publish(visible, data);
+      }
       catch { report('details popup'); }
     }
-    return toUiTree(renderStatusline(snapshot, data, footerWidth(), style));
+    const columns = routes ? (route ? Math.max(1, route.width - 4) : 32) : footerWidth();
+    return toUiTree(renderStatusline(snapshot, data, columns, route?.style ?? terminalStyle));
   }
 }
 
@@ -135,6 +153,10 @@ function dispatch(method: string, params: Record<string, unknown>) {
     case 'resources/list': return { result: { resources: [resource] } };
     case 'resources/templates/list': return { result: { resourceTemplates: [] } };
     case 'resources/read': {
+      // Probe the exact loaded thread without publishing a synthetic snapshot.
+      if (params.uri === 'ui://codex-hud/ready' && socket) {
+        return { result: { contents: [{ uri: params.uri, text: 'ready' }] } };
+      }
       if (params.uri !== uri || !isRecord(params._meta)) return invalid;
       const state = params._meta['com.openai/codex-statusline-state'];
       if (!isSnapshot(state)) return invalid;
@@ -172,8 +194,8 @@ process.stdout.on('error', error => {
   if ((error as NodeJS.ErrnoException).code === 'EPIPE') process.exit(0);
   throw error;
 });
-if (popup) {
-  process.on('exit', () => popup.close());
+if (details) {
+  process.on('exit', () => popup?.close());
   process.on('SIGTERM', () => process.exit(0));
   process.on('SIGINT', () => process.exit(0));
 }
