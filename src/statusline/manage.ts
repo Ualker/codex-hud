@@ -2,26 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { Daemon } from './daemon.js';
-import { journalPath, readChange } from './preference.js';
 import { listPanes } from './panes.js';
 import { getCodexHome } from '../utils/codex-path.js';
 import { tmux } from '../observer/settings.js';
 
 async function manage() {
-  const [action, cli] = process.argv.slice(2);
+  const [action, ...args] = process.argv.slice(2);
   if (action !== 'launch' && action !== 'preview' && action !== 'reload') throw new Error('Unknown provider action');
-  if (cli === 'recover' && action !== 'launch') {
-    if (!readChange(journalPath(getCodexHome()))) {
-      console.log('No pending HUD preference change');
-      return;
-    }
-    const daemon = new Daemon();
-    try {
-      await daemon.open();
-      console.log(await daemon.recoverPreference(action === 'preview'));
-    } finally { daemon.close(); }
-    return;
-  }
+  if (action === 'launch' ? args.length !== 1 || !args[0] : args.length !== 0) throw new Error('Invalid provider arguments');
   const node = process.argv0;
   if (!node.startsWith('/') || realpathSync(node) !== process.execPath) throw new Error('Expected an absolute Node executable');
   const socket = tmux('display-message', '-p', '#{socket_path}');
@@ -35,7 +23,7 @@ async function manage() {
   // The local unix:// transport keeps normal TUI launches on the shared
   // daemon even when the CLI is given per-invocation display overrides.
   if (launch && !existsSync(join(getCodexHome(), 'app-server-control/app-server-control.sock'))) {
-    execFileSync(cli, ['app-server', 'daemon', 'start'], { stdio: 'ignore', timeout: 15_000 });
+    execFileSync(args[0], ['app-server', 'daemon', 'start'], { stdio: 'ignore', timeout: 15_000 });
   }
   const daemon = new Daemon();
   try {

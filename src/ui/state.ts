@@ -11,7 +11,7 @@ import { compactSessionTitle } from '../render/session-title.js';
 import { editorGraphemes } from './line-editor.js';
 import { attentionKind, isWorkingPhase } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { bindingIssues, observerMatches, DIAGNOSTICS_OPTION, recentDiagnostic, supervisorFormat } from '../utils/diagnostics-contract.js';
+import { bindingIssues, observerMatches, DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { hudBindingRowId, isHudBindingOwnerAlive, listOpenHudBindings } from '../collectors/open-huds.js';
 import { historyKey, historyOption, readHistory, recordVisit, type HistoryAddress, type HistoryEntry } from './session-history.js';
 const exec = promisify(execFile);
@@ -427,7 +427,7 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
   // One tmux observation ties the advertised owner, main pane and outer tab together.
   const format = ['#{session_name}', '#{session_id}', '#{@codex_hud_main_pane}', '#{pane_dead}', '#{window_active}',
     '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}', `#{${DIAGNOSTICS_OPTION}}`,
-    publisherPane, `#{${historyOption}}`, '#{CMUX_TUI_TERMINAL_ID}', '#{pane_pid}', supervisorFormat].join('\t');
+    publisherPane, `#{${historyOption}}`, '#{CMUX_TUI_TERMINAL_ID}', '#{pane_pid}', '#{@codex_hud_supervisor}'].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
   const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = '', hud = '', history = '', terminal, panePid, supervisor] =
     stdout.trimEnd().split('\t');

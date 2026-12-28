@@ -1,5 +1,10 @@
 # Changelog / 更新记录
 
+## 2026-12-29
+
+- Retire in-place split migration, temporary provider changes and the tmux usage fallback. Reopen saved conversations with `codex-hud resume`. Footer reports now count only visible states and provider builds.
+- 移除旧分屏原地迁移、临时修改底栏偏好和 tmux 用量回退。已保存的对话可通过 `codex-hud resume` 重新打开。底栏汇总只统计显示状态和服务构建。
+
 ## 2026-12-28
 
 - Fit the native footer to the available rows. Short panes keep context and remaining quota visible on one line and restore the multi-line layout when enlarged.

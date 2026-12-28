@@ -1,8 +1,15 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { SessionFinder } from '../collectors/session-finder.js';
 import { guard } from '../utils/tmux-server.js';
 import { tmux, type startObserver } from './settings.js';
-import { proof } from './handoff.js';
+
+// The controller and the replacement must agree on the same Codex
+// connection, observer build and window settings before publication.
+export function reloadProof(binding: Record<string, unknown>, build: string, settingsId: string) {
+  return createHash('sha256').update(JSON.stringify([build, settingsId, binding.paneId, binding.sessionId,
+    binding.tuiPid, binding.tuiStartedAt, binding.daemonProcessUuid, binding.daemonConnectionId])).digest('hex');
+}
 
 // These pane-local options are never read as committed session preferences.
 // Only a candidate spawned by the supervisor may consume its reservation.
@@ -28,7 +35,7 @@ export async function awaitReload(observer: ReturnType<typeof startObserver>, ch
       await finder.check(true);
       const binding = finder.getDiagnostics();
       if (!binding.error && binding.reliability !== 'pending' && (binding.sessionId || binding.awaitingSessionId)) {
-        ready = [process.pid, channel, proof(binding, build, observer.settingsId)].join('-');
+        ready = [process.pid, channel, reloadProof(binding, build, observer.settingsId)].join('-');
         const response = tmux('if-shell', '-F', '-t', main, '#{&&:' + owned + ',' + pending + '}',
           'set-option -p -t ' + main + ' @codex_hud_candidate ' + ready + ' ; display-message -p ready', '');
         if (response !== 'ready') return false;

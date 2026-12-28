@@ -92,9 +92,7 @@ codex-hud --doctor --strict
 
 - `--reload --target SESSION` replaces the observer while keeping Codex and its pane alive. Omitted display preferences carry over. `--all` is directory-scoped. `--all-dirs` uses each session's saved environment and directory within this installation, tmux server and Codex data home. `--outdated` selects only proven stale builds.
 - `--reload-native` refreshes the shared provider. An embedded provider loads the new version on the next CLI launch.
-- If an interrupted migration leaves a pending preference change, run `codex-hud --recover-preference --dry-run`. Review the result before repeating without `--dry-run`.
-- **To migrate an existing split**, run `codex-hud --migrate --target SESSION --dry-run` in another terminal. If the preview identifies the right Codex process, repeat without `--dry-run`. Keep the prompt empty during migration. Command Center may briefly open to refresh the footer. The command verifies the new footer and panel before closing the old HUD split. See [requirements](./docs/CONFIGURATION.md#one-way-migration--单向迁移). Prefix `N` and `--switch` are retired.
-- **If `/resume` resets a migrated footer**, leave the prompt empty. Where the tmux status line has room, it temporarily shows context usage and remaining quotas. To restore the full footer, use the same preview and migration steps above. New `codex-hud` launches pin the provider for that process and preserve the ordinary `codex` default.
+- If an older window loses the HUD after `/resume`, save any draft, wait for work to finish and exit Codex. From a fresh terminal in the same directory, run `codex-hud resume` and select the conversation. New launches keep the provider on that process and preserve the ordinary `codex` default.
 - `codex-hud-uninstall` removes managed aliases and stops verified observers while keeping the main panes. `codex-hud --kill --target SESSION` closes the whole session including Codex.
 
 [Configuration](./docs/CONFIGURATION.md) · [Troubleshooting](./docs/TROUBLESHOOTING.md) · [Runtime](./docs/RUNTIME.md) · [Development](./docs/DEVELOPMENT.md) · [Changelog](./CHANGELOG.md)

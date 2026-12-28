@@ -14,7 +14,7 @@ const build = 'a'.repeat(12);
 const counts = (current, outdated, unknown) => ({ current, outdated, unknown });
 const sessions = {
   total: 4, fresh: 3, observers: 3, ready: 1, bound: 1, bindingErrors: 1, builds: counts(1, 1, 1),
-  footers: { native: 1, classic: 1, failed: 0, unknown: 1, migrated: 1, compact: 1, builds: counts(2, 0, 1) },
+  footers: { native: 1, classic: 1, failed: 0, unknown: 1, builds: counts(2, 0, 1) },
 };
 const share = {
   schemaVersion: 1, generatedAt, build, buildPending: false, errorCount: 0,
@@ -27,7 +27,7 @@ const full = {
   schemaVersion: 1, generatedAt, hud: { root, buildId: build + 'b'.repeat(52), buildPending: true },
   errors: [privateText], strict: { issues: [{ message: privateText }, { message: privateText }] },
   summary: { total: 1, fresh: 1, bound: 1, ready: 0, bindingErrors: 0, observers: 1, builds: counts(1, 0, 0),
-    footers: { native: 0, classic: 0, failed: 1, unknown: 0, migrated: 0, compact: 0, builds: counts(0, 1, 0) } },
+    footers: { native: 0, classic: 0, failed: 1, unknown: 0, builds: counts(0, 1, 0) } },
   panes: [{ ...pane, footer: { launch: 'override', visible: 'failed', requestBuild: 'outdated' } }],
 };
 
@@ -64,11 +64,11 @@ try {
   assert.deepEqual(report.totals, {
     environments: 2, knownBuilds: 2, pendingBuilds: 1, errorCount: 2,
     sessions: { total: 5, fresh: 4, observers: 4, bound: 2, ready: 1, bindingErrors: 1, builds: counts(2, 1, 1),
-      footers: { checked: 4, native: 1, classic: 1, failed: 1, unknown: 1, migrated: 1, compact: 1, builds: counts(2, 1, 1) } },
+      footers: { checked: 4, native: 1, classic: 1, failed: 1, unknown: 1, builds: counts(2, 1, 1) } },
   });
   const text = run(both, { ...share, build: 'c'.repeat(12) });
   assert.match(text, /build prefixes mixed/);
-  assert.match(text, /Footer 6\/8 checked.*2 native.*2 classic.*2 unknown.*migrated 2.*compact 2/);
+  assert.match(text, /Footer 6\/8 checked.*2 native.*2 classic.*2 unknown/);
   assert.match(text, /Fresh 6\/8.*observers 6.*binding errors 2/);
 
   // Legacy --share lacks pane observations. Never turn absent data into zero.
@@ -82,15 +82,16 @@ try {
   const fallback = JSON.parse(run(['--json', 'local=-'], raw)).totals.sessions;
   assert.equal(fallback.observers, 1);
   assert.equal(fallback.footers.failed, 1);
-  assert.equal(fallback.footers.compact, null);
-  const compact = { ...raw, panes: [{ ...pane, footer: { ...full.panes[0].footer, compact: true } }] };
-  assert.equal(JSON.parse(run(['--json', 'local=-'], compact)).totals.sessions.footers.compact, 1);
+  assert.deepEqual(fallback.footers, { ...full.summary.footers, checked: 1 });
+  // Readers can ingest older snapshots without perpetuating retired counters.
+  const historical = { ...raw, panes: [{ ...pane, footer: { ...full.panes[0].footer, compact: true } }] };
+  assert.deepEqual(JSON.parse(run(['--json', 'local=-'], historical)).totals.sessions, fallback);
 
   for (const input of [
     '', '{"secret":"PRIVATE_', [], { ...share, schemaVersion: 2 }, { ...share, build: privateText },
     { ...share, sessions: { ...sessions, bound: 2 } }, { ...share, errorCount: -1 },
     { ...share, sessions: { ...sessions, builds: counts(0, 0, 0) } },
-    { ...share, sessions: { ...sessions, footers: { ...sessions.footers, compact: 0.5 } } },
+    { ...share, sessions: { ...sessions, footers: { ...sessions.footers, unknown: 0.5 } } },
     { ...full, panes: [] }, { ...raw, panes: [{ ...pane, footer: { visible: privateText } }] },
   ]) assert.match(run(both, input, 1), /input 2/);
   for (const args of [[], ['--unknown'], ['bad/name=-'], ['name='], ['a=-', 'b=-'], ['a=-', 'a=' + file],

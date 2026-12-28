@@ -30,11 +30,8 @@ const states = ['native', 'classic', 'failed', 'unknown'];
 function footerCounts(value, fresh) {
   const visible = Object.fromEntries(states.map(key => [key, count(value[key])]));
   const checked = Object.values(visible).reduce((a, b) => a + b);
-  const migrated = count(value.migrated);
-  const compact = value.compact === undefined ? null : count(value.compact);
-  // Compact fallback can be visible alongside the classic Codex footer.
-  check(checked <= fresh && migrated <= checked && (compact === null || compact <= checked));
-  return { checked, ...visible, migrated, compact, builds: builds(value.builds, checked) };
+  check(checked <= fresh);
+  return { checked, ...visible, builds: builds(value.builds, checked) };
 }
 
 // An older full report can have observations but no aggregate. A missing
@@ -43,12 +40,9 @@ function paneFooters(panes) {
   const rows = panes.filter(p => p.footer !== undefined).map(p => p.footer);
   if (!rows.length) return null;
   const versions = ['current', 'outdated', 'unknown'];
-  check(rows.every(row => states.includes(row.visible) && versions.includes(row.requestBuild) &&
-    (row.compact === undefined || typeof row.compact === 'boolean')));
+  check(rows.every(row => states.includes(row.visible) && versions.includes(row.requestBuild)));
   const tally = (key, values) => Object.fromEntries(values.map(v => [v, rows.filter(r => r[key] === v).length]));
-  return { ...tally('visible', states), migrated: rows.filter(r => r.launch === 'migrated').length,
-    compact: rows.every(r => r.compact !== undefined) ? rows.filter(r => r.compact).length : undefined,
-    builds: tally('requestBuild', versions) };
+  return { ...tally('visible', states), builds: tally('requestBuild', versions) };
 }
 
 function project(report, name) {
@@ -110,7 +104,7 @@ function format({ environments, buildConsistency, totals }) {
       `  Fresh ${s.fresh}/${s.total} · observers ${s.observers ?? 'n/a'} · bound ${s.bound} · ready ${s.ready} · binding errors ${s.bindingErrors} · doctor errors ${errorCount}`,
       '  HUD builds ' + buildLine(s.builds),
       ...(f ? [
-        `  Footer ${f.checked}/${s.total} checked · ${f.native} native / ${f.classic} classic / ${f.failed} failed / ${f.unknown} unknown · migrated ${f.migrated} · compact ${f.compact ?? 'n/a'}`,
+        `  Footer ${f.checked}/${s.total} checked · ${f.native} native / ${f.classic} classic / ${f.failed} failed / ${f.unknown} unknown`,
         '  Provider builds ' + buildLine(f.builds),
       ] : ['  Footer n/a']),
     ].join('\n');

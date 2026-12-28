@@ -74,29 +74,18 @@ function windowStatus(check: NonNullable<HudData['windowHealth']>, binding: HudD
   const state = footer ? names[footer.visible] : check.failed ? text('check failed', '核验失败') : text('checking', '核验中');
   const attention = check.failed || footer?.visible === 'classic' || footer?.visible === 'failed';
   add(text('Footer ', '底栏 ') + state, attention ? theme.warning : footer?.visible === 'native' ? theme.success : theme.dim);
-  if (footer?.compact) add(text('tmux usage visible', 'tmux 用量已显示'), theme.success, true);
-  if (footer?.compactBlocked) add(footer.compactBlocked === 'width'
-    ? text('tmux usage needs more space', 'tmux 用量栏空间不足')
-    : text('Custom tmux layout preserved', '已保留自定义 tmux 布局'), theme.warning, true);
-  if (footer?.launch === 'migrated' && footer.visible === 'classic') {
-    add(text('Migrated session without a startup override', '迁移的旧会话缺少启动覆盖参数'), theme.warning, true);
-  }
   if (footer?.ambiguous) add(text('Multiple windows on this thread. Private details hidden.',
     '多个窗口使用同一会话，已隐藏私有详情。'), theme.warning);
   if (footer?.requestBuild === 'outdated') add(text('Provider build is outdated', '底栏服务仍在使用旧构建'), theme.warning, true);
   if (result?.settings === 'drift') add(text('Saved settings differ from the running HUD', '保存的设置与运行中的 HUD 不一致'), theme.warning);
   if (recovery && (result || check.failed)) {
-    if (result?.canRecover && binding?.reliability === 'verified' && !binding.error && !binding.waitingReason) {
-      add(text('At an empty Codex prompt, preview recovery in another terminal.', '等 Codex 提示符空闲且无草稿后，在另一终端预检。'), theme.info);
-      add('codex-hud --migrate --target ' + pane + ' --dry-run', colors.bold);
-      add(text('Check the pane and thread before repeating without --dry-run.', '核对窗格和会话，再去掉 --dry-run 执行。'), theme.dim);
-    } else if (result?.settings === 'drift' || footer?.ambiguous || check.failed || footer?.visible === 'failed') {
+    if (result?.settings === 'drift' || footer?.ambiguous || check.failed || footer?.visible === 'failed') {
       add('codex-hud --doctor --strict', theme.info);
     } else if (footer?.requestBuild === 'outdated') {
       add('codex-hud --reload-native --dry-run', theme.info);
     } else if (footer?.visible === 'native') {
       add(text('Native footer visible. No recovery needed.', '原生底栏可见，无需恢复。'), theme.success);
-    } else if (footer?.visible === 'classic' && footer.launch !== 'migrated') {
+    } else if (footer?.visible === 'classic') {
       add(text('Review /statusline and launch options.', '请检查 /statusline 和启动参数。'), theme.info);
     } else add(text('Close menus, wait for a verified thread and press r.', '关闭菜单，等待会话归属确认后按 r。'), theme.info);
   }

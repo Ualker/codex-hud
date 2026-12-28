@@ -94,9 +94,7 @@ codex-hud --doctor --strict
 
 - `--reload --target SESSION` 仅重载该会话的观察进程，保留 Codex、主窗格和未指定的显示偏好。`--all` 限当前目录，`--all-dirs` 沿用各会话保存的环境和目录，限当前安装、tmux 服务及 Codex 数据范围。`--outdated` 只更新确认过期的构建。
 - `--reload-native` 更新共享的底栏服务。内嵌服务跟随启动它的 CLI，下一次启动时加载新版本。
-- 如果迁移中断后提示底栏偏好尚未恢复，先运行 `codex-hud --recover-preference --dry-run`，核对预检结果再去掉 `--dry-run`。
-- **从旧分屏原地升级**时，在另一终端运行 `codex-hud --migrate --target SESSION --dry-run`，核对主窗格和 Codex 进程，再去掉 `--dry-run` 执行。迁移期间请保持输入框为空。刷新底栏时可能会短暂打开 Command Center，验证底栏和面板后才关闭旧 HUD 窗格。详见[适用范围](./docs/CONFIGURATION.md#one-way-migration--单向迁移)。前缀加 `N` 和 `--switch` 已退役。
-- **旧窗口在 `/resume` 后只剩默认底栏**时，先让输入框回到空闲状态。可用的 tmux 底栏会临时显示 CTX 和剩余额度。要恢复完整底栏，请在另一终端按上面的步骤预检并执行。新启动的 `codex-hud` 已带底栏参数，普通 `codex` 的默认设置不变。
+- 旧窗口在 `/resume` 后丢失底栏时，先保存草稿，等任务结束后退出 Codex。在新终端进入原目录，运行 `codex-hud resume` 选回原对话。底栏参数只对这次启动生效，普通 `codex` 的默认设置保持不变。
 - `codex-hud-uninstall` 移除本安装管理的别名和可核验的观察进程，保留 Codex 主窗格。`codex-hud --kill --target SESSION` 会结束整个目标会话，包括 Codex。
 
 [配置](./docs/CONFIGURATION.md) · [排障](./docs/TROUBLESHOOTING.md) · [运行机制](./docs/RUNTIME.md) · [开发和验证](./docs/DEVELOPMENT.md) · [更新记录](./CHANGELOG.md)

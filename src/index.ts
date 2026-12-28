@@ -1,6 +1,5 @@
 import { observer } from './observer/launch.js';
 import { FooterFeed } from './observer/footer.js';
-import { CompactFooter } from './observer/compact.js';
 import { tmux } from './observer/settings.js';
 import { PanelHost } from './panel/host.js';
 import { panelTabs, type PanelTab } from './render/panel-chrome.js';
@@ -134,7 +133,6 @@ const HUD_SESSION_START = (() => {
 // Track if we're running
 let isRunning = true;
 let panelHost: PanelHost | undefined;
-let compactFooter: CompactFooter | undefined;
 let panel: PanelView | undefined;
 let renderer: typeof import('./render/index.js') | undefined;
 let inputReader: typeof import('./ui/input.js');
@@ -340,9 +338,9 @@ let finishRolloutPaint: (() => void) | undefined;
 let lastBindingChange: { at: Date; reason: string } | undefined;
 let notificationBaselineReady = false;
 let initialDetectorsSettled = false;
-let staging = observer?.staging;
+let reloadPending = !!observer?.reload;
 const sessionFinder = new SessionFinder(HUD_CWD_REAL, session => {
-  if (!staging) onSessionChange(session);
+  if (!reloadPending) onSessionChange(session);
 }, HUD_SESSION_START);
 
 function onSessionChange(session: SessionFile | null) {
@@ -909,7 +907,7 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
     minutes: w.window_minutes, observedAtMs: windowObservedAtMs(w, data.rateLimitsObservedAt),
   }));
   return {
-    ...(observer ? { role: 'observer', mainPid: observer.mainPid, job: observer.job,
+    ...(observer ? { role: 'observer', mainPid: observer.mainPid,
       footerApi: 1, lastFooterRequest: footerFeed?.report(sessionFinder.getDiagnostics()),
       hideTitles: process.env.CODEX_HUD_HIDE_TITLES === '1' } : {}),
     build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
@@ -951,7 +949,6 @@ async function mainLoop(): Promise<void> {
     setSqliteDeepIdle(plan.deepIdle);
     hudFileWatcher.setRolloutPollMs(plan.rolloutPollMs);
     const binding = sessionFinder.getDiagnostics();
-    void compactFooter?.tick(data, binding, footerFeed?.report(binding)?.at);
     publishDiagnostics(HUD_TMUX_SESSION, {
       namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START,
       panelOpen: observer ? !!panel : undefined, settingsId: observer?.settingsId,
@@ -995,7 +992,7 @@ async function shutdown(reload = false): Promise<void> {
   if (overviewWakeTimer) clearTimeout(overviewWakeTimer);
   sessionFinder.stop();
   await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush(), preferenceSave]);
-  if (!staging) await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
+  if (!reloadPending) await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
   if (!observer) renderer?.cleanupRenderer();
   process.exit(reload ? 76 : 0);
 }
@@ -1618,7 +1615,7 @@ async function setupTerminal() {
   }
   panelHost = new PanelHost(observer.main, {
     prepare: prepareView,
-    footer: request => !staging && !isShuttingDown && !freshPromptDetector.isPaneOnFreshSession()
+    footer: request => !reloadPending && !isShuttingDown && !freshPromptDetector.isPaneOnFreshSession()
       ? footerFeed?.read(request, sessionFinder.getDiagnostics(), rolloutParser.getCached(), cachedAgentActivity,
         collectorHealth.rollout?.status === 'error' || !!cachedAgentActivity?.rootTrackingError) : undefined,
     open(view, terminal) {
@@ -1635,26 +1632,24 @@ async function setupTerminal() {
     stop: reload => void shutdown(reload),
   });
   await panelHost.listen();
-  if (staging) {
-    const handoff = observer.reload ? (await import('./observer/reload.js')).awaitReload :
-      (await import('./observer/handoff.js')).awaitHandoff;
-    if (!await handoff(observer, panelHost.channel, sessionFinder, initialBuildId)) {
+  if (reloadPending) {
+    const { awaitReload } = await import('./observer/reload.js');
+    if (!await awaitReload(observer, panelHost.channel, sessionFinder, initialBuildId)) {
       panelHost.close();
-      process.exit(observer.reload ? 76 : 0);
+      process.exit(76);
     }
-    staging = false;
+    reloadPending = false;
   } else {
     tmux('set-option', '-p', '-t', observer.main, '@codex_hud_channel', panelHost.channel);
   }
-  if (observer.job) compactFooter = new CompactFooter(observer, panelHost.channel);
 }
 
 /**
  * Main entry point
  */
 async function main(): Promise<void> {
-  const adopting = staging;
-  if (adopting) await setupTerminal();
+  const reloading = reloadPending;
+  if (reloading) await setupTerminal();
   const { preferences, receipts, sources } = await loadUiState(HUD_TMUX_SESSION);
   preferenceSources = sources;
   lastPreferences = { ...preferences };
@@ -1668,7 +1663,7 @@ async function main(): Promise<void> {
     process.env[AGENT_INACTIVITY_TIMEOUT_ENV]
   );
   agentActivityCollector = new AgentActivityCollector({ inactivityTimeoutMs, idleCheckIntervalMs: 5000 });
-  if (adopting) onSessionChange(sessionFinder.getCurrentSession());
+  if (reloading) onSessionChange(sessionFinder.getCurrentSession());
   else await publishCurrentHudBinding();
 
   // Set up signal handlers
@@ -1677,7 +1672,7 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown());
   process.on('SIGHUP', () => void shutdown());
   installFatalHandlers();
-  if (!adopting) await setupTerminal();
+  if (!reloading) await setupTerminal();
 
   // Set up file watchers
   hudFileWatcher.onConfigChange(() => {

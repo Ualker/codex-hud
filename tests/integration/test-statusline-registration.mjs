@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { existsSync, readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
@@ -19,38 +19,30 @@ let version = 0, reloads = 0;
 let runningBuild = providerBuild;
 const verified = [];
 const writes = [];
-let dropResponse = 0;
-let refuseNext = false, omitVersion = false;
-const journal = join(home, '.codex-hud-preference.json');
+let refuseNext = false;
 ws.on('connection', client => client.on('message', data => {
   const { id, method, params } = JSON.parse(data);
   if (id === undefined) return;
   const send = (result, error) => client.send(JSON.stringify({ id, result, error }));
   switch (method) {
     case 'initialize': return send({});
-    case 'thread/read':
-      assert.equal(params.includeTurns, false);
-      return send({ thread: { id: params.threadId, status: { type: 'active',
-        activeFlags: params.threadId === 'approval' ? ['waitingOnApproval'] : [] } } });
     case 'config/read':
       return send({ layers: [{ name: { type: 'user', file: join(home, 'config.toml') }, version: String(version), config }] });
     case 'config/value/write': {
       assert.equal(params.expectedVersion, String(version));
       assert.equal(params.mergeStrategy, 'replace');
+      assert.match(params.keyPath, /^mcp_servers\.codex-hud(?:\.args)?$/, 'Only the HUD registration may be written');
       const [section, key, nested] = params.keyPath.split('.');
       if (refuseNext) {
         refuseNext = false;
-        config[section][key] = selection;
+        config[section][key] = { command: 'another-registration' };
         version++;
         return send(null, { code: -32000, message: 'conflict' });
       }
       writes.push(params.keyPath);
       if (nested) config[section][key][nested] = params.value;
-      else if (params.value === null) delete config[section][key];
       else config[section][key] = params.value;
       version++;
-      if (dropResponse && --dropResponse === 0) return client.close();
-      if (omitVersion) return send({ status: 'ok' });
       return send({ status: 'ok', version: String(version) });
     }
     case 'config/mcpServer/reload': reloads++; return send({});
@@ -144,96 +136,15 @@ try {
   assert.deepEqual(config.mcp_servers[key], { ...tagged, command: alias });
   assert.equal((await prepare('reload')).changed, false);
   assert.equal(writes.length, beforeAlias + 1);
-  await daemon.checkThread('active');
-  await assert.rejects(daemon.checkThread('approval'), /waiting for input/);
-  for (const previous of [null, 'default', selection]) {
-    config.tui = previous === null ? {} : { status_line_provider: previous };
-    await daemon.checkPreference();
-    const prevCount = writes.length;
-    await daemon.withProvider(true, async () => {
-      assert.deepEqual(config.tui.status_line_provider, selection);
-      config.tui.other = 'preserved';
-      version++;
-    });
-    assert.deepEqual(config.tui.status_line_provider ?? null, previous);
-    assert.equal(config.tui.other, 'preserved');
-    assert.equal(writes.length, prevCount + (previous === selection ? 0 : 2));
-    await assert.rejects(daemon.withProvider(false, async () => {
-      assert.equal(config.tui.status_line_provider ?? 'default', 'default');
-      throw new Error('menu changed');
-    }), /menu changed/);
-    assert.deepEqual(config.tui.status_line_provider ?? null, previous);
-    await assert.rejects(daemon.withProvider(true, async () => { throw new Error('menu gone'); }), /menu gone/);
-    assert.deepEqual(config.tui.status_line_provider ?? null, previous);
-  }
-  config.tui = {};
-  await assert.rejects(daemon.withProvider(true, async () => {
-    config.tui = { status_line_provider: { server: 'custom', tool: 'own' } };
-    version++;
-  }), /independently/);
-  await assert.rejects(daemon.checkPreference(), /Another status/);
-  await assert.rejects(daemon.withProvider(true, async () => assert.fail()), /Another status/);
-  assert.equal(config.tui.status_line_provider.server, 'custom');
-  assert(!existsSync(journal));
-
-  // The server applies the change but loses one ACK. Force a reconnect
-  // during both legs of the transaction without touching the user's daemon.
-  for (const leg of [1, 2]) {
-    daemon.close();
-    daemon = new Daemon();
-    await daemon.open();
-    config.tui = { status_line_provider: 'default', other: 'keep' };
-    dropResponse = leg;
-    let refreshed = false;
-    const change = daemon.withProvider(true, async () => {
-      refreshed = true;
-      assert.equal(statSync(journal).mode & 0o777, 0o600);
-      assert.ok(!readFileSync(journal, 'utf8').includes('keep'));
-    });
-    if (leg === 1) await assert.rejects(change, /failed or timed out/);
-    else await change;
-    assert.equal(refreshed, leg === 2);
-    assert.deepEqual(config.tui, { status_line_provider: 'default', other: 'keep' });
-    assert(!existsSync(journal));
-  }
-  daemon.close();
-  daemon = new Daemon();
-  await daemon.open();
-  const { reserve, confirmChange } = await import('../../dist/statusline/preference.js');
-  config.tui = {};
-  omitVersion = true;
-  await daemon.withProvider(true, async () => {
-    assert.equal(JSON.parse(readFileSync(journal, 'utf8')).applied, String(version));
-  });
-  omitVersion = false;
-  assert.deepEqual(config.tui, {});
+  // A rejected versioned write must leave the newer registration alone.
+  const activePreferences = structuredClone(config.tui);
+  config.mcp_servers[key] = registration(process.execPath, false, '/tmp/fixture/socket');
+  const writeCount = writes.length;
   refuseNext = true;
-  await assert.rejects(daemon.withProvider(true, async () => assert.fail()), /config\/value\/write failed/);
-  assert.deepEqual(config.tui.status_line_provider, selection);
-  assert(!existsSync(journal));
-  config.tui = {};
-  const orphan = reserve(journal, null, selection, String(version));
-  await assert.rejects(daemon.recoverPreference(false), /still in progress/);
-  await assert.rejects(daemon.checkPreference(), /recover-preference/);
-  config.tui = { status_line_provider: selection };
-  writeFileSync(journal, JSON.stringify({ ...orphan, owner: 2147483647 }));
-  await assert.rejects(daemon.recoverPreference(false), /No confirmed write/);
-  assert.deepEqual(config.tui.status_line_provider, selection);
-  confirmChange(journal, orphan, String(++version));
-  writeFileSync(journal, JSON.stringify({ ...orphan, owner: 2147483647 }));
-  assert.match(await daemon.recoverPreference(true), /Would restore/);
-  assert.deepEqual(config.tui.status_line_provider, selection);
-  assert(existsSync(journal));
-  version++;
-  await assert.rejects(daemon.recoverPreference(false), /changed since/);
-  assert.deepEqual(config.tui.status_line_provider, selection);
-  version--;
-  await daemon.recoverPreference(false);
-  assert.deepEqual(config.tui, {});
-  assert(!existsSync(journal));
-  writeFileSync(journal, '{invalid-private-data', { mode: 0o600 });
-  await assert.rejects(daemon.recoverPreference(true), error =>
-    /Cannot read/.test(error.message) && !error.message.includes('private-data'));
+  await assert.rejects(prepare('reload'), /config\/value\/write failed/);
+  assert.equal(writes.length, writeCount);
+  assert.deepEqual(config.mcp_servers[key], { command: 'another-registration' });
+  assert.deepEqual(config.tui, activePreferences);
 } finally {
   daemon?.close();
   ws.close();

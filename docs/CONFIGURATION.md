@@ -18,9 +18,9 @@ A normal launch starts one managed tmux pane. The launcher uses the local shared
 
 普通启动创建一个托管 tmux 窗格，使用本机共享 daemon。首次需要时会在当前用户的 `CODEX_HOME/config.toml` 添加 `mcp_servers.codex-hud`。覆盖前会核对配置版本，只有 Node、安装目录、环境变量清单和 tmux 套接字都匹配时才更新托管参数。底栏选择和全屏偏好仅对本次 CLI 生效，保留全局 `tui` 设置。
 
-When two absolute Node paths resolve to the same running executable, recovery and reload keep the registered path. A different binary, custom arguments or another tmux socket will block the update.
+When two absolute Node paths resolve to the same running executable, the HUD keeps the registered path on reload. A different binary, custom arguments or another tmux socket will block the update.
 
-如果两个 Node 绝对路径解析到当前运行的同一可执行文件，恢复和重载会保留原登记路径。不同的可执行文件、自定义参数或其他 tmux 套接字仍会阻止更新。
+如果两个 Node 绝对路径解析到当前运行的同一可执行文件，重载会保留原登记路径。不同的可执行文件、自定义参数或其他 tmux 套接字仍会阻止更新。
 
 | Launch / 启动 | Behavior | 行为 |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ Managed providers share a 750 ms pane map for the same checkout, Codex data root
 
 同一安装目录、Codex 数据目录和 tmux 服务下的原生底栏共享 750 毫秒内的窗格信息。刷新较慢时，同一进程排队的请求合计最多等 30 毫秒。同一实际目录可复用 3.5 秒内的 Git 状态，缺失时由一个进程查询 HEAD，无需扫描工作区。独立启动的内嵌底栏单独查询分支。
 
-## Updates and migration / 更新与迁移
+## Updates and session recovery / 更新与会话恢复
 
 ```bash
 codex-hud --list
@@ -86,36 +86,11 @@ codex-hud --doctor --strict
 
 `--reload` 核验归属、环境、运行依赖和原线程后仅替换观察进程。`--reload-native` 逐线程检查共享底栏正在执行的构建。若仍有进程报告旧版，会刷新托管的注册并再次核验。内嵌底栏随下次启动更新。复连保留原布局，跨目录重载跳过旧分屏。
 
-### One-way migration / 单向迁移
+### Reopen a saved conversation / 重新打开已保存的对话
 
-```bash
-codex-hud --list
-codex-hud --migrate --target SESSION --dry-run
-codex-hud --migrate --target SESSION
-codex-hud --doctor --strict
-```
+The launcher supplies `tui.status_line_provider` to the foreground Codex process. This keeps the HUD selected across `/resume` and `/new` without changing the ordinary Codex default. A HUD reload cannot add arguments to a running CLI. If an older process lacks the override, save your draft and finish any active work before exiting Codex. In a fresh terminal in the original project and Codex home, run `codex-hud resume` and select the saved conversation.
 
-Replace `SESSION` with the exact session name or its main pane ID. Run from another terminal on the same tmux server. The initial migration requires a verified two-pane layout. Both migration and restoration require a shared Codex daemon and managed HUD registration. Keep the Codex prompt empty and focused. Avoid typing until the command finishes. A preview checks ownership and reads the current screen without sending input. With the default Codex 0.180 footer, allow 100 columns and 25 rows for Command Center. The migration checks its shortcuts, opens the session list and exits without selecting a session or sending Enter. This refreshes the live footer even when provider discovery times out. It sets `tui.status_line_provider` only for that refresh and restores the original value with a version check. An already visible HUD footer needs no input.
-
-将 `SESSION` 换成完整会话名或主窗格编号，在同一 tmux 服务的另一个终端执行。首次迁移适用于归属可核实的旧双窗格。首次迁移和后续恢复都需要共享 Codex 服务和本项目托管的底栏注册。请聚焦主窗格，保持输入框为空，等命令结束再打字。预检只核对归属和界面。若显示 Codex 0.180 默认底栏，请留出至少 100 列和 25 行。迁移会核对 Command Center 快捷键，打开会话列表再退出，不按回车、不选择会话。即使服务列表查询超时，也能用这个方式刷新底栏。仅在刷新期间临时设置 `tui.status_line_provider`，随后核对版本并恢复原值。已有新版底栏时无需操作界面。
-
-Drafts, selections, pending approvals, manual zoom and ambiguous ownership block migration. The old HUD stays in place until the new observer independently identifies the original connection, its panel responds and the native footer is visible. If the old client cannot meet these conditions, save your draft and use `codex-hud resume` after it exits.
-
-有未发送的草稿、文本选区、待确认操作、手动缩放或归属不明确时会停止。新观察进程须独立确认原连接，面板须应答，底栏须已显示，随后才移除旧 HUD 窗格。若旧客户端不支持，先保存草稿，待它结束后用 `codex-hud resume` 恢复原对话。
-
-New launches pin the provider with a process argument. An in-place migration preserves the running process, so it lacks that argument. Opening `/resume` (even cancelling it) or `/new` can reload the ordinary Codex preference. After the observer verifies a default footer at an empty prompt, a temporary tmux reading shows used context and remaining 5h/7d quotas. While `Binding` is visible, wait for the connection log and history to catch up before restoring the footer. `-` means no verified CTX reading. Expired quotas are omitted. No keys are sent for detection, fallback or normal reloads.
-
-Automatic fallback requires a single unlinked window and pane, an ungrouped session, the standard bottom status layout, `status-right-length` of at least 38, and no session-local right override. After reserving the left budget, the smaller of pane and client width must leave 24 cells. The layout expands at 29 and 38 cells. The observer releases its temporary format when the native footer returns, ownership is lost or the layout changes. Repeat the migration preview above to restore the full footer. A migrated target keeps its observer.
-
-新启动的 `codex-hud` 用进程参数固定底栏。原地迁移的旧进程没有这个参数，打开 `/resume`（包括取消）或执行 `/new` 都可能让 Codex 重读普通底栏设置。输入框为空且观察进程确认回退后，tmux 临时显示已用 CTX 和 5h、7d 剩余额度。看到 `Binding` 时请等连接记录和历史读取跟上再恢复完整底栏。`-` 表示还没有可核实的 CTX，过期额度会隐藏。自动检测、临时显示和普通重载都不发送按键。
-
-自动回退要求未分组的会话、单个未链接窗口和单窗格、标准底部状态栏、`status-right-length` 至少 38 列，且会话没有自定义 `status-right`。取客户端与窗格的较小宽度，扣除左侧预留后，至少还要有 24 列。可用宽度达到 29、38 列时依次恢复更多说明。原生底栏恢复、归属失效或布局改变时会撤下临时格式。用前述迁移命令预检并恢复完整底栏，保留已有观察进程。
-
-### Interrupted preference changes / 底栏偏好恢复
-
-Only explicit migration or recovery can temporarily select the status line provider. The HUD records the previous value, target, operation ID, process ID and versions in `$CODEX_HOME/.codex-hud-preference.json` with mode `0600`. A lost reply triggers a fresh read and a guarded restore. If the process exits first, run `codex-hud --recover-preference --dry-run` in the same Codex home. If the preview confirms the original preference or a safe restore, repeat without `--dry-run`. A live owner, unknown write version or intervening edit can prevent automated restoration. Check `tui.status_line_provider` in the user configuration, then rerun the preview. Leave the record intact until the preference is verified.
-
-只有显式迁移和恢复命令可能临时切换底栏服务。写入前，HUD 在 `$CODEX_HOME/.codex-hud-preference.json` 用 `0600` 权限记录原值、目标、操作 ID、进程号及配置版本。写入回执丢失时会重新读取配置并核对后恢复。若进程意外退出，在同一 Codex 数据目录下运行 `codex-hud --recover-preference --dry-run`。预检确认可以恢复或原值已经生效时，再去掉 `--dry-run` 执行。原进程仍在、写入版本未确认或配置被另行编辑时，工具不会强行覆盖。请核对用户配置中的 `tui.status_line_provider` 后重新预检，确认前保留恢复记录。
+启动器把 `tui.status_line_provider` 作为本次 Codex 进程的参数传入。`/resume` 和 `/new` 会沿用原生底栏，普通 Codex 的默认设置保持不变。重载 HUD 无法给正在运行的 CLI 补启动参数。旧进程缺少该参数时，先保存草稿、等任务结束后退出 Codex。再用新终端进入原项目，沿用原来的 `CODEX_HOME`，运行 `codex-hud resume` 选择已保存的对话。
 
 ## Uninstall / 卸载
 

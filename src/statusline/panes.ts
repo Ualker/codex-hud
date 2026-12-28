@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { isRecord } from '../protocol/tool-call.js';
-import { bindingIssues, observerMatches, recentDiagnostic, supervisorFormat } from '../utils/diagnostics-contract.js';
+import { bindingIssues, observerMatches, recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { isMetricOrder, metrics } from '../utils/terminal-style.js';
 import { collectSharedSnapshot } from '../utils/shared-snapshot.js';
@@ -25,8 +25,7 @@ export type Pane = {
 const format = ['session_name', 'session_id', 'pane_id', '@codex_hud_main_pane', '@codex_hud_pane',
   '@codex_hud_root', '@codex_hud_namespace', 'pane_pid', 'pane_width', 'pane_height', 'pane_dead', '@codex_hud_layout',
   '@codex_hud_bound', '@codex_hud_diagnostics', '@codex_hud_hide_titles', '@codex_hud_supervisor',
-  '@codex_hud_provider', '@codex_hud_keys', 'prefix', '@codex_hud_channel', '@codex_hud_unmanaged'].map(key =>
-    key === '@codex_hud_supervisor' ? supervisorFormat : '#{' + key + '}').join('\t');
+  '@codex_hud_provider', '@codex_hud_keys', 'prefix', '@codex_hud_channel', '@codex_hud_unmanaged'].map(key => '#{' + key + '}').join('\t');
 
 export function parsePanes(rows: string): Pane[] {
   const panes: Pane[] = [];

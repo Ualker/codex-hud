@@ -36,21 +36,20 @@ Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json
 | Wrong session after switching accounts | Compare the main process’s original data root with your current `CODEX_HOME` and `CODEX_SESSIONS_PATH`. | 检查符号链接是否改指其他账号。保留原主进程，需要切换账号时单独新建会话 |
 | `B` is empty | It lists this client’s live destinations from the last 24 hours. A detached or replaced client starts a new history. | 只列出这个客户端最近 24 小时内访问且仍在线的目标。断开重连后历史分开保存。 |
 | Approval time seems short | Timing starts on the first confirmed pane prompt. A cold read cannot recover earlier waits. | 从实际观察到提示时开始计时，重开 HUD 无法补回此前的等待。 |
-| Two HUDs in a previous session | Check `--list` for `legacy split`. Preview `--migrate --target SESSION --dry-run` from another terminal. Keep the prompt empty and run again without `--dry-run`. | `legacy split` 表示旧布局。另开终端用 `--migrate --target SESSION --dry-run` 预检，确认输入框为空后去掉 `--dry-run` 执行。 |
-| Default footer after `/resume` or `/new` | Check `--list` and `--doctor`. A migrated window can show temporary tmux usage. Follow the [recovery steps](CONFIGURATION.md#one-way-migration--单向迁移). | 旧窗口回退后，先让输入框保持为空。若需恢复完整底栏，在另一终端预检 `codex-hud --migrate --target SESSION --dry-run`，核对后去掉 `--dry-run` 执行 |
-| One line of usage in a short pane | Below 15 rows Codex 0.180 shows one line. Increase the pane height for more detail. Manual recovery of a default footer needs an empty prompt and at least 100 × 25. | 窗格不足 15 行时，单行 `CTX` 用量栏表示 HUD 正常工作，拉高即可恢复多行。只有回退到 Codex 默认底栏并需要手动恢复时，才需要空输入框和至少 100 列 × 25 行。 |
+| `legacy split` in `--list` | Finish the active work, save drafts and exit Codex. Use `codex-hud resume` in a new terminal in the original project. | 旧分屏会保留原布局。等任务结束、保存草稿并退出 Codex 后，从新终端进入原项目，用 `codex-hud resume` 恢复已保存的会话。 |
+| Default footer after `/resume` or `/new` | Check `--doctor`, `/statusline` and the launch options. If the original CLI lacks the provider argument, [reopen the conversation](CONFIGURATION.md#reopen-a-saved-conversation--重新打开已保存的对话). | 先用 `--doctor` 检查底栏，再核对 `/statusline` 和启动参数。原进程缺少底栏参数时，按[会话恢复步骤](CONFIGURATION.md#reopen-a-saved-conversation--重新打开已保存的对话)重新打开。 |
+| One line of usage in a short pane | Below 15 rows Codex 0.180 shows one line. Increase the pane height for more detail. | 窗格不足 15 行时，单行 `CTX` 用量栏表示 HUD 正常工作，拉高即可恢复多行。 |
 | Boxes or missing icons over SSH | Press `v`, then `g` to check the client font. Cycle `i` and use `Enter` when offered. Choose `standard` or `ascii` for a portable set. | 字形由连接端绘制。按 `v`、`g` 检查实际字符，用 `i` 切换到标准或 ASCII，出现应用提示时按 `Enter`。 |
 | Multiple windows on one thread | The footer uses the minimum width and height and a common style. Activity from a specific pane, private details and shortcuts stay hidden until there is one owner. | 显示“多窗口”时按各窗口的最小宽度、最小高度及共用样式排版，暂停窗格专属活动、私有详情和快捷键，避免串窗。 |
 | `settings-drift` | Compare `--reload --target SESSION --dry-run` against your launch settings. Keep the correct home and privacy options. | 运行设置与保存值不一致。先预检，核对数据目录、显示和隐私选项。 |
-| Pending HUD preference change | Review `codex-hud --recover-preference --dry-run` and the [recovery notes](CONFIGURATION.md#interrupted-preference-changes--底栏偏好恢复). | 检查是否有尚未完成的临时切换。仅在预检确认后执行恢复。 |
 
-`footer-default` means the default Codex footer was observed, even if temporary usage is visible. `footer-failed` means Codex could not render a complete HUD. `footer-outdated` means a recent request reached an older provider. Menus, selections, drafts and unrecognized screens can yield `unknown`. A successful provider probe alone cannot confirm visibility.
+`footer-default` means the default Codex footer was observed. `footer-failed` means Codex could not render a complete HUD. `footer-outdated` means a recent request reached an older provider. Menus, selections, drafts and unrecognized screens can yield `unknown`. A successful provider probe alone cannot confirm visibility.
 
-`footer-default` 表示 Codex 已回到默认底栏，临时用量可同时显示。`footer-failed` 表示 HUD 显示失败或不完整。`footer-outdated` 表示最近一次请求来自其他构建。菜单、选区、草稿和无法识别的界面可能显示 `unknown`。先回到空输入框，再用 `--doctor --strict` 验收。
+`footer-default` 表示 Codex 已回到默认底栏。`footer-failed` 表示 HUD 显示失败或不完整。`footer-outdated` 表示最近一次请求来自其他构建。菜单、选区、草稿和无法识别的界面可能显示 `unknown`。先回到空输入框，再用 `--doctor --strict` 验收。
 
-`--kill` ends the entire selected session including Codex. Unverified targets are refused. To change the HUD on a running process, use the reload or recovery steps above.
+`--kill` ends the entire selected session including Codex. Unverified targets are refused. To change the HUD on a running process, use `--reload` for the observer and `--reload-native` for the shared provider.
 
-`--kill` 会结束整个目标会话及其中的 Codex，归属不明时会拒绝。保留进程时请使用重载或上面的恢复命令。
+`--kill` 会结束整个目标会话及其中的 Codex，归属不明时会拒绝。要保留 Codex 进程，用 `--reload` 重载观察进程，用 `--reload-native` 更新共享底栏服务。
 
 ## A reload failed / 重载失败
 

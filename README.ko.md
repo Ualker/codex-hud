@@ -77,9 +77,7 @@ codex-hud --doctor --strict
 - 생성한 제목과 도구 대상을 숨겨도 직접 입력한 라벨, 경로, Codex 출력은 보일 수 있습니다. `--doctor --share`는 요약을 로컬에 출력합니다. `--doctor --json`에는 경로와 ID가 포함될 수 있습니다.
 - `codex-hud-sync`는 현재 소스를 빌드하고 `codex-hud-upgrade`는 추적 브랜치의 업데이트를 검증합니다. `--reload --target SESSION`은 관찰 프로세스만 교체하고 생략한 표시 설정을 유지합니다. `--all`은 현재 디렉터리에 적용합니다. `--all-dirs`는 같은 설치 경로와 tmux 서버, Codex 데이터 범위에서 각 세션에 저장된 환경을 사용합니다.
 - `--reload-native`는 공유 공급자를 갱신합니다. 내장 공급자는 다음에 실행할 때 갱신됩니다.
-- 이전 작업이 중단되어 설정 복원이 보류되었다면 `codex-hud --recover-preference --dry-run`으로 결과를 확인한 뒤 `--dry-run`을 빼고 실행하세요.
-- 기존 분할 화면을 전환하려면 입력란을 비우고 다른 터미널에서 `codex-hud --migrate --target SESSION --dry-run`을 실행하세요. 대상을 확인한 다음 `--dry-run`을 빼고 다시 실행합니다.
-- 이전에 전환한 창에서 `/resume` 후 기본 표시줄로 돌아가면 지원되는 tmux 상태 줄에 사용량이 임시로 표시됩니다. 위 절차로 전체 표시줄을 복원할 수 있습니다. 새로 실행하는 `codex-hud`는 전용 인수를 사용하며 일반 `codex`의 기본값은 유지됩니다.
+- 기존 창에서 `/resume` 후 하단 표시줄이 사라지면 초안을 저장하고 작업이 끝난 뒤 Codex를 종료하세요. 새 터미널에서 원래 디렉터리로 이동해 `codex-hud resume`으로 대화를 다시 선택하세요. 하단 표시줄 설정은 해당 프로세스에만 적용되므로 일반 `codex`의 기본값은 유지됩니다.
 - `codex-hud-uninstall`은 관리하는 별칭을 지우고 소유권을 확인한 관찰 프로세스를 종료합니다. `--kill --target SESSION`은 Codex를 포함한 세션 전체를 종료합니다.
 
 [설정](./docs/CONFIGURATION.md) · [문제 해결](./docs/TROUBLESHOOTING.md) · [동작 방식](./docs/RUNTIME.md) · [개발](./docs/DEVELOPMENT.md) · [변경 기록](./CHANGELOG.md)

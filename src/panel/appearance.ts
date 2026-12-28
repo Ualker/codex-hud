@@ -37,7 +37,7 @@ export function savePreview(view: FooterPreview, owner: Owner, channel: string):
     const next = settings(env);
     apply(main, {
       pane_pid: String(owner.mainPid), pane_dead: '0', '@codex_hud_main_pane': main, '@codex_hud_layout': 'native',
-      '@codex_hud_supervisor': String(owner.supervisor), '@codex_hud_job': owner.job?.token ?? '',
+      '@codex_hud_supervisor': String(owner.supervisor),
       '@codex_hud_channel': channel, '@codex_hud_reload': '', '@codex_hud_provider': 'shared',
       '@codex_hud_settings': previous, '@codex_hud_hide_titles': env.CODEX_HUD_HIDE_TITLES === '1' ? '1' : '0',
     }, preferences(main, next, env));

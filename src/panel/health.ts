@@ -19,7 +19,7 @@ export interface WindowHealth {
   checkedAt: number;
   cpu: ReturnType<typeof sampleCpu>;
   rss: number;
-  result?: { footer: FooterHealth; settings: ReturnType<typeof settingsStatus>; canRecover: boolean };
+  result?: { footer: FooterHealth; settings: ReturnType<typeof settingsStatus> };
   failed?: boolean;
 }
 
@@ -27,27 +27,23 @@ export interface WindowHealth {
 // another window's identifiers to the panel, diagnostics or log.
 async function inspect(owner: Owner, channel: string, binding: Binding, build: string | null, request: unknown) {
   const keys = ['socket_path', 'pane_pid', 'pane_height', '@codex_hud_supervisor', '@codex_hud_channel',
-    '@codex_hud_provider', '@codex_hud_settings', '@codex_hud_hide_titles', '@codex_hud_job'];
+    '@codex_hud_provider', '@codex_hud_settings', '@codex_hud_hide_titles'];
   const { stdout } = await exec('tmux', ['-u', 'display-message', '-pt', owner.main,
     keys.map(key => '#{' + key + '}').join('\t')], { timeout: 1500, maxBuffer: 128 * 1024 });
-  const [socket, pid, height, supervisor, current, provider, saved, hidden, job] = stdout.replace(/\n$/, '').split('\t');
+  const [socket, pid, height, supervisor, current, provider, saved, hidden] = stdout.replace(/\n$/, '').split('\t');
   if (!socket || pid !== String(owner.mainPid) || supervisor !== String(owner.supervisor) || current !== channel ||
-      job !== (owner.job?.token ?? '') || (provider !== 'shared' && provider !== 'embedded')) {
+      (provider !== 'shared' && provider !== 'embedded')) {
     throw new Error('Window changed');
   }
-  const [screen, panes] = await Promise.all([
+  const [visible, panes] = await Promise.all([
     inspectFooter(owner.main, owner.mainPid, Number(height), channel), listPanes(socket),
   ]);
   const row = panes.find(p => p.main === owner.main);
   if (!row) throw new Error('No active window');
-  const footer = describeFooter(provider, owner.job ? 'migrated' : 'unknown', screen, request, build);
+  const footer = describeFooter(provider, 'unknown', visible, request, build);
   if (row.problem === 'ambiguous thread' && row.thread === binding.sessionId) footer.ambiguous = true;
   const settings = settingsStatus(owner.settingsId, process.env.CODEX_HUD_HIDE_TITLES === '1', settingsId(saved), hidden !== '0');
-  const canRecover = footer.visible === 'classic' && footer.launch === 'migrated' && provider === 'shared' &&
-    settings === 'current' && binding.reliability === 'verified' && binding.source === 'daemon-connection' &&
-    !!binding.sessionId && row.thread === binding.sessionId && row.tui === binding.tuiPid &&
-    row.observer?.channel === channel && row.observer.pid === process.pid && !row.problem;
-  return { footer, settings, canRecover } as const;
+  return { footer, settings } as const;
 }
 
 export function checkWindow(owner: Owner, channel: string, binding: Binding, build: string | null, request: unknown,

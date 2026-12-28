@@ -86,22 +86,19 @@ export function startObserver() {
   if (!main || !/^%\d+$/.test(main)) throw new Error('Missing observer pane');
   const fields = ['pane_id', 'pane_pid', 'session_name', '@codex_hud_layout', '@codex_hud_main_pane',
     '@codex_hud_pane', '@codex_hud_supervisor', '@codex_hud_session_start', '@codex_hud_namespace',
-    '@codex_hud_settings', '@codex_hud_root', '@codex_hud_job', 'pid', '@codex_hud_stage', 'pane_height',
-    '@codex_hud_reload', '@codex_hud_next_settings'];
-  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir, job, server, stage, height, token, proposed] =
+    '@codex_hud_settings', '@codex_hud_root', '@codex_hud_reload', '@codex_hud_next_settings'];
+  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir, token, proposed] =
     tmux('display-message', '-p', '-t', main, fields.map(k => '#{' + k + '}').join('\t')).split('\t');
-  const staging = !!job && !layout && /^%\d+$/.test(companion) && companion !== main;
-  if (pane !== main || marker !== main || (!staging && (layout !== 'native' || companion)) || !session ||
-      job !== (process.env.CODEX_HUD_JOB ?? '') || (job && !/^[a-f0-9]{32}$/.test(job)) ||
+  if (pane !== main || marker !== main || layout !== 'native' || companion || !session ||
       !pid || pid !== process.env.CODEX_HUD_MAIN_PID || supervisor !== String(process.ppid) || realpathSync(dir) !== root) {
     throw new Error('Observer does not own this pane');
   }
   const reload = process.env.CODEX_HUD_RELOAD_TOKEN;
   delete process.env.CODEX_HUD_RELOAD_TOKEN;
-  if (reload && (staging || reload !== token || !/^\d+-[a-f0-9]{32}$/.test(token))) {
+  if (reload && (reload !== token || !/^\d+-[a-f0-9]{32}$/.test(token))) {
     throw new Error('Reload reservation expired');
   }
-  const encoded = reload ? proposed : staging ? stage : saved;
+  const encoded = reload ? proposed : saved;
   const env = decodeSettings(encoded);
   for (const key of settingKeys) {
     if (env[key] !== undefined) process.env[key] = env[key];
@@ -114,7 +111,5 @@ export function startObserver() {
   process.env.CODEX_HUD_CWD = process.cwd();
   delete process.env.CODEX_HUD_MODE;
   delete process.env.CODEX_HUD_TOGGLE_KEY;
-  return { main, mainPid: Number(pid), supervisor: process.ppid, settingsId: settingsId(encoded),
-    reload, staging: staging || !!reload, height: Number(height),
-    job: job ? { token: job, server: Number(server) } : undefined };
+  return { main, mainPid: Number(pid), supervisor: process.ppid, settingsId: settingsId(encoded), reload };
 }

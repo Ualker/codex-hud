@@ -28,17 +28,18 @@ await withNativeWrapper(async ({ root, checkout, dir, env, tmux, option, snapsho
   for (const command of ['--switch', '--toggle-mode', '--cycle-details']) {
     assert.match(control([command], env, 1), /--panel or --details/);
   }
-  assert.match(control(['--migrate'], env, 1), /--target/);
-  for (const flag of ['--all', '--all-dirs', '--outdated']) {
-    assert.match(control(['--migrate', flag], env, 1), /does not support/);
-  }
-  // A prebuilt checkout can have no cache directory, even with a live observer.
+  // Retired flags must fail before a launch, build, config write or tmux action.
   const cache = path.join(checkout, '.cache');
   if (fs.existsSync(cache)) fs.renameSync(cache, path.join(root, 'previous-cache'));
-  assert.match(control(['--migrate', '--target', b.session, '--dry-run'], env, 1), /Already migrated/);
-  assert.equal(fs.existsSync(cache), false, 'a migration preview must not create the cache');
-  assert.match(control(['--migrate', '--target', a.main], env, 1), /Already migrated/);
-  assert.ok(fs.statSync(path.join(cache, 'statusline.lock')).isFile());
+  const help = control(['--help']);
+  for (const command of ['--migrate', '--recover-preference']) {
+    assert.ok(!help.includes(command));
+    for (const args of [[], ['--dry-run'], ['--target', b.session, '--dry-run'], ['--target', a.main]]) {
+      assert.match(control([command, ...args], env, 1), /retired/);
+    }
+  }
+  assert.equal(fs.existsSync(cache), false, 'retired commands must not create the cache');
+  unchanged();
   for (const flags of [['--all', '--all-dirs'], ['--all-dirs', '--target', a.main], ['--all', '--target', b.main]]) {
     assert.match(control(['--reload', ...flags], env, 1), /cannot be combined/);
   }

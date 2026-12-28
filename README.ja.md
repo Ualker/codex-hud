@@ -77,9 +77,7 @@ codex-hud --doctor --strict
 - タイトルやツールの対象を隠しても、手動ラベル、パス、Codex 本体の出力は表示されることがあります。`--doctor --share` は概要をローカルに出力します。`--doctor --json` にはパスや ID が含まれます。
 - `codex-hud-sync` は現在のソースをビルドし、`codex-hud-upgrade` は追跡ブランチの更新を検証します。`--reload --target SESSION` は監視プロセスだけを更新し、省略した表示設定を引き継ぎます。`--all` は現在のディレクトリに限定されます。`--all-dirs` は同じインストール先、tmux サーバー、Codex のデータ範囲に属する各セッションの保存済み環境を使います。
 - `--reload-native` は共有プロバイダーを更新します。組み込みのプロバイダーは次回起動時に更新されます。
-- 移行の中断で設定の復元が保留になった場合は `codex-hud --recover-preference --dry-run` で確認し、内容を確認してから `--dry-run` を外して実行します。
-- 従来の分割画面を移行するときは、入力欄を空にし、別の端末で `codex-hud --migrate --target SESSION --dry-run` を実行します。対象を確認し、`--dry-run` を外して実行してください。
-- 移行後の `/resume` で既定の表示に戻ると、条件を満たす tmux ステータス行に使用量が一時表示されます。同じ手順でフッターを復元できます。新規起動では専用の引数を使い、通常の `codex` の既定値を維持します。
+- 古いウィンドウで `/resume` 後にフッターが消えた場合は、下書きを保存し、作業の完了を待って Codex を終了します。新しい端末で元のディレクトリに移動し、`codex-hud resume` で会話を選び直してください。フッターの指定は起動したプロセスだけに適用され、通常の `codex` の既定値は変わりません。
 - `codex-hud-uninstall` は管理対象のエイリアスを解除し、所有を確認できた監視プロセスを停止します。`--kill --target SESSION` は Codex を含むセッション全体を終了します。
 
 [設定](./docs/CONFIGURATION.md) · [トラブルシューティング](./docs/TROUBLESHOOTING.md) · [仕組み](./docs/RUNTIME.md) · [開発](./docs/DEVELOPMENT.md) · [更新履歴](./CHANGELOG.md)

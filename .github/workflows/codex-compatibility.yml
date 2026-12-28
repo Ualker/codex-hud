@@ -26,5 +26,5 @@ jobs:
           npm ci
           npm install --prefix "$RUNNER_TEMP/codex" --global @openai/codex@0.180.0
           echo "$RUNNER_TEMP/codex/bin" >> "$GITHUB_PATH"
-      - name: Exercise direct and migrated sessions with private offline homes
+      - name: Check native session switching and resizing in private offline homes
         run: npm run test:e2e:resume

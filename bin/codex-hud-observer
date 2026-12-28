@@ -1,24 +1,14 @@
 #!/usr/bin/env bash
-# The pane shell starts us on launch. A migration uses a tmux background job
-# because an already running shell is waiting for Codex. Neither owns a TTY.
+# Started by the managed pane's shell, without access to its terminal input.
 set -eu
 exec </dev/null >/dev/null 2>&1
 unset CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_LAUNCH_CREDENTIAL CMUX_TUI_SHELL_STATE CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN
 root=$(cd -P "$(dirname "$0")/.." && pwd)
-[[ "$PPID" -gt 1 ]] || exit 1
-if [[ "$#" == 4 && "$1" == --adopt && "$2" =~ ^%[0-9]+$ && "$3" =~ ^[1-9][0-9]*$ && "$4" =~ ^[a-f0-9]{32}$ ]]; then
-    export TMUX_PANE="$2" CODEX_HUD_MAIN_PID="$3" CODEX_HUD_JOB="$4"
-    guard="#{&&:#{==:#{pid},$PPID},#{==:#{@codex_hud_job},$4}}"
-    guard="#{&&:$guard,#{||:#{==:#{@codex_hud_layout},native},#{?@codex_hud_pane,1,0}}}"
-else
-    [[ "$#" == 0 && "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] || exit 1
-    unset CODEX_HUD_JOB
-    export CODEX_HUD_MAIN_PID="$PPID"
-    guard="#{&&:#{==:#{@codex_hud_job},},#{==:#{@codex_hud_layout},native}}"
-fi
+[[ "$#" == 0 && "$PPID" -gt 1 && "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] || exit 1
+export CODEX_HUD_MAIN_PID="$PPID"
 export NODE_COMPILE_CACHE="$root/.cache/node-compile"
 target="$TMUX_PANE"
-guard="#{&&:$guard,#{==:#{pane_pid},$CODEX_HUD_MAIN_PID}}"
+guard="#{&&:#{==:#{@codex_hud_layout},native},#{==:#{pane_pid},$CODEX_HUD_MAIN_PID}}"
 guard="#{&&:$guard,#{==:#{@codex_hud_main_pane},$target}}"
 guard="#{&&:$guard,#{||:#{==:#{@codex_hud_supervisor},},#{==:#{@codex_hud_supervisor},$$}}}"
 claimed=$(tmux if-shell -F -t "$target" "$guard" \
@@ -31,14 +21,6 @@ owned="#{&&:#{==:#{@codex_hud_supervisor},$$},#{==:#{pane_pid},$CODEX_HUD_MAIN_P
 retire_channel() {
     local channel dir="/tmp/codex-hud-panels-$UID"
     retired_channel=''
-    # Restore inheritance even after a worker crash. Never remove a user's
-    # replacement or a different supervisor's status line.
-    if [[ -n "${CODEX_HUD_JOB:-}" ]]; then
-        local compact='#{&&:#{?@codex_hud_compact,1,0},#{==:#{status-right},##{@codex_hud_compact#}}}'
-        tmux if-shell -F -t "$target" "#{&&:$owned,$compact}" \
-            "set-option -u -t $target status-right" '' \; if-shell -F -t "$target" "$owned" \
-            "set-option -puq -t $target @codex_hud_compact" '' || true
-    fi
     channel=$(tmux if-shell -F -t "$target" "$owned" \
         "display-message -p -t $target '#{@codex_hud_channel}' ; set-option -puq -t $target @codex_hud_channel" '') || return 0
     retired_channel="$channel"
@@ -54,7 +36,7 @@ retire() {
             "display-message -t $target 'HUD observer stopped. Check codex-hud --doctor.'" '' || true
     fi
     tmux if-shell -F -t "$target" "$owned" \
-        "set-option -puq -t $target @codex_hud_supervisor ; set-option -puq -t $target @codex_hud_main_pid ; set-option -puq -t $target @codex_hud_ready ; set-option -puq -t $target @codex_hud_stage ; set-option -puq -t $target @codex_hud_job" '' || true
+        "set-option -puq -t $target @codex_hud_supervisor ; set-option -puq -t $target @codex_hud_main_pid" '' || true
 }
 trap retire EXIT
 child=''
@@ -117,7 +99,7 @@ while :; do
         if [[ "$(discard_pending)" == rollback || -z "$retired_channel" ]]; then continue; fi
     fi
     case "$status" in
-        76) exec bash "$root/bin/codex-hud-observer" "$@" ;;
+        76) exec bash "$root/bin/codex-hud-observer" ;;
         75|137|139) ;;
         *) exit "$status" ;;
     esac

@@ -1,7 +1,6 @@
 import { footerSymbols } from '../utils/terminal-style.js';
 
-// The native footer and the guarded 0.180 screen reader share this narrow
-// vocabulary. Never infer a usable input prompt from the label alone.
+// The native footer and its read-only diagnostics share the same labels.
 export const contextLabel = 'CTX ';
 export const usedLabel = contextLabel + '已用 ';
 export const unknownPercent = (ascii: boolean) => ascii ? '-' : '—';

@@ -4,20 +4,16 @@ import { join } from 'node:path';
 import { managedRegistration, providerBuild } from './registration.js';
 import { isDeepStrictEqual } from 'node:util';
 import WebSocket from 'ws';
-import { confirmChange, forgetChange, journalPath, provider, readChange, recoveryHint, reserve, selection, type Change } from './preference.js';
 import { getCodexHome } from '../utils/codex-path.js';
 
 const home = getCodexHome();
 const serverKey = 'mcp_servers.codex-hud';
 const serverName = 'codex-hud';
-const providerKey = 'tui.status_line_provider';
-const journal = journalPath(home);
-class Refused extends Error {}
 class StaleProvider extends Error {}
 type Layer = {
   name: { type: string; file: string; profile?: string };
   version: string;
-  config: { tui?: { status_line_provider?: unknown }; mcp_servers?: Record<string, unknown> };
+  config: { mcp_servers?: Record<string, unknown> };
 };
 
 // Only one outstanding RPC. Ignore unrelated notifications, never log raw
@@ -58,7 +54,7 @@ export class Daemon {
         if (response.id !== id || response.method) return;
         if (response.error) {
           cleanup();
-          reject(new Refused(method + ' failed or timed out'));
+          reject(new Error(method + ' failed or timed out'));
           return;
         }
         cleanup();
@@ -80,20 +76,12 @@ export class Daemon {
     return layer;
   }
 
-  private async write(keyPath: string, value: unknown, layer: Layer) {
-    const result = await this.request<{ status: string; version?: string }>('config/value/write', {
+  private async writeRegistration(value: ReturnType<typeof managedRegistration> | string[], layer: Layer) {
+    const keyPath = Array.isArray(value) ? serverKey + '.args' : serverKey;
+    const result = await this.request<{ status: string }>('config/value/write', {
       keyPath, value, expectedVersion: layer.version, mergeStrategy: 'replace',
     });
     if (result.status !== 'ok') throw new Error('Unable to apply ' + keyPath);
-    return result.version;
-  }
-
-  async checkThread(threadId: string) {
-    const { thread } = await this.request<{ thread: { id: string; status: { type: string; activeFlags?: string[] } } }>(
-      'thread/read', { threadId, includeTurns: false });
-    if (thread.id !== threadId || !['idle', 'active'].includes(thread.status.type) || thread.status.activeFlags?.length) {
-      throw new Error('Thread unavailable or waiting for input');
-    }
   }
 
   async prepare(threads: string[], socket: string, popup: boolean, node: string,
@@ -106,10 +94,7 @@ export class Daemon {
     const changed = !isDeepStrictEqual(existing, server);
     const result = { changed, build: providerBuild };
     if (action === 'preview') return result;
-    if (changed) {
-      if (existing === undefined) await this.write(serverKey, server, layer);
-      else await this.write(serverKey + '.args', server.args, layer);
-    }
+    if (changed) await this.writeRegistration(existing === undefined ? server : server.args, layer);
     const probe = async () => {
       for (const threadId of threads) {
         const reply = await this.request<{ contents: { text: string }[] }>('mcpServer/resource/read',
@@ -135,7 +120,7 @@ export class Daemon {
         if (!isDeepStrictEqual(active.config.mcp_servers?.[serverName], expected)) {
           throw new Error('HUD registration changed independently, left unchanged');
         }
-        await this.write(serverKey + '.args', next.args, active);
+        await this.writeRegistration(next.args, active);
       };
       const untagged = { ...server, args: server.args.slice(0, -2) };
       await setArgs(server, untagged);
@@ -147,94 +132,5 @@ export class Daemon {
       await probe();
     }
     return result;
-  }
-
-  async checkPreference() {
-    provider((await this.user()).config.tui?.status_line_provider);
-    if (readChange(journal)) throw new Error('Pending HUD preference change. ' + recoveryHint);
-  }
-
-  // Re-read on each retry. A lost response can mean either side of the
-  // write committed. The version comes from this read, never from a retry.
-  private async restore(change: Change, orphan = false, preview = false) {
-    const current = await this.user();
-    const actual = current.config.tui?.status_line_provider ?? null;
-    if (isDeepStrictEqual(actual, change.target)) {
-      // Outside the live operation never revert a subsequently edited file.
-      if (orphan && !change.applied) {
-        throw new Error('No confirmed write version. Check tui.status_line_provider manually.');
-      }
-      if (orphan && current.version !== change.applied) {
-        throw new Error('Codex preferences changed since the interruption. Check tui.status_line_provider manually.');
-      }
-      if (preview) return 'Would restore the original status line preference';
-      if (readChange(journal)?.id !== change.id) throw new Error('HUD preference owner changed');
-      await this.write(providerKey, change.previous, current);
-      if (!isDeepStrictEqual(provider((await this.user()).config.tui?.status_line_provider), change.previous)) {
-        throw new Error('Check the saved status line preference');
-      }
-    } else if (!isDeepStrictEqual(actual, change.previous)) {
-      if (!preview) forgetChange(journal, change);
-      throw new Error('Status line preference changed independently, left unchanged');
-    }
-    if (!preview) forgetChange(journal, change);
-    return preview ? 'Original preference already active. Would retire the pending record' : 'Original status line preference verified';
-  }
-
-  async recoverPreference(preview: boolean) {
-    const change = readChange(journal);
-    if (!change) return 'No pending HUD preference change';
-    try { process.kill(change.owner, 0); }
-    catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ESRCH') return this.restore(change, true, preview);
-      throw e;
-    }
-    throw new Error('A HUD preference change is still in progress');
-  }
-
-  private async restoreAfterWrite(change: Change) {
-    try { await this.restore(change); }
-    catch (error) {
-      // Never replay a rejected CAS or touch an independently changed key.
-      if (error instanceof Refused || readChange(journal)?.id !== change.id) throw error;
-      let retry: Daemon | undefined;
-      try {
-        retry = new Daemon();
-        await retry.open();
-        await retry.restore(change);
-      } catch (again) {
-        if (readChange(journal)?.id !== change.id) throw again;
-        throw new Error('Could not verify the original Codex preference. ' + recoveryHint);
-      } finally { retry?.close(); }
-    }
-  }
-
-  // Dismissing the picker reads the user layer. Record the original value
-  // before sending the RPC, including the case where its ACK never arrives.
-  async withProvider(native: boolean, refresh: () => Promise<void>) {
-    const layer = await this.user();
-    const previous = provider(layer.config.tui?.status_line_provider);
-    const target = native ? selection : 'default';
-    if (isDeepStrictEqual(previous ?? 'default', target)) return refresh();
-    const change = reserve(journal, previous, target, layer.version);
-    let rejected = false;
-    try {
-      let version = await this.write(providerKey, target, layer).catch(error => {
-        rejected = error instanceof Refused;
-        throw error;
-      });
-      if (!version) {
-        const saved = await this.user();
-        if (!isDeepStrictEqual(saved.config.tui?.status_line_provider, target)) {
-          throw new Error('Cannot verify the temporary Codex preference');
-        }
-        version = saved.version;
-      }
-      confirmChange(journal, change, version);
-      await refresh();
-    } finally {
-      if (rejected) forgetChange(journal, change);
-      else await this.restoreAfterWrite(change);
-    }
   }
 }

@@ -337,21 +337,6 @@ function escapeSqlString(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-// A successful lookup can still read the previous thread for several
-// seconds while Codex batches its logs. Only accept a later event from
-// this daemon, within the rows the binding actually processed. A bounded
-// primary-key range keeps this check cheap on a busy multi-account host.
-export async function daemonCaughtUp(binding: ReturnType<SessionFinder['getDiagnostics']>, since: number) {
-  const { daemonLogPath: file, daemonLogRowId: cursor, daemonProcessUuid: owner, lastCheckAt } = binding;
-  if (!file || !owner || !cursor || !Number.isSafeInteger(cursor) || cursor < 1 ||
-      !lastCheckAt || lastCheckAt <= since || !Number.isSafeInteger(since)) return false;
-  const sql = `SELECT 1 FROM logs WHERE id BETWEEN ${Math.max(1, cursor - 511)} AND ${cursor}
-    AND process_uuid = '${escapeSqlString(owner)}'
-    AND ts * 1000 + COALESCE(ts_nanos, 0) / 1000000.0 BETWEEN ${since} AND ${lastCheckAt}
-    LIMIT 1`;
-  return (await querySqlite(file, [sql])) === '1';
-}
-
 interface ProcessTreeSnapshot {
   processIds: string[];
   commands: string[];

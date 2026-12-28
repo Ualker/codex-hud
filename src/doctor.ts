@@ -10,9 +10,8 @@ import { buildState, formatRuntime, summarizeRuntime } from './utils/runtime-sum
 import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
 import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type Registration } from './utils/strict-doctor.js';
-import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS, parseSupervisor, supervisorFormat } from './utils/diagnostics-contract.js';
+import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS, supervisorPid } from './utils/diagnostics-contract.js';
 import { describeFooter, footerIssue, footerLine, inspectFooter, summarizeFooters, type FooterHealth } from './statusline/health.js';
-import { journalPath, recoveryHint } from './statusline/preference.js';
 import { settingsId, settingsStatus as compareSettings } from './observer/settings.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,7 +26,6 @@ function attempt<T>(fn: () => T): T | null {
   }
 }
 const codexHome = attempt(getCodexHome);
-if (codexHome && fs.existsSync(journalPath(codexHome))) errors.push('Pending HUD preference change. ' + recoveryHint);
 const sessionsDir = attempt(getSessionsDir);
 
 async function checkRuntimeImports() {
@@ -71,7 +69,7 @@ async function printPathChecks(): Promise<void> {
       }
       if (!footer) continue;
       console.log(footerLine(pane, footer));
-      const issue = footerIssue(footer, pane);
+      const issue = footerIssue(footer);
       if (issue) {
         console.error('  ' + issue.message);
         errors.push(issue.message);
@@ -176,7 +174,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       '@codex_hud_main_pane', '@codex_hud_pane', 'pane_id', 'pane_dead', 'pane_pid', '@codex_hud_supervisor',
       '@codex_hud_bound', DIAGNOSTICS_OPTION, '@codex_hud_provider', '@codex_hud_channel', 'pane_height',
       '@codex_hud_settings', '@codex_hud_hide_titles'];
-    const format = keys.map(key => key === '@codex_hud_supervisor' ? supervisorFormat : '#{' + key + '}').join('\t');
+    const format = keys.map(key => '#{' + key + '}').join('\t');
     const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F',
       `#{?@codex_hud_unmanaged,,${format}}`], {
       timeout: 3000, maxBuffer: 10 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
@@ -202,7 +200,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
           bound: decodeOption(bound), runtime: decodeOption(diagnostic), panes: session?.panes ?? new Map() };
         sessions.set(id, session);
       }
-      session.panes.set(pane, { pid: Number(pid), dead: dead === '1', ...parseSupervisor(supervisor) });
+      session.panes.set(pane, { pid: Number(pid), dead: dead === '1', supervisor: supervisorPid(supervisor) });
     }
   }
   catch (error) {
@@ -238,9 +236,9 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
         session.checkout === root && (session.provider === 'shared' || session.provider === 'embedded')) {
       const binding = runtime?.binding as { tuiPid?: number } | undefined;
       const overridden = !!binding?.tuiPid && inventory.overrides.has(binding.tuiPid);
-      const launch = overridden ? 'override' : pane.job ? 'migrated' : 'unknown';
-      const screen = await inspectFooter(publisher, pane.pid, session.height ?? 0, session.channel ?? '');
-      footer = describeFooter(session.provider, launch, screen, runtime?.lastFooterRequest, buildId);
+      const launch = overridden ? 'override' : 'unknown';
+      const visible = await inspectFooter(publisher, pane.pid, session.height ?? 0, session.channel ?? '');
+      footer = describeFooter(session.provider, launch, visible, runtime?.lastFooterRequest, buildId);
     }
     const settingsStatus = diagnosticsStatus !== 'fresh' || !session.native ? 'unknown'
       : compareSettings(runtime?.settingsId, runtime?.hideTitles, session.settingsId, session.hidden);

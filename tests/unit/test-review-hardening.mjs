@@ -10,6 +10,8 @@ import { sanitizeDisplayText } from '../../dist/utils/display-text.js';
 import { extractCommandHead } from '../../dist/utils/command-head.js';
 import { findJsStringContaining, parseJsLiteral } from '../../dist/utils/js-literal.js';
 import { fileWasReplaced } from '../../dist/utils/file-version.js';
+import { reloadProof } from '../../dist/observer/reload.js';
+import { guard } from '../../dist/utils/tmux-server.js';
 import { observerMatches } from '../../dist/utils/diagnostics-contract.js';
 import { LineEditor } from '../../dist/ui/line-editor.js';
 import { createTerminalReader } from '../../dist/ui/terminal-input.js';
@@ -128,6 +130,18 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
   assert.equal(observerMatches(observer, '102', '101'), false);
   assert.equal(observerMatches(observer, '100', '102'), false);
   assert.equal(observerMatches({ ...observer, role: 'renderer' }, '100', '101'), false);
+  assert.equal(observerMatches({ ...observer, job: {} }, '100', '101'), false);
+  for (const invalid of ['', '0', '101:2:token', '101.0', '1e2', ' 101']) {
+    assert.equal(observerMatches(observer, '100', invalid), false);
+  }
+  assert.throws(() => guard({ pane_pid: '12},#{pane_id}' }));
+  const identity = { paneId: '%1', sessionId: 'a', tuiPid: 12, tuiStartedAt: 123, daemonProcessUuid: 'b', daemonConnectionId: 9 };
+  const proof = reloadProof(identity, 'build', 'settings');
+  for (const k of Object.keys(identity)) {
+    assert.notEqual(proof, reloadProof({ ...identity, [k]: 'changed' }, 'build', 'settings'));
+  }
+  assert.notEqual(proof, reloadProof(identity, 'another', 'settings'));
+  assert.notEqual(proof, reloadProof(identity, 'build', 'another'));
 }
 
 // 6. LineEditor cursor navigation, Alt/SS3 safety, vertical navigation, paste Ctrl+C escape

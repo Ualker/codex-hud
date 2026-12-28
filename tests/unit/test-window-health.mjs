@@ -7,8 +7,8 @@ import { setAppearance, stripAnsi, visualLength } from '../../dist/render/colors
 const check = {
   thread: '01900000-1234-1234-1234-123456789abc', build: 'b'.repeat(64), pane: '%17', recovery: true,
   cpu: { percentOfCore: 0.32, windowMs: 32_000 }, rss: 56 * 1024 * 1024,
-  result: { settings: 'current', canRecover: true, footer: {
-    visible: 'classic', launch: 'migrated', provider: 'shared', compact: true, requestBuild: 'current',
+  result: { settings: 'current', footer: {
+    visible: 'classic', launch: 'override', provider: 'shared', requestBuild: 'current',
   } },
 };
 const now = Date.now();
@@ -19,17 +19,18 @@ const data = {
   quotaProjections: { 300: { baselineMs: 120000, exhaustsAtMs: now + 240_000 } },
 };
 const inspect = (override = {}) => renderInspection({ ...data, ...override }, 122, 100, true).map(stripAnsi).join('\n');
-assert.match(inspect(), /Footer Codex default.*tmux usage visible/);
-assert.match(inspect(), /codex-hud --migrate --target %17 --dry-run/);
+assert.match(inspect(), /Footer Codex default.*Review \/statusline and launch options/s);
 assert.match(inspect(), /HUD RSS 56\.0 MiB.*CPU 0\.32%/);
 assert.match(inspect(), /5h empty in /);
 assert.doesNotMatch(inspect({ quotaProjections: { 300: { baselineMs: 120000, exhaustsAtMs: now + 700_000 } } }), /empty in/);
-assert.doesNotMatch(inspect({ bindingInfo: { ...data.bindingInfo, reliability: 'pending' } }), /--migrate/);
-check.result.canRecover = false;
+check.result.footer.visible = 'native';
+assert.match(inspect(), /Native footer visible\. No recovery needed/);
+check.result.footer.requestBuild = 'outdated';
+assert.match(inspect(), /Provider build is outdated.*--reload-native --dry-run/s);
 check.result.settings = 'drift';
-Object.assign(check.result.footer, { compact: false, compactBlocked: 'width', ambiguous: true });
-assert.match(inspect(), /needs more space.*Multiple windows.*Saved settings.*--doctor --strict/s);
-assert.doesNotMatch(inspect(), /--migrate/);
+check.result.footer.ambiguous = true;
+assert.match(inspect(), /Multiple windows.*Saved settings.*--doctor --strict/s);
+assert.doesNotMatch(inspect(), /--reload-native/);
 for (const mode of ['nerd', 'ascii', 'standard']) {
   setAppearance({ mode, theme: 'blue-purple', height: 'auto' });
   for (const width of [16, 24, 44, 76, 120]) {

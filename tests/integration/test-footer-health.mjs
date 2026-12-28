@@ -6,14 +6,14 @@ import { describeFooter, footerIssue } from '../../dist/statusline/health.js';
 
 const now = Date.now();
 const build = 'a'.repeat(64);
-const current = describeFooter('shared', 'migrated', { visible: 'native', compact: false }, { at: now, build }, build);
+const current = describeFooter('shared', 'override', 'native', { at: now, build }, build);
 assert.equal(current.requestBuild, 'current');
-assert.equal(footerIssue(current, '%1'), undefined);
-assert.match(footerIssue({ ...current, visible: 'classic' }, '%1').message, /--migrate --target %1/);
-assert.equal(footerIssue({ ...current, visible: 'failed' }, '%1').code, 'footer-failed');
-assert.equal(describeFooter('shared', 'override', { visible: 'unknown', compact: false }, { at: 1, build }, build).requestBuild, 'unknown');
-assert.equal(footerIssue(describeFooter('shared', 'override', { visible: 'native', compact: false },
-  { at: now, build: 'b'.repeat(64) }, build), '%1').code, 'footer-outdated');
+assert.equal(footerIssue(current), undefined);
+assert.match(footerIssue({ ...current, visible: 'classic' }).message, /\/statusline and your launch options/);
+assert.equal(footerIssue({ ...current, visible: 'failed' }).code, 'footer-failed');
+assert.equal(describeFooter('shared', 'override', 'unknown', { at: 1, build }, build).requestBuild, 'unknown');
+assert.equal(footerIssue(describeFooter('shared', 'override', 'native',
+  { at: now, build: 'b'.repeat(64) }, build)).code, 'footer-outdated');
 
 await withNativeWrapper(async ({ root, launch, tmux, control, env }) => {
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'unrelated', 'exec sleep 180');
@@ -32,6 +32,8 @@ setInterval(() => {
 }, 40);
 `);
   const a = await launch();
+  const personal = 'my own tmux clock %H:%M';
+  tmux('set-option', '-t', a.main, 'status-right', personal);
   const check = async (lines, expected, failure, draft = '') => {
     const h = Number(tmux('display-message', '-pt', a.main, '#{pane_height}'));
     const y = h - 2 - lines.length;
@@ -48,13 +50,15 @@ setInterval(() => {
     assert.equal(report.summary.fresh, 1);
     assert.equal(report.summary.observers, 1);
     assert.equal(report.summary.footers[expected], 1);
-    assert.equal(report.summary.footers.compact, 0);
+    assert.deepEqual(Object.keys(report.summary.footers).sort(), ['builds', 'classic', 'failed', 'native', 'unknown']);
+    assert.equal(report.panes[0].footer.launch, 'override');
     assert.equal(report.panes[0].footer.provider, 'embedded');
     assert.equal(report.panes[0].footer.visible, expected);
     assert.equal(report.strict.ok, !failure);
     if (failure) assert.ok(report.strict.issues.some(i => i.code === failure));
     assert.doesNotMatch(text, /SECRET/);
     assert.match(control(['--list']), new RegExp('footer ' + expected));
+    assert.equal(tmux('display-message', '-pt', a.main, '#{status-right}'), personal);
     a.assertIntact();
   };
   await check(['  GPT · Ready SECRET'], 'classic', 'footer-default');
