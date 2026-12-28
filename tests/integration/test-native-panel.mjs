@@ -5,6 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { control as controlObserver } from '../../dist/panel/endpoint.js';
 import { visualLength } from '../../dist/render/colors.js';
 import { recordTuiStart } from '../helpers/attached-wrapper.mjs';
 import { canonicalSessionMeta, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
@@ -257,7 +258,14 @@ setTimeout(() => process.exit(1), 90000).unref();
   keys('-l', ' after');
   await see('MOCK draft queued after');
   assert.equal(fs.readFileSync(input, 'utf8'), 'queued after');
-  console.log('test-native-panel: PASS');
+
+  // Both the observer supervisor and the launcher run tmux in their exit
+  // traps. Let them finish before deleting their private socket directory.
+  await controlObserver(channel, 'stop', option('main_pane'), owner);
+  await waitFor(() => !option('supervisor') && !option('channel'), 'observer did not release the test pane');
+  outer('set-window-option', '-t', 'fixture', 'remain-on-exit', 'on');
+  inner('detach-client', '-s', session);
+  await waitFor(() => outer('display-message', '-pt', 'fixture', '#{pane_dead}') === '1', 'launcher did not exit');
 } finally {
   for (const sock of [detached, socket, innerSocket]) {
     if (fs.existsSync(sock)) {
@@ -266,3 +274,4 @@ setTimeout(() => process.exit(1), 90000).unref();
   }
   fs.rmSync(root, { recursive: true, force: true });
 }
+console.log('test-native-panel: PASS');
