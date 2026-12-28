@@ -145,7 +145,13 @@ export async function collectSharedSnapshot<T>(key: string, ttlMs: number,
   try {
     // A previous owner can publish and release between our read and claim.
     if (release === 'busy') {
-      for (const delay of [20, 40, 80, 160, 320, 640]) {
+      // A 320 or 640 ms sleep could skip an entire 225 ms route snapshot.
+      // Leave scheduling headroom without extending freshness or the wait budget.
+      const maxDelay = Math.max(20, Math.floor(ttlMs / 2));
+      let remaining = 1260;
+      for (let backoff = 20; remaining > 0; backoff *= 2) {
+        const delay = Math.min(backoff, maxDelay, remaining);
+        remaining -= delay;
         await pause(delay, undefined, { signal });
         const fresh = read();
         if (fresh !== null) return fresh;

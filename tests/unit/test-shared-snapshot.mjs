@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import timers from 'node:timers/promises';
 
 // Several HUDs open in one directory each ran the same account-quota scan
 // and the same `git status`; whichever refreshes first now shares the answer
@@ -14,7 +16,7 @@ process.env.HOME = home;
 process.env.XDG_STATE_HOME = path.join(home, 'state');
 
 try {
-  const { readSharedSnapshot, writeSharedSnapshot, claimSharedRefresh } = await import(
+  const { readSharedSnapshot, writeSharedSnapshot, claimSharedRefresh, collectSharedSnapshot } = await import(
     '../../dist/utils/shared-snapshot.js'
   );
   const { resolveHudStateFile } = await import('../../dist/utils/state-dir.js');
@@ -83,6 +85,42 @@ try {
   const crashed = stale('shared-probe.json.collecting');
   assert.equal(claimSharedRefresh('probe'), undefined, 'a crashed leader falls back to local collection');
   assert.equal(fs.existsSync(crashed), false);
+
+  // A slow tmux scan can finish between two retries. Simulate the actual
+  // publication time, not the later instant at which the waiter wakes up.
+  const pause = timers.setTimeout;
+  for (const published of [350, 900, 1200, Infinity]) {
+    const key = 'route-' + published;
+    const unlock = claimSharedRefresh(key);
+    assert.equal(typeof unlock, 'function');
+    const start = realNow();
+    let elapsed = 0;
+    try {
+      Date.now = () => start + elapsed;
+      timers.setTimeout = async ms => {
+        const before = elapsed;
+        elapsed += ms;
+        if (before < published && elapsed >= published) {
+          writeSharedSnapshot(key, { value: 1 }, start + published);
+        }
+      };
+      syncBuiltinESMExports();
+      const result = await collectSharedSnapshot(key, 225, revive, async () => ({ value: 2 }));
+      if (published === Infinity) {
+        assert.equal(result.value, 2, 'unresponsive collector must not block the caller');
+        assert.equal(elapsed, 1260, 'bounded wait for a missing publication');
+      } else {
+        assert.equal(result.value, 1, 'missed a short-lived route published after ' + published + ' ms');
+        assert.ok(elapsed - published <= 225, 'never extend the freshness window');
+      }
+    } finally {
+      Date.now = realNow;
+      timers.setTimeout = pause;
+      syncBuiltinESMExports();
+      unlock();
+    }
+  }
+
   assert.equal(stateDir, process.platform === 'darwin'
     ? path.join(home, 'Library', 'Application Support', 'codex-hud')
     : path.join(home, 'state', 'codex-hud'));
