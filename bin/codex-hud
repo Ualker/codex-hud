@@ -1246,7 +1246,7 @@ migrate_hud() {
     verify_renderer_imports "$HUD_DIR" || return 1
     source "$HUD_DIR/scripts/build-lock.sh"
     layout=$(tmux display-message -pt "$pane" '#{@codex_hud_layout}') || return 1
-    with_file_lock "$HUD_DIR/.cache/statusline.lock" "$HUD_NODE" "$HUD_DIR/dist/migration/migrate.js" "$pane" 0 || return 1
+    with_checkout_lock "$HUD_DIR" statusline "$HUD_NODE" "$HUD_DIR/dist/migration/migrate.js" "$pane" 0 || return 1
     [[ "$layout" == native ]] && return 0
     remove_resize_hooks "$session" "$HUD_DIR" || warn "Could not remove old HUD resize hooks."
     install_panel_bindings auto || warn "Could not upgrade the HUD bindings."
@@ -1384,8 +1384,7 @@ case "${1:-}" in
             runtime_update_pending && error "Build pending. Run ./install.sh --ensure-runtime first."
             exec "$(type -P node)" "$HUD_DIR/dist/statusline/manage.js" preview
         fi
-        mkdir -p "$HUD_DIR/.cache"
-        with_file_lock "$HUD_DIR/.cache/statusline.lock" "$(type -P node)" "$HUD_DIR/dist/statusline/manage.js" reload
+        with_checkout_lock "$HUD_DIR" statusline "$(type -P node)" "$HUD_DIR/dist/statusline/manage.js" reload
         exit 0
         ;;
     --switch|--toggle-mode|--cycle-details)

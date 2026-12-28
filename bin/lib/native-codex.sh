@@ -12,8 +12,7 @@ args=()
 if [[ "$mode" == shared ]]; then
     # The daemon is per Codex home. Serialize first registration and build
     # changes. Only the MCP definition is persistent, never the UI preference.
-    mkdir -p "$root/.cache"
-    if with_file_lock "$root/.cache/statusline.lock" "$node" "$root/dist/statusline/manage.js" launch "$cli"; then
+    if with_checkout_lock "$root" statusline "$node" "$root/dist/statusline/manage.js" launch "$cli"; then
         args+=(--remote unix://)
     else
         echo 'Codex HUD: using the embedded provider for this invocation.' >&2

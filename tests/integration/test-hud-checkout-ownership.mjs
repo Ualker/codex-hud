@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { until, withNativeWrapper } from '../helpers/native-wrapper-fixture.mjs';
+import { gone, until, withNativeWrapper } from '../helpers/native-wrapper-fixture.mjs';
 
 await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, sessions, launch, start }) => {
   const project = dir('project');
@@ -22,10 +22,6 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, session
   const key = letter => tmux('list-keys', '-T', 'prefix').split('\n')
     .find(row => new RegExp('^bind-key\\s+(?:-r\\s+)?-T\\s+prefix\\s+' + letter + '\\s').test(row));
   const attached = session => pane(session + ':', '#{session_attached}') === '1';
-  const gone = pid => {
-    try { process.kill(pid, 0); return false; }
-    catch (error) { if (error.code === 'ESRCH') return true; throw error; }
-  };
   const original = async installation => {
     const host = await launch({ installation, cwd: project });
     const { main, session, codex, diagnostics } = host;

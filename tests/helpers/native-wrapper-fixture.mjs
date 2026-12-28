@@ -17,6 +17,11 @@ export async function until(check, message) {
   assert.fail(message);
 }
 
+export function gone(pid) {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+}
+
 // Read only the environment fields under test, after the real observer has
 // applied its settings. Keep dist and its build fingerprint intact.
 const probe = `
@@ -28,7 +33,7 @@ const keys = ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_CWD', 'CODEX_HUD_L
 function report(name) {
   const file = process.env.HOME + '/' + name + '.json';
   fs.writeFileSync(file + '.tmp', JSON.stringify({
-    pid: process.pid, cwd: process.cwd(), args: process.argv.slice(2), path: process.env.PATH,
+    pid: process.pid, parentPid: process.ppid, cwd: process.cwd(), args: process.argv.slice(2), path: process.env.PATH,
     isolated: !['CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PASSWORD', 'CMUX_LAUNCH_CREDENTIAL',
       'CMUX_TUI_SHELL_STATE', 'CMUX_SESSION_OUTER_ZSH', 'CMUX_SESSION_PLAN'].some(k => k in process.env),
     ...Object.fromEntries(keys.map(k => [k, process.env[k] ?? null])),
@@ -154,6 +159,18 @@ export async function withNativeWrapper(run) {
   } finally {
     for (const child of children) child.stdin.destroy();
     spawnSync('tmux', ['kill-server'], opts);
+    // kill-server returns before observers flush Node's compile cache and
+    // supervisors finish their tmux exit traps. Include retired generations
+    // from reloads and respawns, even after their pane metadata is gone.
+    const workers = new Set();
+    for (const file of fs.readdirSync(env.HOME)) {
+      if (!/^[0-9]+\.json$/.test(file)) continue;
+      const { pid, parentPid } = report(file.slice(0, -5));
+      workers.add(pid);
+      workers.add(parentPid);
+    }
+    await until(() => children.every(child => child.exitCode !== null || child.signalCode !== null) &&
+      [...workers].every(gone), 'wrapper, observer or supervisor still using the test checkout');
     fs.rmSync(root, { recursive: true, force: true });
   }
 }

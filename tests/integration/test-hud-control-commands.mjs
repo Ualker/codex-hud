@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { until, withNativeWrapper } from '../helpers/native-wrapper-fixture.mjs';
 
-await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, sessions, control, launch }) => {
+await withNativeWrapper(async ({ root, checkout, dir, env, tmux, option, snapshot, pane, sessions, control, launch }) => {
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'unrelated', 'exec sleep 120');
   const a = await launch(), b = await launch();
   const before = sessions();
@@ -32,8 +32,13 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
   for (const flag of ['--all', '--all-dirs', '--outdated']) {
     assert.match(control(['--migrate', flag], env, 1), /does not support/);
   }
-  assert.match(control(['--migrate', '--target', a.main], env, 1), /Already migrated/);
+  // A prebuilt checkout can have no cache directory, even with a live observer.
+  const cache = path.join(checkout, '.cache');
+  if (fs.existsSync(cache)) fs.renameSync(cache, path.join(root, 'previous-cache'));
   assert.match(control(['--migrate', '--target', b.session, '--dry-run'], env, 1), /Already migrated/);
+  assert.equal(fs.existsSync(cache), false, 'a migration preview must not create the cache');
+  assert.match(control(['--migrate', '--target', a.main], env, 1), /Already migrated/);
+  assert.ok(fs.statSync(path.join(cache, 'statusline.lock')).isFile());
   for (const flags of [['--all', '--all-dirs'], ['--all-dirs', '--target', a.main], ['--all', '--target', b.main]]) {
     assert.match(control(['--reload', ...flags], env, 1), /cannot be combined/);
   }

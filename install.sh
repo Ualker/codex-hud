@@ -625,4 +625,4 @@ case "${1:-}" in
 esac
 
 # Run main
-with_build_lock "$SCRIPT_DIR" main "$@"
+with_checkout_lock "$SCRIPT_DIR" build main "$@"

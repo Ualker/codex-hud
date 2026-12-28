@@ -33,10 +33,11 @@ with_file_lock() (
     exit "$status"
 )
 
-with_build_lock() {
-    local checkout="$1"
-    shift
-    mkdir -p "$checkout/.cache" && with_file_lock "$checkout/.cache/build.lock" "$@"
+# A current build can be used before Node or the installer has created .cache.
+with_checkout_lock() {
+    local checkout="$1" name="$2"
+    shift 2
+    mkdir -p "$checkout/.cache" && with_file_lock "$checkout/.cache/$name.lock" "$@"
 }
 
 directory_identity() {
