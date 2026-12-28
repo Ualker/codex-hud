@@ -35,7 +35,7 @@ Set `CHOKIDAR_USEPOLLING=1` in the launch environment if your container needs fi
 
 Standard Unicode keeps colors and meters without a patched font. Over SSH the local terminal draws the icons. Try `CODEX_HUD_ICONS=ascii` for missing symbols or `CODEX_HUD_ICONS=nerd` with a Nerd Font. Use `CODEX_HUD_DEFAULT_ICONS=nerd` for new windows while preserving saved icon choices on reload.
 
-The footer reports used context as `CTX` and remaining quota as `5h` and `7d`. Missing permissions and quota data are omitted or marked `?`. `CODEX_HUD_FOOTER_HEIGHT=stable` keeps three rows. `CODEX_HUD_METRICS=cache,speed` sets the optional metric order.
+The footer reports used context as `CTX` and remaining quota as `5h` and `7d`. Missing permissions and quota data are omitted or marked `?`. `CODEX_HUD_FOOTER_HEIGHT=stable` keeps three rows when the pane is tall enough. In Codex 0.180, panes under 15 rows show usage on a single line, and panes of 15–20 rows use two lines. `CODEX_HUD_METRICS=cache,speed` sets the optional metric order.
 
 ## Open the session panel
 

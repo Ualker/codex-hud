@@ -27,9 +27,9 @@ const host = new PanelHost(main, {
 const target = { main, channel: host.channel, pid: process.pid, birth: binding.tuiStartedAt };
 const warnings = [];
 const routes = new AsyncSnapshotCache([], async () => [
-  { thread: id, tui: binding.tuiPid, width: 144, observer: target, hideTitles: true },
+  { thread: id, tui: binding.tuiPid, width: 144, height: 40, observer: target, hideTitles: true },
 ], { ttlMs: 750 });
-const views = new FooterViews({ routes, report: name => warnings.push(name), width: () => 144 });
+const views = new FooterViews({ routes, report: name => warnings.push(name), terminalSize: () => assert.fail('shared provider queried the tty') });
 await host.listen();
 try {
   // No replay against a reused process, wrong pane or a different thread.
@@ -77,11 +77,9 @@ try {
   assert.deepEqual(warnings, ['observer activity'], 'a rejected request must degrade without breaking the footer');
   assert.match(await frame(), /Unlinked/, 'a rejected live feed must be visible after the first frame');
 
-  const row = statuslinePane(main, {}, { channel: target.channel }).split('\t');
-  const diagnostic = JSON.parse(Buffer.from(row[12], 'base64'));
-  assert.equal(parsePanes(row.join('\t'))[0].observer, undefined, 'legacy observer must not receive new requests');
-  row[12] = Buffer.from(JSON.stringify({ ...diagnostic, footerApi: 1 })).toString('base64');
-  assert.deepEqual(parsePanes(row.join('\t'))[0].observer, { main, channel: target.channel, pid: 100, birth: 1000 });
+  const endpoint = footerApi => parsePanes(statuslinePane(main, {}, { channel: target.channel, footerApi }))[0].observer;
+  assert.equal(endpoint(), undefined, 'legacy observer must not receive new requests');
+  assert.deepEqual(endpoint(1), { main, channel: target.channel, pid: 100, birth: 1000 });
   console.log('test-footer-observer: PASS (private live projection, identity, generations, readiness)');
 } finally {
   views.close();

@@ -64,7 +64,8 @@ codex-hud --attach
 底栏的 `CTX` 表示已用上下文，`5h` 和 `7d` 表示剩余额度。额度或权限缺少可靠来源时会省略或显示 `?`。
 
 - **图标**　默认使用标准 Unicode。SSH 连接也由本地终端绘制字符。若有缺字，先在 `v` 预览页按 `g` 检查字形，或设置 `CODEX_HUD_ICONS=ascii`。使用 Nerd Font 时可选 `CODEX_HUD_ICONS=nerd`。只想让新窗口默认用完整图标、保留旧窗口的选择时，请设置 `CODEX_HUD_DEFAULT_ICONS=nerd`。
-- **主题与布局**　浅色终端可以设置 `CODEX_HUD_THEME=blue-purple-light`。`CODEX_HUD_FOOTER_HEIGHT=stable` 固定三行，`CODEX_HUD_METRICS=cache,speed` 指定可选指标及其顺序。
+- **主题与布局**　浅色终端可以设置 `CODEX_HUD_THEME=blue-purple-light`。用 `CODEX_HUD_METRICS=cache,speed` 选择指标和顺序。`CODEX_HUD_FOOTER_HEIGHT=stable` 在空间足够时保留三行。
+- **矮窗口**　Codex 0.180 的窗格不足 15 行时，底栏优先用一行显示 `CTX` 和剩余额度。15～20 行时用两行，拉高后自动恢复原布局。
 
 [浅色底栏](./doc/fig/native-light.svg) · [窄窗](./doc/fig/overview-narrow.svg) · [子代理](./doc/fig/agents-zh.svg) · [待办](./doc/fig/attention-zh.svg) · [历史](./doc/fig/history-zh.svg) · [专注](./doc/fig/focus-zh.svg)
 

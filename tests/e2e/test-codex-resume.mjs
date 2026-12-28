@@ -69,12 +69,14 @@ async function until(check, message, ms = 25000) {
 }
 
 async function exercise(migrated, preference) {
+  const resize = migrated && !preference;
   const cwd = fs.realpathSync(fs.mkdtempSync('/tmp/hud-cli-'));
   const home = path.join(cwd, '.codex');
   const socket = path.join(cwd, 'tmux-' + process.getuid(), 'default');
   const control = path.join(home, 'app-server-control/app-server-control.sock');
   const proxy = 'http://127.0.0.1:1';
   const env = { HOME: cwd, TMPDIR: cwd, TMUX_TMPDIR: cwd, CODEX_HOME: home,
+    ...(resize && { CODEX_HUD_FOOTER_HEIGHT: 'stable' }),
     PATH: path.dirname(cli) + path.delimiter + process.env.PATH, SHELL: '/bin/bash',
     LANG: process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8', TERM: 'xterm-256color',
     XDG_CACHE_HOME: cwd + '/cache', XDG_DATA_HOME: cwd + '/data', XDG_STATE_HOME: cwd + '/state',
@@ -135,6 +137,26 @@ async function exercise(migrated, preference) {
     assert.equal(field('@codex_hud_provider'), 'shared');
     const tui = migrated ? diagnostics().binding.tuiPid : Number(pid);
     let owner = field('@codex_hud_channel');
+    if (resize) {
+      // A height-only resize can cut a three-row tree down to the ribbon
+      // and an ellipsis. Wait for the real CLI to repaint each layout.
+      for (const [height, rows] of [[21, 3], [14, 1], [15, 2], [20, 2], [21, 3], [13, 1]]) {
+        tm('resize-window', '-t', pane, '-x', '114', '-y', String(height));
+        await until(() => {
+          const lines = screen().split('\n');
+          const prompt = lines.findLastIndex(line => line === '› Ask Codex to do anything');
+          const footer = lines.slice(prompt + 2, -1);
+          return prompt >= 0 && footer.length === rows && !footer.at(-1).endsWith('…') &&
+            footer[rows === 1 ? 0 : 1].trimStart().startsWith('CTX ');
+        }, 'Truncated usage at pane height ' + height);
+        assert.equal(field('pane_height'), String(height));
+        assert.equal(diagnostics().binding.tuiPid, tui);
+        assert.equal(field('@codex_hud_channel'), owner);
+        assert.equal(field('status-right'), original);
+      }
+      const report = JSON.parse(run(hud, '--doctor', '--strict', '--json'));
+      assert.equal(report.panes.find(p => p.pane === pane).footer.visible, 'native');
+    }
     let selected = first;
     for (const op of ['cancel', 'select', 'new']) {
       if (op === 'select') selected = seed(home, cwd, 'FixturePicked', 53);
@@ -158,6 +180,9 @@ async function exercise(migrated, preference) {
           if (compact.includes('HUD CTX ') && !compact.includes('CTX -')) assert.equal(compact, expected);
           return compact === expected;
         }, 'No matching temporary usage after ' + op);
+        // The old client still needs its temporary usage after /resume
+        // at 13 rows. Enlarge the fixture before the guarded menu recovery.
+        if (resize && op === 'cancel') tm('resize-window', '-t', pane, '-x', '139', '-y', '45');
         await until(() => {
           const b = diagnostics().binding;
           return b?.reliability === 'verified' && (op === 'new' ? b.sessionId && b.sessionId !== selected : b.sessionId === selected);

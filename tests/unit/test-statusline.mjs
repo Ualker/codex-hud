@@ -5,6 +5,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { join } from 'node:path';
 import { visualLength } from '../../dist/render/colors.js';
 import { renderStatusline, toUiTree } from '../../dist/statusline/render.js';
+import { nativeUsageRow } from '../../dist/statusline/format.js';
 import { measurements, OutputRate } from '../../dist/statusline/snapshot.js';
 import { detailLines, Popup } from '../../dist/statusline/details.js';
 import { statuslineFixture } from '../fixtures/statusline.mjs';
@@ -14,6 +15,28 @@ const { state, data } = statuslineFixture();
 const plain = lines => lines.map(line => line.map(c => c.value).join(''));
 const wide = renderStatusline(state, data, 108);
 const [top, usage, activity] = plain(wide);
+// Codex 0.180 clips statusline trees to 1, 2 or 3 rows in short terminals.
+const readyShort = structuredClone(state);
+readyShort.thread.agent.state = 'ready';
+for (const [height, limit] of [[7, 1], [13, 1], [14, 1], [15, 2], [20, 2], [21, 3], [40, 3]]) {
+  for (const style of [{ color: true, ascii: false }, { color: true, ascii: false, nerd: true, chinese: true },
+    { color: true, ascii: true }, { color: false, ascii: false }]) {
+    for (const [snapshot, info, stable] of [[state, data, false], [readyShort, { now: data.now }, true],
+      [readyShort, { now: data.now }, false]]) {
+      const active = stable || snapshot === state;
+      for (const cols of [32, 44, 67, 76, 110, 136]) {
+        const rows = renderStatusline(snapshot, info, cols, { ...style, stableHeight: stable }, height);
+        assert.equal(rows.length, Math.min(limit, active ? 3 : 2), String(height));
+        const text = plain(rows);
+        assert.ok(text.every(line => visualLength(line) <= cols), JSON.stringify(text));
+        assert.match(text[limit === 1 ? 0 : 1], /^CTX .*38%.*5h .*64%.*7d .*42%/);
+        if (cols === 110) assert.match(text[0], /GPT-6\.2 high/);
+        if (!style.color) assert(rows.flat().every(c => Object.keys(c).length === 1));
+        if (!style.color || style.ascii) assert.doesNotMatch(text.join(''), /[^\x20-\x7e]/);
+      }
+    }
+  }
+}
 const withMetrics = (columns, value) => plain(renderStatusline(state, data, columns, {
   color: true, ascii: false, metrics: metricOrder(value),
 }));
@@ -230,6 +253,10 @@ for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }], 
   for (const style of [nerd, { ascii: false, color: true }, { ascii: true, color: false },
     { ascii: true, color: true }, { ...zh, light: true }, { ...zh, color: false }, { ...zh, stableHeight: true }]) {
     for (let columns = 1; columns <= 160; columns++) {
+      const compact = plain(renderStatusline(s, d, columns, style, 13));
+      assert.equal(compact.length, 1);
+      assert.ok(compact[0] && visualLength(compact[0]) <= columns);
+      if (columns >= 8) assert.ok(nativeUsageRow(compact[0]), compact[0]);
       const lines = renderStatusline(s, d, columns, style);
       for (const line of plain(lines)) {
         assert.ok(visualLength(line) <= columns, columns + ' cols: ' + line);

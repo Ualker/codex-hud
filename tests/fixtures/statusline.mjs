@@ -28,14 +28,14 @@ export function statuslineFixture(now = Date.UTC(2026, 11, 27, 10)) {
 // One list-panes row in the format consumed by parsePanes.
 export function statuslinePane(pane, overrides = {}, { owner = 100, width = 117, layout = 'native', split = layout ? '' : '%3', mainPid = 120,
   supervisor = '97', provider = 'shared', keys = 'HS', prefix = 'C-b', terminalStyle = { ascii: true, color: false },
-  dead = false, channel = '', retired = '' } = {}) {
+  dead = false, channel = '', retired = '', height = 40, footerApi } = {}) {
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
   const namespace = getCodexDataNamespace();
   const sessionId = statuslineFixture().state.thread.id;
   const bound = { ownerPid: owner, sessionId, tmuxSession: 'lab', namespace };
   const d = { namespace, pid: 100, ...(layout && { role: 'observer', mainPid, parentPid: 97 }), updatedAt: new Date().toISOString(), mainPane: pane,
-    terminalStyle, binding: { sessionId, paneId: pane,
+    terminalStyle, footerApi, binding: { sessionId, paneId: pane,
     tuiPid: 200, tuiStartedAt: 1000, daemonProcessUuid: 'pid:123:abc', reliability: 'verified', lastCheckAt: Date.now(), ...overrides } };
-  return ['lab', '$1', pane, pane, split, process.cwd(), namespace, '120', width, dead ? '1' : '0', layout,
+  return ['lab', '$1', pane, pane, split, process.cwd(), namespace, '120', width, height, dead ? '1' : '0', layout,
     encode(bound), encode(d), '1', supervisor, provider, keys, prefix, channel, retired].join('\t');
 }

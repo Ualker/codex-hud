@@ -2,6 +2,8 @@
 
 ## 2026-12-28
 
+- Fit the native footer to the available rows. Short panes keep context and remaining quota visible on one line and restore the multi-line layout when enlarged.
+- 原生底栏随窗格高度调整。矮窗口用单行优先显示上下文和剩余额度，拉高后自动恢复多行。
 - Recover interrupted temporary footer preferences with version checks. Stage observer reloads until the replacement proves the same Codex connection. Check effective settings, visible fallback width and duplicate-window routing.
 - Add window health and recovery guidance, a glyph test, window-specific themes and icons, fixed footer height and ordered metrics. Load the panel on demand and coalesce detail writes. Preserve label suffixes and guard Enter after view changes.
 - 临时底栏偏好支持版本核对与中断恢复。重载时先核实候选进程的连接，诊断会检查生效配置、临时用量的实际宽度及多窗口归属。

@@ -12,7 +12,7 @@ import { OutputRate, type Reading, type Snapshot } from './snapshot.js';
 
 interface Display {
   routes?: AsyncSnapshotCache<Route[]>;
-  width: () => number;
+  terminalSize: () => { width: number; height?: number } | undefined;
   popup?: (owner: number) => Popup;
   report: (source: string) => void;
 }
@@ -96,7 +96,7 @@ class ThreadView {
   render(snapshot: Snapshot, route?: Route) {
     // Respond from the current snapshot immediately. Slow reads never hold
     // the MCP request open or populate another thread's cache.
-    const { routes, width, popup, report } = this.display;
+    const { routes, terminalSize, popup, report } = this.display;
     const now = Date.now();
     const idle = snapshot.thread.agent.state === 'ready';
     const health = this.activity.getHealth();
@@ -126,8 +126,9 @@ class ThreadView {
         data.details = this.popup?.publish(visible, data, route?.style);
       } catch { report('details popup'); }
     }
-    const columns = routes ? (route ? Math.max(1, route.width - 4) : 32) : width();
-    return toUiTree(renderStatusline(snapshot, data, columns, route?.style ?? terminalStyle));
+    const size = routes ? route : terminalSize();
+    const columns = size ? Math.max(1, size.width - 4) : routes ? 32 : 56;
+    return toUiTree(renderStatusline(snapshot, data, columns, route?.style ?? terminalStyle, size?.height));
   }
 }
 

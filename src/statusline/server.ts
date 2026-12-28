@@ -30,11 +30,11 @@ const reported = new Set<string>();
 const socket = process.argv[2] === '--tmux' ? process.argv[3] : undefined;
 const routes = socket ? paneRoutes(socket) : undefined;
 const tty = socket ? undefined : terminal();
-function footerWidth(): number {
+function terminalSize() {
   // Node caches the size and refreshes only stdout/stderr on SIGWINCH.
   // MCP children are a different process group and don't get that signal.
   tty?._refreshSize?.();
-  return tty?.columns ? Math.max(1, tty.columns - 4) : 56;
+  return tty?.columns ? { width: tty.columns, height: tty.rows || undefined } : undefined;
 }
 function report(source: string) {
   if (reported.has(source)) return;
@@ -46,7 +46,7 @@ const popup = process.argv.find(arg => arg === '--popup' || arg.startsWith('--po
 const directory = popup?.startsWith('--popup=') ? popup.slice('--popup='.length) : undefined;
 
 const views = new FooterViews({
-  routes, width: footerWidth, report,
+  routes, terminalSize, report,
   popup: popup ? owner => new Popup(directory, owner, report) : undefined,
 });
 const render = views.render.bind(views);

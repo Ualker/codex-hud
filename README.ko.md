@@ -35,7 +35,7 @@ codex-hud --attach
 
 기본 아이콘은 표준 유니코드를 사용합니다. SSH에서도 글꼴은 로컬 터미널이 결정합니다. 문자가 깨지면 `CODEX_HUD_ICONS=ascii`를, Nerd Font를 쓰면 `CODEX_HUD_ICONS=nerd`를 선택하세요. `CODEX_HUD_DEFAULT_ICONS=nerd`는 새 창의 기본값만 지정합니다.
 
-`CODEX_HUD_FOOTER_HEIGHT=stable`은 3행을 유지하고 `CODEX_HUD_METRICS=cache,speed`는 지표와 표시 순서를 지정합니다.
+`CODEX_HUD_METRICS=cache,speed`로 지표와 표시 순서를 지정합니다. `CODEX_HUD_FOOTER_HEIGHT=stable`은 공간이 충분하면 3줄을 유지합니다. Codex 0.180에서는 창 높이가 15줄 미만이면 사용량을 우선하여 한 줄로, 15~20줄이면 두 줄로 표시합니다.
 
 ## 세션 패널
 

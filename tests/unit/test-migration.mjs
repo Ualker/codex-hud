@@ -32,10 +32,22 @@ for (const columns of [48, 72, 100, 135]) {
       const rows = renderStatusline(fixture.state, fixture.data, columns, { color: true, ...icons, chinese })
         .map(line => '  ' + line.map(cell => cell.value).join(''));
       assert.equal(composer(footer(rows)), 'native', rows.join('\n'));
+      const small = renderStatusline(fixture.state, fixture.data, columns, { color: true, ...icons, chinese }, 13)
+        .map(line => '  ' + line.map(cell => cell.value).join(''));
+      assert.equal(small.length, 1);
+      assert.equal(composer(footer(small)), 'native', small[0]);
     }
   }
 }
 assert.equal(composer(footer(['  GPT-6.3 Astra persistent | Ready', '  CTX —  Workspace'])), 'native');
+assert.equal(composer(footer(['  CTX —  GPT-6.3 Astra persistent | Ready'])), 'native');
+assert.equal(composer(footer(['  ✦ GPT-6.3 Astra persistent | Ready …'])), 'failed');
+assert.notEqual(composer(footer(['  CTX 101%'])), 'native');
+assert.notEqual(composer(footer(['  CTX not a measurement'])), 'native');
+assert.equal(composer(footer(['  C38% 5h 64% 7d 42%'])), 'native');
+assert.equal(composer(footer(['  7d 0% C—'])), 'native');
+assert.notEqual(composer(footer(['  C101%'])), 'native');
+assert.notEqual(composer(footer(['  C30% and a note'])), 'native');
 assert.equal(composer(footer(['  GPT-6.3 Astra persistent | Ready', '  CTX 已用 ▮▮▮▮ 28%'])), 'native');
 assert.equal(composer({ ...screen, lines: [...screen.lines.slice(0, -1), '  New activity · enter copy & follow · esc clear'] }), undefined);
 assert(canOpenCenter(screen, 'classic'));

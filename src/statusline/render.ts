@@ -213,11 +213,33 @@ class Row {
 }
 
 export function renderStatusline(snapshot: Snapshot, data: Reading, columns: number,
-  terminal: TerminalStyle = terminalStyle): Line[] {
+  terminal: TerminalStyle = terminalStyle, height = Infinity): Line[] {
   const style = appearance(terminal);
   const { ascii, zh, muted } = style;
   const available = Math.max(1, Math.min(columns, 512));
   const metrics = measurements(snapshot, data.now);
+  const { thread } = snapshot;
+  const busy = thread.agent.state !== 'ready' || !!data.agents?.length;
+  const pending = data.bindingStatus === 'ambiguous' ? (zh ? '多窗口' : 'Multi-pane')
+    : data.bindingStatus === 'unavailable' ? (zh ? '未连接' : 'Unlinked')
+    : data.bindingStatus === 'pending' ? (zh ? '绑定中' : 'Binding') : '';
+  function finish(...lines: Line[]) {
+    return style.color ? lines : lines.map(line => line.map(({ value }) => ({ value })));
+  }
+
+  // Codex 0.180 truncates the whole tree after one row below 15 terminal
+  // rows and two below 21. Keep the usage row even in stable-height mode.
+  if (height < 15) {
+    // Leave room for the model and state only after all three percentages.
+    const badge = pending ? visualLength(pending) + 2 : 0;
+    const room = available - badge;
+    const budget = room >= 64 ? room - 32 : Math.max(24, room);
+    const row = new Row(usage(metrics, Math.min(available, budget), style), available);
+    if (pending) row.append([cell(pending, style.accent)]);
+    if (row.room >= 14) row.append(identity(snapshot, data, row.room - 2, style), 'right');
+    return finish(row.cells);
+  }
+
   const first = new Row(identity(snapshot, data, available, style), available);
   // Right-align telemetry so changes in output speed or label lengths
   // leave the cache rate and latency in place.
@@ -235,17 +257,12 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
   }
   first.append(telemetry.cells, 'right');
 
-  const { thread } = snapshot;
-  const busy = thread.agent.state !== 'ready' || !!data.agents?.length;
-  const pending = data.bindingStatus === 'ambiguous' ? (zh ? '多窗口' : 'Multi-pane')
-    : data.bindingStatus === 'unavailable' ? (zh ? '未连接' : 'Unlinked')
-    : data.bindingStatus === 'pending' ? (zh ? '绑定中' : 'Binding') : '';
-  const expanded = busy || terminal.stableHeight;
+  const expanded = height >= 21 && (busy || terminal.stableHeight);
   const reserved = pending && !expanded && available >= 32 ? visualLength(pending) + 1 : 0;
   const second = new Row(usage(metrics, available - reserved, style), available);
   const third = new Row([], available);
   const permission = label(thread.permissions?.display_name);
-  if (busy) {
+  if (busy && expanded) {
     if (pending) third.append([cell(pending, style.accent)]);
     const names = data.agents;
     const groups: Line[] = [];
@@ -298,8 +315,7 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
   for (const hint of [shortcuts, overview, details]) {
     if (hint && last.append([cell(hint, muted)], 'right', 3)) break;
   }
-  const lines = expanded ? [first.cells, second.cells, third.cells] : [first.cells, second.cells];
-  return style.color ? lines : lines.map(line => line.map(({ value }) => ({ value })));
+  return expanded ? finish(first.cells, second.cells, third.cells) : finish(first.cells, second.cells);
 }
 
 // Codex supports backgrounds on row nodes only. Nest each painted segment

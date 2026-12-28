@@ -9,7 +9,7 @@ import { registration } from '../../dist/statusline/registration.js';
 import { statuslineFixture, statuslinePane as row } from '../fixtures/statusline.mjs';
 
 const { state, data } = statuslineFixture();
-const route = { thread: state.thread.id, width: 44, tui: 123, hideTitles: true };
+const route = { thread: state.thread.id, width: 44, height: 40, tui: 123, hideTitles: true };
 let finish;
 const routes = new AsyncSnapshotCache([], () => new Promise(resolve => { finish = resolve; }), { ttlMs: 750 });
 const firstFrame = routeForFrame(routes, route.thread);
@@ -30,6 +30,10 @@ assert.equal((await routeForFrame(routes, route.thread)).width, 35, 'late width 
 const [pane] = parsePanes(row('%1'));
 assert.equal(pane.problem, undefined);
 assert.equal(pane.width, 117);
+assert.equal(pane.height, 40);
+for (const height of [0, -1, 1.5, 'invalid']) assert(parsePanes(row('%1', {}, { height }))[0].problem);
+const [short] = routesForPanes(parsePanes(row('%1', {}, { height: 13 })));
+assert.equal(short.height, 13);
 assert.equal(pane.keys, 'HS');
 assert.equal(parsePanes(row('%1', {}, { keys: '-' }))[0].keys, '-');
 assert.equal(parsePanes(row('%1', {}, { prefix: 'C-a' }))[0].keys, '-');
@@ -69,14 +73,15 @@ for (const other of [{ provider: 'embedded' }, { provider: 'external' }, { dead:
 }
 assert(parsePanes([row('%1'), row('%2'), row('%3')].join('\n')).every(p => p.problem === 'ambiguous thread'));
 const multi = (style, style2) => routesForPanes(parsePanes([
-  row('%1', {}, { width: 118, terminalStyle: style }),
+  row('%1', {}, { width: 118, height: 13, terminalStyle: style }),
   row('%2', {}, { width: 77, terminalStyle: style2 }),
-  row('%3', {}, { width: 27, provider: 'embedded' }),
+  row('%3', {}, { width: 27, height: 7, provider: 'embedded' }),
   row('%4', {}, { width: 18, owner: 333 }),
 ].join('\n')));
 const rich = { ...lightStyle, nerd: true, stableHeight: true };
 const [common] = multi(rich, rich);
 assert.equal(common.width, 77);
+assert.equal(common.height, 13, 'the shortest verified viewport and the narrowest can be different panes');
 assert.equal(common.ambiguous, true);
 assert.deepEqual(multi({ ...lightStyle, metrics: ['ttft', 'speed'] }, {
   ...lightStyle, metrics: ['cache', 'speed'],

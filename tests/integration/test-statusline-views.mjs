@@ -19,7 +19,8 @@ const { FooterViews } = await import('../../dist/statusline/views.js');
 const { Popup } = await import('../../dist/statusline/details.js');
 const warnings = [], panes = [];
 const routes = new AsyncSnapshotCache([], async () => panes.slice(), { ttlMs: 750 });
-const options = { width: () => 100, report: source => warnings.push(source), popup: owner => new Popup(dir, owner) };
+const tty = { width: 104, height: 40 };
+const options = { terminalSize: () => tty, report: source => warnings.push(source), popup: owner => new Popup(dir, owner) };
 const shared = new FooterViews({ ...options, routes });
 const embedded = new FooterViews(options);
 const file = (state, pid) => join(dir, state.thread.id + '.' + pid + '.json');
@@ -40,7 +41,7 @@ try {
     thread.model.display_name = 'model-' + label;
     thread.workspace.cwd = join(home, label);
     mkdirSync(thread.workspace.cwd);
-    panes.push({ thread: id, tui: 100 + index, width: 116, hideTitles,
+    panes.push({ thread: id, tui: 100 + index, width: 116, height: 40, hideTitles,
       style: { color: false, ascii: true, chinese: hideTitles } });
     const rows = [canonicalSessionMeta({ id, timestamp: stamp }),
       taskStarted({ turnId: 't', timestamp: stamp, startedAt: Math.floor(now / 1000) })];
@@ -81,6 +82,16 @@ try {
   assert.match(right, /title-beta/);
   assert.doesNotMatch(right, /alpha|tok\/s|Plan/);
 
+  panes[0].height = 13;
+  await routes.refresh(true);
+  const compact = await shared.render(a);
+  assert.equal(compact.children.length, 1);
+  assert.match(JSON.stringify(compact), /CTX .*5h .*64%.*7d .*42%/);
+  assert.ok((await shared.render(b)).children.length > 1, 'another pane retains its own height');
+  panes[0].height = 40;
+  await routes.refresh(true);
+  assert.ok((await shared.render(a)).children.length > 1);
+
   a.thread.workspace.cwd = b.thread.workspace.cwd;
   await shared.render(a);
   assert.doesNotMatch(details(a, 101), /branch-alpha|tok\/s/, 'changing cwd resets the old view');
@@ -90,7 +101,7 @@ try {
   await shared.render(a);
   assert(!existsSync(file(a, 101)) && existsSync(file(a, 201)));
   const solo = panes[0];
-  panes[0] = { thread: solo.thread, width: 90, hideTitles: true, keys: '-', ambiguous: true,
+  panes[0] = { thread: solo.thread, width: 90, height: 13, hideTitles: true, keys: '-', ambiguous: true,
     style: { color: false, ascii: true, chinese: true } };
   await routes.refresh(true);
   const multiple = JSON.stringify(await shared.render(a));
@@ -110,7 +121,10 @@ try {
   shared.close();
   assert.deepEqual(readdirSync(dir), []);
 
-  await embedded.render(a);
+  tty.height = 14;
+  assert.equal((await embedded.render(a)).children.length, 1);
+  tty.height = 15;
+  assert.equal((await embedded.render(a)).children.length, 2);
   await embedded.render(b);
   assert.deepEqual(readdirSync(dir), [b.thread.id + '.' + process.ppid + '.json']);
   const marker = join(home, 'probe');

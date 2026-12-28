@@ -30,7 +30,9 @@ export function composer(screen: Screen): Mode | 'failed' | undefined {
   const footer = lines.slice(y + 2);
   if (!/(?:for shortcuts|esc to interrupt|\? shortcuts|for agents)/.test(footer.at(-1) ?? '')) return;
   if (/^Status line (?:failed|unavailable)/.test(footer[0].trim())) return 'failed';
-  if (footer.length >= 3 && nativeUsageRow(footer[1])) return 'native';
+  // A short terminal puts usage first. A clipped model ribbon on its own
+  // is still a failure, never evidence that the user chose the default.
+  if (nativeUsageRow(footer[footer.length === 2 ? 0 : 1] ?? '')) return 'native';
   if (hasRibbon(footer[0])) return 'failed';
   if (footer.length === 2 && !/Initializing status line/.test(footer[0])) return 'classic';
   // A long directory wraps across two or three lines in the default footer.

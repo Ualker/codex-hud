@@ -35,7 +35,7 @@ codex-hud --attach
 
 標準では追加フォント不要の Unicode を使います。SSH 接続でも表示は手元の端末に依存します。文字が欠けるときは `CODEX_HUD_ICONS=ascii`、Nerd Font 使用時は `CODEX_HUD_ICONS=nerd` を選べます。`CODEX_HUD_DEFAULT_ICONS=nerd` は新しいウィンドウの既定値だけを設定します。
 
-`CODEX_HUD_FOOTER_HEIGHT=stable` で 3 行に固定し、`CODEX_HUD_METRICS=cache,speed` で指標と表示順を選べます。
+`CODEX_HUD_METRICS=cache,speed` で指標と表示順を選べます。`CODEX_HUD_FOOTER_HEIGHT=stable` は高さに余裕があれば 3 行を維持します。Codex 0.180 では、ペインが 15 行未満なら使用量を優先して 1 行、15～20 行なら 2 行で表示します。
 
 ## セッションパネル
 
