@@ -223,7 +223,14 @@ interface CmuxTerminal {
   runtime_surface_ready: boolean;
 }
 
-const CMUX_SOCKET_KEYS = ['CMUX_SOCKET_PATH', 'CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PASSWORD'] as const;
+const CMUX_SOCKET_KEYS = [
+  'CMUX_SOCKET_PATH',
+  'CMUX_SOCKET_CAPABILITY',
+  'CMUX_SOCKET_PASSWORD',
+  'CMUX_TUI_SOCKET',
+  'CMUX_MUX_SOCKET',
+  'CMUX_TUI_SESSION_ID',
+] as const;
 type CmuxSocketKey = typeof CMUX_SOCKET_KEYS[number];
 
 async function readTmuxSocketEnv(args: string[]): Promise<Partial<Record<CmuxSocketKey, string>>> {
@@ -247,6 +254,10 @@ async function readTmuxSocketEnv(args: string[]): Promise<Partial<Record<CmuxSoc
 
 function hasSocketCredential(vars: Partial<Record<CmuxSocketKey, string>>): boolean {
   return Boolean(vars.CMUX_SOCKET_CAPABILITY || vars.CMUX_SOCKET_PASSWORD);
+}
+
+function hasCmuxV2Socket(vars: Partial<Record<CmuxSocketKey, string>>): boolean {
+  return Boolean(vars.CMUX_TUI_SOCKET || vars.CMUX_MUX_SOCKET);
 }
 
 /**
@@ -275,10 +286,14 @@ async function resolveCmuxExecEnv(targetPane: string): Promise<NodeJS.ProcessEnv
 
   const resolved: Partial<Record<CmuxSocketKey, string>> = {};
   let credPane: string | undefined;
-  const completeScope = scopes.find(scope => Boolean(scope.vars.CMUX_SOCKET_PATH) && hasSocketCredential(scope.vars));
+  const completeScope =
+    scopes.find(scope => Boolean(scope.vars.CMUX_SOCKET_PATH) && hasSocketCredential(scope.vars)) ||
+    scopes.find(scope => hasCmuxV2Socket(scope.vars));
   if (completeScope) {
     Object.assign(resolved, completeScope.vars);
-    credPane = completeScope.pane;
+    if (hasSocketCredential(completeScope.vars)) {
+      credPane = completeScope.pane;
+    }
   } else {
     for (const key of CMUX_SOCKET_KEYS) {
       for (const scope of scopes) {
@@ -298,12 +313,15 @@ async function resolveCmuxExecEnv(targetPane: string): Promise<NodeJS.ProcessEnv
     if (resolved[key]) childEnv[key] = resolved[key];
     else delete childEnv[key];
   }
+  delete childEnv.CMUX_LAUNCH_CREDENTIAL;
+  delete childEnv.CMUX_TUI_SHELL_STATE;
+  delete childEnv.CMUX_TUI_TERMINAL_ID;
   if (credPane) {
     childEnv.TMUX_PANE = credPane;
   } else {
     // Credentials came from tmux global env or process.env rather than a
-    // session env; avoid letting cmux_live_router.sh wipe them against an
-    // unrelated pane's empty session env.
+    // session env (or cmux 2.0 daemon sockets need no per-pane capability);
+    // avoid letting cmux_live_router.sh wipe them against an unrelated pane.
     delete childEnv.TMUX;
     delete childEnv.TMUX_PANE;
   }

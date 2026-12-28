@@ -178,9 +178,28 @@ try {
 
   // cmux 2 has terminal IDs but no surface/workspace pair. Switching the
   // source client instead would strand its session and duplicate the target.
-  await reattach(source, { CMUX_TUI_TERMINAL_ID: 'term_source' });
-  await reattach(target, { CMUX_TUI_TERMINAL_ID: 'term_target' });
-  assert.equal(format(main, '#{CMUX_TUI_TERMINAL_ID}|#{CMUX_SURFACE_ID}'), 'term_target|');
+  await reattach(source, {
+    CMUX_TUI_TERMINAL_ID: 'term_source',
+    CMUX_TUI_SOCKET: '/tmp/cmux-v2-live.sock',
+    CMUX_MUX_SOCKET: '/tmp/cmux-v2-live.sock',
+    CMUX_TUI_SESSION_ID: 'sess_v2_live',
+  });
+  await reattach(target, {
+    CMUX_TUI_TERMINAL_ID: 'term_target',
+    CMUX_TUI_SOCKET: '/tmp/cmux-v2-live.sock',
+    CMUX_MUX_SOCKET: '/tmp/cmux-v2-live.sock',
+    CMUX_TUI_SESSION_ID: 'sess_v2_live',
+  });
+  assert.equal(
+    format(main, '#{CMUX_TUI_TERMINAL_ID}|#{CMUX_SURFACE_ID}|#{CMUX_TUI_SOCKET}|#{CMUX_TUI_SESSION_ID}'),
+    'term_target||/tmp/cmux-v2-live.sock|sess_v2_live'
+  );
+  // Stale process.env credentials/session from before a cmux restart must be stripped/overridden.
+  process.env.CMUX_LAUNCH_CREDENTIAL = 'stale-jwt-token';
+  process.env.CMUX_TUI_SHELL_STATE = 'stale-shell-state';
+  process.env.CMUX_TUI_TERMINAL_ID = 'term_stale';
+  process.env.CMUX_TUI_SOCKET = '/tmp/cmux-v2-stale.sock';
+  process.env.CMUX_TUI_SESSION_ID = 'sess_v2_stale';
   const cmuxClients = clients();
   const live = { id: 'term_target', running: true, tab_ids: ['tab_target'] };
   const setTerminals = (...rows) => fs.writeFileSync(env.TERMINALS_FILE, JSON.stringify(rows));

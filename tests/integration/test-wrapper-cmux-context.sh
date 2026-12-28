@@ -91,6 +91,8 @@ export CMUX_SURFACE_ID="surface-current"
 export CMUX_SOCKET_PATH="$TEST_TMP_DIR/cmux.sock"
 export CMUX_SOCKET_CAPABILITY="capability-current"
 export CMUX_SOCKET_PASSWORD="password-current"
+export CMUX_LAUNCH_CREDENTIAL="launch-jwt-current"
+export CMUX_TUI_SHELL_STATE="shell-state-current"
 export CMUX_SESSION_OUTER_ZSH="/bin/zsh"
 export CMUX_SESSION_PLAN="plan-current"
 export CMUX_CODEX_WRAPPER_SHIM="$FAKE_BIN_DIR/cmux-codex-shim"
@@ -123,6 +125,8 @@ for excluded in \
   CMUX_AGENT_LAUNCH_KIND \
   CMUX_SESSION_OUTER_ZSH \
   CMUX_SESSION_PLAN \
+  CMUX_LAUNCH_CREDENTIAL \
+  CMUX_TUI_SHELL_STATE \
   CMUX_SOCKET_CAPABILITY \
   CMUX_SOCKET_PASSWORD; do
   if [[ "$new_session_line" == *"$excluded="* ]]; then
@@ -147,7 +151,7 @@ if grep '^source-file-stdin:' "$TMUX_LOG_FILE" | grep -Eq 'CMUX_SESSION_(OUTER_Z
   exit 1
 fi
 
-for unset_var in CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN; do
+for unset_var in CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_LAUNCH_CREDENTIAL CMUX_TUI_SHELL_STATE CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN; do
   if [[ "$launch_line" != *"-u $unset_var"* ]]; then
     echo "expected Codex launch command to unset $unset_var" >&2
     cat "$TMUX_LOG_FILE" >&2
@@ -212,6 +216,8 @@ for excluded in \
   CMUX_AGENT_LAUNCH_KIND \
   CMUX_SESSION_OUTER_ZSH \
   CMUX_SESSION_PLAN \
+  CMUX_LAUNCH_CREDENTIAL \
+  CMUX_TUI_SHELL_STATE \
   CMUX_SOCKET_CAPABILITY \
   CMUX_SOCKET_PASSWORD; do
   if grep '^set-environment -t ' "$TMUX_LOG_FILE" | grep -Fq "$excluded"; then

@@ -3,7 +3,7 @@
 set -u
 # Batch respawns can replay an older pane command without the current env -u
 # flags. Enforce the same boundary on every launch, including crash recovery.
-unset CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN
+unset CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_LAUNCH_CREDENTIAL CMUX_TUI_SHELL_STATE CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN
 _src="${BASH_SOURCE[0]}"
 if [[ -L "$_src" ]]; then
     while [[ -L "$_src" ]]; do

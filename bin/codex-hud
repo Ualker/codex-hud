@@ -373,7 +373,7 @@ prepare_remote_auth() {
     [[ -n "$REMOTE_AUTH_ENV" ]] || return 0
     case "$REMOTE_AUTH_ENV" in
         HOME|PATH|PWD|SHELL|TMPDIR|TMUX|TMUX_PANE|TMUX_TMPDIR|CODEX_HOME|CODEX_SESSIONS_PATH|\
-        CMUX_SOCKET_CAPABILITY|CMUX_SOCKET_PASSWORD|REMOTE_AUTH_ENV|REMOTE_AUTH_VALUE|_CODEX_HUD_REMOTE_AUTH|LAUNCH_CWD)
+        CMUX_SOCKET_CAPABILITY|CMUX_SOCKET_PASSWORD|CMUX_LAUNCH_CREDENTIAL|CMUX_TUI_SHELL_STATE|REMOTE_AUTH_ENV|REMOTE_AUTH_VALUE|_CODEX_HUD_REMOTE_AUTH|LAUNCH_CWD)
             error "--remote-auth-token-env requires a dedicated token variable" ;;
     esac
     unset REMOTE_AUTH_VALUE
@@ -598,7 +598,7 @@ configure_session_attachments() {
     current=$(tmux show-options -Aqv -t "$session" update-environment) || return 1
     current=${current//$'\n'/ }
     updated="$current"
-    for name in CMUX_TUI_TERMINAL_ID CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_SOCKET_PATH CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
+    for name in CMUX_TUI_TERMINAL_ID CMUX_TUI_SOCKET CMUX_MUX_SOCKET CMUX_TUI_SESSION_ID CMUX_WORKSPACE_ID CMUX_SURFACE_ID CMUX_SOCKET_PATH CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD; do
         case " $updated " in
             *" $name "*) ;;
             *) updated="${updated:+$updated }$name" ;;
@@ -1054,7 +1054,7 @@ build_hud_pane_command() {
     local cwd_escaped
     cwd_escaped=$(printf "%q" "$cwd")
     local env_parts=""
-    local env_unsets=" -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN"
+    local env_unsets=" -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_LAUNCH_CREDENTIAL -u CMUX_TUI_SHELL_STATE -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN"
     local var value
     for var in "${HUD_PASSTHROUGH_ENV_VARS[@]}"; do
         value="${!var:-}"
@@ -1299,7 +1299,7 @@ create_session() {
     # Strip raw cmux socket credentials and bootstrap variables from both
     # Codex and the resumed interactive shell; tmux session env retains them
     # for on-demand cmux CLI routing.
-    local isolated_env_unsets="-u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN"
+    local isolated_env_unsets="-u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_LAUNCH_CREDENTIAL -u CMUX_TUI_SHELL_STATE -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN"
     attach_claimed_session \; respawn-pane -k -t "$main_pane_id" bash -c \
         "cd ${cwd_escaped} && env ${isolated_env_unsets} $codex_cmd || :; exec env ${isolated_env_unsets} $resume_shell_escaped"
 }
@@ -1382,7 +1382,7 @@ native_statusline() {
         esac
     done
     override=$("$node_bin" "$HUD_DIR/dist/statusline/registration.js" "$popup") || return 1
-    exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+    exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_LAUNCH_CREDENTIAL -u CMUX_TUI_SHELL_STATE -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
         "$CODEX_CLI_PATH" "${mode[@]}" -c "$override" -c 'tui.alternate_screen="always"' \
         -c 'tui.status_line_provider={server="codex-hud",tool="statusline"}' "$@"
 }
@@ -1396,7 +1396,7 @@ main() {
     if has_passthrough_command "${codex_args[@]}"; then
         resolve_codex_cli
         if [[ -n "${TMUX:-}" ]]; then
-            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_LAUNCH_CREDENTIAL -u CMUX_TUI_SHELL_STATE -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
                 "$CODEX_CLI_PATH" "${codex_args[@]}"
         fi
         exec "$CODEX_CLI_PATH" "${codex_args[@]}"
@@ -1411,13 +1411,13 @@ main() {
         current_tmux_session=$(tmux display-message -p '#{session_name}' 2>/dev/null || true)
         if [[ "$current_tmux_session" == codex-hud-* ]]; then
             resolve_codex_cli
-            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_LAUNCH_CREDENTIAL -u CMUX_TUI_SHELL_STATE -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
                 "$CODEX_CLI_PATH" "${codex_args[@]}"
         fi
         if [[ "${CODEX_HUD_ALLOW_NESTED_TMUX:-0}" != "1" ]]; then
             warn "Already inside tmux session${current_tmux_session:+ '$current_tmux_session'}; running Codex in place without HUD (set CODEX_HUD_ALLOW_NESTED_TMUX=1 or unset TMUX to override)."
             resolve_codex_cli
-            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
+            exec env -u CMUX_SOCKET_CAPABILITY -u CMUX_SOCKET_PASSWORD -u CMUX_LAUNCH_CREDENTIAL -u CMUX_TUI_SHELL_STATE -u CMUX_SESSION_OUTER_ZSH -u CMUX_SESSION_PLAN \
                 "$CODEX_CLI_PATH" "${codex_args[@]}"
         fi
     fi

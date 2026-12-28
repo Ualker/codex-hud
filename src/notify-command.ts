@@ -24,6 +24,8 @@ export function runShellCommand(command: string, payload: string, timeoutMs = NO
     };
     delete childEnv.CMUX_SOCKET_CAPABILITY;
     delete childEnv.CMUX_SOCKET_PASSWORD;
+    delete childEnv.CMUX_LAUNCH_CREDENTIAL;
+    delete childEnv.CMUX_TUI_SHELL_STATE;
     const child = spawn('/bin/sh', ['-c', command], {
       detached: processGroup,
       stdio: ['pipe', 'ignore', 'pipe'],
