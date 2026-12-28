@@ -3,13 +3,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { HudData, SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
+import type { HudData, SessionOverviewItem, HudDisplayMode, OverviewFilter } from '../types.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { exactSession, publisherPane } from '../utils/tmux-server.js';
 import { sanitizeTerminalText } from '../render/colors.js';
 import { compactSessionTitle } from '../render/session-title.js';
 import { editorGraphemes } from './line-editor.js';
-import { attentionKind } from '../utils/detector-phases.js';
+import { attentionKind, isWorkingPhase } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { bindingIssues, observerMatches, DIAGNOSTICS_OPTION, recentDiagnostic, supervisorFormat } from '../utils/diagnostics-contract.js';
 import { hudBindingRowId, isHudBindingOwnerAlive, listOpenHudBindings } from '../collectors/open-huds.js';
@@ -141,13 +141,11 @@ export function savePreferences(session: string | undefined, preferences: UiPref
 export function needsAttention(row: SessionOverviewItem): boolean {
   return attentionKind(row.turnActivity?.phase, row.pendingQuestionCount, row.unavailable) !== undefined;
 }
-export function isWorkingPhase(phase?: TurnPhase): boolean {
-  return phase === 'thinking' || phase === 'running-tool' || phase === 'responding';
-}
 /** Open bindings already passed the collector's owner and pane checks. */
 export function isLiveOverviewTarget(row: SessionOverviewItem): boolean {
   if (!row.tmuxSession || row.turnActivity?.phase === 'exited') return false;
-  return !row.targets || row.targets.some(target => target.tmuxSession === row.tmuxSession && !target.codexExited);
+  return !row.targets || row.targets.some(target => target.tmuxSession === row.tmuxSession &&
+    target.tmuxPane === row.tmuxPane && !target.codexExited);
 }
 function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter, selected?: string): boolean {
   if (filter === 'all') return true;

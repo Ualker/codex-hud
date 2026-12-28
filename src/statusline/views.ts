@@ -1,9 +1,12 @@
 import { BRANCH_TTL_MS, footerBranch } from '../collectors/git.js';
+import { readActivity } from '../panel/endpoint.js';
+import { isRecord } from '../protocol/tool-call.js';
 import { terminalStyle } from '../render/colors.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { createActivityReader, type Activity } from './activity.js';
 import type { Popup } from './details.js';
 import { routeForFrame, type Route } from './panes.js';
+import { providerBuild } from './registration.js';
 import { renderStatusline, toUiTree } from './render.js';
 import { OutputRate, type Reading, type Snapshot } from './snapshot.js';
 
@@ -14,6 +17,19 @@ interface Display {
   report: (source: string) => void;
 }
 
+// A cold observer first resolves the daemon and the tmux client. Even on
+// local sessions this can take several seconds. Never delay Codex's frame.
+const bindingGraceMs = 5000;
+
+function validActivity(value: unknown): value is Activity {
+  const count = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+  if (!isRecord(value) || !Object.keys(value).every(k =>
+    ['mcps', 'skills', 'startedAt', 'ttftMs', 'agents', 'plan'].includes(k))) return false;
+  return [value.mcps, value.skills, value.startedAt, value.ttftMs].every(n => n === undefined || count(n)) &&
+    (value.agents === undefined || (Array.isArray(value.agents) && value.agents.every(a => typeof a === 'string'))) &&
+    (value.plan === undefined || (isRecord(value.plan) && count(value.plan.done) && count(value.plan.total)));
+}
+
 class ThreadView {
   private popup?: Popup;
   private popupOwner?: number;
@@ -21,11 +37,44 @@ class ThreadView {
   private readonly rate = new OutputRate();
   private readonly activity: AsyncSnapshotCache<Activity>;
   private readonly git: AsyncSnapshotCache<string | undefined>;
+  private fallback?: () => Promise<Activity>;
+  private readonly started = Date.now();
+  private pending = false;
 
-  constructor(readonly id: string, readonly cwd: string, private readonly display: Display) {
-    this.activity = new AsyncSnapshotCache<Activity>({}, createActivityReader(id),
+  constructor(readonly id: string, readonly cwd: string, private readonly display: Display,
+    readonly owner: string, route?: Route) {
+    this.activity = new AsyncSnapshotCache<Activity>({}, () => this.read(route),
       { ttlMs: 200, staleAfterMs: 6000, errorRetryMs: 3000 });
     this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => footerBranch(cwd, !!display.routes), { ttlMs: BRANCH_TTL_MS });
+  }
+
+  private async read(route?: Route): Promise<Activity> {
+    // During /resume give the new route and the observer's cold scan a
+    // chance to settle. The first frame already has Codex's own live data.
+    const settling = this.display.routes && Date.now() - this.started < bindingGraceMs;
+    this.pending = false;
+    if (!route && settling) {
+      this.pending = true;
+      return {};
+    }
+    if (route?.observer) {
+      try {
+        const value = await readActivity(route.observer, this.id, route.tui, providerBuild);
+        if (validActivity(value)) {
+          this.fallback = undefined;
+          return value;
+        }
+        if (value === null && settling) {
+          this.pending = true;
+          return {};
+        }
+        if (value !== null) this.display.report('observer activity');
+      } catch { this.display.report('observer activity'); }
+    }
+    // Embedded, older and temporarily unavailable observers keep an
+    // independent cursor. Never resolve a different session by directory.
+    this.fallback ??= createActivityReader(this.id);
+    return this.fallback();
   }
 
   close() {
@@ -44,13 +93,14 @@ class ThreadView {
     const health = this.activity.getHealth();
     const transition = idle !== this.wasIdle;
     this.wasIdle = idle;
-    if (transition || !idle || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || this.activity.get().agents?.length) {
+    if (transition || !idle || this.pending || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || this.activity.get().agents?.length) {
       void this.activity.refresh(transition).catch(() => report('thread history'));
     }
     void this.git.refresh().catch(() => report('Git branch'));
     const current = health.status === 'fresh' ? this.activity.get() : {};
     const data: Reading = {
       ...current, now, keys: routes ? route?.keys : process.env.CODEX_HUD_PANEL_KEYS, tps: this.rate.update(snapshot.thread, now),
+      bindingPending: !!routes && !route && now - this.started < bindingGraceMs,
       branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
     };
     if (popup) {
@@ -101,14 +151,17 @@ export class FooterViews {
 
     // Embedded Codex owns one terminal, including after /new.
     const key = routes ? id : '';
+    // Transfer neither the rate window nor in-flight history reads to a
+    // replacement client, even if the PID and thread are reused.
+    const owner = route ? [route.tui, route.observer?.channel, route.observer?.birth].join('/') : '';
     let view = this.views.get(key);
-    if (view && view.thread.id === id && view.thread.cwd === workspace.cwd) {
+    if (view && view.thread.id === id && view.thread.cwd === workspace.cwd && view.thread.owner === owner) {
       this.views.delete(key);
       view.expiry.refresh();
     } else {
       this.retire(key);
       if (this.views.size >= maxViews) this.retire(this.views.keys().next().value!);
-      const thread = new ThreadView(id, workspace.cwd, this.display);
+      const thread = new ThreadView(id, workspace.cwd, this.display, owner, route);
       view = { thread, expiry: setTimeout(() => this.retire(key), idleMs).unref() };
     }
     this.views.set(key, view);

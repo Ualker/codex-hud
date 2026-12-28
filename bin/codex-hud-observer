@@ -30,6 +30,14 @@ claimed=$(tmux if-shell -F -t "$target" "$guard" \
 owned="#{&&:#{==:#{@codex_hud_supervisor},$$},#{==:#{pane_pid},$CODEX_HUD_MAIN_PID}}"
 retire_channel() {
     local channel dir="/tmp/codex-hud-panels-$UID"
+    # Restore inheritance even after a worker crash. Never remove a user's
+    # replacement or a different supervisor's status line.
+    if [[ -n "${CODEX_HUD_JOB:-}" ]]; then
+        local compact='#{&&:#{?@codex_hud_compact,1,0},#{==:#{status-right},##{@codex_hud_compact#}}}'
+        tmux if-shell -F -t "$target" "#{&&:$owned,$compact}" \
+            "set-option -u -t $target status-right" '' \; if-shell -F -t "$target" "$owned" \
+            "set-option -puq -t $target @codex_hud_compact" '' || true
+    fi
     channel=$(tmux if-shell -F -t "$target" "$owned" \
         "display-message -p -t $target '#{@codex_hud_channel}' ; set-option -puq -t $target @codex_hud_channel" '') || return 0
     if [[ "$channel" =~ ^[a-f0-9]{32}$ && -O "$dir" && ! -L "$dir" && -S "$dir/$channel.sock" ]]; then

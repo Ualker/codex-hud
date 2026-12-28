@@ -13,16 +13,36 @@ export function endpoint(channel: string, create = false): string {
   return dir + '/' + channel + '.sock';
 }
 
-// One request per control connection. Terminal input never reaches this path.
-export function control(channel: string, command: 'reload' | 'stop' | 'check', pane: string, pid: number): Promise<void> {
+// One request per connection. A missing or wedged observer must not block
+// the next render. Never interpret a partial response as a confirmation.
+function exchange(channel: string, message: unknown[], limit: number, timeout: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const client = createConnection(endpoint(channel));
-    const fail = () => { client.destroy(); reject(new Error('HUD observer did not confirm ' + command)); };
+    const fail = () => { client.destroy(); reject(new Error('HUD observer did not confirm ' + message[0])); };
+    const timer = setTimeout(fail, timeout);
     client.on('error', fail);
-    client.setTimeout(3500, fail);
-    client.on('connect', () => client.write(JSON.stringify([command, pane, pid]) + '\n'));
+    client.on('close', () => {
+      clearTimeout(timer);
+      if (!client.readableEnded) fail();
+    });
+    client.setEncoding('utf8');
+    client.on('connect', () => client.write(JSON.stringify(message) + '\n'));
     let reply = '';
-    client.on('data', buf => { reply += buf; if (reply.length > 16) fail(); });
-    client.on('end', () => { if (reply === 'ok\n') resolve(); else fail(); });
+    client.on('data', buf => { reply += buf; if (reply.length > limit) fail(); });
+    client.on('end', () => { if (reply.endsWith('\n')) resolve(reply); else fail(); });
   });
+}
+
+export async function control(channel: string, command: 'reload' | 'stop' | 'check', pane: string, pid: number): Promise<void> {
+  if (await exchange(channel, [command, pane, pid], 16, 3500) !== 'ok\n') {
+    throw new Error('HUD observer did not confirm ' + command);
+  }
+}
+
+export type ActivityEndpoint = { channel: string; main: string; pid: number; birth: number };
+
+export async function readActivity(target: ActivityEndpoint, thread: string, tui: number, build: string | null): Promise<unknown> {
+  const { channel, main, pid, birth } = target;
+  const reply = await exchange(channel, ['footer', main, pid, { thread, tui, birth, build }], 64 * 1024, 450);
+  return JSON.parse(reply);
 }

@@ -77,7 +77,12 @@ assert.doesNotMatch(suppressed, /\d+%/, 'showContext:false must drop the context
 
 const kept = stripAnsi(renderIdentityLine(baseData, layout));
 assert.match(kept, BAR_CHARS, 'identity line keeps the context bar by default (compact callers rely on it)');
-assert.match(kept, /55% left/, 'identity line keeps actionable remaining context by default');
+assert.match(kept, /45% used/, 'identity line keeps context usage by default');
+for (let maxWidth = 5; maxWidth <= 36; maxWidth++) {
+  const narrow = stripAnsi(renderIdentityLine(baseData, layout, { maxWidth }));
+  assert.match(narrow, maxWidth < 8 ? /C45%/ : /45% used/, 'retain a complete value at ' + maxWidth);
+  assert.ok(narrow.length <= maxWidth);
+}
 
 // Legacy logs with a cumulative total and no last call cannot report context
 // fullness. The expanded layout keeps their total on the separate token row.
@@ -97,14 +102,14 @@ assert.doesNotMatch(fallbackSuppressed, /\d+%/, 'showContext:false must also dro
 
 const fallbackKept = stripAnsi(renderIdentityLine(fallbackData, layout));
 assert.match(fallbackKept, /Total: 400\.0K/, 'historical cumulative spend remains available');
-assert.doesNotMatch(fallbackKept, /% left|[█▁]/, 'capacity is unknown without last-call usage');
+assert.doesNotMatch(fallbackKept, /% (?:used|left)|[█▁]/, 'capacity is unknown without last-call usage');
 const fallbackRows = renderHud(fallbackData, { width: 120, showDetails: true, layout }).map(stripAnsi);
 assert.ok(fallbackRows.some(line => line.includes('Total: 400.0K')));
-assert.doesNotMatch(fallbackRows.join('\n'), /Ctx:|% left/);
+assert.doesNotMatch(fallbackRows.join('\n'), /Ctx:|% (?:used|left)/);
 const nullLastCall = { ...fallbackData, tokenUsage: { ...fallbackData.tokenUsage, last_token_usage: { total_tokens: null } } };
 const nullRows = renderHud(nullLastCall, { width: 120, showDetails: true, layout }).map(stripAnsi).join('\n');
 assert.match(nullRows, /Total: 400\.0K/);
-assert.doesNotMatch(nullRows + stripAnsi(renderIdentityLine(nullLastCall, layout)), /Last call: 0|% left/);
+assert.doesNotMatch(nullRows + stripAnsi(renderIdentityLine(nullLastCall, layout)), /Last call: 0|% (?:used|left)/);
 
 // --- End to end: expanded suppresses on Row 1 but still shows Ctx on Row 3 ----
 
@@ -123,7 +128,7 @@ assert.doesNotMatch(expandedRow1, /\d+%/, 'expanded Row 1 must not render the re
 const ctxRow = expandedLines.slice(1).find((l) => l.includes('Ctx:'));
 assert.ok(ctxRow, 'expanded layout must still render the context bar on the token line (Row 3)');
 assert.match(ctxRow, BAR_CHARS, 'expanded Row 3 (Ctx) keeps the detailed context bar');
-assert.match(ctxRow, /55% left/, 'expanded Row 3 (Ctx) shows actionable remaining context');
+assert.match(ctxRow, /45% used/, 'expanded Row 3 (Ctx) shows context usage');
 
 // The expanded layout must render the context bar EXACTLY once. With only
 // contextUsage (no tokenUsage), the token line is "Ctx:"-only, so it does not
@@ -148,6 +153,6 @@ const compactLines = renderHud(baseData, {
 const compactRow1 = compactLines[0];
 assert.match(compactRow1, /\[gpt-5\.4 high\]/, 'compact Row 1 shows model and effort');
 assert.match(compactRow1, BAR_CHARS, 'compact Row 1 must keep the context bar (it has no token line)');
-assert.match(compactRow1, /55% left/, 'compact Row 1 must keep actionable remaining context');
+assert.match(compactRow1, /45% used/, 'compact Row 1 must keep context usage');
 
 console.log('test-identity-context-dedup: PASS');

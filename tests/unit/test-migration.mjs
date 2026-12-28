@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { root } from '../../dist/observer/settings.js';
 import { splitSettings } from '../../dist/migration/pane.js';
-import { guard, proof } from '../../dist/observer/handoff.js';
+import { proof } from '../../dist/observer/handoff.js';
+import { guard } from '../../dist/utils/tmux-server.js';
 import { FooterRefresh } from '../../dist/migration/provider.js';
 import { canOpenCenter, center, composer, help, promptProblem, resumeKey, sessionList } from '../../dist/migration/screen.js';
 const prompt = '› Ask Codex to do anything';
@@ -56,6 +57,9 @@ const list = { cursor: false, lines: [' Resume a previous session', ' Filter:  C
   '  No sessions yet', ' enter resume   esc exit   ⌃c exit   tab focus sort/filter', ' ⌃o comfy   ↑/↓ browse'] };
 assert(sessionList(list));
 assert(sessionList({ ...list, lines: [...list.lines.slice(0, -2), ' enter resume   ⌃a archive   esc exit   ⌃c exit'] }));
+assert(sessionList({ ...list, lines: [...list.lines.slice(0, -2), ' enter resume   ^a archive   esc exit   ^c exit   tab focus sort/filter'] }));
+assert(sessionList({ ...list, lines: [...list.lines.slice(0, -2), ' enter resume   esc exit   ^c exit'] }));
+assert(!sessionList({ ...list, lines: [...list.lines.slice(0, -2), ' enter resume   ^a archive   esc exit   ^q exit'] }));
 assert(!sessionList({ ...list, cursor: true }));
 assert(!sessionList({ ...list, lines: ['history', ...list.lines] }));
 assert(!sessionList({ ...list, lines: list.lines.filter(row => !row.includes('Type to search')) }));

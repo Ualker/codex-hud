@@ -28,6 +28,8 @@ function benchmark(...args) {
   verifySql(run.phases.startup);
   assert.ok(run.phases.active.durationMs >= 4500);
   assert.ok(run.metrics.every(metric => metric.sqlite.failures === 0));
+  assert.ok(run.metrics.every(metric => metric.stdoutWrites === 0), 'observers only paint into a leased panel');
+  assert.ok(run.metrics.every(metric => metric.panelOpenMs > 0 && metric.panelBytes > 0));
   assert.ok(run.metrics.every(metric => metric.samples.length >= 2), 'the final metric must retain the sample history');
   return { report, run };
 }
@@ -64,6 +66,44 @@ assert.ok(run.phases.reconnect.durationMs > 0);
 verifySql(run.phases.reconnect);
 assert.ok(run.wakeLatencyMs <= 6000);
 // Startup and restart work must not inflate the steady phase's totals.
-const phaseWrites = Object.values(run.phases).reduce((total, phase) => total + phase.stdoutWrites, 0);
-assert.equal(phaseWrites, run.metrics.reduce((total, item) => total + item.idlePhase.stdoutWrites, 0));
+for (const metric of ['stdoutWrites', 'panelBytes', 'paintedRows']) {
+  const phases = Object.values(run.phases).reduce((total, phase) => total + phase[metric], 0);
+  assert.equal(phases, run.metrics.reduce((total, item) => total + item.idlePhase[metric], 0));
+  if (metric !== 'stdoutWrites') assert.ok(phases > 0, 'a visible panel must render');
+}
+
+const native = benchmark('--instances', '2', '--idle-seconds', '1', '--wake-seconds', '8');
+assert.equal(native.report.mode, 'native');
+assert.equal(native.run.overviewInstances, 0, 'panels stay closed in the steady workload');
+assert.equal(native.run.phases.idle.provider.stdoutWrites, 0);
+assert.equal(native.run.phases.idle.panelBytes, 0);
+assert.equal(native.run.phases.active.panelBytes, 0);
+assert.equal(native.run.phases.active.paintedRows, 0);
+assert.equal(native.run.phases.idle.paintedRows, 0);
+assert.equal(native.run.phases.idle.skippedFrames, 0);
+assert.ok(native.run.phases.active.provider.stdoutWrites > 0);
+assert.ok(native.run.phases.panels.panelBytes > 0);
+assert.ok(native.run.phases.panels.paintedRows > 0);
+assert.ok(native.run.provider.cpuMs > 0 && native.run.provider.rssMiB > 0);
+for (const sample of [native.run.footer.startup, native.run.footer.switch, native.run.footer.wake]) {
+  assert.ok(sample.frames > 0 && sample.firstResponseMs > 0);
+  assert.ok(sample.completeMs >= sample.routedMs && sample.routedMs >= sample.firstResponseMs);
+  assert.ok(sample.unroutedFrames <= sample.incompleteFrames);
+  assert.ok(sample.incompleteFrames < sample.frames);
+}
+assert.equal(native.run.footer.startup.threads, 2);
+assert.equal(native.run.footer.switch.threads, 1);
+assert.equal(native.run.footer.wake.threads, 2);
+assert.equal(native.run.footer.active.incompleteFrames, 0);
+assert.ok(native.run.footer.active.p95Ms >= native.run.footer.active.medianMs);
+assert.ok(native.run.wakeLatencyMs <= 8000);
+
+const offline = JSON.parse(execFileSync(process.execPath, ['scripts/benchmark-hud.mjs',
+  '--iterations', '5', '--file-mib', '1'], { cwd: root, timeout: 30_000 }));
+assert.equal(offline.schemaVersion, 2);
+assert.deepEqual(offline.native.filter(m => m.mode === 'working').map(m => m.width), [48, 80, 114, 139]);
+assert.ok(offline.native.every(row => row.bytes > 0 && row.msPerFrame > 0));
+assert.ok(offline.render.every(row => row.panelWrites === 1));
+assert.equal(offline.logs.readers, 4);
+assert.ok(offline.logs.bytes > 1024 * 1024);
 console.log('test-benchmark-scenarios: PASS');

@@ -1,7 +1,7 @@
 import { runtimePermissions } from '../utils/runtime-permissions.js';
 import { renderOverviewLayout } from './overview.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
-import { renderRemainingContext } from './lines/identity-line.js';
+import { renderContextUsed } from './lines/identity-line.js';
 import { fullAccessBadge } from './lines/environment-line.js';
 import { renderPlanPage, renderTurnWithTool, visibleToolActivity } from './lines/activity-line.js';
 import { text } from './locale.js';
@@ -23,6 +23,7 @@ import type {
 import { DEFAULT_LAYOUT } from '../types.js';
 import {
   colors,
+  usagePressure,
   theme,
   icons,
   inlineSeparator,
@@ -77,14 +78,14 @@ function readyLine(): string {
 
 /**
  * Render the compact layout (single line)
- * Format: task | [Model] █████ 45% left | project git:(branch *) | 2 MCPs | up 10m
+ * Format: task | [Model] █████ 45% used | project git:(branch *) | 2 MCPs | up 10m
  */
 function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number): string[] {
   const title = taskTitle(data);
   const alerts = renderCompactAlerts(data, width);
   if (alerts) {
     if (data.codexExited || data.turnActivity?.phase === 'exited') {
-      const context = data.contextUsage ? renderRemainingContext(data.contextUsage.percent) : '';
+      const context = data.contextUsage ? renderContextUsed(data.contextUsage.percent) : '';
       const status = context && visualLength(alerts + '  ' + context) <= width ? alerts + '  ' + context : alerts;
       const available = width - visualLength(status) - 2;
       return [title && available >= 8 ? colors.bold(fitSessionTitle(title, available)) + '  ' + status : status];
@@ -263,7 +264,7 @@ function finishSingleLayout(
         rows[maxLines - 1] = renderCompactAlerts({ rateLimits: data.rateLimits }, room) ?? last;
       } else if (last === state && data.turnActivity && !data.paneFreshSession) {
         rows[maxLines - 1] = renderTurnActivityLine(data.turnActivity, room, Date.now(),
-          data.pendingQuestionCount, cells.tools?.turn, data.agentActivity?.visibleAgentCount) ?? last;
+          data.pendingQuestionCount, cells.tools?.turn, data.agentActivity?.activeAgentCount) ?? last;
       } else if (last === cells.toolsLine) {
         rows[maxLines - 1] = renderToolsLine(cells.tools, room, Date.now(), data.partialHistory,
           data.turnActivity?.phase === 'awaiting-approval', data.session?.cwd ?? data.project.cwd) ?? last;
@@ -492,14 +493,14 @@ function renderExpandedLayout(
   const usage = buildUsageRows(urgentQuota ? null : rateLimitAlertLine);
   const calmUsage = !urgentQuota && rateLimitCalmLine && rateLimitCalmLine !== rateLimitAlertLine
     ? buildUsageRows(rateLimitCalmLine) : usage;
-  const capacityPressure = (data.contextUsage?.percent ?? 0) >= 70 || Boolean(rateLimitAlertLine);
+  const capacityPressure = usagePressure(data.contextUsage?.percent ?? 0) !== 'normal' || Boolean(rateLimitAlertLine);
   const visibleTools = visibleToolActivity(data, nowMs);
   const hasRunningTool = Boolean(visibleTools?.runningCalls?.length);
   const combine = (wide || (!narrow && maxLines <= 4)) && !fullDetails && !data.pendingQuestionCount;
   const combinedWork = combine
     ? renderTurnWithTool(data.turnActivity, visibleTools, width, nowMs, data.session?.cwd ?? data.project.cwd) : null;
   const turnLineShown = paneFreshLine ?? (combinedWork ? null : renderTurnActivityLine(
-    data.turnActivity, width, nowMs, data.pendingQuestionCount, visibleTools?.turn, data.agentActivity?.visibleAgentCount));
+    data.turnActivity, width, nowMs, data.pendingQuestionCount, visibleTools?.turn, data.agentActivity?.activeAgentCount));
   const urgentTurn = Boolean(turnLineShown &&
     ((data.pendingQuestionCount ?? 0) > 0 || ['awaiting-approval', 'failed', 'interrupted', 'aborted'].includes(data.turnActivity?.phase ?? '')) &&
     !paneFreshLine);
@@ -691,7 +692,7 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   const state = combinedWork && maxLines > 1 ? null : data.paneFreshSession
     ? readyLine()
     : renderTurnActivityLine(data.turnActivity, width, now, data.pendingQuestionCount, liveTools?.turn,
-      data.agentActivity?.visibleAgentCount) ?? renderBindingHintLine(data, width);
+      data.agentActivity?.activeAgentCount) ?? renderBindingHintLine(data, width);
   const urgentQuota = hasQuotaStop(data.rateLimits, now) ? renderRateLimitLine(data, width, now) : null;
   const tools = combinedWork ?? renderToolsLine(liveTools, width, now, data.partialHistory, phase === 'awaiting-approval', toolCwd);
   const showFailure = phase === 'failed' && liveTools?.turn?.lastFailure && !hasRunningTool;
@@ -703,7 +704,7 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
     !urgentQuota
       ? renderRateLimitLine(data, width, now, { includeBelowPressure: data.paneFreshSession === true }) : null,
   ];
-  const tokenLine = !data.paneFreshSession && (fullDetails || (data.contextUsage?.percent ?? 0) >= 70)
+  const tokenLine = !data.paneFreshSession && (fullDetails || usagePressure(data.contextUsage?.percent ?? 0) !== 'normal')
     ? renderTokenLine(data, width) : null;
   rows.push(tokenLine);
   if (!showFailure) rows.push(tools);
@@ -732,8 +733,10 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   }
   if (agents.length > remaining && remaining > 0) {
     const count = data.agentActivity?.visibleAgentCount ?? agents.length;
-    rows.push(...agents.slice(0, remaining - 1),
-      colors.dim(text(`Agents: ${count} active · a list`, `${count} 个活跃子代理 · a 列表`)));
+    const summary = data.agentActivity?.activeAgentCount === count
+      ? text(`Agents: ${count} active · a list`, `${count} 个活跃子代理 · a 列表`)
+      : text(`Agents: ${count} · a list`, `${count} 个子代理 · a 列表`);
+    rows.push(...agents.slice(0, remaining - 1), colors.dim(summary));
   } else {
     rows.push(...agents);
   }

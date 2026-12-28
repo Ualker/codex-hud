@@ -16,10 +16,23 @@ assert.match(top, /GPT-6\.2 high ϟ.*codex-hud.*main.*● Working.*48\.6 tok\/s.
 assert.match(usage, /CTX .*38% .*190k\/500k.*5h .*64% ↻2h15m.*7d .*42% ↻3d6h/);
 assert.match(activity, /Agents 2.*review.*tests.*MCP 3.*Skills 1.*⌃B ⇧S/);
 assert.equal(new Set(wide[0].map(c => c.background).filter(Boolean)).size, 4);
+// SSH terminals can support Powerline separators without providing the
+// Font Awesome folder. No part of the default ribbon requires a patched font.
+const privateGlyph = /\p{Private_Use}/u;
+assert.doesNotMatch(plain(wide).join(''), privateGlyph);
+assert.match(top, /codex-hud.*git main/);
+assert.match(usage, /▮/);
+const nerd = { ascii: false, color: true, nerd: true };
+assert.match(plain(renderStatusline(state, data, 108, nerd))[0], /\ue0bc.*\uf07b codex-hud.*\ue0a0 main.*\ue0b0/);
+for (const style of [{ ...nerd, ascii: true }, { ...nerd, color: false }]) {
+  const lines = plain(renderStatusline(state, data, 108, style)).join(' ');
+  assert.doesNotMatch(lines, /[^\x20-\x7e]/);
+  assert.match(lines, /Fast.*codex-hud.*main.*Working/);
+}
 const narrow = plain(renderStatusline(state, data, 44));
 assert.match(narrow[0], /high .*main.*Working/);
 assert.doesNotMatch(narrow[0], /codex-hud|tok\/s/);
-assert.match(narrow[1], /38% .*5h 64% .*7d 42%/);
+assert.match(narrow[1], /CTX 38% used .*5h left 64% .*7d left 42%/);
 assert.match(narrow[2], /Agents 2.*MCP 3.*Skills 1.*48.6 tok\/s/);
 const persistent = structuredClone(state);
 persistent.thread.model = { display_name: 'GPT-6.3 Astra', reasoning_level: 'persistent', service_tier: 'priority' };
@@ -31,11 +44,33 @@ for (const cols of [32, 35, 40, 44, 52, 68, 96]) {
 assert.match(usage, /38% used.*5h left.*7d left/);
 const progressing = { ...data, startedAt: data.now - 42000, plan: { done: 2, total: 3 } };
 assert.match(plain(renderStatusline(state, progressing, 112))[2], /Agents 2.*Plan 2\/3.*Turn 42s/);
+const crowded = { ...progressing, agents: ['first agent with a long name', 'second agent with a long name'] };
+assert.match(plain(renderStatusline(state, crowded, 68))[2], /Agents 2.*Plan 2\/3.*MCP 3.*Skills 1.*Turn 42s/);
+const slower = plain(renderStatusline(state, { ...data, tps: 1 }, 108))[0];
+assert.equal(slower.indexOf('TTFT'), top.indexOf('TTFT'), 'speed changes should not move latency and cache');
+const rollover = structuredClone(state);
+rollover.thread.usage.context = { used_tokens: 500000, context_window_size: 500000, used_percentage: 100 };
+rollover.account.rate_limits[0].primary_limit.used_percent = 0;
+rollover.account.rate_limits[0].secondary_limit.resets_at = data.now / 1000 + 59 * 60;
+for (const cols of [60, 80, 89, 96, 110]) {
+  const meters = s => plain(renderStatusline(s, data, cols))[1].match(/▮+/g);
+  assert.equal(meters(state).length, 3);
+  assert.deepEqual(meters(rollover), meters(state), 'digit and countdown changes must not resize meters');
+}
 const zh = { ascii: false, color: true, chinese: true };
 const translated = plain(renderStatusline(persistent, progressing, 126, zh));
 assert.match(translated[0], /GPT-6\.3 Astra persistent.*工作中.*缓存/);
 assert.match(translated[1], /已用.*5h 剩余.*7d 剩余/);
 assert.match(translated[2], /子代理 2.*计划 2\/3.*本轮 42s.*详情/);
+for (const cols of [48, 60, 89, 90, 114, 120, 139]) {
+  const english = plain(renderStatusline(persistent, progressing, cols));
+  const chinese = plain(renderStatusline(persistent, progressing, cols, zh));
+  assert.match(english[1], /CTX .*38% used .*5h left .*64% .*7d left .*42%/);
+  assert.match(chinese[1], /CTX 已用 .*38% .*5h 剩余 .*64% .*7d 剩余 .*42%/);
+  for (const text of [english, chinese]) assert.doesNotMatch(text.join(' '), privateGlyph);
+}
+assert.match(plain(renderStatusline(state, data, 32))[1], /CTX 38% used\s+left 5h 64% 7d 42%/);
+assert.match(plain(renderStatusline(state, data, 32, zh))[1], /CTX 已用 38%\s+剩余 5h 64% 7d 42%/);
 assert.match(detailLines(state, data, true).join(' '), /状态  工作中.*模型  GPT-6\.2/);
 assert.doesNotMatch(plain(renderStatusline(state, data, 106, { color: false, ascii: false })).join(' '), /[^\x20-\x7e]/);
 const exhausted = structuredClone(state);
@@ -50,6 +85,26 @@ nearlyEmpty.thread.usage.context.used_percentage = 1;
 assert.equal(renderStatusline(nearlyEmpty, data, 128)[1].find(c => c.value.startsWith('▮')).value, '▮');
 const warning = renderStatusline(exhausted, data, 128)[1].find(c => c.value === '0%');
 assert.notEqual(warning.color, wide[1].find(c => c.value === '42%').color);
+const measured = structuredClone(state);
+function contextLine(used_tokens, context_window_size, used_percentage) {
+  measured.thread.usage.context = { used_tokens, context_window_size, used_percentage };
+  return plain(renderStatusline(measured, data, 140))[1];
+}
+assert.match(contextLine(35100, 258400, 9), /9% used  23\.1k\/246\.4k/);
+assert.match(contextLine(35100, 258400), /9% used  23\.1k\/246\.4k/);
+assert.match(contextLine(35100, 258400, 14), /14% used  35\.1k\/258\.4k/);
+const otherBasis = contextLine(35100, 258400, 52);
+assert.match(otherBasis, /52% used/);
+assert.doesNotMatch(otherBasis, /\//, 'unknown provider basis must not show an unrelated fraction');
+assert.match(contextLine(1180, 1200, 98), /98% used  1180\/1200/, 'rounding both counts to 1.2k is misleading');
+const colorAt = used_percentage => {
+  measured.thread.usage.context = { used_percentage };
+  return renderStatusline(measured, data, 100)[1].find(c => c.value === used_percentage + '%').color;
+};
+assert.equal(colorAt(74), colorAt(0));
+assert.notEqual(colorAt(74), colorAt(75));
+assert.equal(colorAt(75), colorAt(89));
+assert.notEqual(colorAt(89), colorAt(90));
 function luminance(hex) {
   const [r, g, b] = hex.slice(1).match(/../g).map(part => parseInt(part, 16) / 255)
     .map(n => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
@@ -76,6 +131,17 @@ const quiet = plain(renderStatusline(idle, { now: data.now }, 90));
 assert.equal(quiet.length, 2);
 assert.match(quiet[0], /✓ Ready/);
 assert.doesNotMatch(quiet.join(''), /tok\/s|TTFT|Agents|⌃B/);
+for (const [snapshot, status] of [[state, 'Working'], [idle, 'Ready']]) {
+  for (const columns of [32, 48, 114]) {
+    const pending = { now: data.now, bindingPending: true };
+    const lines = plain(renderStatusline(snapshot, pending, columns));
+    assert.equal(lines.length, snapshot === idle ? 2 : 3);
+    assert.match(lines[0], new RegExp('GPT-6.2 high.*' + status));
+    assert.match(lines[1], /CTX .*38%.*5h .*64%.*7d .*42%/);
+    assert.match(lines.join(' '), /Binding/);
+    assert.match(plain(renderStatusline(snapshot, pending, columns, zh)).join(' '), /绑定中/);
+  }
+}
 const solo = { now: data.now, startedAt: data.now - 8000, plan: { done: 1, total: 3 } };
 assert.match(plain(renderStatusline(state, solo, 80))[2], /Plan 1\/3/);
 assert.match(plain(renderStatusline(state, { ...solo, plan: undefined }, 80))[2], /Turn 8s/);
@@ -121,8 +187,8 @@ try {
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
-for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }]]) {
-  for (const style of [{ ascii: false, color: true }, { ascii: true, color: false },
+for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }], [idle, { now: data.now, bindingPending: true }]]) {
+  for (const style of [nerd, { ascii: false, color: true }, { ascii: true, color: false },
     { ascii: true, color: true }, { ...zh, light: true }, { ...zh, color: false }]) {
     for (let columns = 1; columns <= 160; columns++) {
       const lines = renderStatusline(s, d, columns, style);

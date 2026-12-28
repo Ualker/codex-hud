@@ -3,13 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import type { SessionFinder } from '../collectors/session-finder.js';
 import { tmux, type startObserver } from './settings.js';
 
-// Do not interpolate paths, tmux commands or untrusted format fragments.
-export function guard(fields: Record<string, string | number>) {
-  return Object.entries(fields).map(([key, value]) => {
-    if (!/^[\w%$/+=@-]*$/.test(String(value))) throw new Error('Invalid HUD registration');
-    return '#{==:#{' + key + '},' + value + '}';
-  }).reduce((left, right) => '#{&&:' + left + ',' + right + '}');
-}
+import { guard } from '../utils/tmux-server.js';
 
 // Both publishers independently derive the same connection from the pane.
 // The public binding stays with the original renderer until the final swap.

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 
 import {
   DEEP_IDLE_AFTER_MS,
+  liveCadence,
   planCadence,
 } from '../../dist/utils/idle-policy.js';
 
@@ -113,4 +114,13 @@ const base = {
   assert.equal(plan.deepIdle, false);
 }
 
+// Use the same collector projection as the actual timer and diagnostics.
+const silent = { nowMs, lastWakeMs: 0, modifiedAt: new Date(nowMs - DEEP_IDLE_AFTER_MS - 1),
+  agents: { activeAgentCount: 0, visibleAgentCount: 1, rows: [{ status: 'tracking-error' }] } };
+assert.equal(liveCadence(silent).idleReason, 'deep-idle');
+assert.equal(liveCadence({ ...silent, agents: { activeAgentCount: 1 } }).idleReason, 'working');
+assert.equal(liveCadence({ ...silent, peers: [{ activeAgentCount: 1 }] }).idleReason, 'working');
+assert.equal(liveCadence({ ...silent, peers: [{ activeAgentCount: 1, unavailable: true }] }).idleReason, 'deep-idle');
+assert.equal(liveCadence({ ...silent, approval: true,
+  rollout: { toolActivity: { runningCalls: [{ status: 'running' }] } } }).idleReason, 'deep-idle');
 console.log('test-idle-policy: PASS');

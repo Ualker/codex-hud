@@ -4,6 +4,7 @@ import { chmodSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { text } from '../render/locale.js';
 import { endpoint } from './endpoint.js';
+import type { Activity } from '../statusline/activity.js';
 
 export type StartView = 'overview' | 'current';
 export interface Terminal {
@@ -13,6 +14,7 @@ export interface Terminal {
 }
 
 interface Events {
+  footer?(request: unknown): Activity | null | undefined;
   open(view: StartView, terminal: Terminal): void;
   input(chunk: string): void;
   resize(): void;
@@ -83,6 +85,13 @@ export class PanelHost {
       if (first) {
         first = false;
         if (a !== this.pane) return socket.destroy();
+        if (op === 'footer') {
+          if (b !== process.pid || msg.length !== 4) return socket.destroy();
+          const activity = this.events.footer?.(c);
+          if (activity === undefined) return socket.destroy();
+          socket.end(JSON.stringify(activity) + '\n');
+          return;
+        }
         if (op === 'check' || op === 'reload' || op === 'stop') {
           if (b !== process.pid || msg.length !== 3) return socket.destroy();
           if (op !== 'check') this.stopping = true;

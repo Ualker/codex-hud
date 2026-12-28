@@ -23,6 +23,7 @@ const probe = `
 const fs = require('node:fs');
 const keys = ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_CWD', 'CODEX_HUD_LABEL', 'CODEX_HUD_LAYOUT',
   'CODEX_HUD_DETAILS', 'CODEX_HUD_TOOL_DETAILS', 'NO_COLOR', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES',
+  'CODEX_HUD_ICONS', 'CODEX_HUD_ASCII',
   'CODEX_HUD_HYPERLINKS', 'CODEX_HUD_NOTIFY_CMD', 'CMUX_SURFACE_ID', 'CMUX_WORKSPACE_ID', 'CMUX_AGENT_LAUNCH_TEST'];
 function report(name) {
   const file = process.env.HOME + '/' + name + '.json';

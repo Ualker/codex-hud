@@ -49,17 +49,21 @@ view.move('all', undefined, -1);
 assert.equal(frame(view, refreshed).selected.session.id, 'B', 'backtracking on the same scan follows the rows on screen');
 
 const third = frame(view, sample('CAB', 'responding', 0, 55));
+const full = frame(view, sample('CAB', 'responding', 100, 55));
 const column = ({ lines, selected }, text) => {
   const line = lines[selected.line];
   assert.ok(line.includes(text), line);
   return visualLength(line.slice(0, line.indexOf(text)));
 };
-for (const text of ['% left', '%66']) {
-  assert.equal(new Set([first, second, third].map(row => column(row, text))).size, 1,
+for (const text of ['% used', '%66']) {
+  assert.equal(new Set([first, second, third, full].map(row => column(row, text))).size, 1,
     'column stays aligned across one-, two- and three-digit values: ' + text);
 }
 assert.equal(third.lines.join('\n').match(/demo/g).length, 1, 'share the project in the heading at desktop widths');
-assert.match(third.lines[third.selected.line], /Responding.*100% left/);
+assert.match(third.lines[third.selected.line], /Responding.*0% used/);
+assert.match(full.lines[full.selected.line], /Responding.*100% used/);
+const medium = frame(new OverviewView(), sample('AB', 'thinking', 76), { width: 60 });
+assert.match(medium.lines[medium.selected.line], /76% used/, 'spare space restores the full usage label');
 const other = sample('CAB');
 other.sessions[0].cwd = '/elsewhere/demo';
 assert.ok(!frame(view, other).lines[0].includes('demo'), 'same basename does not imply the same directory');
@@ -69,7 +73,7 @@ narrow.sessions.forEach((row, index) => {
   row.tmuxPane = '%' + (1234 + index);
 });
 const compact = frame(new OverviewView(), narrow, { width: 32, self: 'A' });
-assert.match(compact.lines[1], /> \[me\] Task A.*Thinking.*1% %1234/,
+assert.match(compact.lines[1], /> \[me\] Task A.*Think.*C99% %1234/,
   'at 32 cells the distinguishing title and complete pane number outrank number padding');
 
 const filtered = new OverviewView();

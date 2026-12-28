@@ -60,8 +60,12 @@ export function resumeKey(screen: Screen) {
   return help(screen) && sidebar(screen)!.some(row => /^o\s+Resume$/.test(row));
 }
 
+export function sessionListHint(lines: string[]) {
+  // Codex uses ^ on Linux and ⌃ on macOS for the same control keys.
+  return lines.slice(-3).some(row => /^\s*enter resume\s+(?:[⌃^]a archive\s+)?esc exit\s+[⌃^]c exit\b/.test(row));
+}
+
 export function sessionList({ lines, cursor }: Screen) {
   return !cursor && lines[0]?.trim() === 'Resume a previous session' &&
-    lines.slice(1, 7).some(row => row.trim() === 'Type to search') &&
-    lines.slice(-3).some(row => /^\s*enter resume\s+(?:⌃a archive\s+)?esc exit\s+⌃c exit\b/.test(row));
+    lines.slice(1, 7).some(row => row.trim() === 'Type to search') && sessionListHint(lines);
 }

@@ -266,6 +266,25 @@ try {
   }
 
   {
+    const calls = path.join(tempRoot, 'retry.log');
+    const output = withStubTmux(`printf '%s\\n' "$*" >> "${calls}"`, `
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      const { publishHudBinding } = await import(${JSON.stringify(modulePath)});
+      const publish = id => publishHudBinding('codex-hud-a', id, null, '/work');
+      process.stdout.write(JSON.stringify(await Promise.all([publish('first'), publish('second')])));
+    `, `
+      if [ ! -e "$HOME/attempted" ]; then touch "$HOME/attempted"; exit 1; fi
+      printf '%s Wed Sep 23 20:10:02 2026\\n' "$4"
+    `);
+    assert.deepEqual(JSON.parse(output), [false, true], 'a missing process birth must trigger a retry');
+    const lines = fs.readFileSync(calls, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 1, 'an unverifiable owner never publishes a clickable binding');
+    const published = JSON.parse(Buffer.from(lines[0].split(' ').at(-1), 'base64'));
+    assert.equal(published.sessionId, 'second');
+    assert.ok(published.ownerStartedAt > 0);
+  }
+
+  {
     // A binding change lands as one option write, and an unbind clears the
     // whole advertisement rather than leaving half of it behind.
     const log = path.join(tempRoot, 'publish.log');

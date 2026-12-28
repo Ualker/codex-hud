@@ -138,13 +138,10 @@ let ownerStart: Promise<number | undefined> | undefined;
 function getOwnerStart(): Promise<number | undefined> {
   if (!ownerStart) {
     const attempt = getProcessStartTimesMs([String(process.pid)])
+      .catch(() => undefined)
       .then((starts) => {
-        const value = starts.get(String(process.pid));
-        // Transient ps timeouts must not permanently strip ownerStartedAt.
-        if (value === undefined && ownerStart === attempt) ownerStart = undefined;
-        return value;
-      })
-      .catch(() => {
+        const value = starts?.get(String(process.pid));
+        if (value !== undefined && Number.isFinite(value) && value > 0) return value;
         if (ownerStart === attempt) ownerStart = undefined;
         return undefined;
       });
@@ -229,6 +226,8 @@ export async function publishHudBinding(
   const next = publishQueue.then(async () => {
     if (payload) {
       payload.ownerStartedAt = await getOwnerStart();
+      // The publisher retries from current state. Never advertise a PID alone.
+      if (payload.ownerStartedAt === undefined) return false;
       const value = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
       if (await tmux(['set-option', '-t', exactSession(tmuxSession), BOUND_OPTION, value]) !== null) {
         publishedValues.set(tmuxSession, value);

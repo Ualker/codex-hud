@@ -15,6 +15,7 @@ const phaseLoop = monitorEventLoopDelay({ resolution: 10 });
 phaseLoop.enable();
 const subprocesses = {};
 let stdoutWrites = 0;
+let renderStats;
 let peakRss = 0;
 let peakHeap = 0;
 let peakExternal = 0;
@@ -79,7 +80,8 @@ function flush(checkpoint = false) {
     mainPeakHeapMiB: peakHeap / 1048576, mainPeakExternalMiB: peakExternal / 1048576,
     sqliteWorker, samples: checkpoint ? samples : samples.slice(-1),
     eventLoopP95Ms: eventLoop.percentile(95) / 1e6, eventLoopMaxMs: eventLoop.max / 1e6,
-    stdoutWrites, fileDescriptors, subprocesses, probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(),
+    stdoutWrites, ...renderStats?.(), fileDescriptors, subprocesses,
+    probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(),
     processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
   };
   const file = process.env.HUD_BENCH_METRICS;
@@ -89,8 +91,13 @@ function flush(checkpoint = false) {
 }
 // The controller samples all HUDs at the same phase boundary. Keep the
 // lifetime histogram intact for comparison with the original benchmark.
-process.on('message', message => {
+process.on('message', async message => {
   if (message !== 'checkpoint') return;
+  // Import only after observer startup has loaded the pane's own settings.
+  // Closed panel sockets alone cannot prove the renderer skipped painting.
+  if (!renderStats && process.argv[2] === '--observe') {
+    renderStats = (await import('../dist/render/index.js')).getRenderStats;
+  }
   const metrics = flush(true);
   process.send({ ...metrics, phaseP95Ms: phaseLoop.percentile(95) / 1e6, phaseMaxMs: phaseLoop.max / 1e6 });
   phaseLoop.reset();

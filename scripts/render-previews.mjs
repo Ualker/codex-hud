@@ -15,6 +15,7 @@ process.env.TZ = 'UTC';
 process.env.CODEX_HUD_THEME = option('--theme', 'default');
 process.env.CODEX_HUD_HIGH_CONTRAST = option('--high-contrast', '0');
 process.env.CODEX_HUD_ASCII = '0';
+process.env.CODEX_HUD_ICONS = 'standard';
 delete process.env.COLORFGBG;
 // Locale strings are resolved when the renderer loads. Render the Chinese
 // README examples in their own process with the same dimensions and palette.
@@ -31,6 +32,7 @@ const now = Date.parse('2026-09-09T09:00:00Z');
 Date.now = () => now;
 const { renderToStdout, invalidateRenderedFrame } = await import('../dist/render/index.js');
 const { visualLength } = await import('../dist/render/colors.js');
+const { paintCell: paint } = await import('../dist/render/preview.js');
 const { renderStatusline } = await import('../dist/statusline/render.js');
 const { detailLines } = await import('../dist/statusline/details.js');
 const { statuslineFixture } = await import('../tests/fixtures/statusline.mjs');
@@ -177,7 +179,7 @@ preview('help', 'Codex HUD / keyboard help', { ...data, helpVisible: true }, 110
 preview('coexist-pressure', 'Codex HUD / coexist / critical context', {
   ...data, layoutPreset: 'coexist', contextUsage: { ...data.contextUsage, percent: 95, used: Math.round(total * 0.95) },
   turnActivity: { ...data.turnActivity, phase: 'awaiting-approval' },
-  agentActivity: { visibleAgentCount: 6, rows: Array.from({ length: 6 }, (_, i) => ({
+  agentActivity: { visibleAgentCount: 6, activeAgentCount: 6, rows: Array.from({ length: 6 }, (_, i) => ({
     threadId: String(i), agentPath: `/root/agent-${i}`, label: `Agent ${i}`, status: 'running',
     elapsedStartedAt: ago(30), activeDescendantCount: 0,
   })) },
@@ -210,7 +212,7 @@ preview('attention', 'Codex HUD / attention queue', {
 }, 100, 4);
 const agent = { status: 'running', elapsedStartedAt: ago(120), lastActivityAt: ago(18) };
 preview('agents', 'Codex HUD / agent tree', { ...data, agentPage: 0, agentActivity: {
-  visibleAgentCount: 2, rootTrackingError: false, rows: [], updatedAt: ago(0),
+  visibleAgentCount: 2, activeAgentCount: 2, rootTrackingError: false, rows: [], updatedAt: ago(0),
   tree: [
     { threadId: 'a', parentThreadId: 'root', depth: 0, status: 'idle', label: 'Coordinator' },
     { ...agent, threadId: 'b', parentThreadId: 'a', depth: 1, label: 'Layout', lastAction: 'thinking' },
@@ -236,14 +238,6 @@ const active = { ...stats, startedAt: stats.now - 42000, plan: { done: 4, total:
 const wide = renderStatusline(state, active, 96);
 const left = renderStatusline(state, stats, 44);
 const right = renderStatusline(idle, { now: stats.now, branch: 'dev', keys: 'HS', details: true }, 44);
-function paint({ value, color, background, bold }) {
-  const rgb = hex => hex.slice(1).match(/../g).map(s => parseInt(s, 16)).join(';');
-  const codes = [0];
-  if (bold) codes.push(1);
-  if (color) codes.push('38;2;' + rgb(color));
-  if (background) codes.push('48;2;' + rgb(background));
-  return '\x1b[' + codes.join(';') + 'm' + value;
-}
 const split = left.map((line, i) => {
   const size = line.reduce((n, c) => n + visualLength(c.value), 0);
   return [...line, { value: ' '.repeat(47 - size) + '│   ', color: '#495163' }, ...(right[i] ?? [])];

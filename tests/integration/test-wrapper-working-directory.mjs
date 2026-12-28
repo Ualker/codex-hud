@@ -31,6 +31,8 @@ await withNativeWrapper(async ({ dir, env, tmux, launch, pane, option, control }
     assert.match(control(reload), /Reloaded observer/);
     assert.notEqual(observer().pid, original);
     assert.equal(observer().cwd, expected);
+    assert.equal(observer().CODEX_HUD_LABEL, 'Project label');
+    assert.equal(observer().CODEX_HUD_LAYOUT, 'coexist');
     assert.equal(pane(session + ':', '#{pane_id}'), extra, 'reload cannot steal focus from the user window');
     assertIntact();
     if (args[0] === '--cd') {

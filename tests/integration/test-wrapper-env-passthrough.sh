@@ -123,13 +123,14 @@ if (process.argv[2] === '--observe') {
   assert.match(output, /Reloaded observer/);
   assert.doesNotMatch(output, /printf|CODEX_HUD_EVENT/);
   // A non-interactive reload does not necessarily read the same shell rc.
-  const second = await check({ ...update, CHOKIDAR_USEPOLLING: '1' });
+  const second = await check({ ...start, ...update });
   assert.notEqual(second, first);
   const invalid = spawnSync(wrapper, ['--reload'], { ...options, env: { ...env, CHOKIDAR_USEPOLLING: 'oops' } });
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /CHOKIDAR_USEPOLLING must be a boolean/);
   assert.equal(owner(), second);
-  const off = { ...env, CHOKIDAR_USEPOLLING: 'off' };
+  const off = { ...env, CHOKIDAR_USEPOLLING: 'off', CHOKIDAR_INTERVAL: '', NO_COLOR: '',
+    CODEX_HUD_TOOL_DETAILS: '', CODEX_HUD_DETAILS: '', CODEX_HUD_LANG: '' };
   assert.match(execFileSync(wrapper, ['--reload', '--dry-run'], { ...options, env: off }), /watcher native/);
   assert.equal(owner(), second);
   execFileSync(wrapper, ['--reload'], { ...options, env: off });

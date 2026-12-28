@@ -24,9 +24,9 @@ panel_command() {
 }
 
 hud_binding() {
-    local key="$1" rows row command
+    local key="$1" rows="${2:-}" row command
     local prefix="^bind-key[[:space:]]+(-r[[:space:]]+)?-T[[:space:]]+prefix[[:space:]]+$key[[:space:]]+(.+)$"
-    rows=$(tmux list-keys -T prefix 2>/dev/null) || return 1
+    if [[ $# == 1 ]]; then rows=$(tmux -u list-keys -T prefix 2>/dev/null) || return 1; fi
     while IFS= read -r row; do
         [[ "$row" =~ $prefix ]] || continue
         command="$key:${BASH_REMATCH[2]}"
@@ -51,24 +51,41 @@ hud_binding() {
 has_statusline_viewer() {
     local prefix='^bind-key[[:space:]]+-T[[:space:]]+prefix[[:space:]]+S[[:space:]]+run-shell -C "display-popup -E -w [0-9]+% -h [0-9]+% (-T \\"[^"\\]*\\" )?'
     local suffix='\\"/[^"\\]*bin/codex-statusline --watch --pane #\{pane_id\}\\""$'
-    tmux -u list-keys -T prefix 2>/dev/null | grep -Eq "$prefix$suffix"
+    local rows="${1:-}"
+    if [[ $# == 0 ]]; then rows=$(tmux -u list-keys -T prefix 2>/dev/null) || return 1; fi
+    grep -Eq "$prefix$suffix" <<< "$rows"
 }
 
 # Show a shortcut only if this tmux server actually routes the key.
 save_panel_keys() {
-    local keys=""
-    if [[ "$(tmux display-message -p -t "$1" '#{prefix}')" == C-b ]]; then
-        if [[ "$(hud_binding H)" == hud ]]; then keys+=H; fi
-        if [[ "$(hud_binding S)" == hud ]] || has_statusline_viewer; then keys+=S; fi
+    local target="$1" keys="" rows id="" root prefix
+    if [[ "${2:-}" == refresh ]]; then
+        # A reattach may select a legacy session or another checkout. Only
+        # update this installation's live main pane, even if focus moved.
+        rows=$(tmux -u display-message -p -t "$target" '#{session_id}|#{@codex_hud_main_pane}|#{prefix}|#{@codex_hud_root}') || return 1
+        IFS='|' read -r id target prefix root <<< "$rows"
+        [[ "$id" =~ ^\$[0-9]+$ && "$target" =~ ^%[0-9]+$ && "$root" -ef "$HUD_DIR" ]] || return 0
+    else
+        prefix=$(tmux display-message -p -t "$target" '#{prefix}') || return 1
     fi
-    tmux set-option -q -t "$1" @codex_hud_keys "${keys:--}"
+    if [[ "$prefix" == C-b ]] && rows=$(tmux -u list-keys -T prefix 2>/dev/null); then
+        if [[ "$(hud_binding H "$rows")" == hud ]]; then keys+=H; fi
+        if [[ "$(hud_binding S "$rows")" == hud ]] || has_statusline_viewer "$rows"; then keys+=S; fi
+    fi
+    if [[ -n "$id" ]]; then
+        tmux if-shell -F -t "$target" "#{&&:#{==:#{session_id},$id},#{&&:#{==:#{@codex_hud_unmanaged},},$PANEL_GUARD}}" \
+            "set-option -q -t '$target' @codex_hud_keys '${keys:--}'"
+    else
+        tmux set-option -q -t "$target" @codex_hud_keys "${keys:--}"
+    fi
 }
 
 install_panel_bindings() {
-    local policy="$1" key state
+    local policy="$1" key state rows
     [[ "$policy" != 0 ]] || return 0
+    rows=$(tmux -u list-keys -T prefix 2>/dev/null) || return 1
     for key in H S; do
-        state=$(hud_binding "$key") || return 1
+        state=$(hud_binding "$key" "$rows") || return 1
         case "$state" in
             hud) continue ;;
             user) [[ "$policy" == 1 && "$key" == H ]] || continue ;;
@@ -76,7 +93,7 @@ install_panel_bindings() {
         esac
         tmux bind-key -T prefix "$key" if-shell -F "$PANEL_GUARD" "run-shell -C '$(panel_command "$key")'" "$PANEL_MISSING" || return 1
     done
-    if [[ "$(hud_binding N)" == legacy ]]; then
+    if [[ "$(hud_binding N "$rows")" == legacy ]]; then
         tmux unbind-key -T prefix N || return 1
     fi
 }

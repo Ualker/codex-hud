@@ -43,6 +43,91 @@ test('only the corresponding window can release an explicit exhaustion', () => {
   assert.equal(rateLimitAlertKind(hourly, later), null);
 });
 
+test('a missing reset cannot make an old named alert permanent or allow credits to extend it', () => {
+  for (const [type, minutes] of [['weekly', 10080], ['five_hour', 300]]) {
+    const until = now + minutes * 60000;
+    const alert = { limit_id: 'codex', rate_limit_reached_type: type };
+    const first = retainRateLimitWindows(null, alert, now);
+    const credits = { limit_id: 'premium', credits: { has_credits: true } };
+    const later = retainRateLimitWindows(first, credits, until - 1, now);
+    for (const limits of [first, later]) {
+      assert.equal(rateLimitAlertKind(limits, until - 1), 'reached');
+      assert.equal(rateLimitAlertKind(limits, until), null);
+    }
+    const expired = retainRateLimitWindows(later, credits, until, until - 1);
+    assert.equal(expired.rate_limit_reached_type, undefined);
+    assert.equal(rateLimitAlertKind(expired, until + 1), null);
+    const known = { ...first, primary: { window_minutes: minutes, used_percent: 100, resets_at: until / 1000 + 5 } };
+    assert.equal(rateLimitAlertKind(known, until + 1), 'reached', 'a real reset always takes precedence');
+    assert.equal(rateLimitAlertKind(known, until + 5000), null);
+    const sparse = retainRateLimitWindows({ ...alert,
+      secondary: { window_minutes: minutes, resets_at: primary.resets_at } }, credits, now + 1000, now);
+    assert.equal(rateLimitAlertKind(sparse, primary.resets_at * 1000), null,
+      'retain a known reset even when no percentage was reported');
+    const undated = retainRateLimitWindows({ ...alert, rate_limit_reached_type: 'primary',
+      primary: { window_minutes: minutes, used_percent: 100 } }, credits, now + 1000, now);
+    assert.equal(rateLimitAlertKind(undated, until), null, 'an undated slot still has a known maximum duration');
+  }
+});
+
+test('a named exhaustion survives independent windows and credit updates even without a window to copy', () => {
+  const weekly = { limit_id: 'codex', rate_limit_reached_type: 'weekly' };
+  const fiveHours = used => ({ limit_id: 'codex', primary: { ...primary, used_percent: used } });
+  const sevenDays = { window_minutes: 10080, used_percent: 3, resets_at: primary.resets_at + 60000 };
+  const credits = { limit_id: 'premium', credits: { has_credits: true } };
+  for (const initial of [undefined, fiveHours(15)]) {
+    let limits = retainRateLimitWindows(initial, weekly, now, now - 1000);
+    const updates = [credits, fiveHours(16), { ...credits, credits: { has_credits: false } }, fiveHours(17)];
+    for (const [i, update] of updates.entries()) {
+      limits = retainRateLimitWindows(limits, update, now + i + 1, now + i);
+      assert.equal(limits.limit_id, 'codex');
+      assert.equal(limits.rate_limit_reached_type, 'weekly');
+      assert.equal(limits.reachedObservedAtMs, now, 'a later unrelated event does not re-date an alert');
+      assert.equal(rateLimitAlertKind(limits, now + 10), 'reached');
+    }
+    assert.equal(rateLimitAlertKind(limits, primary.resets_at * 1000), 'reached');
+    assert.equal(rateLimitAlertKind(retainRateLimitWindows(limits, {
+      limit_id: 'other', primary: sevenDays,
+    }, now + 10, now + 4), now + 10), null, 'a different quota pool must never inherit the alert');
+    for (const slot of ['primary', 'secondary']) {
+      const cleared = retainRateLimitWindows(limits, { limit_id: 'codex', [slot]: sevenDays }, now + 10, now + 4);
+      assert.equal(rateLimitAlertKind(cleared, now + 10), null, 'a fresh weekly reading releases its own alert');
+    }
+  }
+});
+
+test('a retained alert and a late file with one window compare their own observation times', () => {
+  const weekly = { limit_id: 'codex', rate_limit_reached_type: 'weekly' };
+  const reading = { limit_id: 'codex', secondary: { ...primary, window_minutes: 10080, used_percent: 11 } };
+  const credit = { limit_id: 'premium', credits: { has_credits: true } };
+  const update = (limits, stamp) => retainRateLimitWindows(limits, credit, now + 1000, stamp);
+  const read = (earlier, stamp, later) => selectRateLimits(earlier, new Date(stamp),
+    { limits: later, observedAt: new Date(now + 1000) }).limits;
+  const retained = update(weekly, now);
+  assert.equal(rateLimitAlertKind(read(reading, now - 1, retained), now + 2000), 'reached');
+  assert.equal(rateLimitAlertKind(read(reading, now + 1, retained), now + 2000), null);
+  const stale = read(weekly, now, update(reading, now - 1));
+  assert.equal(rateLimitAlertKind(stale, now + 2000), 'reached');
+  assert.equal(rateLimitAlertKind(stale, primary.resets_at * 1000), null);
+  assert.equal(rateLimitAlertKind(read(weekly, now, update(reading, now + 1)), now + 2000), null);
+});
+
+test('account spend controls require an explicit recovery and expire independently from windows', () => {
+  const spend = { ...hourly, spend_control_reached: true };
+  const credit = { limit_id: 'premium', credits: { has_credits: true }, spend_control_reached: null };
+  const partial = retainRateLimitWindows(spend, credit, now + 1, now);
+  assert.equal(rateLimitAlertKind(partial, primary.resets_at * 1000), 'reached');
+  const cleared = retainRateLimitWindows(partial, { limit_id: 'codex', spend_control_reached: false }, now + 2, now + 1);
+  assert.equal(rateLimitAlertKind(cleared, now + 2), 'reached', 'the five-hour alert remains independent');
+  assert.equal(rateLimitAlertKind(cleared, primary.resets_at * 1000), null);
+  const lifted = { limit_id: 'codex', spend_control_reached: false };
+  const staleBlock = retainRateLimitWindows(spend, credit, now + 3, now);
+  const staleRecovery = retainRateLimitWindows(lifted, credit, now + 3, now);
+  assert.equal(retainRateLimitWindows(lifted, staleBlock, now + 3, now + 1).spend_control_reached, false,
+    'a credit-only update in another file cannot revive a released spending control');
+  assert.equal(retainRateLimitWindows(spend, staleRecovery, now + 3, now + 1).spend_control_reached, true);
+});
+
 test('merging a stale borrowed window cannot revive an old alert over a newer healthy reading', () => {
   const credit = retainRateLimitWindows(hourly, { limit_id: 'premium', credits: { has_credits: true } }, now, now - 90000);
   const healthy = { limit_id: 'codex', primary: { ...primary, used_percent: 5 } };

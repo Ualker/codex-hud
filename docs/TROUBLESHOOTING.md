@@ -16,6 +16,10 @@ To save a report, use `codex-hud --doctor --share > hud-summary.json`. The repor
 
 使用 `codex-hud --doctor --share > hud-summary.json` 在本地保存汇总。文件保留平台、版本和构建摘要、会话与采集器状态计数、资源和耗时统计。分享前请检查内容。没有样本时不要把缺失的指标当成零。旧构建不支持 `--share` 时，先更新构建再导出。
 
+Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json Train=train.json`. Add `--json` for machine-readable totals. The names you choose are printed. The script compares 12-digit build prefixes and keeps missing measurements separate from zero.
+
+多环境汇总可用 `node scripts/health-summary.mjs Mac=mac.json Train=train.json`，加 `--json` 可导出结构化结果。脚本只读取本地报告，显示指定的别名、构建前 12 位和汇总指标。完整的 `--json` 报告含私有信息，跨机器收集请用 `--share`。
+
 ## Symptoms / 常见现象
 
 | Symptom | First action | 首先检查 |
@@ -33,7 +37,16 @@ To save a report, use `codex-hud --doctor --share > hud-summary.json`. The repor
 | `B` is empty | It lists this client’s live destinations from the last 24 hours. A detached or replaced client starts a new history. | 只列出这个客户端最近 24 小时内访问且仍在线的目标。断开重连后历史分开保存。 |
 | Approval time seems short | Timing starts on the first confirmed pane prompt. A cold read cannot recover earlier waits. | 从实际观察到提示时开始计时，重开 HUD 无法补回此前的等待。 |
 | Two HUDs in a previous session | Check `--list` for `legacy split`. Preview `--migrate --target SESSION --dry-run` from another terminal. Keep the prompt empty and run again without `--dry-run`. | `legacy split` 表示旧布局。另开终端用 `--migrate --target SESSION --dry-run` 预检，确认输入框为空后去掉 `--dry-run` 执行。 |
-| A migrated client lost its HUD after opening the session list | With an empty prompt, repeat `--migrate --target SESSION` to restore its native footer in place. | 原地迁移的进程在浏览会话后若恢复默认底栏，保持输入框为空，再用 `--migrate --target SESSION` 刷新底栏。 |
+| Default footer after `/resume` or `/new` | Check `--list` and `--doctor`. A migrated window can show temporary tmux usage. Follow the [recovery steps](CONFIGURATION.md#one-way-migration--单向迁移). | 旧窗口回退后，先让输入框保持为空。若需恢复完整底栏，在另一终端预检 `codex-hud --migrate --target SESSION --dry-run`，核对后去掉 `--dry-run` 执行 |
+| Boxes or missing icons over SSH | Press `v` in the panel and cycle `i`. Use `CODEX_HUD_ICONS=ascii codex-hud --reload --target SESSION` if standard Unicode is missing too. | 字形取决于本地终端字体。默认模式不使用私用区字形，装好 Nerd Font 后才选 `nerd`。独立内嵌底栏需要下次启动才会应用更改 |
+
+`footer-default` means the default Codex footer was observed, even if temporary usage is visible. `footer-failed` means Codex could not render a complete HUD. `footer-outdated` means a recent request reached an older provider. Menus, selections, drafts and unrecognized screens can yield `unknown`. A successful provider probe alone cannot confirm visibility.
+
+`footer-default` 表示 Codex 已回到默认底栏，临时用量可同时显示。`footer-failed` 表示 HUD 显示失败或不完整。`footer-outdated` 表示最近一次请求来自其他构建。菜单、选区、草稿和无法识别的界面可能显示 `unknown`。先回到空输入框，再用 `--doctor --strict` 验收。
+
+`--kill` ends the entire selected session including Codex. Unverified targets are refused. To change the HUD on a running process, use the reload or recovery steps above.
+
+`--kill` 会结束整个目标会话及其中的 Codex，归属不明时会拒绝。保留进程时请使用重载或上面的恢复命令。
 
 ## A reload failed / 重载失败
 

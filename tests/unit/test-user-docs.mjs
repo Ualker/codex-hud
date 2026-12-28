@@ -2,15 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { settingKeys } from '../../dist/observer/settings.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
-const options = read('src/observer/settings.ts').match(/^const keys = \[([\s\S]*?)\] as const;/m);
-assert.ok(options);
 const settings = read('docs/CONFIGURATION.md');
-const names = [...options[1].matchAll(/'([A-Z_]+)'/g)].map(match => match[1]);
-assert.ok(names.includes('CODEX_HOME') && names.includes('CHOKIDAR_USEPOLLING'));
-for (const name of names) {
+assert.ok(settingKeys.has('CODEX_HOME') && settingKeys.has('CHOKIDAR_USEPOLLING') && settingKeys.has('CODEX_HUD_ICONS'));
+for (const name of settingKeys) {
   assert.ok(settings.includes('| `' + name + '` |'), 'Missing environment variable ' + name);
 }
 

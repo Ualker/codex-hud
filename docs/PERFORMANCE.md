@@ -2,9 +2,50 @@
 
 `codex-hud --doctor --share` 在本机输出固定字段的汇总，包含工作、近期活动、深度空闲三组样本，渲染器与已回收子进程累计 CPU、当前 SQLite 线程计数及 CPU、同步输入、刷新原因、跳过的帧和最近 60 秒采集定时器最大延迟。线程 CPU 已计入进程 CPU。采样数为零表示无法测量。`--doctor --watch 30` 可查看同一进程的区间变化。详见[运行机制](RUNTIME.md)。
 
-可将两次相同参数、相同 Node 版本的 `scripts/benchmark-hud.mjs` 标准输出分别保存为 JSON，执行 `node scripts/benchmark-delta.mjs before.json after.json` 查看变化。比较时固定负载并重复多轮。CI 只展示单次结果，不用墙钟时间作通过条件。
+## 原生底栏与观察进程
 
-运行 `npm run bench`。直接执行 `node scripts/benchmark-hud.mjs --build /absolute/path/dist --iterations 1000 --file-mib 32` 可对比独立构建。仅生成临时日志，不连接用户 tmux 或 Codex 服务；结束后删除临时文件。输出 JSON 包含每帧耗时、CPU、RSS、stdout 写入次数、子进程调用次数，以及四个长日志读取器的冷读、未变化复读和事件循环延迟。`logs` 衡量四个会话解析器并发读取的总耗时，`agents` 单独衡量一个子代理收集器对同一份根日志的冷读和复读。两项分别执行，不能直接相加当作界面延迟。
+`npm run bench:runtime` 默认依次启动 1、5、20 个真实的 `--observe` 进程，每组共用一个 stdio MCP 服务。保留真实的 tmux、Git、SQLite、文件监听和面板通信，使用临时 HOME、私有 tmux 服务、合成的命令行进程身份和会话记录。无需 Codex 账号。成功后清理临时目录，失败时打印诊断目录并保留最近的进程指标和有界输出。
+
+```bash
+# 快速核验启动、切换、面板首帧和空闲唤醒
+npm run bench:runtime -- --instances 1 --seconds 5 --history-mib 1 --idle-seconds 2
+# 共享服务重连与后台写入
+npm run bench:runtime -- --instances 5,20 --active 1 --reconnect --background-logs --child-cpu
+# 长对话切换。原生模式会额外建立一份同目录的旧会话
+npm run bench:runtime -- --instances 1 --history-mib 500 --seconds 8
+# 真实的十分钟深度空闲及唤醒
+npm run bench:runtime -- --instances 5 --active 1 --idle-seconds 650 --wake-seconds 8
+```
+
+运行时基准 v6 的默认模式是 `--mode native`。先让模拟客户端发送真实的 `resources/read` 请求，再在同一条连接上写入指向旧会话的 `thread/resume` 事件，不修改目标 JSONL。任一响应缺少当前模型或 CTX、串用其他线程的首字延迟、绑定到错误进程或日志、SQLite 查询失败，都会使基准失败。每个客户端的面板仅在专门的测量阶段打开一次。
+
+| JSON 字段 | 如何解读 |
+|---|---|
+| `runs[].footer.startup`、`switch`、`wake` | `firstResponseMs` 表示收到第一帧的耗时，`routedMs` 表示所有目标都出现了对应项目和总览快捷键，`completeMs` 还需各自日志的 TTFT，唤醒时需新回合的计划进度。每隔约 50 ms 重试未完成目标，`unroutedFrames` 计缺少路由的帧，`incompleteFrames` 也包含仍在等历史的帧。 |
+| `runs[].footer.active` | 活跃期一批请求共用一条 stdio 连接，报告每帧从发出该批到收到该帧的中位数及 P95。队列等待计入响应时间。 |
+| `runs[].metrics[].panelOpenMs` | 从连接观察器的面板 socket 到收到对应标签页及项目信息的时间。忽略提前到达的鼠标模式控制序列。 |
+| `runs[].phases` | 各阶段的观察器 CPU、RSS、子进程、SQLite、面板输出字节和重绘行数。每个阶段的 `provider` 单独计算 MCP 的开销。默认要求面板关闭期间重绘和重复帧均为零。 |
+| `runs[].cpuMs`、`rssSumMiB`、`provider` | 观察器进程合计与共享 MCP 进程分开报告。RSS 含共享页，CPU 含进程内线程。追加 `--child-cpu` 可在 macOS 和 Linux 上用 Python 3 采样已回收子进程的 CPU。 |
+
+首帧从启动观察器及 MCP、写入切换事件或追加唤醒记录时开始计时。数据含测量脚本预加载和 IPC 开销，未覆盖 Codex 的会话选择器、终端绘制、网络及详情文件发布。正常的空闲阶段不再追加会话记录或发出底栏请求，`--background-logs` 仍会写无关事件。原生模式默认活跃 12 秒、空闲 5 秒、唤醒超时 8 秒。每份历史默认 8 MiB，可选 1 至 512 MiB，大文件优先用单实例。
+
+专测面板时，`--mode single` 保持所有当前会话页打开，`--mode overview` 保持所有总览页打开，`--mode mixed` 只把最后一个面板切到总览。这组测试直接接收面板 socket 的增量输出，不运行 MCP，默认仅测活跃阶段。其他参数见[并发与重连](#并发与重连)。
+
+## 离线组件对照
+
+`npm run bench` 使用固定数据和临时日志。离线基准 v2 的 `native` 覆盖 48、80、114、139 列终端，分别测工作和空闲时生成及序列化底栏 UI 树的开销。`render` 测 140 列终端下 12、24、38 行的当前页和总览页。相同帧只向虚拟面板写一次。`logs` 计四个会话解析器并发读到文件末尾及无变化复读的总耗时，`agents` 单独测一个子代理收集器读取同一份根日志。两组分开运行，文件系统可能已有缓存。
+
+使用同一基准脚本、Node 版本和参数分别测量两份已构建的代码。比较时固定负载，多轮交错运行。CI 单次结果只作参考。
+
+```bash
+node scripts/benchmark-hud.mjs --build /absolute/path/dist --iterations 1000 --file-mib 32 > before.json
+node scripts/benchmark-hud.mjs --iterations 1000 --file-mib 32 > after.json
+node scripts/benchmark-delta.mjs before.json after.json
+```
+
+## 2026-09-26 分屏版渲染基准
+
+以下按日期保留历史测量。旧版分屏直接写 stdout，无法用其结果推算原生底栏和默认关闭的面板开销。
 
 2026-09-26 本机 Node v24.21.0，同一 fixture、140 列、每场景 1000 次，原提交 `c4e0697` 对比当前修复。原提交在临时目录构建，未切换或修改工作区。
 
@@ -232,7 +273,7 @@ node scripts/benchmark-runtime.mjs --instances 5 --seconds 8 --history-mib 8 --i
 
 ## 并发与重连
 
-2026-12-13，运行基准升级至 fixture v5。默认仍为 1、5、20 个总览 HUD。下列命令在已安装依赖的 checkout 内运行。
+2026-12-13 的运行基准 v5 默认启动 1、5、20 个总览 HUD。下列参数仍可用于[原生观察器](#原生底栏与观察进程)的面板场景。
 
 ```bash
 npm run bench:runtime -- --instances 7,8 --mode single --concurrent-start --active 1 --background-logs --seconds 8 --idle-seconds 8 --wake-seconds 8
@@ -240,11 +281,11 @@ npm run bench:runtime -- --instances 8 --mode mixed --reconnect --active 1 --bac
 npm run bench:runtime -- --instances 8 --mode single --concurrent-start --active 1 --background-logs --seconds 8 --idle-seconds 645 --wake-seconds 8
 ```
 
-- `--mode single` 用于单会话，`mixed` 把最后一个 HUD 改成总览。`--active 1` 只给第一个任务追加事件，`0` 可测完全静默，默认为 `all`。`--background-logs` 在活跃期和空闲期每秒向同一个日志库写入一条无关记录。
+- `--active 1` 只给第一个任务追加事件，`0` 表示活跃阶段无追加，默认为 `all`。`--background-logs` 在活跃期和空闲期每秒向同一个日志库写入一条无关记录。
 - `--concurrent-start` 先准备全部会话再同时启动 HUD。`--daemon` 使用共享服务端。`--reconnect` 会替换服务端进程并按逆序分配新连接号，两种服务端模式都会并发启动。
 - `--history-mib` 设置每个会话的 JSONL 历史大小。`--history-rows` 另向共享的 SQLite 日志库预填 0 至 500,000 行无关记录，默认 0。用超过 2,048 行的库和 `--daemon` 测量历史回查，检查 `phases.startup.processHistory.scans` 确认实际执行了查询。
 - 私有 tmux 中的模拟客户和服务端使用真实 Node 进程，只有基准中的 HUD 会在 `ps` 输出中看到模拟身份。使用隔离的 HOME、合成 WAL 数据库和会话文件。启动、重连和唤醒后逐个核验 HUD 进程、TUI 进程、连接、线程和日志路径。全程无需调用 Codex。
-- `runs[].phases` 分别统计启动、活跃、重连、空闲。`sqlStatements` 计原生语句，`sqlAccess` 计两种后端的访问，`sqlFailures` 计两种后端及 Worker 故障。CLI 调用次数见 `subprocesses.sqlite3`。`processHistory`、`ledgerTail` 区分整段历史、增量、共享命中和裁剪后的补读。`probes.rolloutPaint` 统计监听器收到变更到下一次渲染的耗时。
+- `sqlStatements` 计原生语句，`sqlAccess` 计两种后端的访问，`sqlFailures` 计两种后端及 Worker 故障。CLI 调用次数见 `subprocesses.sqlite3`。`processHistory`、`ledgerTail` 区分整段历史、增量、共享命中和裁剪后的补读。`probes.rolloutPaint` 统计监听器收到变更到观察器处理对应帧的耗时。面板关闭时该指标只反映内部更新。
 - 每 500 毫秒采峰值，每 5 秒保留一个资源样本。`sqliteWorker.activeEnd` 是阶段末的活跃 Worker 数，`lastMinuteActive / lastMinuteSamples` 表示该阶段最后至多 60 秒内活跃的样本比例，短阶段可能没有样本。阶段结束和正常退出才写完整历史。运行失败时保留最近快照和退出信息。
 - `--idle-seconds` 至少 630 秒时会验证所有 HUD 都进入深度空闲。`--wake-seconds` 是唤醒超时上限。观察从追加新回合到全部 HUD 显示自身活动的时间，每 50 ms 检查一次画面。
 

@@ -14,7 +14,7 @@ import { observerMatches } from '../../dist/utils/diagnostics-contract.js';
 import { LineEditor } from '../../dist/ui/line-editor.js';
 import { createTerminalReader } from '../../dist/ui/terminal-input.js';
 import { interpretMouseInput } from '../../dist/utils/mouse-input.js';
-import { remainingBar, stripAnsi } from '../../dist/render/colors.js';
+import { contextBar, quotaRemaining, stripAnsi, usagePressure } from '../../dist/render/colors.js';
 import { renderHud } from '../../dist/render/header.js';
 import { renderInspection } from '../../dist/render/inspection.js';
 import { renderOverviewLayout } from '../../dist/render/overview.js';
@@ -166,14 +166,17 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
   assert.deepEqual(pastes, []);
 }
 
-// 7. Mouse SGR modified wheel & remainingBar sliver & plan/inspection/overview rendering
+// 7. Mouse SGR modified wheel & context gauge limits & plan/inspection/overview rendering
 {
   assert.equal(interpretMouseInput('\x1b[<68;10;2M', () => null).wheel, -1, 'Shift+WheelUp maps to wheel up');
   assert.equal(interpretMouseInput('\x1b[<69;10;2M', () => null).wheel, 1, 'Shift+WheelDown maps to wheel down');
 
-  const sliver = stripAnsi(remainingBar(99, 10));
-  assert.ok(sliver.startsWith('▄') || sliver.startsWith('=') || sliver.startsWith('▌'), `1% remaining shows non-empty sliver, got: ${sliver}`);
-  assert.equal(stripAnsi(remainingBar(100, 10)), '▁'.repeat(10));
+  assert.equal(stripAnsi(contextBar(0, 10)), '▁'.repeat(10));
+  assert.equal(stripAnsi(contextBar(1, 10)), '▄' + '▁'.repeat(9));
+  assert.equal(stripAnsi(contextBar(99, 10)), '█'.repeat(9) + '▄');
+  assert.equal(stripAnsi(contextBar(100, 10)), '█'.repeat(10));
+  assert.deepEqual([74, 75, 89, 90].map(usagePressure), ['normal', 'warning', 'warning', 'danger']);
+  assert.deepEqual([74.5, 74.51, 89.5, 89.51].map(quotaRemaining), [26, 25, 11, 10]);
 
   const planRows = renderHud({
     config: {}, git: { isGitRepo: false }, project: { cwd: '/tmp/prj', projectName: 'prj' },

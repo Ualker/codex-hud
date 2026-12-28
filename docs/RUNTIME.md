@@ -10,6 +10,8 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 - `binding.evidence` distinguishes a direct TUI connect line (`connect-line`), a unique resume after restart (`reconnect`), a process-time match (`startup-timing`) and an unavailable start time (`unverified-start`). A later conflicting resume can revoke a match. Reconnect history advances up to five pages of 2,000 records per refresh. The cursor survives refreshes and the HUD reports catch-up until it reaches the watermark.
 - The foreground CLI keeps its tmux pane. A new session starts the supervisor from the pane shell. For an existing split, `--migrate` starts a background job on that exact tmux server. The supervisor and main shell must both be children of that server. The pane registration and the observer must agree on the job token. Both launches run the same observer, which must confirm the original thread or ready prompt after reload.
+- A shared provider routes only to one verified client generation for the requested thread. An embedded observer or a duplicate match cannot supply per-pane styling or activity. The provider gets a bounded summary of counts, active agent labels, plan progress and timing over the observer's private channel. The Codex snapshot renders immediately. A cold binding has up to five seconds to settle before the independent reader takes over. The fallback reads only the requested thread.
+- The observer records the last matching frame request and its provider build. Probes and panel visits do not count. A migrated client with a silent provider can check the bottom ten rows of a stable pane at most once every three seconds. Detection requires a recognizable empty prompt. Screen text stays out of diagnostics. After a detected reset, the observer waits until the bound log cursor includes an event written by the same daemon after the composer returned. It inspects at most 512 recent row IDs. This also covers delayed SQLite batches and cancellation without a thread change. Only a verified owner may install or release the temporary tmux format. See [migration](CONFIGURATION.md#one-way-migration--单向迁移).
 - A large agent scan (at least 8 MiB unread) validates every committed JSONL line in a worker. Only tracking evidence crosses back into the renderer. A damaged root withdraws active rows and counts while the collector retries. A reopened long history restores recorded command failures even when a later outer call reports completion.
 - Overview scheduling preserves in-progress cursors, rotates changed logs and limits parser residency. A TTY receives a full repaint after resize and changed rows between resizes. Pipe consumers receive whole frames. Project health allows for the five-minute deep-idle interval. Quota freshness starts at the beginning of a scheduled scan.
 - `--doctor --share` includes only aggregate counters, fixed probe names and version fields. No raw diagnostics are copied. Keep detailed JSON reports local. See [Troubleshooting](TROUBLESHOOTING.md) and [Configuration](CONFIGURATION.md).
@@ -58,13 +60,15 @@ The first successful attach starts the CLI and the observer. A failed attach can
 
 The tmux prefix followed by H or S opens the lightweight client on the requesting terminal. The observer owns the view, input parser and state. Its private socket has a unique generation in a user-owned directory. A second client can see a busy notice but cannot send input to the open view. Closing the popup releases the view, search, selection and peer subscriptions. Panel commands with multiple attached clients require the keyboard shortcut. Existing personal bindings always take priority in automatic mode.
 
-`--reload --all-dirs` scopes work to this checkout, Codex data namespace and tmux server. It restores the saved working directory, Node, PATH and observer settings. Explicit targets use the caller's Node, PATH and display options. `--dry-run` reports preflight state without changing the build or running processes. `--outdated` requires a proven build difference. A cross-directory sweep skips old split sessions and foreign installations. A failed native target still makes the batch fail after trying the remaining sessions. `--reload-native` separately verifies the shared MCP provider per thread. See [configuration](CONFIGURATION.md) for upgrade and fallback behavior.
+`--reload --all-dirs` scopes work to this checkout, Codex data namespace and tmux server. It restores the saved working directory, Node, PATH and observer settings. Targeted and same-directory reloads use the caller's Node and PATH, retaining each window's omitted display settings and polling interval. `--dry-run` reports preflight state without changing the build or running processes. `--outdated` requires a proven build difference. A cross-directory sweep skips old split sessions and foreign installations. A failed native target still makes the batch fail after trying the remaining sessions. `--reload-native` separately verifies the shared MCP provider per thread. See [configuration](CONFIGURATION.md) for upgrade and fallback behavior.
 
 `npm run build` records input and output fingerprints in `dist/.codex-hud-build.json`. Keep this file when moving `dist`. Startup checks the source, configuration, package files and emitted artifacts. Fast-forwarding a staged upgrade can change file timestamps without invalidating its build. `--list`, `--reload`, `--doctor` and the update reminder compare runtime code and the dependency lock. Identical code with different timestamps or declaration files does not require a reload.
 
 The first completed binding check publishes diagnostics promptly, followed by the normal ten-second interval. `--doctor --json` reports `diagnosticsAgeMs` and `diagnosticsStatus`. A report older than 30 seconds is stale. For new renderers the pane PID must match the renderer or its supervisor. A missing, dead, replaced or unverified owner cannot certify a fresh HUD.
 
 In JSON, `hud.buildPending` reports whether the source needs a build. `hud.buildId` identifies the installed code, even while source edits are pending. The `summary` aggregates fresh snapshots. Each pane has a `buildStatus`. Runtime fields include `binding.lastChange` (time and evidence source), `cadence.idleReason`, `resources` (RSS, SQLite worker and subscription counts), `probes.psTable`, `probes.psStart` and native `sqlite.slowQueries` categories. `probes.ps` already includes both ps subtypes. The first snapshot and attention changes publish outside the periodic interval.
+
+`panes[].footer` identifies the launch type, provider, visible footer, temporary usage and age of the most recent real request. A build observation expires after 30 seconds. Strict mode flags a recognized default, failed or recently outdated footer. A menu or draft can leave visibility unknown. `--share` exports aggregate counts. `--watch` skips screen captures.
 
 `--doctor --strict [--json]` verifies the current checkout and Codex data scope on the current tmux server, across project directories. It checks installed dependencies, the build, required executables and SQLite backend, the registered main pane, observer ownership or an existing split renderer, fresh diagnostics, published binding and exclusive process or connection identities. The Codex check looks for a usable executable on PATH and makes no authenticated call. A ready prompt is allowed, as are independent clients on the same thread. A missing process table, an unverified renderer, two consecutive unresolved reads of the same database, no matching HUD or another failed check returns 1. The JSON result adds `strict.ok`, `strict.checked`, `strict.processScan` and `strict.issues` with machine-readable codes. The ordinary `panes` and `summary` retain their original scope. Plain `--doctor --json` returns 0 when a report is produced.
 
@@ -82,7 +86,7 @@ Clicking the `[me]` row or pressing `Enter` on it opens single view in the same 
 
 `b` returns to the previous live session. `B` shows the client’s recent destinations (up to eight, less than 24 hours old). A confirmed search keeps its session and pane identity. Navigation verifies the source client and destination before switching. If a pane disappears, choose again. `z` is temporary and clears on entering overview or restarting the renderer.
 
-In single view `f` opens a temporary list of other live HUDs that need attention. Dismiss it to restore the normal search, selection and filter. The normal overview’s `f` includes log-only issues. `u` filters unread rows, `m` toggles a mark and `n/N` cycle through actionable rows within the current filter and search. The receipt limit applies after merging previous records. Manual marks and unread completions take priority over working and read rows.
+In a managed popup `f` toggles the list of other live HUDs needing attention. Dismiss it to restore the normal search, selection and filter. In Overview, `n/N` also see log-only issues. The older standalone overview uses `f` for all issues. `u` filters unread rows, `m` toggles a mark and `n/N` cycle through actionable rows within the current filter and search. The receipt limit applies after merging previous records. Manual marks and unread completions take priority over working and read rows.
 
 A TUI's in-process evidence is scoped to its PID and birth time when available. Discovery retries while the daemon is still starting. A startup time match cannot take a connection with a known or disputed owner. A malformed tool input increments the invalid-record count and parsing continues. A new turn retires unfinished calls, and completion items identified as belonging to an earlier turn cannot complete the new turn's calls.
 
@@ -142,7 +146,7 @@ A local install or sync preserves files tracked under `node_modules` or `dist` w
 
 Unexpected global exceptions stop the observer. Its supervisor makes up to three attempts per crash burst, with increasing delays. Codex stays running. Ordinary exits and startup configuration errors stay stopped. Uninstall removes owned aliases and verified management markers while keeping foreground programs. Alias recovery checks the source path and preserves newer or multiline declarations and incomplete backups for review.
 
-The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and four concurrent long-log readers. `npm run bench:runtime` also exercises 1/5/20 full HUD processes, process binding, SQLite, tmux, Git, watchers and continuous log appends. Use `--mode single` or `--mode mixed` for individual views or one overview with the remaining HUDs in single view. `--active 1 --background-logs` adds one busy peer and unrelated log traffic. `--reconnect` replaces a simulated daemon and renumbers its connections. Supported tmux tests and runtime benchmarks use private servers or substitutes. Legacy manual tmux/install entry points are retired. Runtime benchmarks clean up on success; failures retain per-HUD metrics, bounded stdout/stderr and exit details, and print their diagnostics directory.
+The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and four concurrent long-log readers. `npm run bench:runtime` defaults to 1/5/20 native observers, one shared MCP provider per run, private tmux, synthetic Codex connections and real SQLite, Git and file watchers. It measures startup, thread switches, panel opening, steady reads, idle and wake. `--mode single`, `--mode mixed` and `--mode overview` exercise the standalone renderer. `--active 1 --background-logs` adds one busy client and unrelated log traffic. `--reconnect` replaces the simulated daemon and renumbers its connections. Failed runs retain bounded logs and measurements in the printed directory.
 
 ## 中文
 
@@ -150,6 +154,8 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 - `binding.evidence` 分为终端直接连接记录（`connect-line`）、重启后的唯一恢复记录（`reconnect`）、启动时间推测（`startup-timing`）和启动时间不可用（`unverified-start`）。后续出现矛盾时会撤销推导的匹配。每轮最多读取 5 页重连历史，每页 2,000 条，保留游标，追赶期间显示等待状态。
 - Codex 保留原主窗格。新会话由窗格 shell 启动监督进程。对已运行的旧分屏，`--migrate` 让同一 tmux 服务在后台启动监督进程。此时主窗格 shell 和监督进程都须由该服务直接启动，窗格登记的任务标识须与观察进程报告的一致。两种启动方式共用同一观察进程实现。重载后须重新确认原线程或就绪状态。
+- 共享底栏只接受能唯一确认的线程和客户端进程。内嵌客户端或歧义目标不会提供窗格样式或活动数据。底栏先绘制 Codex 快照，再从观察进程的私有通道获取计数、活跃子代理标签、计划进度和时间。冷启动时给归属确认和历史读取最多 5 秒，失效时仅独立读取目标线程。
+- 观察进程记录最近一次匹配的真实底栏请求和服务构建。探针、面板访问均不计入。已迁移窗口收不到底栏请求时，最多每 3 秒检查一次尺寸稳定的窗格底部 10 行，只有识别出空输入框才判断回退。屏幕文字不写入诊断。回退后，观察进程检查已处理范围内最近 512 个日志行号，确认同一 daemon 在输入框恢复后产生的事件已落库，再显示 CTX。这能区分日志延迟和取消切换后线程不变的情况。临时 tmux 格式的设置和撤下均核验所有权，详见[迁移](CONFIGURATION.md#one-way-migration--单向迁移)。
 - 未读部分达到 8 MiB 时，子代理扫描在后台线程逐行验证完整 JSONL 记录，只把跟踪所需的证据交给渲染进程。根日志损坏时撤下活跃行和计数，修复后自动重试。重开长日志会恢复已有的命令失败记录，外层脚本结束也不会覆盖退出码。
 - 总览保留仍在追赶的解析进度，轮换处理发生变化的文件。终端在尺寸变化后完整绘制，平时仅更新变化的行。管道输出保持完整画面。项目扫描告警考虑 5 分钟的深度空闲间隔，额度刷新从采集开始时计时。
 - `--doctor --share` 只导出汇总计数、固定探针数据和版本字段，逐窗格详情保留在本地。参见[排障](TROUBLESHOOTING.md)和[配置](CONFIGURATION.md)。
@@ -198,13 +204,15 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 在目标终端按 tmux 前缀键，再按 H 或 S 打开弹窗。观察进程管理视图、输入和状态。每次启动都在仅当前用户可访问的目录创建独立的私有套接字。第二个客户端可以看到占用提示，不能操作已经打开的面板。关闭面板会释放视图、搜索、选择及其他会话的文件订阅。多个终端连接同一会话时，用目标终端的快捷键打开。默认保留用户自己的绑定。
 
-`--reload --all-dirs` 限定在当前安装、Codex 数据范围和 tmux 服务，沿用各自保存的目录、Node、PATH 和观察进程设置。指定目标则使用调用方的 Node、PATH 和显示选项。`--dry-run` 预检时不构建、不替换进程。`--outdated` 只处理确认过期的构建。跨目录批量重载跳过旧分屏和其他安装，单项失败仍会继续尝试剩余目标并最终返回失败。`--reload-native` 独立核验共享底栏服务，逐个检查线程的构建。升级和回退方式见[配置](CONFIGURATION.md)。
+`--reload --all-dirs` 限定在当前安装、Codex 数据范围和 tmux 服务，沿用各自保存的目录、Node、PATH 和观察进程设置。定向和同目录重载使用调用方的 Node、PATH，保留各窗口未显式覆盖的显示偏好和轮询间隔。`--dry-run` 预检时不构建、不替换进程。`--outdated` 只处理确认过期的构建。跨目录批量重载跳过旧分屏和其他安装，单项失败仍会继续尝试剩余目标并最终返回失败。`--reload-native` 独立核验共享底栏服务，逐个检查线程的构建。升级和回退方式见[配置](CONFIGURATION.md)。
 
 `npm run build` 把输入和产物指纹写入 `dist/.codex-hud-build.json`。复制 `dist` 时要包含此文件。启动时核对源码、配置、包清单、锁文件和实际产物，暂存升级快进后即使源码时间变新也能直接复用。`--list`、`--reload`、`--doctor` 和更新提醒都按运行代码及依赖锁文件判断版本。只有时间或类型声明变化时，无需重载。
 
 首次完成绑定检查后会立即补发诊断，之后按约十秒的间隔发布。`--doctor --json` 用 `diagnosticsAgeMs` 和 `diagnosticsStatus` 表示诊断时间与状态。超过 30 秒的样本视为过期。新版渲染器还会核对 pane 的 PID 是否与渲染器或其父进程相符，避免把替换前的记录当作当前状态。
 
 `hud.buildPending` 表示源码是否待构建，`hud.buildId` 标识磁盘上现有的运行代码。`summary` 只汇总有效期内且归属可信的诊断，`buildStatus` 标识各 pane 的构建状态。运行时新增 `binding.lastChange`（时间与绑定依据）、`cadence.idleReason`、`resources`（RSS、SQLite Worker、订阅目标数量）、`probes.psTable`、`probes.psStart` 和原生 `sqlite.slowQueries` 分类计数。`probes.ps` 已包含两类子计数，不应重复相加。首次检查和待处理状态改变时会提前发布。
+
+`panes[].footer` 分别报告启动方式、底栏服务、实际可见样式、临时用量和最近真实请求时间。构建观测超过 30 秒后失效。严格模式报告已识别的默认底栏、显示失败和近期过期构建，菜单或草稿状态下可能无法判断。`--share` 只汇总计数，`--watch` 不抓取屏幕。
 
 `--doctor --strict [--json]` 遍历当前 tmux 服务器上属于本安装目录和 Codex 数据范围的所有项目。验收项包括依赖、构建、可执行文件、SQLite 后端、主窗格与 HUD 窗格、渲染进程归属、诊断时效、绑定公告及进程和连接的唯一性。Codex 只检查 PATH 中的可执行文件，不发起带身份的请求。等待首条消息的就绪会话、各自独立连接同一线程的客户端都可以通过。无法读取进程表、无法核验渲染器、同一数据库连续两次访问失败且尚未恢复、没有匹配的 HUD 或其他检查失败时返回 1。JSON 新增 `strict.ok`、`strict.checked`、`strict.processScan` 和带错误码的 `strict.issues`。`panes`、`summary` 保持普通报告的统计范围。普通 `--doctor --json` 成功输出报告时仍返回 0。
 
@@ -222,7 +230,7 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 `b` 返回上一在线会话，`B` 列出本客户端最近 24 小时内访问的在线目标，最多 8 条。搜索确认后保留目标会话和窗格身份，跳转前核对来源客户端和目标，失效时要求重新选择。`z` 专注状态不写入偏好，进入总览或重载后自动清除。
 
-单会话按 `f` 临时查看其他需要处理的在线 HUD，退出后恢复普通总览的搜索、选中项和筛选。普通总览的 `f` 仍包含只有日志的待处理项。`u` 只看未读，`m` 切换读状态，`n/N` 在当前搜索和筛选范围内循环选择下一项或上一项待处理会话。先合并历史回执再限制数量，优先保留手动标记和新完成的未读项。
+在托管面板按 `f` 临时查看其他需要处理的在线 HUD，退出后恢复普通总览的搜索、选中项和筛选。总览中的 `n/N` 也会检查只有日志的待办。旧独立总览的 `f` 显示全部待办。`u` 只看未读，`m` 切换读状态，`n/N` 在当前搜索和筛选范围内循环选择下一项或上一项待处理会话。先合并历史回执再限制数量，优先保留手动标记和新完成的未读项。
 
 能获取进程启动时间时，进程内服务端的证据同时按 TUI 的 PID 和启动时间筛选。daemon 尚未出现时继续探测。启动时间近似匹配无法抢占归属已确认或存在冲突的连接。工具输入格式异常会计入坏记录并继续解析。新回合开始时清理上一轮未结束的调用，带旧回合 ID 的完成事件不会结束本轮调用。
 
@@ -287,8 +295,8 @@ JSONL 版本检查会读取有界文件头与上次追加边界，覆盖同一 i
 
 未捕获的全局异常会结束观察进程。监督进程对连续崩溃最多重试三次，逐次增加等待时间，Codex 保持运行。正常退出与启动配置错误不自动重启。卸载移除本安装管理的别名和可核验的会话登记，保留前台程序。别名恢复会检查来源路径，保留较新的声明、跨行声明和不完整备份，提示用户核对。
 
-离线[性能基准](./PERFORMANCE.md)覆盖多种高度、overview 和四个并发长日志读取器。`npm run bench:runtime` 另外覆盖 1／5／20 个 HUD 的进程绑定、SQLite、tmux、Git、watcher 和持续追加日志。`--mode single` 为全单会话，`--mode mixed` 保留一个总览。`--active 1 --background-logs` 同时模拟一个忙碌会话和无关日志写入。`--reconnect` 模拟 daemon 换代并重排连接号。正式 tmux 集成测试及运行基准使用隔离 server 或替身。旧的手工 tmux／安装测试入口已停用。运行基准成功后清理，失败时保留日志、退出信息与逐 HUD 指标，并打印诊断目录。
+离线[性能基准](./PERFORMANCE.md)覆盖多种高度、总览和四个并发长日志读取器。`npm run bench:runtime` 默认使用 1、5、20 个原生观察进程，每组共用一个 MCP 服务，使用隔离 tmux、模拟 Codex 连接和实际的 SQLite、Git 与文件监听，测量启动、切换线程、面板首帧、持续请求、空闲及唤醒。`--mode single`、`--mode mixed` 和 `--mode overview` 用于独立渲染器。`--active 1 --background-logs` 同时模拟一个忙碌会话和无关日志写入。`--reconnect` 模拟 daemon 换代并重排连接号。失败时保留日志与指标并打印诊断目录。
 
 ## Long idle validation / 长时间空闲验证
 
-Run `npm run bench:runtime -- --instances 5 --seconds 12 --idle-seconds 750 --wake-seconds 8` to cross the real ten-minute idle threshold and observe worker retirement after cadence backoff. Use `--idle-seconds 3600` for a one-hour run. The benchmark asserts deep-idle cadence, fresh activity on each HUD’s own row or single view, binding identity and zero SQL failures, and reports idle resources separately. It uses synthetic logs and a private tmux server; failed runs preserve the idle phase and final runtime diagnostics.
+Run `npm run bench:runtime -- --instances 5 --seconds 12 --idle-seconds 750 --wake-seconds 8` to cross the real ten-minute idle threshold and observe worker retirement after cadence backoff. Use `--idle-seconds 3600` for a one-hour run. The benchmark asserts deep-idle cadence, fresh activity for each client, binding identity and zero SQL failures, and reports idle resources separately. It uses synthetic logs and a private tmux server. Failed runs preserve the idle phase and final runtime diagnostics.

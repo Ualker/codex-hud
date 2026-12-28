@@ -31,7 +31,7 @@ codex-hud --attach
 
 On the **first managed launch**, Codex HUD tries to register `mcp_servers.codex-hud` in the active `CODEX_HOME/config.toml` for the local shared daemon. Footer selection and full-screen settings apply only to the launched CLI. A conflicting custom registration is left intact and the launcher uses an embedded provider instead. Use `codex-hud --no-daemon` for an embedded provider with the panel, or `codex-hud --native` for the footer alone without tmux. See [configuration](./docs/CONFIGURATION.md) for data scope and launch options.
 
-Set `CHOKIDAR_USEPOLLING=1` in the launch environment if your container needs file polling. Use `CODEX_HUD_LANG=zh` for Chinese, `CODEX_HUD_THEME=blue-purple-light` on a light terminal or `CODEX_HUD_ASCII=1` if glyphs are missing. The footer reports used context as `CTX` and remaining quota as `5h` and `7d`. Missing permissions and quota data are omitted or marked `?`.
+Set `CHOKIDAR_USEPOLLING=1` in the launch environment if your container needs file polling. Use `CODEX_HUD_LANG=zh` for Chinese, `CODEX_HUD_THEME=blue-purple-light` on a light terminal. Standard Unicode keeps colors and meters without a patched font. Over SSH the local terminal draws the icons. Try `CODEX_HUD_ICONS=ascii` for missing symbols or `CODEX_HUD_ICONS=nerd` with a Nerd Font. The footer reports used context as `CTX` and remaining quota as `5h` and `7d`. Missing permissions and quota data are omitted or marked `?`.
 
 ## Open the session panel
 
@@ -48,9 +48,10 @@ Click the `[me]` row or select it and press `Enter` to see the current session. 
 | `Tab` / `Shift+Tab` | Cycle Overview, Current, Agents, Attention and History. You can also click a tab |
 | `j/k`, arrows, wheel | Select a row or page through long content |
 | `/` | Search titles, labels, projects, session IDs and tmux targets. Preview with arrows, confirm with `Enter`, press again to open |
-| `?` / `i` | Help or inspect a target, recent failures, settings sources and collector health |
+| `?` / `i` | Help or inspect the selected target. Current also shows history size, last collection time, memory and polling cadence |
+| `v` | Preview sample footers. Try `t` for theme, `i` for icons and `c` for 48 columns. `Esc` leaves settings unchanged |
 | `a` / `P` | Browse agents or the current task plan |
-| `f` / `n` / `N` | Show other sessions needing attention, go to the next or previous item |
+| `f` / `n` / `N` | `f` shows issues in other live sessions. `n` / `N` select the next or previous issue in the current list, including log-only entries in Overview |
 | `b` / `B` | Return to the previous destination or browse this client's recent live targets |
 | `1` to `5` / `0` | Running, waiting, completed, live, active or all |
 | `g` / `p` / `u` / `m` | Group rows, pin, filter unread or toggle read status |
@@ -85,9 +86,10 @@ codex-hud --reload-native
 codex-hud --doctor --strict
 ```
 
-- `--reload --target SESSION` replaces the observer while keeping Codex and its pane alive. `--all` is directory-scoped. `--all-dirs` uses each session's saved environment and directory within this installation, tmux server and Codex data home. `--outdated` selects only proven stale builds.
+- `--reload --target SESSION` replaces the observer while keeping Codex and its pane alive. Omitted display preferences carry over. `--all` is directory-scoped. `--all-dirs` uses each session's saved environment and directory within this installation, tmux server and Codex data home. `--outdated` selects only proven stale builds.
 - `--reload-native` refreshes the shared provider. An embedded provider loads the new version on the next CLI launch.
 - **To migrate an existing split**, run `codex-hud --migrate --target SESSION --dry-run` in another terminal. If the preview identifies the right Codex process, repeat without `--dry-run`. Keep the prompt empty during migration. Command Center may briefly open to refresh the footer. The command verifies the new footer and panel before closing the old HUD split. See [requirements](./docs/CONFIGURATION.md#one-way-migration--单向迁移). Prefix `N` and `--switch` are retired.
+- **If `/resume` resets a migrated footer**, leave the prompt empty. Where the tmux status line has room, it temporarily shows context usage and remaining quotas. To restore the full footer, use the same preview and migration steps above. New `codex-hud` launches pin the provider for that process and preserve the ordinary `codex` default.
 - `codex-hud-uninstall` removes managed aliases and stops verified observers while keeping the main panes. `codex-hud --kill --target SESSION` closes the whole session including Codex.
 
 [Configuration](./docs/CONFIGURATION.md) · [Troubleshooting](./docs/TROUBLESHOOTING.md) · [Runtime](./docs/RUNTIME.md) · [Development](./docs/DEVELOPMENT.md) · [Changelog](./CHANGELOG.md)

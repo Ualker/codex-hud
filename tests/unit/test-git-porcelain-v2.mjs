@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import {
   collectGitStatusAsync,
+  footerBranch,
   parsePorcelainV2Status,
 } from '../../dist/collectors/git.js';
 
@@ -55,6 +56,13 @@ if [ "\${GIT_OPTIONAL_LOCKS:-}" != "0" ]; then
 fi
 printf x >> "\$GIT_CALL_COUNTER"
 case "\${GIT_FAKE_MODE:-success}" in
+  detached)
+    case "$1" in
+      symbolic-ref) exit 1 ;;
+      rev-parse) echo fedcba9876543210; exit 0 ;;
+      *) exit 7 ;;
+    esac
+    ;;
   nonrepo)
     echo 'fatal: not a git repository (or any of the parent directories): .git' >&2
     exit 128
@@ -97,6 +105,10 @@ printf '%s\\n' '# branch.oid 0123456789abcdef' '# branch.head main' '# branch.ab
     'an operational Git failure must reach cache health instead of masquerading as a clean directory'
   );
   assert.equal(fs.readFileSync(counter, 'utf8'), 'xxx');
+
+  process.env.GIT_FAKE_MODE = 'detached';
+  assert.equal(await footerBranch(root, false), detached.branch,
+    'a HEAD-only refresh and a full status snapshot show the same detached commit');
 } finally {
   if (originalPath === undefined) delete process.env.PATH;
   else process.env.PATH = originalPath;

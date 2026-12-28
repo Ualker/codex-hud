@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import { stripAnsi, visualLength } from '../../dist/render/colors.js';
+import { FooterPreview, paintCell } from '../../dist/render/preview.js';
+
+const current = Object.freeze({ color: true, ascii: false, chinese: false, light: false });
+const preview = new FooterPreview(current);
+const settings = () => [process.env.CODEX_HUD_ICONS, process.env.CODEX_HUD_THEME, process.env.CODEX_HUD_ASCII];
+const before = settings();
+const frame = () => preview.render(110, 14);
+const initial = frame();
+const body = lines => lines.map(stripAnsi).join('\n');
+assert.equal(paintCell({ value: 'Hi', color: '#102040', background: '#ffffff', bold: true }),
+  '\x1b[0;1;38;2;16;32;64;48;2;255;255;255mHi');
+assert.match(body(initial), /Preview .*110c.*not saved/);
+assert.match(body(initial), /Working.*\nCTX .*38% used.*5h left.*7d left.*\n.*Agents 2/);
+assert.match(body(initial), /Ready/);
+assert.doesNotMatch(body(initial), /\p{Private_Use}/u);
+assert.match(body(initial), /CODEX_HUD_ICONS=standard CODEX_HUD_THEME=blue-purple(?: |$)/);
+assert.equal(visualLength(initial[1]), 110);
+assert.match(initial[2], /48;2;13;17;23m/);
+assert.ok(initial[2].endsWith('\x1b[0m'));
+
+for (const key of ['q', '\x1b', '\r', 'r', 'v']) assert.equal(preview.input(key), false);
+assert.deepEqual(frame(), initial);
+assert.equal(preview.input('t'), true);
+assert.match(frame()[2], /48;2;255;255;255m/);
+assert.match(body(frame()), /CODEX_HUD_THEME=blue-purple-light/);
+assert.equal(preview.input('i'), true);
+assert.match(body(frame()), /\uf07b codex-hud.*\ue0a0 main/);
+assert.match(body(frame()), /CODEX_HUD_ICONS=nerd/);
+assert.equal(preview.input('c'), true);
+const split = frame();
+assert.equal(visualLength(split[1]), 48);
+assert.match(body(split), /split 48c/);
+assert.match(body(split), /CTX .*38% used.*5h left.*7d left/);
+assert.equal(preview.input('I'), true);
+assert.doesNotMatch(body(frame()), /[^\x20-\x7e\n]/);
+assert.match(body(frame()), /CODEX_HUD_ICONS=ascii/);
+assert.deepEqual(new FooterPreview(current).render(110, 14), initial, 'new previews inherit the window, not a prior preview');
+for (const key of ['I', 'C', 'T']) assert.ok(preview.input(key));
+assert.deepEqual(frame(), initial);
+assert.deepEqual(settings(), before);
+
+// A suggested setting must work even if the shell forces the older ASCII flag.
+try {
+  process.env.CODEX_HUD_ASCII = '1';
+  const forced = new FooterPreview({ ...current, ascii: true });
+  assert.match(body(forced.render(110, 14)), /CODEX_HUD_ICONS=ascii/);
+  forced.input('i');
+  assert.match(body(forced.render(110, 14)), /CODEX_HUD_ICONS=standard .*CODEX_HUD_ASCII=0/);
+  assert.equal(process.env.CODEX_HUD_ASCII, '1');
+} finally {
+  if (before[2] === undefined) delete process.env.CODEX_HUD_ASCII;
+  else process.env.CODEX_HUD_ASCII = before[2];
+}
+
+const chinese = new FooterPreview({ ...current, chinese: true, nerd: true });
+assert.match(body(chinese.render(114, 14)), /底栏预览 .*nerd.*仅示例/);
+assert.match(body(chinese.render(114, 14)), /CTX 已用 .*38%.*5h 剩余.*7d 剩余/);
+const plain = new FooterPreview({ ...current, color: false, nerd: true });
+const noColor = plain.render(114, 14).join('\n');
+assert.match(noColor, /Color disabled/);
+assert.doesNotMatch(noColor, /[^\x20-\x7e\n]/);
+for (const view of [preview, chinese, plain]) {
+  for (const columns of [1, 8, 16, 24, 32, 47, 48, 60, 80, 114, 139]) {
+    for (const height of [1, 2, 4, 6, 8, 14]) {
+      const lines = view.render(columns, height);
+      assert.ok(lines.length > 0 && lines.length <= height);
+      for (const line of lines) assert.ok(visualLength(line) <= columns, columns + ' cols: ' + line);
+    }
+  }
+}
+console.log('test-footer-preview: PASS');

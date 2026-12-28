@@ -57,6 +57,13 @@ export function fitOverviewTitles(titles: string[], width: number): string[] {
   });
   for (const group of groups.values()) {
     if (group.length < 2) continue;
+    // A short prefix can already distinguish "Task A" from "Task B".
+    // Retain the noun before clipping both ends around a single letter.
+    const heads = group.map(i => truncate(titles[i], width));
+    if (new Set(heads).size === group.length) {
+      for (const [j, i] of group.entries()) fitted[i] = heads[j];
+      continue;
+    }
     const parts = group.map(i => segmentGraphemes(titles[i]));
     let common = 0;
     while (parts[0][common] && parts.every(row => row[common] === parts[0][common])) common++;

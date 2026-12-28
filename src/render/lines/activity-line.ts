@@ -7,7 +7,8 @@
 import {
   theme,
   colors,
-  remainingBar,
+  contextBar,
+  terminalStyle,
   inlineSeparator,
   icons,
   getSpinnerFrame,
@@ -28,7 +29,7 @@ import type {
   TurnActivity,
 } from '../../types.js';
 import { quotaFreshness, renderCompactAlerts } from './quota-line.js';
-import { renderRemainingContext } from './identity-line.js';
+import { renderContextUsed } from './identity-line.js';
 import { hudDetailsExpanded } from '../detail-level.js';
 import { isExecutionTool } from '../../utils/tool-names.js';
 import { extractCommandHead } from '../../utils/command-head.js';
@@ -610,7 +611,7 @@ export function renderHealthLine(
 }
 
 function healthIcon(): string {
-  return process.env.CODEX_HUD_ASCII === '1' ? '!' : '⚠';
+  return terminalStyle.ascii ? '!' : '⚠';
 }
 
 function mergeUnknownCounters(
@@ -660,7 +661,7 @@ function describeUnknownRecords(
  * ladder can drop this note first when live state needs the row.
  */
 function noteIcon(): string {
-  return process.env.CODEX_HUD_ASCII === '1' ? 'i' : icons.pending;
+  return terminalStyle.ascii ? 'i' : icons.pending;
 }
 
 export function renderProtocolNoteLine(
@@ -1308,23 +1309,24 @@ export function renderTokenLine(
 
   // Protect the numeric capacity and compact count before spending cells on
   // the bar or the equivalent token count. This also works on 24-40 columns.
-  const contextCell = (percent: number, remainingTokens: number): string => {
-    const percentDisplay = renderRemainingContext(percent);
+  const contextCell = (percent: number, usedTokens: number): string => {
+    const percentDisplay = renderContextUsed(percent);
     const label = colors.dim(text('Ctx: ', '上下文 '));
-    const bar = remainingBar(percent, barWidth);
+    const bar = contextBar(percent, barWidth);
     const candidates = [
-      `${label}${bar} ${percentDisplay} ${colors.dim(`(${formatTokenCount(remainingTokens)})`)}`,
+      `${label}${bar} ${percentDisplay} ${colors.dim(`(${formatTokenCount(usedTokens)})`)}`,
       `${label}${bar} ${percentDisplay}`,
-      `${label}${remainingBar(percent, 4)} ${percentDisplay}`,
+      `${label}${contextBar(percent, 4)} ${percentDisplay}`,
       `${label}${percentDisplay}`,
       percentDisplay,
     ];
     const available = width - (compactPart ? visualLength(compactPart) + visualLength(tokenSeparator) : 0);
-    return candidates.find((candidate) => visualLength(candidate) <= available) ?? candidates[candidates.length - 1];
+    return candidates.find((candidate) => visualLength(candidate) <= available)
+      ?? (visualLength(percentDisplay) <= width ? percentDisplay : renderContextUsed(percent, true));
   };
 
   if (ctx) {
-    parts.unshift(contextCell(ctx.percent, Math.max(0, ctx.total - ctx.used)));
+    parts.unshift(contextCell(ctx.percent, ctx.used));
   }
 
   // A compact HUD keeps capacity; full details expose per-call and total spend.

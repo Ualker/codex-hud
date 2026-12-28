@@ -1,6 +1,10 @@
 import type { PeerSummary, TurnActivity, TurnPhase } from '../types.js';
 import { isLivenessProbeCandidate } from '../collectors/codex-liveness.js';
 
+export function isWorkingPhase(phase?: TurnPhase): boolean {
+  return phase === 'thinking' || phase === 'running-tool' || phase === 'responding';
+}
+
 /** Use the same issue categories for the live signal and overview filter. */
 export function attentionKind(
   phase: TurnPhase | undefined, questions = 0, unavailable = false

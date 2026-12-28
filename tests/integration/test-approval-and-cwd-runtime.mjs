@@ -26,12 +26,21 @@ fs.writeFileSync(file, record('session_meta', { id, cwd: projectA, timestamp: at
 fs.writeFileSync(path.join(codexHome, 'shell_snapshots', `${id}.${BigInt(now) * 1000000n}.sh`), "export TMUX_PANE='%999999'\n");
 const screen = path.join(root, 'screen'), events = path.join(root, 'events'), tmuxLog = path.join(root, 'tmux.log');
 fs.writeFileSync(screen, '');
+// The first owner lookup fails before the session changes. The real publication
+// timer must retry this same process even while its rollout stays idle.
+fs.writeFileSync(path.join(root, 'bin/ps'), `#!/bin/sh
+if [ "$1" != "-o" ] || [ "$2" != "pid=,lstart=" ] || [ "$4" != "$PPID" ]; then exit 1; fi
+if [ ! -e "$HOME/first-owner-lookup" ]; then : > "$HOME/first-owner-lookup"; exit 1; fi
+printf '%s Wed Sep 23 20:10:02 2026\\n' "$4"
+`, { mode: 0o755 });
 fs.writeFileSync(path.join(root, 'bin/tmux'), '#!/bin/sh\nif [ "$1" = set-option ]; then printf "%s\\n" "$*" >> "$HUD_TEST_TMUX_LOG"; else exit 1; fi\n', { mode: 0o755 });
 const preload = path.join(root, 'pane-fixture.mjs');
 fs.writeFileSync(preload, `
   import fs from 'node:fs';
   import { ApprovalDetector } from ${JSON.stringify(pathToFileURL(path.join(repo, 'dist/collectors/approval-detector.js')).href)};
   import { CodexLivenessProbe } from ${JSON.stringify(pathToFileURL(path.join(repo, 'dist/collectors/codex-liveness.js')).href)};
+  // Exercise the ps fallback on Linux too, without probing a live process table.
+  Object.defineProperty(process, 'platform', { value: 'darwin' });
   // Only the terminal transport and its liveness are fixtures. The parser,
   // detector identity, main notification wiring and notification hook run normally.
   const refresh = ApprovalDetector.prototype.refresh;
@@ -66,6 +75,16 @@ async function until(test, label) {
 const prompt = choice => `Would you like to run the following command?\n  $ echo fixture\n${choice}1. Yes, proceed\n  2. No, continue without running it\nEnter to confirm   Esc to cancel`;
 try {
   await until(() => output.includes('Idle') && output.includes('fixture-a'), 'initial project and Git state');
+  const publications = () => !fs.existsSync(tmuxLog) ? [] : fs.readFileSync(tmuxLog, 'utf8').trim().split('\n')
+    .filter(line => line.includes(' @codex_hud_bound '))
+    .map(line => JSON.parse(Buffer.from(line.split(' ').at(-1), 'base64')));
+  await until(() => publications().length > 0, 'idle binding recovers without an external change');
+  assert.ok(fs.existsSync(path.join(home, 'first-owner-lookup')));
+  for (const binding of publications()) {
+    assert.equal(binding.ownerPid, child.pid);
+    assert.ok(binding.ownerStartedAt > 0);
+    assert.equal(binding.sessionId, id);
+  }
   assert.equal(notifications().length, 0);
   fs.writeFileSync(screen, prompt('> '));
   fs.appendFileSync(file, record('turn_context', { cwd: projectB, approval_policy: 'on-request' })

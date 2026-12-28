@@ -39,6 +39,16 @@ function bindingLabel(value: string): string {
   return evidence.get(value) ?? text(value, bindingReasons.get(value) ?? value);
 }
 
+function formatSize(bytes: number): string {
+  const units = ['B', 'KiB', 'MiB', 'GiB'];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
+  }
+  return `${unit ? bytes.toFixed(1) : bytes} ${units[unit]}`;
+}
+
 /** Tool intervals are already merged by the collector. Add the open interval
  * once. The remainder includes waiting and cannot be labelled model time. */
 function turnTiming(timing: NonNullable<NonNullable<ToolActivity['turn']>['timing']>, now: number): string {
@@ -56,7 +66,20 @@ function turnTiming(timing: NonNullable<NonNullable<ToolActivity['turn']>['timin
 /** Keep the selected target separate from the local HUD's collector state. */
 export function renderInspection(data: HudData, width: number, maxLines = 5, panel = false): string[] {
   const inOverview = data.displayMode === 'overview';
-  const selected = inOverview ? resolveOverviewSelection(data.overview?.sessions ?? [], data).selected : undefined;
+  const inspection = inOverview ? data.overviewInspection : undefined;
+  const title = text('HUD info', 'HUD 信息');
+  if (inspection && !inspection.row) {
+    const message = inspection.state === 'offline' ? text('Session offline', '会话已离线')
+      : inspection.state === 'loading' ? text('Checking session…', '正在核对会话…')
+      : inspection.state === 'changed' ? text('Target changed', '目标窗格已变更')
+      : text('No selection', '尚未选择会话');
+    const back = inspection.state === 'loading' ? '' : text(' · Esc to reselect', ' · Esc 返回重选');
+    const notice = message + (visualLength(message + back) <= width ? back : '');
+    return renderPagedRows(title, 'i', [theme.warning(notice)], 0, width, maxLines, { panel, inlineNavigation: true });
+  }
+  const cursor = inOverview ? resolveOverviewSelection(data.overview?.sessions ?? [], data).selected : undefined;
+  const selected = inspection?.row ?? cursor;
+  const settled = inspection?.state === 'settled';
   const lines: string[] = [];
   const add = (text: string, style = theme.value, inline = false): void => {
     const rows = wrapOverlayText(text, width);
@@ -76,6 +99,10 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   // does not invalidate an approval detected in the live Codex pane.
   const fresh = inOverview ? selected?.freshPrompt || selected?.neverStarted : data.paneFreshSession;
   const awaitingFirst = fresh || (!inOverview && data.boundWithoutRollout);
+  const runtime = inOverview ? undefined : data.inspectionRuntime;
+  const historyBytes = data.session && !awaitingFirst && !binding?.error && !binding?.waitingReason
+    ? runtime?.historyBytes : undefined;
+  const showBacklog = !inOverview && !awaitingFirst && (!runtime || historyBytes !== undefined);
   const turn = fresh ? undefined : inOverview ? selected?.turnActivity : data.turnActivity;
   const questions = fresh ? 0 : inOverview ? selected?.pendingQuestionCount : data.pendingQuestionCount;
   const exited = turn?.phase === 'exited' || (!inOverview && data.codexExited);
@@ -92,7 +119,8 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   const targetWidth = maxLines >= 4 ? width : Math.min(width, Math.max(20, Math.floor(width / 2)));
   const showPaneFirst = selected?.tmuxPane && visualLength(fullTarget) > targetWidth;
   const shortTarget = truncate(showPaneFirst ? text(`Pane: ${selected.tmuxPane}`, `窗格 ${selected.tmuxPane}`) : fullTarget, targetWidth);
-  add(shortTarget, colors.bold);
+  if (settled && maxLines === 1) add(text('No pending action', '已无待办'), theme.success);
+  add(shortTarget, colors.bold, settled);
 
   // Short panes should show what needs attention before IDs or long paths.
   if (inOverview && !selected) {
@@ -118,7 +146,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   }
   if (questions) add(text(`Questions awaiting your reply: ${questions}`, `有 ${questions} 个问题等你回复`), theme.warning, true);
   if (selected?.refreshing) add(text('Updating session log', '正在更新会话日志'), theme.dim, true);
-  if (selected && isLiveOverviewTarget(selected)) add(text('Enter in overview: open this target', '在总览中按 Enter 打开该会话'), theme.dim, true);
+  if (selected && selected === cursor && isLiveOverviewTarget(selected)) add(text('Enter in overview: open this target', '在总览中按 Enter 打开该会话'), theme.dim, true);
   if (binding?.error) add(text(`Binding error: ${binding.error}`, `归属检查失败 ${binding.error}`), theme.error, true);
   if (binding?.waitingReason) add(text('Reason: ', '原因 ') + bindingLabel(binding.waitingReason), theme.warning, true);
   const now = Date.now();
@@ -162,7 +190,10 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   }
   const backlog = text('Log backlog: ', '日志积压 ') + (data.pendingBytes === undefined
     ? text('unavailable', '未知') : data.pendingBytes + text(' bytes', ' 字节'));
-  if (data.pendingBytes) add(backlog, theme.warning, true);
+  if (showBacklog && data.pendingBytes) {
+    const lag = historyBytes !== undefined && runtime?.backlogMs ? formatToolDuration(runtime.backlogMs) : '';
+    add(lag ? backlog + text(` · queued for ${lag}`, ` · 已积压 ${lag}`) : backlog, theme.warning, true);
+  }
   if (data.hudBuildUpdated) add(text('New HUD build available · codex-hud --reload', '有新版 HUD · codex-hud --reload'), theme.warning, true);
   const doctor = text('Diagnostics: codex-hud --doctor --json', '本地诊断 · codex-hud --doctor --json');
   const needsDoctor = Boolean(binding?.error || binding?.waitingReason || problems.length || selected?.unavailable);
@@ -188,6 +219,25 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
       if (binding?.paneId) add(text(`Main pane: ${binding.paneId}`, `主窗格 ${binding.paneId}`), theme.value, true);
       if (binding?.tuiPid) add(`Codex PID: ${binding.tuiPid}`, theme.value, true);
       if (binding?.daemonConnectionId !== undefined) add(text(`Connection: ${binding.daemonConnectionId}`, `连接 ${binding.daemonConnectionId}`), theme.value, true);
+      if (historyBytes !== undefined) {
+        add(text('Session log ', '会话日志 ') + formatSize(historyBytes), theme.dim);
+        const log = data.collectorHealth?.rollout;
+        // A new attempt keeps the previous success until it completes. Do
+        // not report the gap between those timestamps as a read duration.
+        if (log?.status === 'fresh' && log.lastSuccessAt && log.lastAttemptAt) {
+          const elapsed = log.lastSuccessAt.getTime() - log.lastAttemptAt.getTime();
+          if (elapsed >= 0) add(text('Last collection ', '上次采集耗时 ') + formatToolDuration(elapsed), theme.dim, true);
+        }
+      }
+      if (runtime) {
+        const { idleReason, renderMs, rolloutFallbackMs } = runtime.cadence;
+        const state = idleReason === 'deep-idle' ? text('deep idle', '深度休眠')
+          : idleReason === 'working' ? text('working', '工作中') : text('recent activity', '近期活跃');
+        if (runtime.rssBytes !== undefined) add('HUD RSS ' + formatSize(runtime.rssBytes), theme.dim);
+        add(text('Cadence ', '调度 ') + state, theme.dim, runtime.rssBytes !== undefined);
+        add(text('Refresh ', '刷新 ') + formatToolDuration(renderMs), theme.dim, true);
+        add(text('Log fallback ', '日志兜底轮询 ') + formatToolDuration(rolloutFallbackMs), theme.dim, true);
+      }
       if (binding?.history?.length) {
         add(text('Binding changes', '归属变更'), theme.info);
         for (const item of binding.history) {
@@ -252,7 +302,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     if (health.errorSummary) add(text(`Reason: ${health.errorSummary}`, `原因 ${health.errorSummary}`), theme.value, true);
   }
   if (!collectors.length) add(text('Collectors on this HUD: unavailable', '暂无采集器状态'), theme.dim);
-  if (!data.pendingBytes) add(backlog);
+  if (showBacklog && !data.pendingBytes && historyBytes === undefined) add(backlog);
   const quotaMeta = [
     data.rateLimits?.plan_type ? text(`plan ${data.rateLimits.plan_type}`, `套餐 ${data.rateLimits.plan_type}`) : '',
     data.rateLimits?.credits?.balance ? text(`credits ${data.rateLimits.credits.balance}`, `余额 ${data.rateLimits.credits.balance}`) : '',
@@ -279,6 +329,6 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   }
   add(text('r: rename this HUD for an easier-to-recognize title', '按 r 重命名当前 HUD，方便在总览中识别'), theme.dim);
   add(text('Share a redacted report', '导出脱敏诊断') + ' · codex-hud --doctor --share', theme.dim);
-  return renderPagedRows(text('HUD info', 'HUD 信息'), 'i', lines, data.inspectionPage ?? 0, width, maxLines,
-    { panel, inlineNavigation: maxLines <= 4, shortTitle: text('Info', '信息') });
+  return renderPagedRows(settled ? text('Resolved', '待办已解决') : title, 'i', lines, data.inspectionPage ?? 0, width, maxLines,
+    { panel, inlineNavigation: maxLines <= 4, shortTitle: settled ? text('Done', '已解决') : text('Info', '信息') });
 }

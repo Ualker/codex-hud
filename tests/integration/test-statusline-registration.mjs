@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
@@ -83,10 +83,16 @@ try {
   const tagged = structuredClone(config.mcp_servers[key]);
   assert.match(providerBuild, /^[a-f0-9]{64}$/);
   assert.deepEqual(tagged.args.slice(-2), ['--build', providerBuild]);
+  const alias = join(home, 'node');
+  symlinkSync(process.execPath, alias);
+  assert.equal((await daemon.prepare(['active'], '/tmp/fixture/socket', true, alias, 'preview')).changed, false);
+  await assert.rejects(daemon.prepare(['active'], '/tmp/fixture/socket', true, '/bin/sh', 'preview'), /left unchanged/);
   await assert.rejects(daemon.prepare(['active'], '/another/socket', true, process.execPath, 'launch'), /left unchanged/);
   for (const foreign of [
     { ...tagged, args: [...tagged.args, '--custom'] }, { ...tagged, enabled: false },
     { ...tagged, args: [...tagged.args.slice(0, -1), 'invalid'] }, { ...tagged, command: '/different/node' },
+    { ...tagged, command: '/bin/sh' }, { ...tagged, command: 'node' },
+    { ...tagged, command: alias, env_vars: [] }, { ...tagged, command: alias, args: [...tagged.args, '--custom'] },
   ]) {
     config.mcp_servers[key] = foreign;
     await assert.rejects(prepare('reload'), /left unchanged/);
@@ -120,6 +126,13 @@ try {
     assert.deepEqual(config.tui, current);
   }
   assert.deepEqual(writes, ['mcp_servers.codex-hud', ...Array(3).fill('mcp_servers.codex-hud.args')]);
+  config.mcp_servers[key] = registration(alias, false, '/tmp/fixture/socket');
+  const beforeAlias = writes.length;
+  assert.equal((await prepare('reload')).changed, true);
+  assert.deepEqual(writes.slice(beforeAlias), ['mcp_servers.codex-hud.args']);
+  assert.deepEqual(config.mcp_servers[key], { ...tagged, command: alias });
+  assert.equal((await prepare('reload')).changed, false);
+  assert.equal(writes.length, beforeAlias + 1);
   await daemon.checkThread('active');
   await assert.rejects(daemon.checkThread('approval'), /waiting for input/);
   for (const previous of [null, 'default', selection]) {

@@ -77,7 +77,7 @@ for (const height of [1, 2]) {
 const agents = Array.from({ length: 8 }, (_, i) => ({ label: `Worker-${i}`, status: 'running',
   activeDescendantCount: 0, elapsedStartedAt: now }));
 const busy = { ...task, layoutPreset: 'coexist', turnActivity: { phase: 'thinking', since: now, lastActivityAt: now },
-  agentActivity: { visibleAgentCount: agents.length, rows: agents } };
+  agentActivity: { visibleAgentCount: agents.length, activeAgentCount: agents.length, rows: agents } };
 const small = paint(busy, 100, 5);
 assert.equal(small.wantedRows, 10, 'two non-agent rows plus all eight agents');
 assert.match(small.lines.join('\n'), /8 active · a list/);
@@ -89,7 +89,7 @@ assert.ok(agents.every(agent => pages.some(line => line.includes(agent.label))),
 // Elapsed time cannot substitute for the time since the last agent event.
 const worker = { ...agents[0], label: 'Worker', elapsedStartedAt: new Date(now - 1_800_000),
   lastActivityAt: new Date(now - 126_000) };
-const working = { ...task, agentActivity: { visibleAgentCount: 1, rows: [worker] } };
+const working = { ...task, agentActivity: { visibleAgentCount: 1, activeAgentCount: 1, rows: [worker] } };
 const realNow = Date.now;
 try {
   Date.now = () => now.getTime();
@@ -186,8 +186,8 @@ const long = sessions.map((session, index) => ({ ...session, title: `同步${ses
 const narrow = paint({ ...input, overviewSelectionId: 'D', overview: { ...input.overview, sessions: long } }, 48, 5).lines;
 assert.match(narrow[0], /\+4 hidden/);
 assert.doesNotMatch(narrow.slice(1).join('\n'), /hidden|Current HUD:/);
-assert.match(narrow[3], /> .*\*\+.*同步D.*Thinking.*66%.*%68/);
-assert.match(narrow[4], /\[me\].*同步H.*Thinking.*66%.*%72/);
+assert.match(narrow[3], /> .*\*\+.*同步D.*Thinking.*C34%.*%68/);
+assert.match(narrow[4], /\[me\].*同步H.*Thinking.*C34%.*%72/);
 assert.equal(new Set(narrow.slice(1).map(line => visualLength(line.split('Thinking')[0]))).size, 1);
 assert.deepEqual(displayedOverviewRowAt(5), { id: 'H', tmuxSession: 'hud-H', tmuxPane: '%72' });
 invalidateRenderedFrame();

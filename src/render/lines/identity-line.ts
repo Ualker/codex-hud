@@ -5,14 +5,15 @@
  */
 
 import type { HudData, ContextUsage, LayoutConfig } from '../../types.js';
-import { theme, colors, remainingBar, getContextColor, icons, sanitizeTerminalText, truncate, truncateAnsi, visualLength } from '../colors.js';
+import { theme, colors, contextBar, usagePressure, getContextColor, icons, sanitizeTerminalText, truncate, truncateAnsi, visualLength } from '../colors.js';
 import { getModelDisplayName } from '../../collectors/codex-config.js';
 import { buildContextUsage } from '../../context-usage.js';
 import { text } from '../locale.js';
 
-export function renderRemainingContext(percent: number): string {
-  const amount = Math.max(0, 100 - percent);
-  return getContextColor(percent)(text(`${amount}% left`, `剩余 ${amount}%`));
+export function renderContextUsed(percent: number, compact = false): string {
+  const amount = Math.max(0, Math.min(100, Math.round(percent)));
+  const label = compact ? text(`C${amount}%`, `用${amount}%`) : text(`${amount}% used`, `已用 ${amount}%`);
+  return getContextColor(amount)(label);
 }
 
 /**
@@ -29,7 +30,7 @@ function formatTokenCount(count: number): string {
 }
 
 /**
- * Render context breakdown (shown when usage >= 85%)
+ * Render context breakdown (shown at high context pressure)
  * Format: (in: 135K, cache: 2K, ↻2)
  */
 function renderContextBreakdown(context: ContextUsage): string {
@@ -104,28 +105,27 @@ export function renderIdentityLine(
       ) || text('default', '默认');
   let contextDisplay = '';
 
-  // Expanded mode suppresses this because its token line already renders the
-  // same context information with a used/total breakdown. Compact mode keeps it.
+  // Expanded mode has a separate token line. Keep the complete percentage
+  // ahead of the gauge and the optional breakdown on a compact identity row.
+  const maxWidth = options.maxWidth;
   const showContext = options.showContext !== false;
   const ctx = showContext ? data.contextUsage ?? buildContextUsage(data.tokenUsage, undefined, undefined) : undefined;
   if (ctx) {
-    const bar = remainingBar(ctx.percent, layout.barWidth);
-    const percentStr = renderRemainingContext(ctx.percent);
-    
-    contextDisplay = `${bar} ${percentStr}`;
-    
-    // Add breakdown when usage is high
-    if (layout.showContextBreakdown && ctx.percent >= 85) {
-      contextDisplay += colors.dim(renderContextBreakdown(ctx));
+    const room = maxWidth ?? Infinity;
+    const percentStr = renderContextUsed(ctx.percent);
+    const barWidth = Math.min(layout.barWidth ?? 10, room - visualLength(percentStr) - 1);
+    contextDisplay = visualLength(percentStr) <= room ? percentStr : renderContextUsed(ctx.percent, true);
+    if (barWidth >= 2) contextDisplay = contextBar(ctx.percent, barWidth) + ' ' + contextDisplay;
+    if (layout.showContextBreakdown && usagePressure(ctx.percent) === 'danger') {
+      const breakdown = renderContextBreakdown(ctx);
+      if (visualLength(contextDisplay + breakdown) <= room) contextDisplay += colors.dim(breakdown);
     }
-    
   } else if (showContext && data.tokenUsage?.total_token_usage) {
     // Older logs may have only cumulative spend, even when they name the window.
     const total = data.tokenUsage.total_token_usage.total_tokens;
     if (total != null) contextDisplay = colors.dim(text('Total: ', '合计 ') + formatTokenCount(total));
   }
 
-  const maxWidth = options.maxWidth;
   // A profile or a per-launch override may differ from config.toml. Never
   // repeat a prior rollout's model alongside the native thread snapshot.
   if (data.panelIdentity === 'native' || (data.panelIdentity === 'session' && !runtimeModel)) {

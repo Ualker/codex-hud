@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 // Real collectors and timers on a private tmux server: a short idle must not
 // hide a fresh turn behind two consecutive five-second cache/cadence gates.
 const result = spawnSync(process.execPath, [
-  'scripts/benchmark-runtime.mjs', '--instances', '1', '--seconds', '12',
+  'scripts/benchmark-runtime.mjs', '--mode', 'overview', '--instances', '1', '--seconds', '12',
   '--idle-seconds', '15', '--wake-seconds', '8',
 ], { cwd: fileURLToPath(new URL('../..', import.meta.url)), encoding: 'utf8', timeout: 60_000 });
 assert.equal(result.status, 0, result.stderr || String(result.error));

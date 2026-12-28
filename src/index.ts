@@ -1,15 +1,18 @@
 import { observer } from './observer/launch.js';
+import { FooterFeed } from './observer/footer.js';
+import { CompactFooter } from './observer/compact.js';
 import { tmux } from './observer/settings.js';
 import { PanelHost } from './panel/host.js';
 import { nativeDetails } from './panel/details.js';
 import { panelTabs, type PanelTab } from './render/panel-chrome.js';
+import { FooterPreview } from './render/preview.js';
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
 import { attentionFor, peerAttention, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
 import { terminalStyle } from './render/colors.js';
 import { COLLECTOR_TICK_MS, collectorDue, RefreshMetrics, type RefreshReason } from './utils/refresh-metrics.js';
 import { syncInputStats } from './utils/regular-file.js';
 import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, type PreferenceSources,
-  isWorkingPhase, isLiveOverviewTarget, focusSession, focusPreviousSession, recentSessions, cancelNavigation } from './ui/state.js';
+  isLiveOverviewTarget, focusSession, focusPreviousSession, recentSessions, cancelNavigation } from './ui/state.js';
 import type { HistoryEntry } from './ui/session-history.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
 import { connectHudInput, setupHudInput, type InputHandlers } from './ui/input.js';
@@ -32,7 +35,7 @@ import {
   parseAgentInactivityTimeoutMs,
 } from './collectors/agent-activity.js';
 import { RolloutIdentityError, RolloutParser } from './collectors/rollout.js';
-import { latestWindowObservedAt, liveWindows, rateLimitAlertKind, windowObservedAtMs } from './collectors/rate-limit-windows.js';
+import { latestWindowObservedAt, liveWindows, windowObservedAtMs } from './collectors/rate-limit-windows.js';
 import {
   collectSlowProjectSnapshot,
   type SlowProjectSnapshot,
@@ -58,7 +61,7 @@ import { sampleCpu } from './utils/runtime-samples.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
 import {
   GIT_SLOW_MS, PROJECT_DEEP_IDLE_MS, PROJECT_STALE_MS,
-  planCadence,
+  liveCadence,
   type CadencePlan,
 } from './utils/idle-policy.js';
 import { HudFileWatcher } from './collectors/file-watcher.js';
@@ -79,7 +82,7 @@ import {
 } from './render/lines/activity-line.js';
 import { toggleHudDetails, setHudDetails, hudDetailsExpanded } from './render/detail-level.js';
 import { settingWord, text } from './render/locale.js';
-import { HudNotifier, isCompletedTurnNotifiable, rateLimitNotificationScope, stopNotifications } from './notify.js';
+import { HudNotifier, stopNotifications } from './notify.js';
 import { logHudError } from './utils/hud-log.js';
 import { recordCollectorFailure } from './utils/collector-health.js';
 import { buildContextUsage } from './context-usage.js';
@@ -154,6 +157,7 @@ const HUD_SESSION_START = (() => {
 // Track if we're running
 let isRunning = true;
 let panelHost: PanelHost | undefined;
+let compactFooter: CompactFooter | undefined;
 let panel: PanelView | undefined;
 let popupInput: ReturnType<typeof connectHudInput> | undefined;
 let isShuttingDown = false;
@@ -364,6 +368,9 @@ function onSessionChange(session: SessionFile | null) {
   codexLiveness.reset();
   freshPromptDetector.reset();
   notifier.reset();
+  // Publication reads this count synchronously. A switch from N agents
+  // to zero might otherwise pin N until the next lifecycle event.
+  cachedAgentActivity = undefined;
   // Let other HUDs' overviews see this binding. A session bound before its
   // first turn has no rollout yet, which is exactly the case file timestamps
   // cannot represent.
@@ -377,7 +384,6 @@ function onSessionChange(session: SessionFile | null) {
   });
   agentActivityCollector.setRootSession(rolloutSession);
   hudFileWatcher.setAgentRolloutPaths([]);
-  cachedAgentActivity = undefined;
   delete collectorHealth.rollout;
   delete collectorHealth.agents;
   recordCollectorAttempt('session');
@@ -411,7 +417,8 @@ function onSessionChange(session: SessionFile | null) {
   renderNow('binding');
 }
 
-const rolloutParser = new RolloutParser(10);
+const footerFeed = observer ? new FooterFeed() : undefined;
+const rolloutParser = new RolloutParser(10, !!footerFeed);
 const hudFileWatcher = new HudFileWatcher();
 const parseRolloutSafely = createParseQueue(async () => {
   const generation = bindingGeneration;
@@ -585,7 +592,7 @@ async function publishCurrentHudBinding(retryMs = 300): Promise<void> {
     sessionFinder.isAwaitingSessionId() || freshPromptDetector.isPaneOnFreshSession(),
     uiPreferences.label,
     sessionFinder.getPreviousSessionId(),
-    cachedAgentActivity?.rootTrackingError ? undefined : cachedAgentActivity?.visibleAgentCount
+    cachedAgentActivity?.rootTrackingError ? undefined : cachedAgentActivity?.activeAgentCount
   ).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
   if (isShuttingDown || revision !== publicationRevision) return;
   if (published === true) {
@@ -790,11 +797,11 @@ function refreshAgents(): Promise<void> {
       const activity = await agentActivityCollector.collect(Date.now());
       if (generation !== bindingGeneration) return;
       hudFileWatcher.setAgentRolloutPaths(agentActivityCollector.getTrackedRolloutPaths());
-      const previousAgentCount = cachedAgentActivity?.visibleAgentCount ?? 0;
+      const previousAgentCount = cachedAgentActivity?.activeAgentCount ?? 0;
       const previousTrackingError = cachedAgentActivity?.rootTrackingError ?? false;
       cachedAgentActivity = activity;
       recordCollectorSuccess('agents');
-      if (activity.visibleAgentCount !== previousAgentCount || activity.rootTrackingError !== previousTrackingError) {
+      if (activity.activeAgentCount !== previousAgentCount || activity.rootTrackingError !== previousTrackingError) {
         void publishCurrentHudBinding();
         // Expiry has no file event to wake the display.
         requestRender();
@@ -805,7 +812,7 @@ function refreshAgents(): Promise<void> {
       // Withdraw an unverified count from peer overviews immediately. Keep
       // watching the same files so a repair can restore the entire tree.
       const wasTracking = cachedAgentActivity && !cachedAgentActivity.rootTrackingError;
-      cachedAgentActivity = { rootTrackingError: true, visibleAgentCount: 0, rows: [], updatedAt: new Date() };
+      cachedAgentActivity = { rootTrackingError: true, visibleAgentCount: 0, activeAgentCount: 0, rows: [], updatedAt: new Date() };
       if (wasTracking) void publishCurrentHudBinding();
       requestRender();
     }
@@ -930,7 +937,7 @@ function collectData(): HudData {
       overview: overviewView.snapshot(overviewCache.get(), uiPreferences.pinned, currentOverviewRowId(),
         session && rolloutData?.session?.id === session.sessionId && rolloutData.lastEventTime &&
         turnActivity && !rolloutData.hasMore && !rolloutData.pendingBytes && !freshPromptDetector.isPaneOnFreshSession()
-          ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime, activeAgentCount: cachedAgentActivity?.rootTrackingError ? undefined : cachedAgentActivity?.visibleAgentCount }
+          ? { rolloutPath: session.path, turnActivity, contextUsage, pendingQuestionCount, lastActivityAt: rolloutData.lastEventTime, activeAgentCount: cachedAgentActivity?.rootTrackingError ? undefined : cachedAgentActivity?.activeAgentCount }
           : undefined, uiPreferences.group, currentFilter()),
       // Lets the overview mark the row this HUD is bound to.
       overviewSelfSessionId: currentOverviewRowId(),
@@ -990,100 +997,13 @@ function collectData(): HudData {
   };
 }
 
-/**
- * Current cadence plan derived from live collector state. Cheap enough to
- * evaluate on every render tick and timer tick.
- */
-function computeCadence(nowMs: number = Date.now()): CadencePlan {
-  const rolloutData = rolloutParser.getCached();
-  const session = sessionFinder.getCurrentSession();
-  const approvalNeeded = approvalDetector.isApprovalNeeded();
-  const phase = withDetectorPhases(
-    rolloutData?.turnActivity,
-    approvalNeeded,
-    stallDetector.isLikelyInterrupted(),
-    codexLiveness.isCodexGone(),
-    rolloutData?.lastEventTime ?? undefined,
-    nowMs
-  )?.phase;
-  const hasRunningTool =
-    phase !== 'exited' && !approvalNeeded &&
-    ((rolloutData?.toolActivity?.runningCalls ?? rolloutData?.toolActivity?.recentCalls)?.some(
-      (call) => call.status === 'running'
-    ) ?? false);
-  const hasActiveTurn = isWorkingPhase(phase);
-  const hasActiveAgent = (cachedAgentActivity?.visibleAgentCount ?? 0) > 0;
-  let lastActivityMs = Math.max(
-    lastWakeSignalMs,
-    rolloutData?.lastEventTime?.getTime() ?? 0,
-    rolloutData?.turnActivity?.lastActivityAt.getTime() ?? 0,
-    session?.modifiedAt.getTime() ?? 0
-  );
-
-  // While the dashboard is up, the sessions on it are the ones being watched,
-  // and none of them is the bound session. Backing off has to account for
-  // their activity or a user watching a busy fleet would see it go slack.
-  //
-  // A session killed mid-turn leaves a rollout whose last phase never becomes
-  // idle, so it reads as working until it ages out. That delays the backoff
-  // but cannot prevent it: such a session leaves the overview's activity
-  // window half an hour after its last write.
-  const overviewVisible = displayMode === 'overview';
-  let overviewWorking = false;
-  if (overviewVisible) {
-    for (const item of overviewCache.get().sessions) {
-      if (item.unavailable || item.freshPrompt) continue;
-      overviewWorking ||= isWorkingPhase(item.turnActivity?.phase);
-      lastActivityMs = Math.max(
-        lastActivityMs,
-        item.lastActivityAt?.getTime() ?? 0
-      );
-    }
-  }
-
-  return planCadence({
-    nowMs,
-    lastActivityMs,
-    hasActiveWork:
-      hasRunningTool || hasActiveTurn || hasActiveAgent || overviewWorking,
-    bound: session !== null,
-    overviewVisible,
-    gitIsRepo: gitCache.get().isGitRepo,
+function computeCadence(nowMs = Date.now()): CadencePlan {
+  return liveCadence({
+    nowMs, lastWakeMs: lastWakeSignalMs, modifiedAt: sessionFinder.getCurrentSession()?.modifiedAt,
+    rollout: rolloutParser.getCached(), agents: cachedAgentActivity, gitIsRepo: gitCache.get().isGitRepo,
+    peers: displayMode === 'overview' ? overviewCache.get().sessions : undefined,
+    approval: approvalDetector.isApprovalNeeded(), interrupted: stallDetector.isLikelyInterrupted(), exited: codexLiveness.isCodexGone(),
   });
-}
-
-function observeNotifications(data: HudData): void {
-  // Observed after the frame so a notification can never precede the pane
-  // stating the same thing. Rising edges only; see notify.ts.
-  const lastTurnMs = data.turnActivity?.lastTurnDurationMs;
-  if (notificationBaselineReady && (data.pendingBytes ?? 0) === 0) notifier.observe(
-    {
-      'approval-needed': data.turnActivity?.phase === 'awaiting-approval',
-      'turn-interrupted': data.turnActivity?.phase === 'interrupted',
-      'limit-reached': accountQuota.hasAttempted()
-        ? rateLimitAlertKind(data.rateLimits, Date.now()) !== null : undefined,
-      'turn-completed': isCompletedTurnNotifiable(
-        data.turnActivity?.phase,
-        lastTurnMs
-      ),
-      'turn-failed': data.turnActivity?.phase === 'failed',
-    },
-    {
-      sessionId: sessionFinder.getCurrentSession()?.sessionId,
-      turnId: data.turnActivity?.turnId,
-      turnStartedAtMs: data.turnActivity?.turnStartedAtMs,
-      turnCompletedAtMs:
-        data.turnActivity?.phase === 'idle'
-          ? data.turnActivity.since.getTime()
-          : undefined,
-      approvalId: approvalDetector.getApprovalId(),
-      quotaScope: rateLimitNotificationScope(CODEX_DATA_NAMESPACE, data.rateLimits, data.rateLimitsObservedAt?.getTime()),
-      tmuxSession: HUD_TMUX_SESSION,
-      cwd: HUD_CWD,
-      lastTurnDurationMs: lastTurnMs,
-      lastTurnError: data.turnActivity?.lastTurnError,
-    }
-  );
 }
 
 /** Snapshot only on publication. Most render ticks need no diagnostic
@@ -1094,6 +1014,7 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
   }));
   return {
     ...(observer ? { role: 'observer', mainPid: observer.mainPid, job: observer.job,
+      footerApi: 1, lastFooterRequest: footerFeed?.report(sessionFinder.getDiagnostics()),
       hideTitles: process.env.CODEX_HUD_HIDE_TITLES === '1' } : {}),
     build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
     probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
@@ -1134,6 +1055,7 @@ async function mainLoop(): Promise<void> {
     setSqliteDeepIdle(plan.deepIdle);
     hudFileWatcher.setRolloutPollMs(plan.rolloutPollMs);
     const binding = sessionFinder.getDiagnostics();
+    void compactFooter?.tick(data, binding, footerFeed?.report(binding)?.at);
     publishDiagnostics(HUD_TMUX_SESSION, {
       namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START,
       panelOpen: observer ? !!panel : undefined,
@@ -1272,11 +1194,18 @@ function paintFrame(reason: RefreshReason): HudData {
   }
   renderTimer = undefined;
   const data = collectData();
+  if (data.inspectionVisible && data.displayMode === 'single') {
+    const log = rolloutParser.getDiagnostics();
+    data.inspectionRuntime = { cadence: computeCadence(), rssBytes: process.memoryUsage.rss(),
+      ...(data.session && rolloutParser.getCached()?.session?.id === data.session.id && log.path === data.session.rolloutPath
+        ? { historyBytes: log.offset + log.pendingBytes, backlogMs: log.backlogMs } : {}) };
+  }
   // A refresh may have retired a target or advanced the attention queue.
   // Paint the new identity in the very frame that observed the change.
   if (data.overview) {
     data.overviewSelectionId = overviewView.selectedId;
     data.overviewSearchSelectionId = overviewView.searchPickedId;
+    if (data.inspectionVisible) data.overviewInspection = overviewView.inspected(overviewCache.get(), currentFilter());
   }
   // A row can acquire a title one pass before its status. Retry n/N once
   // after the view has ordered the new rows, before painting the selection.
@@ -1297,14 +1226,17 @@ function paintFrame(reason: RefreshReason): HudData {
   }
   if (panel) {
     const binding = sessionFinder.getDiagnostics();
-    panel.details = panel.tab === 'current' && !overlay && binding.reliability === 'verified' && !data.codexExited
+    panel.details = panel.tab === 'current' && !overlay && !panel.preview && binding.reliability === 'verified' && !data.codexExited
       ? nativeDetails(binding.sessionId, binding.tuiPid, binding.tuiStartedAt, panel.terminal.columns) : undefined;
   }
   if (!observer || panel) renderToStdout(data, panel);
   finishRolloutPaint?.();
   finishRolloutPaint = undefined;
   delete collectorHealth.renderer;
-  observeNotifications(data);
+  if (notificationBaselineReady) notifier.observeFrame(data, {
+    sessionId: sessionFinder.getCurrentSession()?.sessionId, approvalId: approvalDetector.getApprovalId(),
+    namespace: CODEX_DATA_NAMESPACE, quotaReady: accountQuota.hasAttempted(), tmuxSession: HUD_TMUX_SESSION, cwd: HUD_CWD,
+  });
   return data;
 }
 
@@ -1512,6 +1444,7 @@ function selectTab(tab: PanelTab) {
   overviewView.closePeers();
   overviewView.editor = undefined;
   panel.tab = tab;
+  panel.preview = undefined;
   displayMode = tab === 'overview' || tab === 'attention' ? 'overview' : 'single';
   noteWakeSignal();
   if (displayMode === 'overview') {
@@ -1525,6 +1458,17 @@ function selectTab(tab: PanelTab) {
   }
   if (tab === 'history') return openHistory();
   if (tab === 'agents') overlay = 'agents';
+  renderNow();
+}
+
+function dismissOverlay() {
+  // Re-enter only tabs that are themselves overlays. Reopening the ordinary
+  // overview would reset the search and start a new attention queue.
+  if (panel && (panel.tab === 'history' || panel.tab === 'agents')) return selectTab(panel.tab);
+  overlay = undefined;
+  overlayPage = 0;
+  historyList = undefined;
+  uiNoticeUntil = 0;
   renderNow();
 }
 
@@ -1550,8 +1494,22 @@ function inputHandlers(): InputHandlers {
         return selectTab(panelTabs[(panelTabs.indexOf(panel.tab) + step + panelTabs.length) % panelTabs.length]);
       }
       const back = input === '\x1b' || input.toLowerCase() === 'q';
+      if (input.toLowerCase() === 'v') {
+        panel.preview = panel.preview ? undefined : new FooterPreview();
+        uiNoticeUntil = 0;
+        return renderNow();
+      }
+      if (panel.preview) {
+        if (back || input === '?') {
+          panel.preview = undefined;
+          if (back || overlay === 'help') return renderNow();
+        } else {
+          if (panel.preview.input(input)) renderNow();
+          return;
+        }
+      }
       if (back) {
-        if (overlay === 'help' || overlay === 'inspection' || overlay === 'plan') return selectTab(panel.tab);
+        if (overlay === 'help' || overlay === 'inspection' || overlay === 'plan') return dismissOverlay();
         if (input === '\x1b' && displayMode === 'overview' && overviewView.search) {
           overviewView.clearSearch();
           renderNow();
@@ -1591,9 +1549,10 @@ function inputHandlers(): InputHandlers {
       : undefined;
     if (page) {
       historyList = undefined;
-      if (panel && overlay === page) return selectTab(panel.tab);
-      overlay = overlay === page ? undefined : page;
+      if (overlay === page) return dismissOverlay();
+      overlay = page;
       if (overlay === 'inspection' && displayMode === 'overview') {
+        overviewView.inspect(displayedOverviewRow() ?? null);
         const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
         if (selected && displayedOverviewRow()?.id === selected.id) overviewView.acknowledge(selected.id);
       }
@@ -1602,19 +1561,11 @@ function inputHandlers(): InputHandlers {
       renderNow();
       return;
     }
-    if (overlay && (input === 'q' || input === 'Q')) {
-      overlay = undefined;
-      historyList = undefined;
-      uiNoticeUntil = 0;
-      renderNow();
-      return;
-    }
+    if (overlay && (input === 'q' || input === 'Q')) return dismissOverlay();
     if (input === '\u001b') {
       uiNoticeUntil = 0;
       if (overlay) {
-        overlay = undefined;
-        historyList = undefined;
-        renderNow();
+        dismissOverlay();
       } else if (displayMode === 'overview' && overviewView.search) {
         overviewView.clearSearch();
         renderNow();
@@ -1762,6 +1713,9 @@ async function setupTerminal() {
     return;
   }
   panelHost = new PanelHost(observer.main, {
+    footer: request => !staging && !isShuttingDown && !freshPromptDetector.isPaneOnFreshSession()
+      ? footerFeed?.read(request, sessionFinder.getDiagnostics(), rolloutParser.getCached(), cachedAgentActivity,
+        collectorHealth.rollout?.status === 'error' || !!cachedAgentActivity?.rootTrackingError) : undefined,
     open(view, terminal) {
       invalidateRenderedFrame();
       panel = { terminal, tab: view, page: 0 };
@@ -1785,6 +1739,7 @@ async function setupTerminal() {
   } else {
     tmux('set-option', '-p', '-t', observer.main, '@codex_hud_channel', panelHost.channel);
   }
+  if (observer.job) compactFooter = new CompactFooter(observer, panelHost.channel);
 }
 
 /**

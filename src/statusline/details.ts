@@ -26,8 +26,8 @@ export function detailLines(state: Snapshot, reading: Reading, chinese = isChine
   add('MCP servers used', '本轮调用的 MCP 服务数', reading.mcps);
   add('Skills loaded', '本轮加载的技能数', reading.skills);
   if (percent != null) add('Context used', '上下文已用', percent + '%');
-  add('Tokens in context', '上下文用量', used);
-  add('Window', '上下文窗口', capacity);
+  add('Raw tokens in context', '上下文原始用量', used);
+  add('Raw window', '原始上下文窗口', capacity);
   for (const q of quotas) add(q.name + ' left', q.name + ' 剩余', q.left + '%' + (q.reset ? '  ↻ ' + q.reset : ''));
   add('Est. tok/s', '估算输出速度 tok/s', reading.tps?.toFixed(1));
   add('Last TTFT (ms)', '最近首字延迟 ms', reading.ttftMs);

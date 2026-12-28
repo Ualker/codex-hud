@@ -4,6 +4,7 @@
  */
 
 import type { ApprovalPolicy } from './protocol/approval-policy.js';
+import type { CadencePlan } from './utils/idle-policy.js';
 
 // ============================================================================
 // Constants (matching openai/codex protocol)
@@ -179,6 +180,11 @@ export interface SessionOverview {
   namespace?: string;
 }
 
+/** Resolved on each frame against the address captured when opening details. */
+export type OverviewInspection =
+  | { state: 'active' | 'settled'; row: SessionOverviewItem }
+  | { state: 'empty' | 'loading' | 'offline' | 'changed'; row?: never };
+
 // ============================================================================
 // Layout Configuration
 // ============================================================================
@@ -194,7 +200,7 @@ export interface LayoutConfig {
   showGitStatus?: boolean;
   showToolActivity?: boolean;
   showPlanProgress?: boolean;
-  showContextBreakdown?: boolean;  // Show token breakdown when usage >= 85%
+  showContextBreakdown?: boolean;  // Show token breakdown at high context pressure
   barWidth?: number;               // Width of context progress bar
   contextBarWidth?: number;
 }
@@ -448,8 +454,10 @@ export interface RateLimitSnapshot {
    * reading so the reset time survives the exhaustion.
    */
   windowsRetained?: boolean;
-  /** Original time of a reached flag retained across a later partial reading. */
+  /** Original observation of a reached flag, including one without a reset. */
   reachedObservedAtMs?: number;
+  /** A retained spending control or explicit release has its own observation time. */
+  spendControlObservedAtMs?: number;
   // Older protocol compatibility.
   requests_remaining?: number;
   tokens_remaining?: number;
@@ -629,6 +637,8 @@ export interface AgentActivity {
     toolName?: string;
     lastAction?: 'started' | 'thinking' | 'responding' | 'tool-call' | 'tool-result' | 'completed';
   }[];
+  /** Starting and running agents only, independent of visible tracking errors. */
+  activeAgentCount: number;
   visibleAgentCount: number;
   rootTrackingError: boolean;
   updatedAt: Date;
@@ -720,6 +730,14 @@ export interface HudData {
   helpPage?: number;
   inspectionVisible?: boolean;
   inspectionPage?: number;
+  /** Local HUD metrics, sampled only when inspecting the current session. */
+  inspectionRuntime?: {
+    cadence: Pick<CadencePlan, 'idleReason' | 'renderMs' | 'rolloutFallbackMs'>;
+    rssBytes?: number;
+    /** Last observed rollout size, including its uncommitted tail. */
+    historyBytes?: number;
+    backlogMs?: number;
+  };
   /** Page of the active-agent list while its overlay is open. */
   agentPage?: number;
   /** Page of the full plan step list while its overlay is open. */
@@ -748,6 +766,7 @@ export interface HudData {
   overviewSearchCursor?: number;
   overviewSearching?: boolean;
   overviewSelectionId?: string;
+  overviewInspection?: OverviewInspection;
   overviewSearchSelectionId?: string;
   pendingBytes?: number;
   rateLimitsSource?: string;

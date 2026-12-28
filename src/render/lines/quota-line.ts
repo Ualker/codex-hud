@@ -2,7 +2,7 @@ import { text } from '../locale.js';
 import type { HudData, RateLimitWindow } from '../../types.js';
 import { isExpiredWindow, liveWindows, rateLimitAlertKind, windowObservedAtMs } from '../../collectors/rate-limit-windows.js';
 import { formatCompactAge, formatCompoundDuration } from '../../utils/format-age.js';
-import { colors, icons, inlineSeparator, theme, truncateAnsi, visualLength } from '../colors.js';
+import { colors, icons, inlineSeparator, quotaRemaining, theme, truncateAnsi, usagePressure, visualLength } from '../colors.js';
 
 export function formatRateWindow(windowMinutes: number | undefined): string {
   if (!windowMinutes || windowMinutes <= 0) {
@@ -55,9 +55,6 @@ function formatResetTime(
         hour12: false,
       });
 }
-
-/** Below this the quota is not a warning; it is still a number worth having. */
-const RATE_LIMIT_PRESSURE_PERCENT = 70;
 
 /**
  * Below this the projection stays quiet: early in a window the slope is a
@@ -178,10 +175,7 @@ export function renderRateLimitLine(
   // pressure and "reached" still render unconditionally.
   const shownWindows = options.includeBelowPressure
     ? live
-    : live.filter(
-        (window) =>
-          (window.used_percent ?? 0) >= RATE_LIMIT_PRESSURE_PERCENT
-      );
+    : live.filter(window => usagePressure(100 - quotaRemaining(window.used_percent ?? 0)) !== 'normal');
   if (
     !limits ||
     (!reached && shownWindows.length === 0 && !creditsExhausted)
@@ -197,20 +191,13 @@ export function renderRateLimitLine(
     }
   }
   for (const window of shownWindows) {
-    const usedPercent = window.used_percent ?? 0;
-    const color =
-      usedPercent >= 90
-        ? theme.error
-        : usedPercent >= RATE_LIMIT_PRESSURE_PERCENT
-          ? theme.warning
-          : colors.dim;
-    // Stated as what remains, the way the Codex footer (`5h 6% left`) and the
-    // context gauge above it do: measured live the row read `5h limit 98%`
-    // under a Ctx cell reading `63% left` and a footer reading `5h 2% left`,
-    // and the reader was left to do the subtraction between three directions.
+    const left = quotaRemaining(window.used_percent ?? 0);
+    const pressure = usagePressure(100 - left);
+    const color = pressure === 'danger' ? theme.error : pressure === 'warning' ? theme.warning : colors.dim;
+    // Quota windows report remaining allowance. Context reports usage.
     parts.push(
       color(
-        `${formatRateWindow(window.window_minutes)} ${options.compact ? '' : text('', '剩余 ')}${Math.max(0, Math.round(100 - usedPercent))}%${options.compact ? '' : text(' left', '')}`
+        `${formatRateWindow(window.window_minutes)} ${options.compact ? '' : text('', '剩余 ')}${left}%${options.compact ? '' : text(' left', '')}`
       )
     );
     const reset = !options.compact && formatResetTime(

@@ -319,7 +319,7 @@ const render = (data) =>
     stripAnsi(line).includes('Ctx: ')
   );
   assert.ok(normalCtxRow);
-  assert.match(normalCtxRow, /\x1b\[36m[^\x1b]*76% left/,
+  assert.match(normalCtxRow, /\x1b\[36m[^\x1b]*24% used/,
     'the live capacity value keeps its accent even though its label is dim');
   const normalSessionRow = normalFrame.find((line) =>
     stripAnsi(line).includes('Session: ')

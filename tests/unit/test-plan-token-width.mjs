@@ -75,14 +75,13 @@ assert.doesNotMatch(
 assert.match(narrowToken, /Ctx:/, 'the capacity signal survives');
 assert.match(narrowToken, /Last call:/, 'the last-call count stays visible');
 
-// The context gauge is a fuel bar: filled cells are what REMAINS, matching
-// the "% left" label — nearly exhausted context shows a nearly empty bar.
+// The context gauge fills as usage grows, matching the displayed percentage.
 const countGlyph = (line, glyph) => line.split(glyph).length - 1;
 const roomy = stripAnsi(renderTokenLine(data) ?? '');
 assert.equal(
   countGlyph(roomy, '█'),
-  7,
-  '39% used leaves a mostly full 12-cell gauge'
+  5,
+  '39% used fills 5 of 12 cells'
 );
 const nearlyOut = stripAnsi(
   renderTokenLine({
@@ -91,10 +90,10 @@ const nearlyOut = stripAnsi(
 );
 assert.equal(
   countGlyph(nearlyOut, '█'),
-  1,
-  '88% used leaves a sliver (12% of 12 cells)'
+  11,
+  '88% used fills 11 of 12 cells'
 );
-assert.equal(countGlyph(nearlyOut, '▁'), 11);
-assert.match(nearlyOut, /12% left/);
+assert.equal(countGlyph(nearlyOut, '▁'), 1);
+assert.match(nearlyOut, /88% used/);
 
 console.log('test-plan-token-width: PASS');

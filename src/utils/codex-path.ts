@@ -52,19 +52,18 @@ export function getCodexHome(env: NodeJS.ProcessEnv = process.env): string {
   );
 }
 
-export function getSessionsDir(): string {
-  if (process.env.CODEX_SESSIONS_PATH) {
-    const overridePath = resolveExistingDirectory(process.env.CODEX_SESSIONS_PATH);
+export function getSessionsDir(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.CODEX_SESSIONS_PATH) {
+    const overridePath = resolveExistingDirectory(env.CODEX_SESSIONS_PATH);
     if (!overridePath) {
       throw new Error(
-        `CODEX_SESSIONS_PATH (${process.env.CODEX_SESSIONS_PATH}) does not exist or is not a directory.`
+        `CODEX_SESSIONS_PATH (${env.CODEX_SESSIONS_PATH}) does not exist or is not a directory.`
       );
     }
     return overridePath;
   }
 
-  const home = getCodexHome();
-  const sessionsDir = path.join(home, 'sessions');
+  const sessionsDir = path.join(getCodexHome(env), 'sessions');
   // Codex creates this lazily. The directory watcher waits for its creation
   // and the namespace remains the same when the first session appears.
   if (!fs.existsSync(sessionsDir)) return sessionsDir;
@@ -88,12 +87,14 @@ function canonicalDataPath(candidate: string): string {
   }
 }
 
-/** One scope for attachment, bindings, overview, diagnostics and quota caches. */
-export function getCodexDataNamespace(env: NodeJS.ProcessEnv = process.env): string {
+/** Diagnostics can identify missing paths. A new observer must be able to open them. */
+export function getCodexDataNamespace(env: NodeJS.ProcessEnv = process.env, { strict = false } = {}): string {
   let home: string;
   try { home = getCodexHome(env); }
-  catch { home = canonicalDataPath(env.CODEX_HOME || path.join(env.HOME || os.homedir(), '.codex')); }
-  const candidate = env.CODEX_SESSIONS_PATH || path.join(home, 'sessions');
-  const sessions = canonicalDataPath(candidate);
+  catch (error) {
+    if (strict) throw error;
+    home = canonicalDataPath(env.CODEX_HOME || path.join(env.HOME || os.homedir(), '.codex'));
+  }
+  const sessions = strict ? getSessionsDir(env) : canonicalDataPath(env.CODEX_SESSIONS_PATH || path.join(home, 'sessions'));
   return createHash('sha256').update(JSON.stringify([home, sessions])).digest('hex').slice(0, 16);
 }

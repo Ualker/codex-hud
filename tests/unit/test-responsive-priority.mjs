@@ -28,7 +28,7 @@ assert.equal(steady.measure.wantedRows, 3);
 assert.equal(teaching.measure.wantedRows, steady.measure.wantedRows);
 assert.match(teaching.lines[0], /Build docs.*FULL ACCESS/);
 assert.match(teaching.lines[1], /Idle/);
-assert.ok(teaching.lines.some(line => line.includes('80% left')));
+assert.ok(teaching.lines.some(line => line.includes('20% used')));
 assert.equal(render(idle, 1).measure.wantedRows, steady.measure.wantedRows,
   'the one-row fallback can see when a taller layout is needed');
 

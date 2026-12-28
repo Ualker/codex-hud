@@ -10,6 +10,7 @@ import { collectSharedSnapshot } from '../utils/shared-snapshot.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { validThreadId } from './snapshot.js';
 import type { TerminalStyle } from '../render/colors.js';
+import type { ActivityEndpoint } from '../panel/endpoint.js';
 
 const exec = promisify(execFile);
 const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
@@ -17,19 +18,21 @@ const namespace = getCodexDataNamespace();
 export type Pane = {
   main: string; thread: string; tui: number; width: number;
   hideTitles: boolean; style?: TerminalStyle; problem?: string; embedded: boolean; keys?: string;
+  observer?: ActivityEndpoint;
 };
 
 const format = ['session_name', 'session_id', 'pane_id', '@codex_hud_main_pane', '@codex_hud_pane',
   '@codex_hud_root', '@codex_hud_namespace', 'pane_pid', 'pane_width', 'pane_dead', '@codex_hud_layout',
   '@codex_hud_bound', '@codex_hud_diagnostics', '@codex_hud_hide_titles', '@codex_hud_supervisor',
-  '@codex_hud_provider', '@codex_hud_keys', 'prefix'].map(key =>
+  '@codex_hud_provider', '@codex_hud_keys', 'prefix', '@codex_hud_channel', '@codex_hud_unmanaged'].map(key =>
     key === '@codex_hud_supervisor' ? supervisorFormat : '#{' + key + '}').join('\t');
 
 export function parsePanes(rows: string): Pane[] {
   const panes: Pane[] = [];
   for (const row of rows.split('\n')) {
-    const [session, sid, id, main, hud, dir, ns, pid, width, dead, layout, bound, diagnostics, privacy, supervisor, provider, keys, prefix] = row.split('\t');
-    if (!id || main !== id || ns !== namespace || !dir) continue;
+    const [session, sid, id, main, hud, dir, ns, pid, width, dead, layout, bound, diagnostics, privacy, supervisor,
+      provider, keys, prefix, channel, retired] = row.split('\t');
+    if (!id || main !== id || ns !== namespace || !dir || retired || dead === '1') continue;
     try { if (realpathSync(dir) !== root) continue; } catch { continue; }
     const pane: Pane = { main, width: Number(width), hideTitles: privacy !== '0', thread: '', tui: 0,
       ...(layout === 'native' && { keys: prefix === 'C-b' && /^(H|S|HS)$/.test(keys) ? keys : '-' }),
@@ -45,7 +48,7 @@ export function parsePanes(rows: string): Pane[] {
       const style = d.terminalStyle;
       if (typeof style?.color === 'boolean' && typeof style.ascii === 'boolean') {
         pane.style = { color: style.color, ascii: style.ascii };
-        for (const key of ['light', 'highContrast', 'chinese'] as const) {
+        for (const key of ['light', 'highContrast', 'chinese', 'nerd'] as const) {
           if (typeof style[key] === 'boolean') pane.style[key] = style[key];
         }
       }
@@ -62,10 +65,19 @@ export function parsePanes(rows: string): Pane[] {
         // has a process UUID, but its thread cannot be probed via the daemon.
         pane.embedded = true;
       } else if (!binding.daemonProcessUuid) pane.problem = 'no shared Codex daemon';
+      else if (layout === 'native' && d.footerApi === 1 && /^[0-9a-f]{32}$/.test(channel)) {
+        pane.observer = { channel, main, pid: d.pid, birth: binding.tuiStartedAt };
+      }
     } catch { pane.problem = 'missing HUD diagnostics'; }
   }
+  // Only a live shared client can send frames to this server. A stale row
+  // keeps its own diagnostic and cannot invalidate a verified route.
+  const owners = new Map<string, Pane>();
   for (const p of panes) {
-    if (p.thread && panes.some(other => other !== p && other.thread === p.thread)) p.problem = 'ambiguous thread';
+    if (p.problem || p.embedded) continue;
+    const owner = owners.get(p.thread);
+    if (owner) p.problem = owner.problem = 'ambiguous thread';
+    else owners.set(p.thread, p);
   }
   return panes;
 }
@@ -79,18 +91,23 @@ export async function listPanes(socket: string): Promise<Pane[]> {
 
 // One asynchronous tmux inventory per socket and TTL, shared by MCP workers.
 // Cache only routing information. No screen contents, paths or conversation text.
-export type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style' | 'keys'>;
+export type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style' | 'keys' | 'observer'>;
 const routeTtlMs = 750;
 export function paneRoutes(socket: string) {
-  const key = 'footer-' + createHash('sha256').update(JSON.stringify([namespace, root, socket])).digest('hex').slice(0, 16);
+  const key = 'footer-' + createHash('sha256').update(JSON.stringify([2, namespace, root, socket])).digest('hex').slice(0, 16);
   const revive = (value: unknown): Route[] | null =>
     Array.isArray(value) && value.every(r =>
       isRecord(r) && typeof r.thread === 'string' && validThreadId(r.thread) &&
       Number.isSafeInteger(r.width) && Number(r.width) > 0 && Number.isSafeInteger(r.tui) && Number(r.tui) > 0 &&
+      (r.observer === undefined || (isRecord(r.observer) &&
+        typeof r.observer.channel === 'string' && /^[0-9a-f]{32}$/.test(r.observer.channel) &&
+        typeof r.observer.main === 'string' && /^%\d+$/.test(r.observer.main) &&
+        [r.observer.pid, r.observer.birth].every(n => Number.isSafeInteger(n) && Number(n) > 0))) &&
       typeof r.hideTitles === 'boolean' && (r.keys === undefined || typeof r.keys === 'string')) ? value : null;
   return new AsyncSnapshotCache<Route[]>([], () =>
     collectSharedSnapshot(key, routeTtlMs, revive, async () => (await listPanes(socket)).filter(p => !p.problem && !p.embedded)
-      .map(({ thread, width, tui, hideTitles, style, keys }) => ({ thread, width, tui, hideTitles, style, keys }))),
+      .map(({ thread, width, tui, hideTitles, style, keys, observer }) =>
+        ({ thread, width, tui, hideTitles, style, keys, observer }))),
   { ttlMs: routeTtlMs, staleAfterMs: 3500, errorRetryMs: 250 });
 }
 

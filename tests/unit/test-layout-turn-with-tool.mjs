@@ -89,7 +89,7 @@ function makeData({ agentCount = 0, planSteps = 0 } = {}) {
         }
       : {}),
     agentActivity: {
-      visibleAgentCount: agentCount,
+      visibleAgentCount: agentCount, activeAgentCount: agentCount,
       rootTrackingError: false,
       rows: Array.from({ length: agentCount }, (_, index) => ({
         label: `agent-${index}`,

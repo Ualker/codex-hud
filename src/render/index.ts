@@ -16,6 +16,7 @@ import {
   colors,
   padEnd,
   sanitizeTerminalText,
+  terminalStyle,
   visualLength,
   truncateAnsi,
 } from './colors.js';
@@ -153,7 +154,7 @@ export function renderFallbackFrame(summary: string, terminal?: Terminal): void 
   try {
     const width = terminal?.columns ?? getTerminalWidth();
     const height = terminal?.rows ?? Math.max(1, getTerminalHeight());
-    const icon = process.env.CODEX_HUD_ASCII === '1' ? '!' : '⚠';
+    const icon = terminalStyle.ascii ? '!' : '⚠';
     const safeSummary = sanitizeTerminalText(summary);
     const message = truncateAnsi(
       colors.red(`${icon} ${text('HUD display error · retrying', 'HUD 显示异常 · 正在重试')} · ${safeSummary}`),
@@ -345,6 +346,7 @@ export interface RenderedFrame {
 export interface PanelView {
   terminal: Terminal;
   tab: PanelTab;
+  preview?: import('./preview.js').FooterPreview;
   details?: string[];
   page: number;
 }
@@ -352,13 +354,13 @@ export interface PanelView {
 export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame {
   const width = panel?.terminal.columns ?? getTerminalWidth();
   const height = panel?.terminal.rows ?? getTerminalHeight();
-  pageChrome = panel && panelChrome(data, width, height, panel.tab);
+  pageChrome = panel && panelChrome(data, width, height, panel.tab, !!panel.preview);
   const top = pageChrome?.top.length ?? 0;
   const layout = createDefaultLayout(width, height);
   const clearScrollback = !panel && process.env.CODEX_HUD_CLEAR_SCROLLBACK === '1';
   
   const maxLines = Math.max(1, height - top - (pageChrome?.bottom.length ?? 0));
-  const overlayOpen = Boolean(data.helpVisible || data.inspectionVisible || data.sessionHistory ||
+  const overlayOpen = Boolean(panel?.preview || data.helpVisible || data.inspectionVisible || data.sessionHistory ||
     data.agentPage !== undefined || data.planPage !== undefined);
   const hintVisible = statusHintVisible();
   const activeHint = overlayOpen ? compactHeaderControls(width)
@@ -404,23 +406,27 @@ export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame 
   const current = panel?.tab === 'current' && !overlayOpen && data.labelDraft === undefined;
   const extra = current && !data.focusMode ? panel.details : undefined;
   if (current) data = { ...data, panelIdentity: extra?.length ? 'native' : 'session' };
-  const prepared = renderHud(data, options);
-  if (panel && extra?.length) {
-    const joined = [...prepared];
+  const prepared = panel?.preview?.render(width, maxLines) ?? renderHud(data, options);
+  if (extra?.length) {
     // Keep the section title with the first detail, including in a short popup.
     if (maxLines > 1) {
-      const remaining = maxLines - joined.length % maxLines;
-      if (remaining >= 3 && remaining < maxLines) joined.push('');
-      if (remaining !== 1) joined.push(colors.bold(text('Codex details', 'Codex 详情')));
+      const remaining = maxLines - prepared.length % maxLines;
+      if (remaining >= 3 && remaining < maxLines) prepared.push('');
+      if (remaining !== 1) prepared.push(colors.bold(text('Codex details', 'Codex 详情')));
     }
-    joined.push(...extra);
-    const pageCount = Math.ceil(joined.length / maxLines);
+    prepared.push(...extra);
+  }
+  // Collector errors and other uncompressible rows must remain reachable
+  // while the native details are missing or waiting for a verified binding.
+  if (panel && current) {
+    const pageCount = Math.max(1, Math.ceil(prepared.length / maxLines));
     const page = ((panel.page % pageCount) + pageCount) % pageCount;
+    panel.page = page;
     const first = page * maxLines;
     if (pageCount > 1 && pageChrome?.bottom.length) {
       pageChrome.bottom[0] = panelKeyBar(data, panel.tab, width, (page + 1) + '/' + pageCount);
     }
-    prepared.splice(0, prepared.length, ...joined.slice(first, first + maxLines));
+    if (pageCount > 1) prepared.splice(0, prepared.length, ...prepared.slice(first, first + maxLines));
     if (first) delete options.measure?.peerSummaryRow;
   }
   const fitted = fitLinesToViewport(prepared, maxLines, width);

@@ -82,7 +82,7 @@ function busySession(rateLimits) {
     steps: [{ step: 'wire the renderer into the layout ladder', status: 'in_progress' }],
   };
   data.agentActivity = {
-    visibleAgentCount: 2, rootTrackingError: false,
+    visibleAgentCount: 2, activeAgentCount: 2, rootTrackingError: false,
     rows: [
       { label: 'agent-a', status: 'running', elapsedStartedAt: ago(30_000), activeDescendantCount: 0 },
       { label: 'agent-b', status: 'running', elapsedStartedAt: ago(65_000), activeDescendantCount: 1 },
@@ -93,6 +93,14 @@ function busySession(rateLimits) {
 
 const render = (data, width, maxLines) =>
   renderHud(data, { width, showDetails: true, layout, maxLines }).map(stripAnsi);
+
+// Apply the shared thresholds to the number the user sees after rounding.
+assert.equal(renderRateLimitLine({ rateLimits: limits(74.5) }, 80, now), null);
+for (const [used, left, color] of [[74.51, 25, 33], [89.5, 11, 33], [89.51, 10, 31]]) {
+  const line = renderRateLimitLine({ rateLimits: limits(used) }, 80, now);
+  assert.match(stripAnsi(line), new RegExp('7d ' + left + '% left'));
+  if (!process.env.NO_COLOR && process.env.TERM !== 'dumb') assert.ok(line.includes('\x1b[' + color + 'm7d ' + left + '% left'));
+}
 
 // ---- the calm reading is shown when there is a row for it ------------------
 // The row used to require used_percent >= 70, so the weekly quota was invisible

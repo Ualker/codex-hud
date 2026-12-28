@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { SessionOverview, SessionOverviewItem } from '../types.js';
-import { isWorkingPhase } from './state.js';
+import { isWorkingPhase } from '../utils/detector-phases.js';
 
 // A full 128-row checkpoint is below the 16 KiB tmux option read budget.
 const LIMIT = 128;

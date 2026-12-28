@@ -12,6 +12,11 @@ function compare(name, a, b) {
   const change = a > 0 ? ((b - a) / a * 100).toFixed(1) + '%' : '—';
   console.log(`| ${name} | ${a} | ${b} | ${change} |`);
 }
+for (const row of after.native ?? []) {
+  const prior = before.native.find(p => p.mode === row.mode && p.width === row.width);
+  if (!prior || !['working', 'ready'].includes(row.mode) || !Number.isInteger(row.width)) throw new Error('Unknown native sample');
+  compare(`Native ${row.mode} / ${row.width} columns, ms per response tree`, prior.msPerFrame, row.msPerFrame);
+}
 for (const row of after.render) {
   const prior = before.render.find(p => p.mode === row.mode && p.rows === row.rows && p.width === row.width);
   if (!prior || !['single', 'overview'].includes(row.mode) || !Number.isInteger(row.rows)) throw new Error('Unknown render sample');

@@ -316,6 +316,6 @@ const overview = renderHud(
 assert.equal(overview.length, 1);
 assert.match(overview[0], /中文项目/);
 assert.match(overview[0], /Thinking/);
-assert.match(overview[0], /23% left/);
+assert.match(overview[0], /77% used/);
 
 console.log('test-display-priority-and-health: PASS');

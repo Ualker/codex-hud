@@ -5,7 +5,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/fake-tmux/fixture.sh"
 PROJECT_DIR="$TEST_ROOT/new-topic-research"
 LOG_FILE="$TMUX_LOG_FILE"
 WRAPPER_LOG="$TEST_ROOT/wrapper.log"
-mkdir -p "$PROJECT_DIR"
+mkdir -p "$PROJECT_DIR" "$TEST_ROOT/codex-home"
 
 hash_cwd() {
   if command -v md5sum >/dev/null 2>&1; then

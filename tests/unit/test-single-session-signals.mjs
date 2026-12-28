@@ -75,7 +75,7 @@ for (const layoutPreset of ['standard', 'coexist']) {
   assert.match(work[0], /处理.*\[FULL ACCESS\].*\[view\] \[\?\]/);
   assert.match(work.join('\n'), /\[f\] 3/);
   if (layoutPreset === 'standard') {
-    assert.match(work[1], /20% left.*18.*\[f\] 3/);
+    assert.match(work[1], /80% used.*18.*\[f\] 3/);
     assert.match(work[2], /exec_command/);
   }
   const approval = paint({ ...crowded, pendingQuestionCount: 1,

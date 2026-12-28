@@ -4,6 +4,7 @@
  */
 
 import { isChinese } from './locale.js';
+import { parseIconMode } from '../utils/icons.js';
 
 // ANSI escape codes
 const ESC = '\x1b[';
@@ -14,7 +15,8 @@ const DIM = `${ESC}2m`;
 const NO_COLOR = process.env.NO_COLOR;
 const COLOR_ENABLED =
   (NO_COLOR === undefined || NO_COLOR === '') && process.env.TERM !== 'dumb';
-const ASCII_MODE = process.env.CODEX_HUD_ASCII === '1';
+const iconMode = parseIconMode(process.env.CODEX_HUD_ICONS);
+const ASCII_MODE = process.env.CODEX_HUD_ASCII === '1' || iconMode === 'ascii';
 const HIGH_CONTRAST = process.env.CODEX_HUD_HIGH_CONTRAST === '1';
 
 function ansi(code: string, text: string): string {
@@ -85,12 +87,14 @@ const terminalTone = detectTerminalTone();
 export interface TerminalStyle {
   color: boolean;
   ascii: boolean;
+  nerd?: boolean;
   light?: boolean;
   highContrast?: boolean;
   chinese?: boolean;
 }
 export const terminalStyle: TerminalStyle = {
   color: COLOR_ENABLED, ascii: ASCII_MODE, highContrast: HIGH_CONTRAST, chinese: isChinese,
+  ...(iconMode === 'nerd' && !ASCII_MODE && { nerd: true }),
   light: themeName === 'blue-purple-light' || (themeName !== 'blue-purple' && terminalTone === 'light'),
 };
 
@@ -144,9 +148,9 @@ export const theme = {
   dim: colors.dim,
   
   // Context bar colors (based on percentage)
-  contextSafe: accent,       // < 70%
-  contextWarning: colors.yellow,  // 70-84%
-  contextDanger: colors.red,      // >= 85%
+  contextSafe: accent,
+  contextWarning: colors.yellow,
+  contextDanger: colors.red,
   
   // Tool activity
   toolRunning: accent,
@@ -497,36 +501,31 @@ export function truncateAnsi(text: string, maxWidth: number, ellipsis = '…'): 
   return truncated + RESET;
 }
 
-/**
- * Get the appropriate color function based on context usage percentage
- */
-export function getContextColor(percent: number): (text: string) => string {
-  if (percent >= 85) {
-    return theme.contextDanger;
-  } else if (percent >= 70) {
-    return theme.contextWarning;
-  }
-  return theme.contextSafe;
+/** Apply the same pressure thresholds to every display of a used percentage. */
+export function usagePressure(usedPercent: number): 'normal' | 'warning' | 'danger' {
+  return usedPercent >= 90 ? 'danger' : usedPercent >= 75 ? 'warning' : 'normal';
 }
 
-/**
- * Context gauge: filled cells show what REMAINS, matching the "% left" label
- * rendered next to it (a fuel gauge, not an odometer), while the color still
- * reflects how much has been used — a red sliver means nearly exhausted.
- */
-export function remainingBar(usedPercent: number, width: number = 10): string {
-  const clamped = Math.max(0, Math.min(100, usedPercent));
-  const remaining = 100 - clamped;
-  const filled = Math.round((remaining / 100) * width);
-  const sliver = filled === 0 && remaining > 0 && width > 0 ? 1 : 0;
-  const empty = Math.max(0, width - filled - sliver);
+/** Round the remaining allowance before deciding how to highlight its displayed value. */
+export function quotaRemaining(usedPercent: number): number {
+  return Math.max(0, Math.min(100, Math.round(100 - usedPercent)));
+}
 
-  const colorFn = getContextColor(clamped);
+export function getContextColor(percent: number): (text: string) => string {
+  const pressure = usagePressure(percent);
+  return pressure === 'danger' ? theme.contextDanger : pressure === 'warning' ? theme.contextWarning : theme.contextSafe;
+}
 
-  return (
-    colorFn(progressChars.filled.repeat(filled) + (sliver ? progressChars.half : '')) +
-    colors.dim(progressChars.empty.repeat(empty))
-  );
+/** Keep 1% distinct from empty and 99% distinct from full, even on a short gauge. */
+export function contextBar(usedPercent: number, width = 10): string {
+  if (width <= 0) return '';
+  const used = Math.max(0, Math.min(100, usedPercent));
+  const cells = Math.round(used * width / 100);
+  const partial = (cells === 0 && used > 0) || (cells === width && used < 100);
+  const filled = Math.min(cells, width - Number(partial));
+  const empty = width - filled - Number(partial);
+  return getContextColor(used)(progressChars.filled.repeat(filled) + (partial ? progressChars.half : '')) +
+    colors.dim(progressChars.empty.repeat(empty));
 }
 
 /**

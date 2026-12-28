@@ -76,6 +76,16 @@ try {
     const s = snapshot('diagnostics').binding;
     return !s.publicationPending && (s.awaitingSessionId || s.source === 'session-ready');
   }, 'confirmed first prompt');
+  // The same missing location is valid as a lazy default, invalid as an
+  // explicit saved override. Both hash to the same namespace.
+  const settings = tmux(['show-option', '-qv', '-t', session, '@codex_hud_settings']);
+  const explicit = { ...snapshot('settings'), CODEX_SESSIONS_PATH: path.join(codexHome, 'sessions') };
+  tmux(['set-option', '-t', session, '@codex_hud_settings', Buffer.from(JSON.stringify(explicit)).toString('base64')]);
+  assert.throws(() => execFileSync(wrapper, ['--reload', '--target', session],
+    { env, stdio: 'pipe', timeout: 16000 }), /CODEX_SESSIONS_PATH.*not a directory/);
+  assert.equal(snapshot('diagnostics').pid, first.pid);
+  assert.deepEqual(snapshot('settings'), explicit);
+  tmux(['set-option', '-t', session, '@codex_hud_settings', settings]);
   reload(null);
   const id = '019f3333-3333-7333-8333-333333333333';
   fs.mkdirSync(path.join(codexHome, 'shell_snapshots'), { recursive: true });

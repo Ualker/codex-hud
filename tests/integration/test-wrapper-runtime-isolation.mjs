@@ -9,6 +9,7 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
     CODEX_HUD_DETAILS: 'full', NO_COLOR: '1', CODEX_HUD_HYPERLINKS: '1',
   });
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'unrelated', 'exec sleep 120');
+  for (const key of ['H', 'S']) tmux('unbind-key', '-T', 'prefix', key);
   tmux('set-option', '-s', 'escape-time', '321');
   tmux('set-environment', '-g', 'CMUX_SURFACE_ID', 'server-surface');
   tmux('set-environment', '-g', 'CMUX_WORKSPACE_ID', 'server-workspace');
@@ -19,6 +20,7 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
   const caller = {
     ...env, CODEX_HOME: dir("caller home'one"), CODEX_SESSIONS_PATH: dir('caller-sessions'),
     CODEX_HUD_TMUX_STYLE: 'blue-purple', CODEX_HUD_HIDE_TITLES: '1', CODEX_HUD_HYPERLINKS: '0',
+    CODEX_HUD_BIND_TOGGLE: 'auto', CODEX_HUD_ICONS: 'nerd', CODEX_HUD_ASCII: '1',
     CMUX_SURFACE_ID: 'caller-surface', CMUX_AGENT_LAUNCH_TEST: 'caller-launch',
   };
   delete caller.CODEX_HUD_DETAILS;
@@ -37,6 +39,8 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
     assert.equal(data.CMUX_AGENT_LAUNCH_TEST, null);
     assert.equal(data.NO_COLOR, null);
     assert.equal(data.CODEX_HUD_TMUX_STYLE, 'blue-purple');
+    assert.equal(data.CODEX_HUD_ICONS, 'nerd');
+    assert.equal(data.CODEX_HUD_ASCII, '1');
     assert.equal(data.CODEX_HUD_HIDE_TITLES, '1');
   }
   assert.equal(observer().CODEX_HUD_DETAILS, null);
@@ -53,6 +57,8 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
   const reload = ['--reload', '--target', session];
   const initial = observer().pid;
   const saved = option(session, 'settings');
+  assert.equal(option(session, 'keys'), 'HS');
+  tmux('bind-key', '-T', 'prefix', 'H', 'display-message', 'custom');
   const set = (key, value) => tmux('set-option', '-t', session, '@codex_hud_' + key, value);
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
   for (const flags of [[], ['--dry-run']]) {
@@ -60,12 +66,24 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
     set('settings', encode({ ...snapshot(session, 'settings'), CODEX_HOME: env.CODEX_HOME }));
     assert.match(control([...reload, ...flags], caller, 1), /Saved Codex data roots changed/);
     set('settings', saved);
+    const invalidIcons = { ...caller, CODEX_HUD_ICONS: 'unknown' };
+    assert.match(control([...reload, ...flags], invalidIcons, 1), /CODEX_HUD_ICONS must be/);
+    // Removing a saved directory leaves its namespace hash unchanged.
+    fs.rmdirSync(caller.CODEX_SESSIONS_PATH);
+    try {
+      assert.match(control([...reload, ...flags], caller, 1), /CODEX_SESSIONS_PATH.*not a directory/);
+    } finally {
+      fs.mkdirSync(caller.CODEX_SESSIONS_PATH);
+    }
+    assert.equal(option(session, 'settings'), saved);
+    assert.equal(option(session, 'keys'), 'HS');
     assert.equal(observer().pid, initial);
     assertIntact();
   }
 
   const plain = { ...caller, CODEX_HUD_DETAILS: 'full', NO_COLOR: '1' };
-  for (const key of ['CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_HYPERLINKS']) delete plain[key];
+  for (const key of ['CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_HYPERLINKS',
+    'CODEX_HUD_ICONS', 'CODEX_HUD_ASCII']) delete plain[key];
   tmux('set-option', '-u', '-t', session, '@codex_hud_hide_titles');
   const replace = (settings, flags = []) => {
     const pid = observer().pid;
@@ -77,16 +95,28 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
     assert.equal(observer().CODEX_SESSIONS_PATH, caller.CODEX_SESSIONS_PATH);
     assertIntact();
   };
+  assert.match(control([...reload, '--dry-run'], plain), /Would reload/);
+  assert.equal(option(session, 'keys'), 'HS', 'preview must not publish shortcut changes');
   replace(plain);
+  assert.equal(option(session, 'keys'), 'S', 'reload stops advertising the user-owned key');
+  assert.equal(observer().CODEX_HUD_ICONS, 'nerd');
+  assert.equal(observer().CODEX_HUD_ASCII, '1');
+  assert.equal(diagnostics().terminalStyle.ascii, true);
+  assert.ok(!diagnostics().terminalStyle.nerd);
   assert.equal(observer().CODEX_HUD_DETAILS, 'full');
   assert.equal(observer().NO_COLOR, '1');
-  assert.equal(observer().CODEX_HUD_HYPERLINKS, null);
+  assert.equal(observer().CODEX_HUD_HYPERLINKS, '0');
   assert.equal(observer().CODEX_HUD_TMUX_STYLE, 'blue-purple');
   assert.equal(observer().CODEX_HUD_HIDE_TITLES, '1');
   assert.equal(option(session, 'hide_titles'), '1', 'reload restores the private marker from saved settings');
 
-  const visible = { ...caller, CODEX_HUD_HIDE_TITLES: '0', CODEX_HUD_NOTIFY_CMD: "printf '%s' 'example\n CODEX_HUD_HIDE_TITLES=1 text'" };
-  replace(plain, ['--tmux-style', 'blue-purple-light']);
+  const visible = { ...caller, CODEX_HUD_HIDE_TITLES: '0', CODEX_HUD_HYPERLINKS: '', NO_COLOR: '',
+    CODEX_HUD_NOTIFY_CMD: "printf '%s' 'example\n CODEX_HUD_HIDE_TITLES=1 text'" };
+  replace({ ...plain, CODEX_HUD_ICONS: 'nerd' }, ['--tmux-style', 'blue-purple-light']);
+  assert.equal(observer().CODEX_HUD_ICONS, 'nerd');
+  assert.equal(observer().CODEX_HUD_ASCII, null);
+  assert.equal(diagnostics().terminalStyle.ascii, false);
+  assert.equal(diagnostics().terminalStyle.nerd, true);
   assert.equal(observer().CODEX_HUD_TMUX_STYLE, 'blue-purple-light');
   const preview = control([...reload, '--dry-run'], visible);
   assert.match(preview, /titles hidden -> visible/);
@@ -97,6 +127,7 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
   assert.equal(observer().CODEX_HUD_HIDE_TITLES, '0');
   assert.equal(option(session, 'hide_titles'), '0');
   assert.equal(observer().NO_COLOR, null);
+  assert.equal(observer().CODEX_HUD_HYPERLINKS, null);
   assert.equal(diagnostics().hideTitles, false);
 
   // Live privacy and tool preferences decide whether attachment is safe.
@@ -120,6 +151,7 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
   replace(toolsOff);
   assert.equal(diagnostics().preferences.tools, 'off');
   const privateOwner = observer().pid;
+  tmux('unbind-key', '-T', 'prefix', 'S');
   const attached = start(['--attach'], toolsOff);
   await until(() => {
     assert.equal(attached.exitCode, null, attached.output);
@@ -127,6 +159,8 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
   }, 'reattach after hiding tool details');
   assert.deepEqual(sessions(), before);
   assert.equal(observer().pid, privateOwner, 'reattaching reuses the live observer');
+  assert.equal(option(session, 'keys'), '-', 'reattach stops advertising unbound keys');
+  assert.match(tmux('list-keys', '-T', 'prefix'), / H +display-message custom/);
   assertIntact();
 
   const noRoots = { ...caller, CODEX_SESSIONS_PATH: '' };

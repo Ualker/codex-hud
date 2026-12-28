@@ -112,8 +112,24 @@ const canonical = decodeSettings(original);
 assert.deepEqual(canonical, { CODEX_HOME: '/tmp/a quoted home', CODEX_HUD_LABEL: '说明 $HOME',
   CHOKIDAR_USEPOLLING: '1', CODEX_HUD_HIDE_TITLES: '1' });
 const reload = decodeSettings(settings({ CODEX_HOME: '/tmp/b', CHOKIDAR_USEPOLLING: 'false' }, original));
-assert.deepEqual(reload, { CODEX_HOME: canonical.CODEX_HOME, CODEX_HUD_HIDE_TITLES: '1', CHOKIDAR_USEPOLLING: '0' });
-assert.equal(decodeSettings(settings({}, original)).CHOKIDAR_USEPOLLING, '1');
+assert.deepEqual(reload, { ...canonical, CHOKIDAR_USEPOLLING: '0' });
+assert.deepEqual(decodeSettings(settings({ CODEX_HUD_HIDE_TITLES: '', CHOKIDAR_USEPOLLING: '' }, original)), canonical);
+const display = { CODEX_HUD_LAYOUT: 'coexist', CODEX_HUD_LABEL: 'window', CODEX_HUD_ICONS: 'nerd',
+  CODEX_HUD_ASCII: '1', CODEX_HUD_LANG: 'zh', CODEX_HUD_THEME: 'blue-purple-light', CODEX_HUD_TMUX_STYLE: 'blue-purple',
+  CODEX_HUD_HIGH_CONTRAST: '1', CODEX_HUD_HYPERLINKS: '0', CODEX_HUD_ANIMATION: '0', NO_COLOR: '1',
+  COLORFGBG: '0;15', CODEX_HUD_TOOL_DETAILS: 'off', CODEX_HUD_DETAILS: 'full', CHOKIDAR_INTERVAL: '500',
+  CODEX_HUD_SHOW_OTHER_AGENT_SKILLS: '1', CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS: '120000' };
+const prior = settings({ ...display, CODEX_HUD_NOTIFY_CMD: 'private', CODEX_HUD_LOG_FILE: '/tmp/old',
+  CODEX_ADMIN_HOOKS_FILE: '/tmp/old-hook' });
+assert.deepEqual(decodeSettings(settings({}, prior)), display);
+const clear = Object.fromEntries(Object.keys(display).map(k => [k, '']));
+assert.deepEqual(decodeSettings(settings(clear, prior)), {});
+for (const icons of ['standard', 'nerd', 'ascii', '']) {
+  const update = decodeSettings(settings({ CODEX_HUD_ICONS: icons }, prior));
+  assert.equal(update.CODEX_HUD_ICONS, icons || undefined);
+  assert.equal(update.CODEX_HUD_ASCII, undefined);
+}
+assert.equal(decodeSettings(settings({ CODEX_HUD_ICONS: 'nerd', CODEX_HUD_ASCII: '1' }, prior)).CODEX_HUD_ASCII, '1');
 assert.throws(() => settings({ CODEX_HUD_LABEL: 'x'.repeat(50000) }), /too large/);
 for (const bad of [{ PATH: 'bad' }, { CODEX_HOME: 'bad\0path' }, { CODEX_HUD_LABEL: 35 }, [], null, 'invalid']) {
   assert.throws(() => decodeSettings(Buffer.from(JSON.stringify(bad)).toString('base64')), /Invalid HUD/);

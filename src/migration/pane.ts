@@ -42,7 +42,7 @@ export function splitSettings(command: string, main: string, session: string, st
   }
   if (env.CODEX_HUD_MAIN_PANE !== main || env.CODEX_HUD_TMUX_SESSION !== session ||
       env.CODEX_HUD_SESSION_START !== start || !/^[1-9]\d*$/.test(start) ||
-      getCodexDataNamespace({ ...env, HOME: process.env.HOME }) !== getCodexDataNamespace()) {
+      getCodexDataNamespace({ ...env, HOME: process.env.HOME }, { strict: true }) !== getCodexDataNamespace()) {
     throw new Error('Split launcher belongs to another pane, generation or data directory');
   }
   // This flag was inherited from the server, absent from the old command.

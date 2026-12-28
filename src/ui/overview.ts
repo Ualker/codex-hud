@@ -1,4 +1,4 @@
-import type { ContextUsage, OverviewFilter, SessionOverview, SessionOverviewItem, TurnActivity } from '../types.js';
+import type { ContextUsage, OverviewFilter, OverviewInspection, SessionOverview, SessionOverviewItem, TurnActivity } from '../types.js';
 import { compareOverviewSessions, phaseRank } from '../collectors/overview-order.js';
 import { filteredSessions, isLiveOverviewTarget, moveSelection, needsAttention, nextAttention,
   receiptsOption, resolveOverviewSelection, selectedSession, writeUiState, type UiPreferences } from './state.js';
@@ -35,7 +35,7 @@ function withLocalActivity(rows: SessionOverviewItem[], self?: string, local?: L
 }
 
 type Address = Pick<SessionOverviewItem, 'id' | 'tmuxSession' | 'tmuxPane'>;
-type Cursor = Address & { provisional?: boolean };
+type Cursor = Address & { provisional?: boolean; pending?: boolean };
 
 function address(row: Address): Address {
   return { id: row.id, tmuxSession: row.tmuxSession, tmuxPane: row.tmuxPane };
@@ -43,6 +43,11 @@ function address(row: Address): Address {
 
 function sameTarget(left: Address, right: Address): boolean {
   return left.id === right.id && left.tmuxSession === right.tmuxSession && left.tmuxPane === right.tmuxPane;
+}
+
+function isSettled(row: SessionOverviewItem): boolean {
+  return !row.refreshing && !row.freshPrompt && !row.neverStarted && !needsAttention(row) &&
+    (!row.tmuxSession || isLiveOverviewTarget(row));
 }
 
 function priority(row: SessionOverviewItem): number {
@@ -57,6 +62,7 @@ function priority(row: SessionOverviewItem): number {
 /** Everything here belongs to one viewer. Never modify the collector's shared rows. */
 export class OverviewView {
   private cursor?: Cursor;
+  private inspection?: { target: Address; namespace: string };
   search = '';
   private searchEditor?: LineEditor;
   private searchPick?: Address & { query: string };
@@ -74,7 +80,8 @@ export class OverviewView {
   get selectedId(): string | undefined { return this.cursor?.id; }
   set selectedId(id: string | undefined) {
     const row = this.rows.find(item => item.id === id);
-    this.cursor = id === undefined ? undefined : row ? address(row) : { id, provisional: true };
+    this.cursor = id === undefined ? undefined
+      : row ? { ...address(row), pending: needsAttention(row) } : { id, provisional: true };
   }
 
   get editor(): LineEditor | undefined { return this.searchEditor; }
@@ -88,6 +95,27 @@ export class OverviewView {
   get query(): string { return this.editor?.value ?? this.search; }
   get peersOnly(): boolean { return Boolean(this.peers); }
   get peerIds(): Iterable<string> { return this.peers?.signals ?? []; }
+
+  /** The queue can advance behind details. Only retain an address, never a
+   * stale row, its title or an earlier turn's approval. */
+  inspect(row: Address | null): void {
+    this.inspection = row ? { target: address(row), namespace: this.namespace } : undefined;
+  }
+
+  inspected(snapshot: SessionOverview, filter: OverviewFilter): OverviewInspection {
+    if (!this.inspection) return { state: 'empty' };
+    const { target, namespace } = this.inspection;
+    if (!snapshot.updatedAt.getTime()) return { state: 'loading' };
+    if (namespace !== this.namespace || (snapshot.namespace && namespace !== snapshot.namespace)) return { state: 'changed' };
+    // A resolved peer is absent from the filtered queue. Recover its latest
+    // state from the same scan, after verifying the full address.
+    const row = (snapshot === this.observed ? this.rows.find(item => item.id === target.id) : undefined)
+      ?? snapshot.sessions.find(item => item.id === target.id);
+    if (!row || (target.tmuxSession && !isLiveOverviewTarget(row))) return { state: 'offline' };
+    if (!sameTarget(target, row)) return { state: 'changed' };
+    const settled = filter === 'attention' && isSettled(row);
+    return { state: settled ? 'settled' : 'active', row };
+  }
 
   /** The shortcut keeps the ordinary cursor and search in memory and
    * leaves the saved overview filter untouched. */
@@ -206,10 +234,11 @@ export class OverviewView {
     const cursorRow = this.cursor && this.rows.find(row => row.id === this.cursor?.id);
     // Compare with the address captured by the user's last action, not
     // merely with the same new snapshot used by the renderer.
-    if (this.cursor?.provisional && cursorRow) this.cursor = address(cursorRow);
+    if (this.cursor?.provisional && cursorRow) this.selectedId = cursorRow.id;
     else if (this.cursor && cursorRow && !sameTarget(this.cursor, cursorRow)) this.selectedId = '';
-    const settled = filter === 'attention' && !this.editor && this.selectedId && cursorRow &&
-      !cursorRow.refreshing && !needsAttention(cursorRow) && previous.some(row => row.id === cursorRow.id && needsAttention(row));
+    // A refreshing row can temporarily leave the queue. Remember that it
+    // needed attention when selected until a complete scan resolves it.
+    const settled = filter === 'attention' && this.cursor?.pending && cursorRow && isSettled(cursorRow);
     if (this.peers) {
       const { signals } = this.peers;
       this.rows = this.rows.filter(row => row.id !== self && row.tmuxSession !== this.viewer &&

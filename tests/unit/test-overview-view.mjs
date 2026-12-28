@@ -32,6 +32,7 @@ assert.deepEqual(filteredSessions([
   { ...active, turnActivity: activity('exited') },
   { ...active, targets: [{ tmuxSession: 'hud-live', codexExited: true }] },
   { ...active, targets: [{ tmuxSession: 'wrong-hud' }] },
+  { ...active, targets: [{ tmuxSession: 'hud-live', tmuxPane: '%999' }] },
   { id: 'new', tmuxSession: 'ready', freshPrompt: true },
 ], 'live').map(row => row.id), ['new'], 'an exited Codex is excluded even when the main pane lives on');
 for (const term of ['待回', ' ship NEW ', '%42', 'HUD-Live']) assert.deepEqual(matched('all', term), ['alpha']);

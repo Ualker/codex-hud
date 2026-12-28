@@ -35,6 +35,40 @@ for (const value of ['exit 7', 'turn-3', 'local title', 'npm test', '--doctor --
   assert.ok(first.includes(value), value + '\n' + first);
 }
 assert.doesNotMatch(first, /verbose/);
+const localRuntime = {
+  ...data, pendingBytes: 2048,
+  inspectionRuntime: { historyBytes: 1536 * 1024, backlogMs: 3200, rssBytes: 74 * 1024 * 1024,
+    cadence: { idleReason: 'working', renderMs: 500, rolloutFallbackMs: 2000 } },
+  collectorHealth: { rollout: { status: 'fresh', lastAttemptAt: new Date(now - 123), lastSuccessAt: new Date(now) } },
+};
+const perf = inspect(localRuntime);
+assert.match(perf, zh ? /会话日志 1\.5 MiB.*上次采集耗时 123ms/ : /Session log 1\.5 MiB.*Last collection 123ms/);
+assert.match(perf, zh ? /日志积压 2048 字节.*已积压 3\.2s/ : /Log backlog: 2048 bytes.*queued for 3\.2s/);
+assert.match(perf, zh ? /HUD RSS 74\.0 MiB.*调度 工作中.*刷新 500ms.*日志兜底轮询 2\.0s/
+  : /HUD RSS 74\.0 MiB.*Cadence working.*Refresh 500ms.*Log fallback 2\.0s/);
+const asleep = inspect({ ...localRuntime, pendingBytes: 0,
+  inspectionRuntime: { historyBytes: 0, cadence: { idleReason: 'deep-idle', renderMs: 3000, rolloutFallbackMs: 10000 } } });
+assert.match(asleep, zh ? /会话日志 0 B.*深度休眠.*刷新 3\.0s.*日志兜底轮询 10s/s
+  : /Session log 0 B.*deep idle.*Refresh 3\.0s.*Log fallback 10s/s);
+assert.doesNotMatch(asleep, /RSS|积压|backlog/);
+for (const [status, started] of [['fresh', now + 100], ['error', now - 100], ['stale', now - 100]]) {
+  const pending = inspect({ ...localRuntime,
+    collectorHealth: { rollout: { status, lastAttemptAt: new Date(started), lastSuccessAt: new Date(now) } } });
+  assert.doesNotMatch(pending, /Last collection|上次采集耗时/, 'an in-flight or failed read has no duration yet');
+}
+for (const state of [{ paneFreshSession: true }, { boundWithoutRollout: true }, { session: undefined },
+  { bindingInfo: { waitingReason: 'pending' } }]) {
+  const waiting = inspect({ ...localRuntime, ...state });
+  assert.match(waiting, /HUD RSS/);
+  assert.doesNotMatch(waiting, /1\.5 MiB|123ms|2048|3\.2s/, 'do not reuse a prior session’s measurements');
+}
+const other = inspect({ ...localRuntime, displayMode: 'overview', overview: { sessions: [{ id: 'other', tmuxSession: 'hud-other' }] } });
+assert.doesNotMatch(other, /HUD RSS|1\.5 MiB|123ms|2048|3\.2s/, 'a peer is not the local process');
+for (const width of [20, 25, 32, 48, 60, 80]) {
+  const lines = renderInspection(localRuntime, width, 80, true);
+  assert.ok(lines.every(line => visualLength(line) <= width));
+  assert.ok(lines.some(line => stripAnsi(line).includes('HUD RSS 74.0 MiB')));
+}
 const diagnostics = { ...data,
   configSources: [
     { key: 'tools', source: 'env', value: 'targets' }, { key: 'layout', source: 'default', value: 'standard' },
@@ -86,12 +120,24 @@ const peer = inspect({ ...diagnostics, displayMode: 'overview', overviewSelectio
   sessions: [{ id: 'peer', tmuxSession: 'remote-target', tmuxPane: '%8', title: 'other title', cwd: '/remote' }],
 } });
 assert.match(peer, /remote-target/);
+for (const [state, expected] of [
+  ['offline', zh ? /会话已离线/ : /Session offline/],
+  ['changed', zh ? /目标窗格已变更/ : /Target changed/],
+  ['loading', zh ? /正在核对会话/ : /Checking session/],
+  ['settled', zh ? /待办已解决/ : /Resolved/],
+]) {
+  const overviewInspection = state === 'settled' ? { state, row: { id: 'peer', tmuxSession: 'remote-target' } } : { state };
+  assert.match(inspect({ ...diagnostics, displayMode: 'overview', overviewInspection }), expected);
+}
 assert.doesNotMatch(peer, /local title|local-id|exit 7|turn-3|daemon-connection|feed1337|exit 22|审批 2.5s|wait 2.5s/);
 assert.doesNotMatch(inspect({ ...diagnostics, paneFreshSession: true }), /local title|exit 7|exit 22|审批 2.5s|wait 2.5s/);
 const help = stripAnsi(renderHelp(data, 140, 16).join('\n'));
 assert.match(help, zh ? /b: 返回/ : /b: back/);
 const panelHelp = stripAnsi(renderHelp(data, 140, 16, true).join('\n'));
 assert.match(panelHelp, zh ? /Tab \/ Shift\+Tab: 切页签/ : /Tab \/ Shift\+Tab: switch tabs/);
+assert.match(panelHelp, zh ? /f: 其他在线会话待办/ : /f: issues in live peers/);
+const peerHelp = stripAnsi(renderHelp({ ...data, displayMode: 'overview', overviewPeersOnly: true }, 140, 16, true).join('\n'));
+assert.match(peerHelp, zh ? /f: 返回总览/ : /f: back to overview/);
 assert.doesNotMatch(panelHelp, /v: fold|v: 收起|f: all issues/);
 for (const width of [16, 25, 32, 60, 120]) {
   for (const render of [renderInspection, renderHelp]) {

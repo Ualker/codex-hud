@@ -25,9 +25,9 @@ export { runShellCommand, stopNotifications } from './notify-command.js';
 
 import { logHudError } from './utils/hud-log.js';
 import { sanitizeTurnError } from './utils/privacy.js';
-import { alertWindow } from './collectors/rate-limit-windows.js';
+import { alertWindow, rateLimitAlertKind } from './collectors/rate-limit-windows.js';
 import { claimQuotaNotification, quotaClaimScopes } from './utils/quota-notification.js';
-import type { RateLimitSnapshot } from './types.js';
+import type { HudData, RateLimitSnapshot } from './types.js';
 
 export type HudNotifyEvent =
   | 'approval-needed'
@@ -149,6 +149,29 @@ export class HudNotifier {
     this.firedAt.clear();
     this.lastScopes = {};
     this.lastState = {};
+  }
+
+  /** Observe complete frames only. A partial scan must never re-announce
+   * the preceding thread's completion or an old alert from the backlog. */
+  observeFrame(data: HudData, source: Pick<NotifyContext, 'sessionId' | 'approvalId' | 'tmuxSession' | 'cwd'> & {
+    namespace: string; quotaReady: boolean;
+  }) {
+    if (!this.command || data.pendingBytes) return;
+    const turn = data.turnActivity;
+    const now = Date.now();
+    this.observe({
+      'approval-needed': turn?.phase === 'awaiting-approval',
+      'turn-interrupted': turn?.phase === 'interrupted',
+      'limit-reached': source.quotaReady ? rateLimitAlertKind(data.rateLimits, now) !== null : undefined,
+      'turn-completed': isCompletedTurnNotifiable(turn?.phase, turn?.lastTurnDurationMs),
+      'turn-failed': turn?.phase === 'failed',
+    }, {
+      sessionId: source.sessionId, turnId: turn?.turnId, turnStartedAtMs: turn?.turnStartedAtMs,
+      turnCompletedAtMs: turn?.phase === 'idle' ? turn.since.getTime() : undefined,
+      approvalId: source.approvalId, tmuxSession: source.tmuxSession, cwd: source.cwd,
+      quotaScope: rateLimitNotificationScope(source.namespace, data.rateLimits, data.rateLimitsObservedAt?.getTime()),
+      lastTurnDurationMs: turn?.lastTurnDurationMs, lastTurnError: turn?.lastTurnError,
+    }, now);
   }
 
   /**

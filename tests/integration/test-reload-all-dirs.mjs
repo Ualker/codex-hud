@@ -40,7 +40,7 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapsho
     const live = diagnostics();
     return {
       pane: pane(main, '#{pane_pid}|#{pane_dead}|#{window_panes}|#{@codex_hud_supervisor}|#{@codex_hud_channel}|#{session_attached}'),
-      config: pane(main, '#{@codex_hud_root}|#{@codex_hud_node}|#{@codex_hud_path}|#{@codex_hud_settings}|#{@codex_hud_cwd}'),
+      config: pane(main, '#{@codex_hud_root}|#{@codex_hud_node}|#{@codex_hud_path}|#{@codex_hud_settings}|#{@codex_hud_cwd}|#{@codex_hud_keys}'),
       pid: live.pid, build: live.build.id, thread: live.binding.sessionId,
     };
   };
@@ -88,12 +88,14 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapsho
   const d = await launch({ cwd: there, caller: saved, installation: foreign });
   const e = await launch({ cwd: here, caller: { ...saved, CODEX_HOME: dir('other-account') } });
   const hosts = [a, b, c, d, e];
+  // A removed shortcut must disappear only from the sessions actually reloaded.
+  for (const host of hosts) set(host, 'keys', 'HS');
   const state = () => hosts.map(stable);
   const initial = state();
   const current = c.diagnostics().build.id;
   assert.notEqual(a.diagnostics().build.id, current);
   assert.notEqual(option(a.session, 'namespace'), option(e.session, 'namespace'));
-  assert.equal(run(['--list']).match(/HUD: outdated/g)?.length, 2);
+  assert.equal(run(['--list']).match(/HUD: observer outdated/g)?.length, 2);
   const preview = run([...filtered, '--dry-run']);
   assert.match(preview, /main %\d+ \| running [a-f0-9]{12} -> disk [a-f0-9]{12}/);
   assert.match(preview, /watcher polling .*notifications on .*Node v[\d.]+ \(preflight, unchanged\) \| PATH saved \(saved differs from caller\) \| settings unchanged/);
@@ -117,6 +119,7 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapsho
     assert.equal(observer.CODEX_HUD_CWD, cwd);
     assert.equal(observer.path, saved.PATH);
     assert.equal(observer.isolated, true);
+    assert.equal(option(host.session, 'keys'), '-');
     for (const key of ['CODEX_HUD_LABEL', 'CODEX_HUD_TOOL_DETAILS', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_NOTIFY_CMD']) {
       assert.equal(observer[key], saved[key]);
     }
@@ -126,7 +129,7 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapsho
   assert.equal(pane(b.main, '#{session_attached}'), '0');
   assert.deepEqual([c, d, e].map(stable), initial.slice(2));
   const after = state();
-  assert.doesNotMatch(run(['--list']), /HUD: outdated/);
+  assert.doesNotMatch(run(['--list']), /HUD: observer outdated/);
   assert.match(run(filtered), /0 succeeded, 0 failed, 5 skipped/);
   assert.deepEqual(state(), after);
 

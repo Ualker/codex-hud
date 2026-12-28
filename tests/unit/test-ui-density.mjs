@@ -31,7 +31,7 @@ assert.match(stripAnsi(renderTodosLine({ totalSteps: 2, completedSteps: 1, steps
 // between them when a gauge grew by a cell.
 for (let width = 24; width <= 180; width++) {
   const text = stripAnsi(renderTokenLine(data, width));
-  assert.match(text, /72% left/, `${width}: capacity stays readable`);
+  assert.match(text, /28% used/, `${width}: capacity stays readable`);
   assert.match(text, /↻≥123/, `${width}: compactions survive before decoration`);
   assert.ok(visualLength(text) <= width, `${width}: no wrapping`);
 }
@@ -89,7 +89,7 @@ assert.match(heading, /^修复布局/, 'task identity precedes project and model
 assert.doesNotMatch(heading, /up 1h|\/work\/project/, 'uptime and redundant path yield to the title');
 assert.ok(visualLength(heading) <= 73);
 const single = stripAnsi(renderHud(crowded, { width: 80, maxLines: 1, reservedRow1Width: 11 })[0]);
-assert.match(single, /^修复布局.*72% left/, 'one-line mode keeps task and remaining context ahead of Git metadata');
+assert.match(single, /^修复布局.*28% used/, 'one-line mode keeps task and context usage ahead of Git metadata');
 assert.ok(visualLength(single) <= 69);
 
 for (const layoutPreset of ['standard', 'coexist']) {

@@ -133,7 +133,7 @@ for (const layoutPreset of ['standard', 'coexist']) {
   assert.match(rows, zh ? /\[z\] 专注.*完全访问/ : /\[z\] Focus.*FULL ACCESS/);
   assert.match(rows, zh ? /等待审批.*2 项待答/ : /Approval needed.*2 to answer/);
   assert.match(rows, /5h.*7d/);
-  assert.match(rows, /13%/);
+  assert.match(rows, zh ? /已用 87%/ : /87% used/);
   assert.match(rows, zh ? /Git 状态不可用/ : /git status unavailable/);
   assert.doesNotMatch(rows, /MCP|\/work\/demo/);
   const current = paint({ ...input, planProgress: { totalSteps: 2, completedSteps: 1,
@@ -145,7 +145,7 @@ for (const layoutPreset of ['standard', 'coexist']) {
 
 const agent = { label: 'Worker', status: 'running', elapsedStartedAt: before, lastActivityAt: new Date(+now - 43_000) };
 const workers = {
-  visibleAgentCount: 1, rows: [{ ...agent, activeDescendantCount: 0 }],
+  visibleAgentCount: 1, activeAgentCount: 1, rows: [{ ...agent, activeDescendantCount: 0 }],
   tree: [
     { threadId: 'b', parentThreadId: 'a', depth: 0, label: 'Coordinator', status: 'idle' },
     { ...agent, threadId: 'c', parentThreadId: 'b', depth: 1, lastAction: 'tool-call', toolName: 'safe-tool' },
@@ -184,9 +184,9 @@ const inventory = stripAnsi(renderEnvironmentRows(detailed, 60).join(' '));
 assert.match(inventory, zh ? /审批 请求审批.*沙箱 workspace-write.*快速模式已开启.*已配置 MCP 2.*已启用技能 3\/4.*钩子 2.*配置 全局.*规则 1/
   : /Approval: ask for approval.*Sandbox: workspace-write.*Fast: on.*MCP configured: 2.*Skills enabled: 3\/4.*Hooks: 2.*Config: global.*Rules: 1/);
 const tokens = stripAnsi(renderTokenLine(detailed, 160));
-assert.match(tokens, zh ? /上下文.*剩余 23%.*合计 890.*上次调用 630.*输入 230.*缓存 11.*输出 389.*推理 200/
-  : /Ctx:.*23% left.*Total: 890.*Last call: 630.*in: 230.*cache: 11.*out: 389.*reason: 200/);
-assert.match(stripAnsi(renderTokenLine(detailed, 24)), /23%.*↻5/);
+assert.match(tokens, zh ? /上下文.*已用 77%.*合计 890.*上次调用 630.*输入 230.*缓存 11.*输出 389.*推理 200/
+  : /Ctx:.*77% used.*Total: 890.*Last call: 630.*in: 230.*cache: 11.*out: 389.*reason: 200/);
+assert.match(stripAnsi(renderTokenLine(detailed, 24)), zh ? /已用 77%.*↻5/ : /77% used.*↻5/);
 assert.match(stripAnsi(renderSessionDetailLine(detailed, 100)), zh ? /目录 .*会话 H.*服务商 custom-provider/
   : /Dir: .*Session: H.*Provider: custom-provider/);
 const running = [{ name: 'exec', timestamp: before, status: 'running' }];

@@ -130,6 +130,32 @@ try {
   assert.deepEqual(replies[5].error.data, { supported: [version], requested: 'unsupported' });
   assert.deepEqual(replies[7].result, responses[1].result);
   assert.deepEqual(replies[8].result, responses[10].result);
+
+  // Exercise the actual MCP child, including environment resolution and
+  // serialization. A font fallback must not also drop the colored blocks.
+  const icons = structuredClone(state);
+  delete icons.account; // No ticking reset clocks in the frame comparison.
+  icons.thread.workspace.cwd = join(home, 'repo');
+  mkdirSync(icons.thread.workspace.cwd);
+  const frame = (mode, ascii = '0') => {
+    const output = invoke(process.execPath, [script], {
+      detached: true, // Use the deterministic fallback width, even in a narrow terminal.
+      input: read(11, icons) + '\n',
+      env: { ...env, NO_COLOR: '', CODEX_HUD_ICONS: mode, CODEX_HUD_ASCII: ascii },
+    });
+    const ui = JSON.parse(JSON.parse(output).result.contents[0].text);
+    assert.ok(ui.children[0].children.some(item => item.props.background));
+    const flatten = node => typeof node === 'string' ? node : node.children.map(flatten).join('');
+    return flatten(ui);
+  };
+  const standard = frame(undefined);
+  assert.doesNotMatch(standard, /\p{Private_Use}/u);
+  assert.match(standard, /repo.*Working.*CTX .*▮/);
+  assert.match(frame('nerd'), /\uf07b repo.*\ue0b0/);
+  const ascii = frame('ascii');
+  assert.match(ascii, /repo.*Working.*CTX #/);
+  assert.doesNotMatch(ascii, /[^\x20-\x7e]/);
+  assert.equal(frame('nerd', '1'), ascii, 'explicit ASCII takes precedence over a patched font');
   console.log('test-statusline: PASS (launcher, provider discovery, protocol errors, thread switch)');
 } finally {
   rmSync(home, { recursive: true, force: true });

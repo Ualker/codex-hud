@@ -2,6 +2,15 @@
 
 ## 2026-12-28
 
+- Detect default footers after `/resume` and `/new` in migrated sessions. Show temporary tmux usage where supported and guard manual recovery on macOS and Linux. Keep the ordinary Codex preference intact.
+- Keep recovery available after a reload resolves the same Node executable through a different symlink.
+- Use portable icons by default. Preview themes, widths and icon sets with `v`. Align context, remaining quota and active agent counts across views.
+- Reuse verified observer activity for shared footers, preserve display preferences on reload and reject unverified session termination. Add per-footer diagnostics, local report comparison and a native runtime benchmark.
+- 旧窗口在 `/resume` 或 `/new` 后回退时，可在 tmux 临时查看用量，按需在 macOS 和 Linux 原地恢复。普通 Codex 的默认设置保持不变。
+- 定向重载使用指向同一 Node 的其他符号链接时，仍可恢复完整底栏，保留原注册路径。
+- 默认使用无需专用字体的图标，按 `v` 可预览配色、宽度和图标。统一已用上下文、剩余额度及活跃子代理的口径。
+- 共享底栏复用已核实的观察进程数据，重载保留显示偏好，结束会话前核实归属。新增逐窗格诊断、跨环境汇总和原生运行时基准。
+
 - Migrate a verified split in place with `--migrate --target SESSION`. The same command restores the native footer if the migrated client later reloads its preferences. Recheck stale shared footer workers even when their version tag is current.
 - Release the panel when its terminal disconnects on macOS. Report panel opening and closing on the next diagnostic tick.
 - 用 `--migrate --target SESSION` 原地升级指定旧分屏，保留前台 Codex 和原线程。若旧进程重读设置后恢复默认底栏，可用同一条命令修复。即使底栏服务登记的版本号正确，重载时也会检查实际运行版本。

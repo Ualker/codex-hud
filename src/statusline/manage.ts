@@ -15,7 +15,9 @@ async function manage() {
   if (!socket || !socket.startsWith('/')) throw new Error('Cannot locate the tmux server');
   const launch = action === 'launch';
   const targets = launch ? [] : (await listPanes(socket)).filter(p => !p.embedded);
-  const bad = targets.find(p => p.problem);
+  // A resource readiness probe needs one thread ID, not an exclusive pane.
+  // Rendering still refuses to publish private details for ambiguous routes.
+  const bad = targets.find(p => p.problem && p.problem !== 'ambiguous thread');
   if (bad) throw new Error('Unverified HUD ' + bad.main + ' (' + bad.problem + ')');
   // The local unix:// transport keeps normal TUI launches on the shared
   // daemon even when the CLI is given per-invocation display overrides.
@@ -25,9 +27,10 @@ async function manage() {
   const daemon = new Daemon();
   try {
     await daemon.open();
-    const { changed, build } = await daemon.prepare(targets.map(p => p.thread), socket, true, node, action);
+    const threads = [...new Set(targets.map(p => p.thread))];
+    const { changed, build } = await daemon.prepare(threads, socket, true, node, action);
     if (!launch) console.log((action === 'preview' ? 'Preview' : 'Verified') + ' native provider ' + build +
-      ' (' + targets.length + (targets.length === 1 ? ' thread' : ' threads') +
+      ' (' + threads.length + (threads.length === 1 ? ' thread' : ' threads') +
       ', registration ' + (changed ? 'update' : 'unchanged') + ')');
   } finally { daemon.close(); }
 }

@@ -11,6 +11,7 @@ import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
 import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type Registration } from './utils/strict-doctor.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS, parseSupervisor, supervisorFormat } from './utils/diagnostics-contract.js';
+import { describeFooter, footerIssue, footerLine, inspectFooter, summarizeFooters, type FooterHealth } from './statusline/health.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors: string[] = [];
@@ -59,6 +60,15 @@ async function printPathChecks(): Promise<void> {
     if (!errors.includes(live.error)) errors.push(live.error);
   } else {
     for (const line of formatRuntime(live.summary)) console.log(line);
+    for (const { pane, footer } of live.panes) {
+      if (!footer) continue;
+      console.log(footerLine(pane, footer));
+      const issue = footerIssue(footer, pane);
+      if (issue) {
+        console.error('  ' + issue.message);
+        errors.push(issue.message);
+      }
+    }
   }
   process.exitCode = Math.min(errors.length, 125);
 }
@@ -97,7 +107,8 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
       build: live.buildId?.slice(0, 12), buildPending: report.hud.buildPending,
       backend: ['native', 'cli'].includes(sqlite.backend) ? sqlite.backend : 'unavailable',
       errorCount: errors.length,
-      sessions: { total, fresh, ready, bound, bindingErrors, builds, deepIdle },
+      sessions: { total, fresh, ready, bound, bindingErrors, builds, deepIdle,
+        observers: live.summary.observers, footers: live.summary.footers },
       collectors: live.summary.collectors,
       resources: { memorySamples, rssBytes, cpu, pendingBytes, longestBacklogMs,
         groups: live.summary.groups, cpuTotals: live.summary.cpuTotals,
@@ -119,6 +130,7 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
     return;
   }
   console.log(`Strict deployment check ${result.ok ? 'passed' : 'failed'} · ${result.checked} HUDs checked`);
+  for (const { pane, footer } of live.panes) if (footer) console.log(footerLine(pane, footer));
   for (const issue of result.issues) {
     const target = [issue.tmuxSession, issue.pane].filter(Boolean).join(' ');
     console.log(`  [${issue.code}] ${target ? target + ' · ' : ''}${issue.message}`);
@@ -142,7 +154,7 @@ async function sampleChildren(panes: { diagnosticsFresh: boolean; runtime: Recor
   } catch { /* Optional platform counters. */ }
 }
 
-async function inspectRuntime(namespace: string, strict = false, children = false) {
+async function inspectRuntime(namespace: string, strict = false, children = false, checkFooters = true) {
   const mtime = attempt(() => fs.statSync(path.join(root, 'dist/index.js')).mtimeMs);
   const buildId = currentBuildId(root);
   const panes = [];
@@ -154,7 +166,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
     // diagnostic. Keep these extra fields out of the public pane payload.
     const keys = ['session_id', 'session_name', '@codex_hud_layout', '@codex_hud_root', '@codex_hud_namespace',
       '@codex_hud_main_pane', '@codex_hud_pane', 'pane_id', 'pane_dead', 'pane_pid', '@codex_hud_supervisor',
-      '@codex_hud_bound', DIAGNOSTICS_OPTION];
+      '@codex_hud_bound', DIAGNOSTICS_OPTION, '@codex_hud_provider', '@codex_hud_channel', 'pane_height'];
     const format = keys.map(key => key === '@codex_hud_supervisor' ? supervisorFormat : '#{' + key + '}').join('\t');
     const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F',
       `#{?@codex_hud_unmanaged,,${format}}`], {
@@ -163,7 +175,8 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
     for (const row of stdout.split('\n')) {
       if (!row) continue;
       const fields = row.split('\t');
-      const [id, name, layout, checkout, marker, main, companion, pane, dead, pid, supervisor, bound, diagnostic] = fields;
+      const [id, name, layout, checkout, marker, main, companion, pane, dead, pid, supervisor, bound, diagnostic,
+        provider, channel, height] = fields;
       // A dead pane can have an empty pane_pid on tmux 3.8.
       if (fields.length !== keys.length || !/^%\d+$/.test(pane) || !/^[01]$/.test(dead) || !/^\d*$/.test(pid)) {
         if (strict) throw new Error('Incomplete tmux pane inventory.');
@@ -175,7 +188,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       // publisher's own row is authoritative for its binding and diagnostics.
       let session = sessions.get(id);
       if (!session || pane === publisher) {
-        session = { session: name, checkout, namespace: marker, native, main, companion, publisher,
+        session = { session: name, checkout, namespace: marker, native, main, companion, publisher, provider, channel, height: Number(height),
           bound: decodeOption(bound), runtime: decodeOption(diagnostic), panes: session?.panes ?? new Map() };
         sessions.set(id, session);
       }
@@ -210,14 +223,24 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       : !alive ? 'renderer-exited' : publisherIssue(session, pane, inventory) ??
         (age >= 0 && age < DIAGNOSTICS_TTL_MS ? 'fresh' : 'stale');
     const pssBytes = diagnosticsStatus === 'fresh' && typeof runtime?.pid === 'number' ? readPss(runtime.pid) : undefined;
-    panes.push({ pssBytes, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
+    let footer: FooterHealth | undefined;
+    if (checkFooters && diagnosticsStatus === 'fresh' && session.native && session.namespace === namespace &&
+        session.checkout === root && (session.provider === 'shared' || session.provider === 'embedded')) {
+      const binding = runtime?.binding as { tuiPid?: number } | undefined;
+      const overridden = !!binding?.tuiPid && inventory.overrides.has(binding.tuiPid);
+      const launch = overridden ? 'override' : pane.job ? 'migrated' : 'unknown';
+      const { visible, compact } = await inspectFooter(publisher, pane.pid, session.height ?? 0, session.channel ?? '');
+      footer = describeFooter(session.provider, launch, visible, runtime?.lastFooterRequest, buildId, compact);
+    }
+    panes.push({ pssBytes, footer, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
       tmuxSession: session.session, pane: publisher, dead: pane.dead, scopeVerified,
       diagnosticsFresh: diagnosticsStatus === 'fresh', diagnosticsStatus,
       diagnosticsAgeMs: scopeVerified && Number.isFinite(age) ? age : null,
       runtime: scopeVerified ? runtime : null });
   }
   if (children) await sampleChildren(panes);
-  return { mtime, buildId, panes, sessions: registrations, inventory, summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
+  const summary = { ...summarizeRuntime(panes, root, buildId), ...summarizeFooters(panes) };
+  return { mtime, buildId, panes, sessions: registrations, inventory, summary, error: errorMessage };
 }
 
 async function watchRuntime(seconds: number) {
@@ -226,7 +249,7 @@ async function watchRuntime(seconds: number) {
   const until = performance.now() + seconds * 1000;
   let first = true;
   for (;;) {
-    const live = await inspectRuntime(namespace, false, true);
+    const live = await inspectRuntime(namespace, false, true, false);
     if (live.error || errors.length) {
       for (const message of [...errors, live.error]) if (message) console.error(message);
       process.exitCode = 1;

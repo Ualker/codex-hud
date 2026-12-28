@@ -118,12 +118,12 @@ setHudDetails(false);
 setToolDetailsMode('targets');
 const notice = paint({ ...base, uiNotice: 'Tool text: targets · t cycle', uiNoticeShort: 't targets' }, 32, 4);
 assert.match(notice.join('\n'), /(?:Tool text:|t) targets/);
-for (const width of [25, 26, 32, 40]) assert.match(paint(base, width, 1)[0], /72% left/);
+for (const width of [25, 26, 32, 40]) assert.match(paint(base, width, 1)[0], /28% used/);
 for (const width of [80, 100, 120, 140]) {
   for (const percent of [28, 85]) {
     const rows = paint({ ...base, contextUsage: { ...base.contextUsage, percent } }, width, 4);
     assert.match(rows[1], /Running tool.*exec: npm test/);
-    assert.match(rows[2], /Ctx:.*% left/);
+    assert.match(rows[2], /Ctx:.*% used/);
     assert.match(rows[3], /Accepted plan/);
   }
 }

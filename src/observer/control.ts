@@ -3,12 +3,14 @@ import { realpathSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildState, currentBuildId } from '../../scripts/build-identity.mjs';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { parseIconMode } from '../utils/icons.js';
 import { isHudBindingOwnerAlive } from '../collectors/open-huds.js';
 import { bindingIssues, observerMatches, recentDiagnostic, supervisorFormat } from '../utils/diagnostics-contract.js';
-import { exactSession } from '../utils/tmux-server.js';
+import { exactSession, guard } from '../utils/tmux-server.js';
 import { decodeOption } from '../utils/strict-doctor.js';
 import { control } from '../panel/endpoint.js';
-import { decodeSettings, root, settings, tmux } from './settings.js';
+import { inspectFooter } from '../statusline/health.js';
+import { decodeSettings, root, settings, styleKeys, tmux } from './settings.js';
 
 const [action, name, preview, outdated, allDirs] = process.argv.slice(2);
 const format = ['session_name', 'session_id', 'pane_id', 'pane_pid', 'pane_dead', '@codex_hud_main_pane',
@@ -44,7 +46,8 @@ function inspect(rows = targetRows()) {
 }
 
 function requireOwner(host: Target) {
-  if (realpathSync(host.dir) !== root || (action !== 'stop' && host.namespace !== getCodexDataNamespace())) {
+  if (realpathSync(host.dir) !== root ||
+      (action !== 'stop' && host.namespace !== getCodexDataNamespace(process.env, { strict: action === 'reload' }))) {
     throw new Error('HUD belongs to a different checkout or Codex home');
   }
   if (!host.live || !host.runtime) throw new Error('No fresh observer diagnostics. Check codex-hud --doctor.');
@@ -55,8 +58,14 @@ function requireOwner(host: Target) {
   return host.runtime;
 }
 
-async function validate(encoded: string) {
+async function validate(encoded: string, namespace: string) {
   const env = decodeSettings(encoded);
+  // A deleted override still hashes to its old namespace. Resolve the saved
+  // paths exactly as the new observer will, before replacing a live process.
+  if (getCodexDataNamespace({ ...env, HOME: process.env.HOME }, { strict: true }) !== namespace) {
+    throw new Error('Saved Codex data roots changed');
+  }
+  parseIconMode(env.CODEX_HUD_ICONS);
   if (env.CODEX_HUD_LANG && !['en', 'zh'].includes(env.CODEX_HUD_LANG)) throw new Error('CODEX_HUD_LANG must be en or zh');
   if (env.CODEX_HUD_HIDE_TITLES && !['0', '1'].includes(env.CODEX_HUD_HIDE_TITLES)) {
     throw new Error('CODEX_HUD_HIDE_TITLES must be 0 or 1');
@@ -75,9 +84,6 @@ function quote(value: string) {
   return '"' + value.replace(/[\\"$]/g, '\\$&') + '"';
 }
 
-const styleKeys = ['CODEX_HUD_LANG', 'CODEX_HUD_THEME', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES',
-  'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS', 'CODEX_HUD_ASCII', 'CODEX_HUD_HIGH_CONTRAST', 'COLORFGBG', 'NO_COLOR'];
-
 function write(host: Target, encoded: string, env: NodeJS.ProcessEnv,
   update?: { previous: string; node: string; path: string }) {
   const { main, sid, pid, channel } = host;
@@ -90,10 +96,7 @@ function write(host: Target, encoded: string, env: NodeJS.ProcessEnv,
     checks.push(['@codex_hud_channel', channel], ['@codex_hud_supervisor', host.supervisor], ['@codex_hud_job', host.job],
       ['@codex_hud_settings', update.previous], ['@codex_hud_bound', host.encodedBinding]);
   }
-  const guard = checks.map(([field, value]) => {
-    if (!/^[\w%$/+=-]*$/.test(value)) throw new Error('Invalid session registration');
-    return '#{==:#{' + field + '},' + value + '}';
-  }).reduce((a, b) => '#{&&:' + a + ',' + b + '}');
+  const condition = guard(Object.fromEntries(checks));
   const values: Record<string, string> = {
     settings: encoded, hide_titles: env.CODEX_HUD_HIDE_TITLES === '1' ? '1' : '0',
     ...(update && { node: update.node, path: update.path }),
@@ -106,7 +109,7 @@ function write(host: Target, encoded: string, env: NodeJS.ProcessEnv,
     commands.push(env[key] ? 'set-environment -t ' + main + ' ' + key + ' ' + quote(env[key]) :
       'set-environment -r -t ' + main + ' ' + key);
   }
-  const input = "if-shell -F -t " + main + " '" + guard + "' {\n" + commands.join('\n') +
+  const input = "if-shell -F -t " + main + " '" + condition + "' {\n" + commands.join('\n') +
     '\ndisplay-message -p applied\n}\n';
   const result = execFileSync('tmux', ['-u', 'source-file', '-'], {
     input, encoding: 'utf8', timeout: 3500, stdio: ['pipe','pipe','pipe'],
@@ -139,8 +142,7 @@ async function reload(host: Target, id: string | null) {
   const old = decodeSettings(previous);
   const batch = allDirs === '1';
   const next = batch ? previous : settings(process.env, previous);
-  const env = await validate(next);
-  if (getCodexDataNamespace({ ...env, HOME: process.env.HOME }) !== host.namespace) throw new Error('Saved Codex data roots changed');
+  const env = await validate(next, host.namespace);
   if (host.provider === 'embedded' && old.CODEX_HUD_HIDE_TITLES !== '1' && env.CODEX_HUD_HIDE_TITLES === '1') {
     throw new Error('Cannot change title privacy for a running embedded provider. Start a new session.');
   }
@@ -201,7 +203,7 @@ async function reload(host: Target, id: string | null) {
 async function run() {
   if (action === 'list') {
     const id = currentBuildId(root);
-    const rows = tmux('list-panes', '-a', '-F', format + '\t#{pane_current_path}').split('\n');
+    const rows = tmux('list-panes', '-a', '-F', format + '\t#{pane_height}\t#{pane_current_path}').split('\n');
     const fields = format.split('\t').length;
     const summaries = await Promise.all(rows.map(async row => {
       const parts = row.split('\t');
@@ -215,12 +217,18 @@ async function run() {
           try {
             await control(host.channel, 'check', host.main, host.owner);
             const build = buildState(host.runtime, root, id);
-            status = build === 'outdated' ? 'outdated (codex-hud --reload)' :
-              build === 'current' ? 'native (current)' : 'native (unverified build)';
+            status = build === 'outdated' ? 'observer outdated (codex-hud --reload)' : 'observer ' + build;
+            if (host.dir === root && host.namespace === getCodexDataNamespace() &&
+                (host.provider === 'shared' || host.provider === 'embedded')) {
+              const { visible, compact } = await inspectFooter(pane, Number(pid), Number(parts[fields]), host.channel);
+              status += ' · footer ' + visible + (compact ? ' + tmux usage' : '');
+              if (host.job) status += ' · migrated';
+              if (visible === 'classic' && host.job) status += ' (codex-hud --migrate --target ' + pane + ')';
+            }
           } catch { /* Stale marker, failed restart or owner stopped. */ }
         }
       }
-      return [pane, dead === '1' ? 'dead' : 'live', pid, status, parts.slice(fields).join('\t')].join('|');
+      return [pane, dead === '1' ? 'dead' : 'live', pid, status, parts.slice(fields + 1).join('\t')].join('|');
     }));
     console.log(summaries.filter(Boolean).join('\n'));
     return;
@@ -238,8 +246,8 @@ async function run() {
   const host = inspect(rows);
   if (action === 'init') {
     const encoded = settings();
-    const env = await validate(encoded);
-    if (realpathSync(host.dir) !== root || host.namespace !== getCodexDataNamespace() || host.supervisor || host.channel) {
+    const env = await validate(encoded, host.namespace);
+    if (realpathSync(host.dir) !== root || host.supervisor || host.channel) {
       throw new Error('Invalid observer reservation');
     }
     write(host, encoded, env);

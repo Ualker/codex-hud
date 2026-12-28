@@ -33,24 +33,67 @@ export interface ApprovalProbeInput {
 type CapturePane = (pane: string) => Promise<string | null>;
 
 const APPROVAL_TITLES = [
-  /Would you like to run the following command\?/i,
-  /Do you want to approve network access to\s+["“][^\n"”]+["”]\?/i,
-  /Would you like to grant these permissions\?/i,
-  /Would you like to make the following edits\?/i,
-  /[^\n]{1,100}\s+needs your approval\./i,
-  /\bApproval needed in\s+[^\n]+/i,
+  /^Would you like to run the following command\?$/i,
+  /^Do you want to approve network access to\s+["“][^"”]+["”]\?$/i,
+  /^Would you like to grant these permissions\?$/i,
+  /^Would you like to make the following edits\?$/i,
+  /^.{1,100}\s+needs your approval\.$/i,
 ];
+
+const CHOICE = /^([>›]\s*)?(\d+\.\s*)?(Yes|No)\b/i;
+const CONFIRM = /(?:\benter|\breturn|↵|⏎)\]?\s+to confirm\b/i;
+const CANCEL = /\besc(?:ape)?\]?\s+to cancel\b/i;
+const SWITCH_THREADS = /\/agent\s+to switch threads\b/i;
+
+/** Match the latest complete interaction, never controls from another part
+ * of the transcript. Keep the selected body for the notification identity. */
+function currentApproval(screen: string): string[] | undefined {
+  const lines = stripAnsi(screen).split('\n')
+    .map(line => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/g, '').trim())
+    .filter(line => line && !/^[─━╭╮╯╰└┘┌┐]+$/.test(line));
+  // A composer shortcut or the two- or three-row native HUD can follow the
+  // controls. Do not search through later transcript text for old buttons.
+  if (/\? for shortcuts$/i.test(lines.at(-1) ?? '')) lines.pop();
+  const context = lines.findIndex((line, i) => i > 0 && i >= lines.length - 2 && /^CTX\s/.test(line));
+  if (context > 0 && /(?:^✦|\bWaiting\b|等待中)/.test(lines[context - 1])) lines.length = context - 1;
+  for (let start = lines.length - 1; start >= 0; start--) {
+    const title = lines[start].replace(/^(?:[•●]|⚠️?)\s*/, '');
+    if (/^Approval needed in\s+.+/i.test(title)) {
+      return start >= lines.length - 2 && SWITCH_THREADS.test(lines.at(-1)!) ? [title] : undefined;
+    }
+    if (!APPROVAL_TITLES.some(pattern => pattern.test(title))) continue;
+    const surface = lines.slice(start + 1);
+    if (surface.some(line => /^(?:[›■]|•\s+Working\b)/i.test(line) && !CHOICE.test(line))) return;
+
+    let end = lines.length;
+    const last = lines[end - 1];
+    const footer = CANCEL.test(last) && (CONFIRM.test(last) || CONFIRM.test(lines[end - 2] ?? ''));
+    if (footer) {
+      end -= CONFIRM.test(last) ? 1 : 2;
+      // A long choice can wrap onto several lines before the confirmation bar.
+      for (let i = start + 1; i < end; i++) {
+        if (CHOICE.test(lines[i])) { end = i; break; }
+      }
+    } else {
+      let yes = false, no = false, marked = false;
+      while (end > start + 1) {
+        const line = lines[end - 1];
+        const option = line.match(CHOICE);
+        if (!option) break;
+        if (option[3].toLowerCase() === 'yes') yes = true;
+        else no = true;
+        marked ||= Boolean(option[1] || option[2]) || option[0] === line || /\((?:[yn]|esc)\)$/i.test(line);
+        end--;
+      }
+      if (!(yes && no && marked)) return;
+    }
+    return [title, ...lines.slice(start + 1, end)];
+  }
+}
 
 /** Only the prompt body and pending calls identify an approval. Cursor/choice
  * changes and unrelated transcript text must not create another notification. */
-function approvalIdentity(screen: string, input: ApprovalProbeInput): string {
-  const lines = stripAnsi(screen).split('\n');
-  const start = lines.findIndex(line => APPROVAL_TITLES.some(pattern => pattern.test(line)));
-  const prompt: string[] = [];
-  for (const line of lines.slice(Math.max(0, start))) {
-    if (/^\s*(?:[>›]\s*)?(?:\d+\.\s*)?(?:Yes|No)\b/i.test(line) || /\bto confirm\b|\/agent\s+to switch threads\b/i.test(line)) break;
-    prompt.push(line.trim());
-  }
+function approvalIdentity(prompt: string[], input: ApprovalProbeInput): string {
   const calls = (input.toolActivity?.runningCalls ?? input.toolActivity?.recentCalls ?? [])
     .filter(call => call.status === 'running').map(call => call.id).sort();
   return createHash('sha256').update(JSON.stringify([input.turnActivity?.turnId, calls, prompt])).digest('hex');
@@ -107,36 +150,8 @@ export function isApprovalProbeCandidate(
   return lastOutputMs > 0 && nowMs - lastOutputMs >= stallMs;
 }
 
-/**
- * Match the current interactive surface, not a lone sentence that may occur
- * in transcript text. Codex 0.147 renders one of these titles together with
- * Yes/No choices or the common confirm/cancel footer. Pending subagent
- * approvals have their own `/agent to switch threads` companion line.
- */
 export function containsApprovalPrompt(screen: string): boolean {
-  if (!screen) {
-    return false;
-  }
-
-  const pendingThread = /\bApproval needed in\s+[^\n]+/i.test(screen);
-  if (
-    pendingThread &&
-    /\/agent\s+to switch threads\b/i.test(screen)
-  ) {
-    return true;
-  }
-
-  const hasTitle = APPROVAL_TITLES.slice(0, -1).some((pattern) => pattern.test(screen));
-  if (!hasTitle) {
-    return false;
-  }
-
-  const hasFooter =
-    /\bto confirm\b/i.test(screen) && /\bto cancel\b/i.test(screen);
-  const hasChoices =
-    /(?:^|\n)\s*(?:[>›]\s*)?(?:\d+\.\s*)?Yes\b/im.test(screen) &&
-    /(?:^|\n)\s*(?:[>›]\s*)?(?:\d+\.\s*)?No\b/im.test(screen);
-  return hasFooter || hasChoices;
+  return currentApproval(screen) !== undefined;
 }
 
 function captureTmuxPane(pane: string): Promise<string | null> {
@@ -258,8 +273,9 @@ export class ApprovalDetector {
       // A transient tmux timeout does not prove a previously observed prompt
       // disappeared; the structural state or a later successful probe clears it.
       if (screen === null) return cleared;
-      const next = containsApprovalPrompt(screen);
-      const nextId = next ? approvalIdentity(screen, input) : this.approvalId;
+      const prompt = currentApproval(screen);
+      const next = prompt !== undefined;
+      const nextId = prompt ? approvalIdentity(prompt, input) : this.approvalId;
       if (next === this.approvalNeeded && nextId === this.approvalId) {
         return cleared;
       }

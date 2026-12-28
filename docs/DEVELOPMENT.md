@@ -14,6 +14,10 @@ npm run docs:previews
 
 `npm test` type-checks, rebuilds `dist`, and runs the unit and integration suites. The agent end-to-end test runs separately. Use `npm run test:unit` or `npm run test:integration` for a single suite. The preview generator uses synthetic data and the same renderer as a session.
 
+With the native Codex 0.180 executable installed, run `npm run test:e2e:resume` separately. Set `CODEX_CLI_BIN` if the executable is outside PATH. This offline test starts its own daemon, TUI and tmux server with synthetic thread records in a private home. It covers selecting and cancelling `/resume`, `/new`, protection of drafts and in-place recovery with both unset and explicit default preferences. It also checks strict diagnostics and reloads the observer through a Node symlink while temporary usage is visible.
+
+安装 Codex 0.180 后可另跑 `npm run test:e2e:resume`，必要时用 `CODEX_CLI_BIN` 指定原生可执行文件。测试用独立的临时目录、daemon、tmux 和合成记录驱动真实 CLI，无需模型请求。分别验证未配置和显式默认底栏的情况，覆盖会话切换、取消、新建、草稿保护和原地恢复。临时用量显示期间还会经 Node 符号链接重载观察进程，并核对严格诊断结果。
+
 如果此工作树是正在使用的安装，测试会改动它的 `dist`。建议在单独副本中验证，分别设置 `HOME`、`TMPDIR`、`TMUX_TMPDIR` 和 XDG 目录，并清除继承的 `TMUX`、`TMUX_PANE`、`CODEX_HOME`、`CODEX_SESSIONS_PATH`。并行对比两个版本时用独立的依赖目录和 tmux 服务。macOS 的 Unix socket 路径有长度限制，临时目录名应简短。
 
 The CI job summary records test filenames, elapsed seconds, exit status and a separate group for timing-sensitive cases. Reload preflight failures add pane dimensions, liveness and identity comparisons. The matrix report distinguishes jobs with no recorded steps from setup and test failures. The Linux Node 24 job compares the current build with the first parent when their dependency locks match. Timing deltas are informational.
@@ -33,12 +37,15 @@ CI 按文件记录耗时、退出码和时序敏感分组。重载预检失败�
 
 ```bash
 npm run bench -- --file-mib 32 --iterations 1800
+npm run bench:runtime -- --instances 1,5 --seconds 8 --history-mib 2 --idle-seconds 8 --wake-seconds 8
 npm run bench:runtime -- --instances 5 --seconds 10 --history-mib 2 --mode mixed --active 1 --reconnect --background-logs --history-rows 40001 --idle-seconds 8 --wake-seconds 8
 ```
 
 Add `--child-cpu` to the runtime benchmark to sample exited subprocesses on macOS or Linux with Python 3. This optional sampler runs in the harness. `cpuMs` measures the renderer, `reapedChildCpuMs` measures exited children, and `subprocesses` counts launches by command. The sample just before shutdown excludes still-running children. Phase samples can include work started in a previous phase. The HUD itself has no Python dependency.
 
 运行时基准可加 `--child-cpu` 分开统计已退出子进程的 CPU 时间。该选项及其集成测试需要 Python 3。采样在各阶段边界与关闭前进行，无法计入当时仍在运行的子进程。子进程按回收时刻归入相应阶段。
+
+The default native run measures a shared MCP provider and observer processes separately. See `runs[].footer` for first response, routing, completed frames and latency. / 默认原生基准分别统计共享 MCP 和观察进程。`runs[].footer` 区分首帧、路由就绪、完整帧和响应延迟。
 
 Use the same fixture, Node version and host load for both builds. Report wall time, CPU, main-thread delay and memory separately. A background worker can reduce visible pauses while increasing total work. See [Performance](PERFORMANCE.md) for previous runs.
 

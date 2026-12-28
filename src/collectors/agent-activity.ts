@@ -316,6 +316,7 @@ export function deriveAgentActivity({
   if (rootTrackingError) {
     return {
       rows: [],
+      activeAgentCount: 0,
       visibleAgentCount: 0,
       rootTrackingError: true,
       updatedAt,
@@ -334,6 +335,7 @@ export function deriveAgentActivity({
 
   const rows: AgentActivityRow[] = [];
   const tree: AgentTreeEntry[] = [];
+  let activeAgentCount = 0;
   let visibleAgentCount = 0;
   const visited = new Set([rootThreadId]);
   for (const directChild of childrenByParent.get(rootThreadId) ?? []) {
@@ -378,6 +380,7 @@ export function deriveAgentActivity({
         continue;
       }
 
+      activeAgentCount++;
       if (index > 0) {
         activeDescendantCount++;
       }
@@ -433,6 +436,7 @@ export function deriveAgentActivity({
   return {
     rows,
     tree,
+    activeAgentCount,
     visibleAgentCount,
     rootTrackingError: false,
     updatedAt,

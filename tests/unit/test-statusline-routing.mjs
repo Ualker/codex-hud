@@ -61,6 +61,16 @@ assert(parsePanes(row('%1', {}, { owner: 333 }))[0].problem);
 assert(parsePanes(row('%1', { lastCheckAt: 10 }))[0].problem);
 assert(parsePanes(row('%1', { reliability: 'pending' }))[0].problem);
 assert(parsePanes([row('%1'), row('%2')].join('\n')).every(p => p.problem === 'ambiguous thread'));
+for (const other of [{ provider: 'embedded' }, { provider: 'external' }, { dead: true }, { retired: '1' },
+  { owner: 333 }]) {
+  const [shared, excluded] = parsePanes([row('%1'), row('%2', {}, other)].join('\n'));
+  assert.equal(shared.problem, undefined, JSON.stringify(other));
+  assert(!excluded || excluded.embedded || (excluded.problem && excluded.problem !== 'ambiguous thread'));
+}
+assert(parsePanes([row('%1'), row('%2'), row('%3')].join('\n')).every(p => p.problem === 'ambiguous thread'));
+assert.equal(parsePanes(row('%1', {}, { terminalStyle: { ...lightStyle, nerd: true } }))[0].style.nerd, true);
+assert(registration(process.execPath, true).env_vars.includes('CODEX_HUD_ICONS'));
+assert(!registration(process.execPath, true, '/socket').env_vars.includes('CODEX_HUD_ICONS'));
 
 const dir = mkdtempSync(join(tmpdir(), 'hud-split-'));
 try {

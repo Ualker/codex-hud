@@ -63,6 +63,7 @@ function makeAgentActivity({ rows = [], visibleAgentCount = rows.length, rootTra
   return {
     rows,
     visibleAgentCount,
+    activeAgentCount: rootTrackingError ? 0 : visibleAgentCount - rows.filter(row => row.status === 'tracking-error').length,
     rootTrackingError,
     updatedAt: new Date(134000),
   };

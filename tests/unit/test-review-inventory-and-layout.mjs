@@ -40,7 +40,7 @@ try {
     boundWithoutRollout: true, paneCliPolicy: { exhaustive: true },
     contextUsage: { used: 95000, total: 100000, percent: 95 },
     turnActivity: { phase: 'awaiting-approval', since: new Date(), lastActivityAt: new Date() },
-    agentActivity: { visibleAgentCount: 6, rows: Array.from({ length: 6 }, (_, i) => ({ threadId: `${i}`, agentPath: `/root/a${i}`, label: `Agent ${i}`, status: 'running', activeDescendantCount: 0, elapsedStartedAt: new Date() })) },
+    agentActivity: { visibleAgentCount: 6, activeAgentCount: 6, rows: Array.from({ length: 6 }, (_, i) => ({ threadId: `${i}`, agentPath: `/root/a${i}`, label: `Agent ${i}`, status: 'running', activeDescendantCount: 0, elapsedStartedAt: new Date() })) },
   };
   assert.match(stripAnsi(renderEnvironmentLine(data, 160)), /Approval: \?.*Sandbox: \?/);
   const oldDetails = process.env.CODEX_HUD_DETAILS;
@@ -54,7 +54,7 @@ try {
   for (const preset of ['standard', 'coexist']) for (const height of [5, 8, 12]) {
     const lines = renderHud({ ...data, layoutPreset: preset }, { width: 120, maxLines: height, showDetails: true });
     const visible = lines.slice(0, height).map(stripAnsi).join('\n');
-    assert.match(visible, /Ctx:.*5% left/, `${preset}/${height}: high context pressure must survive agents`);
+    assert.match(visible, /Ctx:.*95% used/, `${preset}/${height}: high context pressure must survive agents`);
     assert.match(visible, /[Aa]pproval/, `${preset}/${height}: approval must remain actionable`);
   }
   const critical = { ...data, collectorHealth: { config: { status: 'error' } },

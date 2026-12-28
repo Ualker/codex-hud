@@ -6,6 +6,7 @@
 import { execFile } from 'child_process';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import type { GitStatus } from '../types.js';
 import { startProbe } from '../utils/probe-latency.js';
 import { collectSharedSnapshot, readSharedSnapshot } from '../utils/shared-snapshot.js';
@@ -62,6 +63,8 @@ function isGitStatus(raw: unknown): raw is GitStatus {
 }
 
 const reviveGitStatus = (value: unknown) => isGitStatus(value) ? value : null;
+const gitExec = promisify(execFile);
+const detachedLabel = (oid: string) => oid.slice(0, 7);
 
 export function sharedGitStatus(cwd: string, directory: string): Promise<GitStatus> {
   if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) return collectGitStatusAsync(cwd);
@@ -70,17 +73,20 @@ export function sharedGitStatus(cwd: string, directory: string): Promise<GitStat
 
 // The native footer should never trigger a worktree scan. Use a fresh
 // companion snapshot if available and share only the cheap HEAD probe otherwise.
-function readHead(cwd: string): Promise<{ branch: string | null }> {
-  return new Promise((resolve, reject) => {
-    execFile('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'],
-      { cwd, timeout: 1200, maxBuffer: 8192, env: gitEnvironment() },
-      (error, stdout, stderr) => {
-        if (!error) resolve({ branch: stdout.trim() });
-        else if (error.code === 1) resolve({ branch: 'detached' });
-        else if (isNotRepositoryError(stderr)) resolve({ branch: null });
-        else reject(error);
-      });
-  });
+async function readHead(cwd: string): Promise<{ branch: string | null }> {
+  const options = { cwd, timeout: 1200, maxBuffer: 8192, env: gitEnvironment() };
+  try {
+    const { stdout } = await gitExec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], options);
+    return { branch: stdout.trim() };
+  } catch (error) {
+    const { code, stderr } = error as { code?: number; stderr?: string };
+    if (isNotRepositoryError(stderr ?? '')) return { branch: null };
+    if (code !== 1) throw error;
+    // A detached HEAD has no symbolic name. Match the full status display
+    // without reading the worktree or changing the normal one-probe path.
+    const { stdout } = await gitExec('git', ['rev-parse', '--verify', 'HEAD'], options);
+    return { branch: detachedLabel(stdout.trim()) };
+  }
 }
 
 export async function footerBranch(cwd: string, managed: boolean): Promise<string | undefined> {
@@ -167,7 +173,7 @@ export function parsePorcelainV2Status(output: string): GitStatus {
     head && head !== '(detached)'
       ? head
       : oid && oid !== '(initial)'
-        ? oid.slice(0, 7)
+        ? detachedLabel(oid)
         : null;
   return status;
 }

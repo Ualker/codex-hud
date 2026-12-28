@@ -57,7 +57,8 @@ export function renderHelp(data: HudData, width: number, maxLines = 5, panel = f
   const toolMode = settingWord(toolDetailsMode());
   const layout = settingWord(data.layoutPreset ?? 'standard');
   const overview = data.displayMode === 'overview';
-  const issues = panel ? text('f: peer attention', 'f: 其他会话待办') : data.overviewPeersOnly ? text('f: return to single view', 'f: 返回单会话')
+  const issues = panel ? (data.overviewPeersOnly ? text('f: back to overview', 'f: 返回总览') : text('f: issues in live peers', 'f: 其他在线会话待办'))
+    : data.overviewPeersOnly ? text('f: return to single view', 'f: 返回单会话')
     : overview ? text('f: all issues / show all', 'f: 待处理 / 全部') : text('f: issues in live peers', 'f: 其他会话待处理');
   const jump = text('n/N: next/previous issue', 'n/N: 下个/上个待处理');
   const hud: KeyGroup = [
@@ -81,7 +82,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5, panel = f
   const sessions: KeyGroup = [
     text('Sessions', '会话'),
     text('B: history · wheel / 2x click', 'B: 最近会话 · 方向键、双击、滚轮'),
-    text('p: pin (*) · [me] single', 'p: 置顶 (*) · [me] 单会话'),
+    panel ? text('p: pin (*) · [me] current', 'p: 置顶 (*) · [me] 当前') : text('p: pin (*) · [me] single', 'p: 置顶 (*) · [me] 单会话'),
     text('u unread (+) · m toggle read', 'u 未读 (+) · m 标记已读/未读'),
   ];
   const filters: KeyGroup = [
@@ -92,7 +93,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5, panel = f
   ];
   const edit: KeyGroup = [
     text('Keys', '其他'),
-    text('r: rename this HUD', 'r: 修改 HUD 标签'),
+    panel ? text('r: rename · v: footer preview', 'r: 改名 · v: 底栏预览') : text('r: rename this HUD', 'r: 修改 HUD 标签'),
     text('Enter: save · Ctrl+U: clear', 'Enter: 保存 · Ctrl+U: 清空'),
     panel ? text('Esc/q: close · z: focus', 'Esc/q: 关闭 · z: 专注') : text('Esc: close · z: focus', 'Esc: 关闭 · z: 专注'),
   ];

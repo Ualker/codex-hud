@@ -39,7 +39,7 @@ for (const width of [32, 60, 72, 100, 119, 120, 139]) {
   if (width >= 60) assert.match(active[0], /A100/);
   assert.match(active[1], /Running tool \d+s/);
   assert.match(active[width >= 120 ? 1 : 2], /exec: npm test +\d+s/);
-  assert.match(active[width >= 120 ? 2 : 3], /Ctx:.*80% left/);
+  assert.match(active[width >= 120 ? 2 : 3], /Ctx:.*20% used/);
 }
 
 const primary = { used_percent: 100, window_minutes: 300, resets_at: now / 1000 + 3600 };

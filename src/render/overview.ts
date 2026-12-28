@@ -3,10 +3,10 @@ import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '
 import { needsAttention, resolveOverviewSelection } from '../ui/state.js';
 import { isChinese, settingWord, text } from './locale.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
-import { colors, theme, remainingBar, getContextColor, padEnd, HAS_SELECTION_BACKGROUND,
+import { colors, theme, contextBar, padEnd, HAS_SELECTION_BACKGROUND,
   sanitizeTerminalText, segmentGraphemes, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
-import { renderRemainingContext } from './lines/identity-line.js';
+import { renderContextUsed } from './lines/identity-line.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle, fitOverviewTitles, fitSessionTitle } from './session-title.js';
 import { sessionTitle } from '../utils/privacy.js';
@@ -273,7 +273,7 @@ export function renderOverviewLayout(
   if (!allSessions.length) {
     const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns, panel).line : null;
     const message = !scanned ? text('Looking for sessions…', '正在查找会话…')
-      : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : panel ? text('No other sessions need attention', '其他会话暂无待办') : text('No live peers need attention · Esc return', '暂无待处理的在线会话 · Esc 返回'))
+      : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : panel ? text('No live peers need attention · f overview', '其他在线会话暂无待办 · f 总览') : text('No live peers need attention · Esc return', '暂无待处理的在线会话 · Esc 返回'))
       : !sessions.length ? (healthLine ? null : text('No active sessions', '暂无活跃会话'))
       : data.overviewSearch ? text('No matching sessions · Esc clear', '无匹配会话 · Esc 清除')
       : filter === 'attention' && panel ? text('No sessions need attention · 0 show all', '暂无待处理会话 · 0 显示全部')
@@ -367,9 +367,9 @@ export function renderOverviewLayout(
       case 'running-tool':
         return theme.toolRunning(text('Tool', '执行中'));
       case 'thinking':
-        return theme.toolRunning(text('Thinking', '思考中'));
+        return theme.toolRunning(text(width < 36 ? 'Think' : 'Thinking', '思考中'));
       case 'responding':
-        return theme.info(text('Responding', '回复中'));
+        return theme.info(text(width < 36 ? 'Reply' : 'Responding', '回复中'));
       case 'aborted':
         return theme.error(text('Aborted', '已取消'));
       case 'failed':
@@ -490,12 +490,9 @@ export function renderOverviewLayout(
   // Sessions without context data (never started, or a rollout that could not
   // be parsed) must still occupy the gauge column, or every column after them
   // shifts left and the table stops scanning as a table.
-  const contextText = (session: SessionOverviewItem): string => {
-    const ctx = session.freshPrompt || session.unavailable ? undefined : session.contextUsage;
-    if (!ctx) return colors.dim('--');
-    return compactColumns ? getContextColor(ctx.percent)(`${Math.max(0, 100 - ctx.percent)}%`) : renderRemainingContext(ctx.percent);
-  };
-  let ctxDisplays = visible.map(contextText);
+  const contexts = visible.map(row => row.freshPrompt || row.neverStarted || row.unavailable ? undefined : row.contextUsage);
+  const contextText = (compact: boolean) => contexts.map(ctx => ctx ? renderContextUsed(ctx.percent, compact) : colors.dim('--'));
+  let ctxDisplays = contextText(compactColumns);
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
   const ageTexts = visible.map(ageOf);
   // Reserve 7 cells (` 5m ago` / `12m ago`) so 1-digit vs 2-digit ages never shift neighbouring columns.
@@ -555,9 +552,15 @@ export function renderOverviewLayout(
   spare -= growAddress;
   // Reserve room for 9/10/100% and Thinking/Responding without ever taking
   // the distinguishing end of an address or the task name to pad a number.
-  const hasContext = visible.some(row => row.contextUsage && !row.freshPrompt && !row.unavailable);
+  const hasContext = contexts.some(Boolean);
   if (hasContext) {
-    const ctxPadding = Math.max(0, Math.min(spare, (compactColumns ? 4 : 9) - ctxColumnWidth));
+    // Before adding a bar or age, spend spare cells spelling out what the
+    // percentage means. Leave the distinguishing task and address intact.
+    const full = visualLength(renderContextUsed(100));
+    const expand = compactColumns && spare >= full - ctxColumnWidth;
+    if (expand) ctxDisplays = contextText(false);
+    const target = compactColumns && !expand ? visualLength(renderContextUsed(100, true)) : full;
+    const ctxPadding = Math.max(0, Math.min(spare, target - ctxColumnWidth));
     ctxColumnWidth += ctxPadding;
     spare -= ctxPadding;
     ctxDisplays = ctxDisplays.map(text => ' '.repeat(ctxColumnWidth - visualLength(text)) + text);
@@ -573,10 +576,8 @@ export function renderOverviewLayout(
   if (showAge && !reserveWait) spare -= ageWidth;
   const barWidth = layout.barWidth ?? 12;
   if (barWidth > 0 && spare >= barWidth + 1 && hasContext) {
-    ctxDisplays = visible.map((session, index) => {
-      const bar = session.contextUsage && !session.freshPrompt && !session.unavailable
-        ? remainingBar(session.contextUsage.percent, barWidth) : ' '.repeat(barWidth);
-      // Match single-session gauge orientation: bar on the left, `% left` on the right.
+    ctxDisplays = contexts.map((ctx, index) => {
+      const bar = ctx ? contextBar(ctx.percent, barWidth) : ' '.repeat(barWidth);
       return bar + ' ' + padEnd(ctxDisplays[index], ctxColumnWidth);
     });
     ctxColumnWidth += barWidth + 1;
@@ -601,7 +602,7 @@ export function renderOverviewLayout(
       const phase = tableWidth <= 32 && !session.freshPrompt && session.pendingQuestionCount &&
         session.turnActivity?.phase === 'awaiting-approval'
         ? theme.warning(text('Appr Q', '审批 Q') + session.pendingQuestionCount) : phaseLabels[index];
-      return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, contextText(session)], isSelected);
+      return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, ctxDisplays[index].trimStart()], isSelected);
     }
     const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);
     const destination = address(session, addressBudget);
@@ -663,7 +664,7 @@ function boundSessionAsOverviewItem(
     model: session.model,
     turnActivity: data.turnActivity,
     pendingQuestionCount: data.pendingQuestionCount,
-    activeAgentCount: data.agentActivity?.visibleAgentCount,
+    activeAgentCount: data.agentActivity?.activeAgentCount,
     lastActivityAt: data.turnActivity?.lastActivityAt,
     contextUsage: data.contextUsage,
   };

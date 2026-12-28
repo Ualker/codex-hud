@@ -1,5 +1,5 @@
-import { calculateContextUsage } from '../context-usage.js';
-import { sanitizeTerminalText } from '../render/colors.js';
+import { calculateContextUsage, type ContextUsageBreakdown } from '../context-usage.js';
+import { quotaRemaining, sanitizeTerminalText } from '../render/colors.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import { formatCompoundDuration } from '../utils/format-age.js';
 import type { Activity } from './activity.js';
@@ -44,6 +44,7 @@ export interface Reading extends Activity {
   branch?: string;
   details?: boolean;
   keys?: string;
+  bindingPending?: boolean;
   now: number;
 }
 
@@ -68,10 +69,18 @@ export function measurements({ account, thread }: Snapshot, now: number) {
   const { context, total } = thread.usage;
   const used = context.used_tokens;
   const capacity = context.context_window_size;
-  const percent = validCount(context.used_percentage)
-    ? Math.min(100, Math.round(context.used_percentage))
-    : validCount(used) && validCount(capacity) && capacity > 0
-      ? calculateContextUsage(used, capacity).percent : undefined;
+  let percent = validCount(context.used_percentage) ? Math.min(100, Math.round(context.used_percentage)) : undefined;
+  // The snapshot supplies raw counts even when its percentage excludes the
+  // reserved context. Pair only matching figures and keep raw data for Details.
+  let contextBreakdown: ContextUsageBreakdown | undefined;
+  if (validCount(used) && validCount(capacity) && capacity > 0) {
+    const effective = calculateContextUsage(used, capacity);
+    percent ??= effective.percent;
+    if (percent === effective.percent) contextBreakdown = effective;
+    else if (used <= capacity && Math.round(used / capacity * 100) === percent) {
+      contextBreakdown = { used, total: capacity, percent };
+    }
+  }
   const cache = total && validCount(total.total_input_tokens) && total.total_input_tokens > 0 &&
     validCount(total.cache_read_input_tokens) && total.cache_read_input_tokens <= total.total_input_tokens
     ? Math.round(100 * total.cache_read_input_tokens / total.total_input_tokens) : undefined;
@@ -87,11 +96,11 @@ export function measurements({ account, thread }: Snapshot, now: number) {
     if (validCount(reset) && reset * 1000 <= now) return [];
     return [{
       name: minutes === 300 ? '5h' : '7d',
-      left: Math.max(0, Math.round(100 - window.used_percent)),
+      left: quotaRemaining(window.used_percent),
       reset: validCount(reset) ? formatCompoundDuration(reset * 1000 - now) : undefined,
     }];
   });
-  return { used, capacity, percent, cache, quotas };
+  return { used, capacity, percent, contextBreakdown, cache, quotas };
 }
 
 // Some providers publish output tokens only at completion. Include that last

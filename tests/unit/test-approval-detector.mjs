@@ -68,6 +68,32 @@ const commandApproval = [
   'Enter to confirm   Esc to cancel',
 ].join('\n');
 assert.equal(containsApprovalPrompt(commandApproval), true);
+const transcript = [
+  'I saw "Would you like to run the following command?" in the documentation.',
+  'Yes, tests start at 3.',
+  'No changes since noon.',
+  '• Working (25s · esc to interrupt)',
+].join('\n');
+assert.equal(containsApprovalPrompt(transcript), false, 'prose is not an interactive approval');
+assert.equal(containsApprovalPrompt(commandApproval + '\n' + transcript), false,
+  'an old complete example above a working turn is no longer actionable');
+assert.equal(containsApprovalPrompt('Would you like to run the following command?\nYes, tests start at 3.\nNo changes since noon.'), false);
+assert.equal(containsApprovalPrompt('Would you like to grant these permissions?\nEnter to confirm   Esc to cancel'), true);
+assert.equal(containsApprovalPrompt('Would you like to make the following edits?\n  1. Yes\n› 2. No'), true);
+assert.equal(containsApprovalPrompt('Calendar needs your approval.\n› Yes, allow\n  No, decline'), true);
+assert.equal(containsApprovalPrompt('Approval needed in Birch [reviewer]\nAnother message\n/agent to switch threads'), false);
+assert.equal(containsApprovalPrompt('Approval needed in Birch [reviewer]\n/agent to switch threads\n• Working'), false);
+assert.equal(containsApprovalPrompt('Would you like to run the following command?\n• Working\nEnter to confirm   Esc to cancel'), false);
+assert.equal(containsApprovalPrompt(commandApproval + '\n• Working\nEnter to confirm   Esc to cancel'), false,
+  'the footer of another menu does not reactivate old approvals');
+const bordered = '\x1b[32m╭──────╮\n' + commandApproval.split('\n').map(line => '│ ' + line + ' │').join('\n')
+  + '\n╰──────╯\x1b[0m';
+assert.equal(containsApprovalPrompt(bordered), true, 'ANSI color and box drawing do not hide the interactive block');
+assert.equal(containsApprovalPrompt(commandApproval + '\n  ? for shortcuts'), true);
+assert.equal(containsApprovalPrompt(commandApproval + '\n✦ GPT   ! Waiting\nCTX 42% used\nTurn 10s'), true);
+assert.equal(containsApprovalPrompt('Would you like to grant these permissions?\nYes, proceed (y)\nNo, decline (esc)'), true);
+assert.equal(containsApprovalPrompt('Would you like to grant these permissions?\n[Enter] to confirm\n[Esc] to cancel'), true);
+assert.equal(containsApprovalPrompt(commandApproval + '\n• Working\nCTX 42% used'), false);
 assert.equal(
   containsApprovalPrompt('Would you like to run the following command?'),
   false,
@@ -195,6 +221,8 @@ assert.deepEqual(observe(now + 1), ['approval-needed']);
 identityScreen = 'ordinary transcript before the prompt\n' + commandApproval.replace('> 1.', '  1.');
 assert.equal(await identityDetector.refresh(stalled, now + 2), false);
 assert.equal(identityDetector.getApprovalId(), firstIdentity, 'cursor and preceding transcript are not approval identity');
+identityScreen = commandApproval.replace('> 1. Yes, proceed', '› 1. Yes, proceed\n     and remember this choice');
+assert.equal(await identityDetector.refresh(stalled, now + 2), false, 'wrapped option labels are not command text');
 assert.deepEqual(observe(now + 2), []);
 identityScreen = 'ordinary transcript';
 await identityDetector.refresh(stalled, now + 3);
@@ -210,11 +238,21 @@ identityScreen = commandApproval.replace('$ npm test', '$ npm run build');
 await identityDetector.refresh(stalled, now + 7);
 assert.notEqual(identityDetector.getApprovalId(), firstIdentity);
 assert.deepEqual(observe(now + 7), ['approval-needed'], 'a changed prompt can notify in the same turn');
+identityScreen = commandApproval + '\n' + identityScreen;
+assert.equal(await identityDetector.refresh(stalled, now + 7), false,
+  'the earlier example must not mask the current command or change its identity');
 await identityDetector.refresh({ ...stalled, toolActivity: { ...stalled.toolActivity,
   recentCalls: stalled.toolActivity.recentCalls.map(call => ({ ...call, id: 'call-2' })) } }, now + 8);
 assert.deepEqual(observe(now + 8), ['approval-needed'], 'a different call can notify with the same prompt');
 identityDetector.reset();
 assert.equal(identityDetector.getApprovalId(), undefined, 'rebind discards the previous session identity');
+
+identityScreen = transcript + '\n' + commandApproval;
+await identityDetector.refresh(stalled, now + 10);
+const activeCommand = identityDetector.getApprovalId();
+identityScreen = transcript + '\n' + commandApproval.replace('$ npm test', '$ npm run build');
+assert.equal(await identityDetector.refresh(stalled, now + 11), true);
+assert.notEqual(identityDetector.getApprovalId(), activeCommand, 'only the latest interactive prompt identifies an approval');
 
 // Count only observed waits. A reused turn ID has a new start timestamp.
 const timed = new ApprovalDetector({ mainPane: '%10', stallMs: 0, probeIntervalMs: 0,

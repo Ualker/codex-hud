@@ -594,8 +594,8 @@ main() {
     echo "Management commands: ${GREEN}codex-hud-sync${NC}, ${GREEN}codex-hud-upgrade${NC}, ${GREEN}codex-hud-uninstall${NC}"
     echo ""
     echo "Configuration options:"
-    echo "  ${CYAN}CODEX_HUD_POSITION=top${NC}    - Put HUD on top"
-    echo "  ${CYAN}CODEX_HUD_HEIGHT=5${NC}       - Taller HUD pane"
+    echo "  ${CYAN}CODEX_HUD_LANG=zh${NC}         - Use Chinese labels"
+    echo "  ${CYAN}CODEX_HUD_ICONS=ascii${NC}     - Use ASCII icons"
     echo ""
     echo "To uninstall from the repo root: ${YELLOW}./bin/codex-hud-uninstall${NC}"
 }

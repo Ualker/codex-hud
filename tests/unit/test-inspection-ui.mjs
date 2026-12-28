@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { renderHud } from '../../dist/render/header.js';
+import { OverviewView } from '../../dist/ui/overview.js';
 import { visualLength, stripAnsi } from '../../dist/render/colors.js';
 const target = 'codex-hud-project-with-a-long-name-12345678-20261106120000-12345';
 const data = { config: {}, git: { isGitRepo: false }, project: { cwd: '/tmp/project', projectName: 'project' },
@@ -47,4 +48,60 @@ assert.match(frame({ ...filtered, inspectionVisible: true }), /Target: hud-remot
 const gone = frame({ ...filtered, inspectionVisible: true, overviewSelectionId: 'gone' });
 assert.match(gone, /No available overview target/);
 assert.doesNotMatch(gone, /Target:|Directory:|hud-local/);
+
+// The list advances when an approval is resolved. The open info page keeps the
+// original pane, including when a peer-only list drops the resolved row.
+for (const peersOnly of [false, true]) {
+  const view = new OverviewView();
+  if (peersOnly) view.openPeers([]);
+  const picked = { ...remote, tmuxPane: '%42', title: 'private prompt', turnActivity: { phase: 'awaiting-approval' } };
+  const next = { id: 'another', tmuxSession: 'hud-another', tmuxPane: '%43', turnActivity: { phase: 'failed' } };
+  const update = (row, namespace = 'one') => {
+    const snapshot = { updatedAt: new Date(), namespace, sessions: row ? [next, row] : [next] };
+    const overview = view.snapshot(snapshot, [], 'local', undefined, 'status', 'attention');
+    return { ...filtered, overview, overviewSelectionId: view.selectedId, inspectionVisible: true,
+      overviewInspection: view.inspected(snapshot, 'attention') };
+  };
+  update(picked);
+  view.inspect(view.selection('attention'));
+  assert.match(frame(update(picked)), /Target: hud-remote.*Approval needed/);
+  const updating = update({ ...picked, refreshing: true, turnActivity: { phase: 'idle' } });
+  assert.equal(view.selectedId, picked.id, 'a partial scan cannot advance the pending cursor');
+  assert.match(frame(updating), /Updating session log/);
+  assert.doesNotMatch(frame(updating), /Resolved|hud-another/);
+  const resolved = update({ ...picked, turnActivity: { phase: 'idle' } });
+  assert.equal(view.selection('attention')?.id, 'another', 'leaving info returns to the next pending task');
+  assert.match(frame(resolved), /Resolved.*\n.*Target: hud-remote/);
+  assert.doesNotMatch(frame(resolved), /hud-another|Approval needed|open this target/);
+  assert.match(frame({ ...resolved, inspectionPage: 1 }), /Resolved/);
+  process.env.CODEX_HUD_HIDE_TITLES = '1';
+  const hidden = renderHud(resolved, { width: 100, maxLines: 40, panel: true }).map(stripAnsi).join('\n');
+  delete process.env.CODEX_HUD_HIDE_TITLES;
+  assert.doesNotMatch(hidden, /private prompt|hud-another/);
+  for (const [row, expected] of [
+    [{ ...picked, tmuxPane: '%99' }, /Target changed/],
+    [{ ...picked, tmuxSession: 'replacement' }, /Target changed/],
+    [{ ...picked, turnActivity: { phase: 'exited' } }, /Session offline/],
+    [{ ...picked, tmuxSession: undefined, tmuxPane: undefined }, /Session offline/],
+    [undefined, /Session offline/],
+  ]) {
+    const message = frame({ ...update(row), inspectionPage: 8 });
+    assert.match(message, expected);
+    assert.doesNotMatch(message, /hud-another|hud-remote|private prompt|replacement|%99/);
+  }
+  assert.match(frame(update(picked, 'other')), /Target changed/);
+  view.inspect(null);
+  assert.match(frame(update(picked)), /No selection/);
+}
+
+const logs = new OverviewView();
+const history = { sessions: [{ id: 'logs', title: 'old task' }], updatedAt: new Date() };
+logs.inspect(history.sessions[0]);
+assert.equal(logs.inspected({ sessions: [], updatedAt: new Date(0) }, 'all').state, 'loading',
+  'a bound row can be painted before the first scan and must not be declared offline');
+logs.snapshot(history, []);
+logs.inspect(logs.selection('all'));
+const logFrame = frame({ ...overview, inspectionVisible: true, overview: history, overviewInspection: logs.inspected(history, 'all') });
+assert.match(logFrame, /Log only/);
+assert.doesNotMatch(logFrame, /open this target/);
 console.log('test-inspection-ui: PASS');

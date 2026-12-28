@@ -4,12 +4,13 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { pidOfProcessUuid, processTableStarts, readProcStartTimes, readProcessTable } from '../collectors/process-probes.js';
 import { bindingIssues } from './diagnostics-contract.js';
+import { footerIssue, type FooterHealth } from '../statusline/health.js';
 
 const exec = promisify(execFile);
 type Data = Record<string, unknown>;
 type Issue = { code: string; message: string; tmuxSession?: string; pane?: string };
 type Pane = { pid: number; dead: boolean; supervisor: number; job?: { server: number; token: string } };
-type Observation = { tmuxSession: string; pane: string; diagnosticsStatus: string; buildStatus: string };
+type Observation = { tmuxSession: string; pane: string; diagnosticsStatus: string; buildStatus: string; footer?: FooterHealth };
 export interface Registration {
   session: string;
   checkout: string;
@@ -21,6 +22,9 @@ export interface Registration {
   bound: Data | null;
   runtime: Data | null;
   panes: Map<string, Pane>;
+  provider?: string;
+  channel?: string;
+  height?: number;
 }
 
 function object(value: unknown): Data {
@@ -59,6 +63,7 @@ function publisherTree(table: string, sessions: Registration[]) {
   const publishers = new Map<number, { checkout: string; observer: boolean }>();
   const panes = new Map<number, string>();
   const nativeMains = new Set<string>();
+  const overrides = new Set<number>();
   for (const session of sessions) {
     if (session.native) nativeMains.add(session.main);
     for (const [id, pane] of session.panes) if (!pane.dead && pane.pid) panes.set(pane.pid, id);
@@ -68,6 +73,7 @@ function publisherTree(table: string, sessions: Registration[]) {
     if (!match) continue;
     const pid = Number(match[1]);
     parents.set(pid, Number(match[2]));
+    if (match[3].includes(' -c tui.status_line_provider={server="codex-hud",tool="statusline"}')) overrides.add(pid);
     // Match the actual publisher argv. A prompt or shell mentioning index.js
     // is not evidence. Never copy command lines into diagnostic output.
     const argv = match[3].startsWith(process.execPath + ' ') ? 'node' + match[3].slice(process.execPath.length) : match[3];
@@ -110,7 +116,7 @@ function publisherTree(table: string, sessions: Registration[]) {
     roots.add(checkout);
     byPane.set(pane, roots);
   }
-  return { parents, publishers, paneFor, byPane };
+  return { parents, publishers, paneFor, byPane, overrides };
 }
 
 // A single process walk per report covers both the normal observer health
@@ -273,6 +279,10 @@ export async function checkDeployment(
       continue;
     }
     if (live.buildStatus !== 'current') issue('build-' + live.buildStatus, 'Running build is ' + live.buildStatus + '.');
+    if (live.footer) {
+      const failure = footerIssue(live.footer, main);
+      if (failure) issue(failure.code, failure.message);
+    }
     const pid = Number(runtime.pid);
     if (processScan && inventory.publishers.get(pid)?.observer !== session.native) {
       issue('renderer-unverified', 'Unable to confirm the HUD publisher command and pane for this PID.');

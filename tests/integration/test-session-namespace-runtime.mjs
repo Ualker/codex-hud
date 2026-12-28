@@ -75,7 +75,7 @@ function seed(name) {
 
 try {
   const homeA=path.join(root,'account-a'),homeB=path.join(root,'account-b');
-  fs.mkdirSync(homeA);fs.mkdirSync(homeB);
+  for (const home of [homeA, homeB]) fs.mkdirSync(path.join(home, 'sessions'), { recursive: true });
   tmux(['-f','/dev/null','new-session','-d','-s','bootstrap','exec sleep 55']);
   seed(oldest);
   tmux(['set-environment','-t',oldest,'CODEX_HOME',homeA]);

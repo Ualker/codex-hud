@@ -81,10 +81,9 @@ interface RolloutRecord {
 function mergeReadings(
   a: AccountRateLimits | null, b: AccountRateLimits
 ): AccountRateLimits {
-  if (!a) return b;
-  const [older, newer] = a.observedAt > b.observedAt ? [b, a] : [a, b];
+  const [older, newer] = a && a.observedAt > b.observedAt ? [b, a] : [a, b];
   const limits = retainRateLimitWindows(
-    older.limits, newer.limits, newer.observedAt.getTime(), older.observedAt.getTime()
+    older?.limits, newer.limits, newer.observedAt.getTime(), older?.observedAt.getTime()
   );
   return { limits, observedAt: newer.observedAt };
 }

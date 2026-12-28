@@ -862,11 +862,27 @@ has_passthrough_command() {
     return 1
 }
 
+# Resolve explicit overrides once, before creating or attaching to a session.
+# This also pins account symlinks (including those in a parent directory) and
+# keeps --cd from changing the meaning of relative paths. Defaults stay lazy.
+resolve_launch_roots() {
+    local key value physical
+    for key in "${CODEX_DATA_ENV_VARS[@]}"; do
+        value="${!key:-}"
+        [[ -n "$value" ]] || continue
+        [[ "$value" == /* ]] || value="$PWD/$value"
+        physical=$(cd -P -- "$value" 2>/dev/null && pwd -P) ||
+            error "$key does not exist or is not an accessible directory."
+        export "$key=$physical"
+    done
+}
+
 # Add the native MCP footer only to this interactive invocation. The embedded
 # app server shares this pane's controlling tty, including after a resize.
 native_statusline() {
     local node_bin override popup="" arg skip=0
     local mode=(--no-daemon)
+    resolve_launch_roots
     node_bin=$(type -P node) || error "Node.js 20.19+ is required for the native status line."
     node_version_supported || error "Node.js 20.19+ is required for the native status line."
     build_hud
@@ -917,6 +933,7 @@ main() {
             if [[ "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] &&
                 [[ "$(tmux display-message -p -t "$TMUX_PANE" "$PANEL_GUARD")" == 1 ]] &&
                 [[ "$(tmux -u show-option -qv -t "$TMUX_PANE" @codex_hud_root)" -ef "$HUD_DIR" ]]; then
+                resolve_launch_roots
                 resolve_launch_options "${codex_args[@]}"
                 if [[ "$PROVIDER_MODE" != external ]]; then
                     build_hud namespace
@@ -924,6 +941,7 @@ main() {
                     [[ "$DATA_NAMESPACE" == "$(tmux show-option -qv -t "$TMUX_PANE" @codex_hud_namespace)" ]] ||
                         error "Different Codex data directory. Start a new session in a separate terminal."
                     check_observer || return 1
+                    save_panel_keys "$TMUX_PANE" refresh || warn "Could not refresh HUD shortcut hints."
                     exec "${CMUX_CLEAN_ENV[@]}" bash "$SCRIPT_DIR/lib/native-codex.sh" \
                         "$CODEX_CLI_PATH" "$HUD_NODE" "$PROVIDER_MODE" "${codex_args[@]}"
                 fi
@@ -940,24 +958,11 @@ main() {
         fi
     fi
 
+    resolve_launch_roots
     resolve_launch_options "${codex_args[@]}"
     prepare_remote_auth
     check_dependencies
     
-    # Both processes must resolve relative data roots from the original caller,
-    # even when --cd makes the HUD start in another directory.
-    local data_var
-    for data_var in "${CODEX_DATA_ENV_VARS[@]}"; do
-        if [[ -n "${!data_var:-}" && "${!data_var}" != /* ]]; then
-            export "$data_var=$PWD/${!data_var}"
-        fi
-        # Account managers can repoint a data-root symlink mid-session.
-        if [[ -L "${!data_var:-}" && -d "${!data_var}" ]]; then
-            local physical
-            physical=$(cd -P -- "${!data_var}" && pwd -P) || return 1
-            export "$data_var=$physical"
-        fi
-    done
     build_hud namespace
     resolve_data_namespace || error "Unable to resolve Codex data namespace."
     
@@ -992,6 +997,7 @@ main() {
         if [[ -n "$main_pane_id" ]]; then
             tmux select-window -t "$main_pane_id" \; select-pane -t "$main_pane_id" || return 1
         fi
+        save_panel_keys "$CLAIMED_SESSION:" refresh || warn "Could not refresh HUD shortcut hints."
         attach_claimed_session
         return 0
     fi
@@ -1038,19 +1044,33 @@ EOF
 # A respawned %ID can be a user's shell. Check its entrypoint, then ask
 # tmux to compare the same process generation in the kill-session queue.
 kill_session_guard() {
-    local id="$1" name="$2" hud row pane_session state command checkout current main pid supervisor channel
+    local id="$1" name="$2" hud row layout pane_session state command checkout current main pid supervisor channel
     local guard="#{&&:#{==:#{session_id},$id},#{==:#{@codex_hud_unmanaged},}}"
     hud=$(tmux show-option -qv -t "$id" @codex_hud_pane) || return 1
-    if [[ -n "$hud" ]]; then
-        [[ "$hud" =~ ^%[0-9]+$ ]] || return 1
+    layout=$(tmux show-option -qv -t "$id" @codex_hud_layout) || return 1
+    if [[ -n "$hud" && -z "$layout" ]]; then
+        main=$(tmux show-option -qv -t "$id" @codex_hud_main_pane) || return 1
+        [[ "$hud" =~ ^%[0-9]+$ && "$main" =~ ^%[0-9]+$ && "$main" != "$hud" ]] || return 1
+        # Split launchers recorded only the main pane ID. A replacement
+        # program keeps that ID and the old HUD's command, but loses the
+        # original launcher's return-to-shell command.
+        row=$(tmux -u display-message -p -t "$main" '#{session_id}|#{?pane_dead,,#{pane_pid}}|#{pane_start_command}') || return 1
+        IFS='|' read -r pane_session pid command <<< "$row"
+        [[ "$pane_session" == "$id" && "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+        command=$(hud_command_text "$command") || return 1
+        [[ "$command" == 'cd '*' && '*' || :; exec '* ]] || return 1
         row=$(LC_ALL=C.UTF-8 tmux display-message -p -t "$hud" '#{session_id}|#{?pane_dead,dead,#{pane_pid}}|#{pane_start_command}') || return 1
         IFS='|' read -r pane_session state command <<< "$row"
         [[ "$pane_session" == "$id" && ( "$state" == dead || "$state" =~ ^[1-9][0-9]*$ ) ]] || return 1
-        checkout=$(hud_checkout_from_command "$command") || return 1
-        [[ -x "$checkout/bin/codex-hud" ]] || return 1
+        checkout=$(hud_checkout_from_command "$command" "$main" "$name") || return 1
+        [[ "$checkout" -ef "$HUD_DIR" ]] || return 1
+        resolve_data_namespace || return 1
+        [[ "$(session_data_namespace "$id")" == "$DATA_NAMESPACE" ]] || return 1
+        current="#{W:#{P:#{?#{==:#{pane_id},$main},#{pane_dead}:#{pane_pid},}}}"
+        guard="#{&&:$guard,#{==:$current,0:$pid}}"
         current='#{W:#{P:#{?#{==:#{@codex_hud_pane},#{pane_id}},#{?pane_dead,dead,#{pane_pid}},}}}'
         guard="#{&&:$guard,#{==:$current,$state}}"
-    elif [[ "$(tmux show-option -qv -t "$id" @codex_hud_layout)" == native ]]; then
+    elif [[ -z "$hud" && "$layout" == native ]]; then
         # A disowned, moved or respawned main pane cannot borrow the old
         # diagnostic. Prove liveness over the private channel, then recheck
         # that same generation inside the command queue that closes it.
@@ -1058,11 +1078,14 @@ kill_session_guard() {
         IFS=' ' read -r pane_session main pid supervisor channel <<< "$row"
         [[ "$id" == "$pane_session" && "$main" =~ ^%[0-9]+$ && "$pid" =~ ^[1-9][0-9]*$ &&
             "$supervisor" =~ ^[1-9][0-9]*$ && "$channel" =~ ^[a-f0-9]{32}$ ]] || return 1
-        guard="#{&&:$guard,#{==:#{@codex_hud_layout},native}}"
-        guard="#{&&:$guard,#{==:#{@codex_hud_main_pane},$main}}"
         current="#{W:#{P:#{?#{==:#{pane_id},$main},#{pane_dead}:#{pane_pid}:#{@codex_hud_supervisor}:#{@codex_hud_channel},}}}"
         guard="#{&&:$guard,#{==:$current,0:$pid:$supervisor:$channel}}"
+    else
+        # The name, cwd and a stale pane ID are never evidence of ownership.
+        return 1
     fi
+    guard="#{&&:$guard,#{==:#{@codex_hud_layout},$layout}}"
+    guard="#{&&:$guard,#{==:#{@codex_hud_main_pane},$main}}"
     printf '%s' "#{&&:$guard,#{==:#{@codex_hud_pane},$hud}}"
 }
 
@@ -1086,7 +1109,7 @@ kill_session() {
         # The original name may now be gone or reused. Check its ID in the
         # command queue and never let kill-session resolve a name prefix.
         if ! guard=$(kill_session_guard "$id" "$session_name"); then
-            warn "Cannot verify the registered HUD in $session_name. No session closed. Check tmux list-panes and codex-hud --doctor."
+            warn "Cannot verify the registered HUD in $session_name. Kept this session. Check tmux list-panes and codex-hud --doctor."
             failed=1
             continue
         fi
@@ -1230,6 +1253,14 @@ migrate_hud() {
     save_panel_keys "$pane"
 }
 
+refresh_reloaded_keys() {
+    local session
+    install_panel_bindings reload || warn "Could not upgrade the HUD bindings."
+    for session in "$@"; do
+        save_panel_keys "=$session:" refresh || warn "Could not refresh HUD shortcut hints in $session."
+    done
+}
+
 reload_hud() {
     local session_name
     session_name=$(resolve_control_session) || return 1
@@ -1241,7 +1272,7 @@ reload_hud() {
         error "HUD reload failed in session: $session_name"
     }
     if [[ "$RELOAD_DRY_RUN" != 1 ]]; then
-        install_panel_bindings reload || warn "Could not upgrade the HUD bindings."
+        refresh_reloaded_keys "$session_name"
     fi
 }
 
@@ -1250,7 +1281,7 @@ reload_hud() {
 reload_hud_all() {
     local session_name
     local sessions
-    local reloaded=0 failed=0 skipped=0
+    local reloaded=() failed=0 skipped=0
     if [[ "$CONTROL_ALL_DIRS" == 1 ]]; then
         sessions=$(list_managed_sessions '#{session_name}' | grep '^codex-hud-' | sort)
         [[ -n "$sessions" ]] || error "No codex-hud sessions found on this tmux server."
@@ -1263,7 +1294,7 @@ reload_hud_all() {
     while IFS= read -r session_name; do
         [[ -z "$session_name" ]] && continue
         if reload_observer "$session_name"; then
-            reloaded=$((reloaded + 1))
+            reloaded+=("$session_name")
         elif [[ "$?" == 2 ]]; then
             skipped=$((skipped + 1))
         else
@@ -1272,12 +1303,12 @@ reload_hud_all() {
         fi
     done <<< "$sessions"
     if [[ "$RELOAD_DRY_RUN" == 1 ]]; then
-        info "HUD reload preview: $reloaded would reload, $failed failed, $skipped skipped."
+        info "HUD reload preview: ${#reloaded[@]} would reload, $failed failed, $skipped skipped."
     else
-        if [[ "$reloaded" -gt 0 ]]; then
-            install_panel_bindings reload || warn "Could not upgrade the HUD bindings."
+        if [[ "${#reloaded[@]}" -gt 0 ]]; then
+            refresh_reloaded_keys "${reloaded[@]}"
         fi
-        info "HUD reload results: $reloaded succeeded, $failed failed, $skipped skipped."
+        info "HUD reload results: ${#reloaded[@]} succeeded, $failed failed, $skipped skipped."
     fi
     [[ "$failed" -eq 0 ]]
 }

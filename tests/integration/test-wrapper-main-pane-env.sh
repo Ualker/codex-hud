@@ -41,4 +41,19 @@ run_case 50 5 shared
 CODEX_HUD_HEIGHT=7 CODEX_HUD_HEIGHT_AUTO=0 CODEX_HUD_HISTORY_LIMIT=10000 run_case 50 60 shared
 CODEX_HUD_HEIGHT=9 CODEX_HUD_HEIGHT_AUTO=1 CODEX_HUD_HISTORY_LIMIT=99 run_case 120 10 shared
 
+# An explicit bad root must fail before any tmux reservation or Codex launch.
+touch "$TEST_ROOT/file"
+for key in CODEX_HOME CODEX_SESSIONS_PATH; do
+  for value in "$TEST_ROOT/missing" "$TEST_ROOT/file"; do
+    for flag in --new-session --native; do
+      : > "$TMUX_LOG_FILE"
+      if out=$(env "$key=$value" "$ROOT_DIR/bin/codex-hud" "$flag" 2>&1) ||
+          [[ "$out" != *"$key"* ]] || grep -q '^new-session ' "$TMUX_LOG_FILE"; then
+        echo "expected $flag to reject invalid $key before reserving a session: $out" >&2
+        exit 1
+      fi
+    done
+  done
+done
+
 echo "test-wrapper-main-pane-env: PASS"

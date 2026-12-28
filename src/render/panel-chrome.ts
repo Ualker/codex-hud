@@ -1,4 +1,5 @@
 import type { HudData } from '../types.js';
+import { isLiveOverviewTarget, resolveOverviewSelection } from '../ui/state.js';
 import { colors, HAS_SELECTION_BACKGROUND, padEnd, terminalStyle, theme, visualLength } from './colors.js';
 import { text } from './locale.js';
 
@@ -13,7 +14,9 @@ const labels = [text('Overview', '总览'), text('Current', '当前'), text('Age
 const shortLabels = [text('List', '总览'), text('Me', '当前'), text('Agents', '代理'),
   text('Todo', '待办'), text('Past', '历史')];
 
-function shortcuts(data: HudData, tab: PanelTab): { keys: Shortcut[]; exit: Shortcut } {
+function shortcuts(data: HudData, tab: PanelTab, preview: boolean): { keys: Shortcut[]; exit: Shortcut } {
+  if (preview) return { keys: [['t', text('theme', '主题')], ['i', text('icons', '图标')], ['c', text('width', '宽度')]],
+    exit: ['Esc/q', text('back', '返回')] };
   const cancel: Shortcut = ['Esc', text('cancel', '取消')];
   const clear: Shortcut = ['Ctrl+U', text('clear', '清空')];
   const page: Shortcut = ['j/k', text('page', '翻页')];
@@ -29,22 +32,31 @@ function shortcuts(data: HudData, tab: PanelTab): { keys: Shortcut[]; exit: Shor
   const keys: Shortcut[] = [];
   const list = tab === 'overview' || tab === 'attention';
   if (list || (tab === 'history' && data.sessionHistory?.entries.length)) {
-    keys.push(['j/k', text('select', '选择')], ['Enter', text('open', '打开')]);
+    const row = list && data.overview ? resolveOverviewSelection(data.overview.sessions, data).selected : undefined;
+    const current = row && row.id === data.overviewSelfSessionId;
+    const scanning = list && !data.overview?.updatedAt?.getTime() && data.session && !data.overviewPeersOnly;
+    keys.push(['j/k', text('select', '选择')]);
+    if (!list || !data.overview || current || scanning || (row && isLiveOverviewTarget(row))) {
+      keys.push(['Enter', current || scanning ? text('current', '当前') : text('open', '打开')]);
+    }
   }
   if (tab === 'agents') keys.push(page);
   if (tab === 'attention') keys.push(['n/N', text('next/prev', '下个/上个')]);
   if (list) keys.push(['/', text('search', '搜索')]);
   if (list || tab === 'current') keys.push(['i', text('inspect', '详情')]);
   if (tab === 'current') keys.push(['a', text('agents', '子代理')], ['P', text('plan', '计划')], ['r', text('rename', '改名')]);
+  if (list || tab === 'current') keys.push(['f', tab === 'attention' ? text('overview', '总览') : text('peers', '在线待办')]);
+  if (tab === 'current') keys.push(['v', text('preview', '预览')]);
   keys.push(['Tab', text('switch tab', '切页')]);
+  if (tab === 'overview') keys.push(['n/N', text('next/prev issue', '下个/上个待办')]);
   const exit: Shortcut = list && data.overviewSearch
     ? ['Esc', text('clear search', '清除搜索')] : ['Esc/q', text('close', '关闭')];
   return { keys, exit };
 }
 
 /** Keep the escape key and primary actions together, dropping descriptions first. */
-export function panelKeyBar(data: HudData, tab: PanelTab, width: number, page?: string): string {
-  const { keys, exit } = shortcuts(data, tab);
+export function panelKeyBar(data: HudData, tab: PanelTab, width: number, page?: string, preview = false): string {
+  const { keys, exit } = shortcuts(data, tab, preview);
   if (page) keys.unshift(['j/k', page]);
   const key = (name: string) => theme.info(colors.bold(name));
   const show = ([name, label]: Shortcut) => key(name) + ' ' + label;
@@ -61,7 +73,7 @@ export function panelKeyBar(data: HudData, tab: PanelTab, width: number, page?: 
 
 /** Measure labels in cells. The selected tab borrows one cell of whitespace
  * on each side, so switching tabs never moves a label under the mouse. */
-export function panelChrome(data: HudData, width: number, height: number, tab: PanelTab) {
+export function panelChrome(data: HudData, width: number, height: number, tab: PanelTab, preview = false) {
   const top: string[] = [];
   const bottom: string[] = [];
   const ranges: { start: number; end: number; action: Action }[] = [];
@@ -103,6 +115,6 @@ export function panelChrome(data: HudData, width: number, height: number, tab: P
   }
   top.push(line);
   if (height >= 14) top.push(colors.dim((ascii ? '-' : '─').repeat(width)));
-  if (height >= 6) bottom.push(panelKeyBar(data, tab, width));
+  if (height >= 6) bottom.push(panelKeyBar(data, tab, width, undefined, preview));
   return { top, bottom, hit };
 }

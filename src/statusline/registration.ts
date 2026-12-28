@@ -3,6 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { currentBuildId } from '../../scripts/build-identity.mjs';
 import { isRecord } from '../protocol/tool-call.js';
+import { parseIconMode } from '../utils/icons.js';
+import { styleKeys } from '../observer/settings.js';
 
 // Pin the executing files at process startup. A later install must not let
 // an old MCP child report the new build just because dist changed on disk.
@@ -16,24 +18,35 @@ export function registration(command: string, popup: boolean, socket?: string) {
     command, args,
     // A shared daemon's terminal settings describe the process that started
     // it. Each renderer reports the display settings of its own window.
-    env_vars: ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_LANG',
-      'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS',
-      ...(socket ? [] : ['CODEX_HUD_PANEL_KEYS', 'CODEX_HUD_ASCII', 'CODEX_HUD_THEME', 'CODEX_HUD_TMUX_STYLE',
-        'CODEX_HUD_HIGH_CONTRAST', 'COLORFGBG', 'NO_COLOR', 'TERM'])],
+    env_vars: ['CODEX_HOME', 'CODEX_SESSIONS_PATH', ...(socket
+      ? ['CODEX_HUD_LANG', 'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS']
+      : [...styleKeys, 'CODEX_HUD_PANEL_KEYS', 'TERM'])],
   };
 }
 
+// A targeted reload can find the same executable through a different PATH
+// (e.g. Homebrew's bin/node and Cellar). Compare the actual runtime and keep
+// the registered spelling, since the daemon only updates .args.
+function registeredCommand(command: string, existing: unknown) {
+  const saved = isRecord(existing) ? existing.command : undefined;
+  if (typeof saved !== 'string' || saved === command || !saved.startsWith('/') || !command.startsWith('/')) return command;
+  try {
+    if (realpathSync.native(saved) === process.execPath && realpathSync.native(command) === process.execPath) return saved;
+  } catch { /* An unresolved path cannot establish ownership. */ }
+  return command;
+}
+
 // The daemon reuses stdio children for unchanged registrations. Version only
-// our own exact command. Custom arguments, env and other sockets remain foreign.
+// our own command. Custom arguments, env and other sockets remain foreign.
 export function managedRegistration(command: string, popup: boolean, socket: string, existing: unknown) {
   if (!providerBuild) throw new Error('Cannot verify the installed HUD build');
-  const base = registration(command, popup, socket);
+  const base = registration(registeredCommand(command, existing), popup, socket);
   const args = isRecord(existing) && Array.isArray(existing.args) ? existing.args : [];
   const tagged = args.at(-2) === '--build' && typeof args.at(-1) === 'string' && /^[a-f0-9]{64}$/.test(args.at(-1));
   const original = tagged && isRecord(existing) ? { ...existing, args: args.slice(0, -2) } : existing;
   // A pre-panel registration can lack --popup. Only migrate the exact
   // command for the same checkout, runtime, environment and tmux server.
-  const beforePanel = popup && isDeepStrictEqual(original, registration(command, false, socket));
+  const beforePanel = popup && isDeepStrictEqual(original, registration(base.command, false, socket));
   if (existing !== undefined && !beforePanel && !isDeepStrictEqual(original, base)) {
     throw new Error('Different codex-hud MCP registration, left unchanged');
   }
@@ -42,6 +55,7 @@ export function managedRegistration(command: string, popup: boolean, socket: str
 
 // Embedded launches pass a single override and never edit the user file.
 if (process.argv[1]?.endsWith('/registration.js') && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  parseIconMode(process.env.CODEX_HUD_ICONS);
   const server = registration(process.execPath, process.argv[2] === '--popup');
   const entries = Object.entries(server).map(([key, value]) => key + '=' + JSON.stringify(value));
   process.stdout.write('mcp_servers.codex-hud={' + entries.join(',') + '}');

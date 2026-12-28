@@ -125,7 +125,9 @@ try {
     if (file.available) assert.equal(evaluate(file), file.shell + '-before after');
   }
   assert.equal(login('echo "$HUD_LOGIN_PROBE"'), 'profile');
-  success(installA, []);
+  const welcome = success(installA, []);
+  assert.match(welcome, /CODEX_HUD_ICONS=ascii/);
+  assert.doesNotMatch(welcome, /CODEX_HUD_POSITION|CODEX_HUD_HEIGHT/);
   const missingEntry = path.join(a, 'node_modules/chokidar/index.js');
   fs.unlinkSync(missingEntry);
   success(path.join(a, 'install.sh'), ['--ensure-runtime']);

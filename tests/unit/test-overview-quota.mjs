@@ -120,11 +120,13 @@ const threeSessions = [
       startTime: ago(3600_000),
     },
     turnActivity: { phase: 'running-tool', since: ago(5000), lastActivityAt: ago(1000) },
+    agentActivity: { activeAgentCount: 1, visibleAgentCount: 2, rows: [] },
     contextUsage: { used: 1, total: 2, percent: 50 },
     overviewSelfSessionId: '019ff4e2-aaaa-7aaa-8aaa-aaaaaaaaaaaa',
   });
   assert.ok(lines[0].includes('prj'), 'the session this HUD is bound to is listed at once');
   assert.ok(lines[0].includes('[me]'), 'and marked as the current one');
+  assert.match(lines[0], /Tool · 1 agent\b/, 'tracking errors do not count as active during a cold scan');
   assert.ok(
     lines.some((line) => line.includes('Looking for other sessions')),
     'while the scan for the rest is still described'

@@ -441,6 +441,7 @@ check('terminal direct child aggregates all visible active generations', () => {
   assert.equal(activity.rows[0].elapsedStartedAt.getTime(), 2_000);
   assert.equal(activity.rows[0].lastActivityAt.getTime(), 9_500);
   assert.equal(activity.visibleAgentCount, 2);
+  assert.equal(activity.activeAgentCount, 2, 'starting and running descendants both keep the session awake');
   assert.equal(activity.updatedAt.getTime(), 10_000);
   console.log(
     `METRIC aggregate visibleNodes=${activity.visibleAgentCount} descendants=${activity.rows[0].activeDescendantCount} oldestStart=${activity.rows[0].elapsedStartedAt.getTime()}`
@@ -482,6 +483,7 @@ check('descendant error bubbles with precedence and is excluded from active coun
   assert.equal(activity.rows[0].activeDescendantCount, 1);
   assert.equal(activity.rows[0].elapsedStartedAt.getTime(), 4_000);
   assert.equal(activity.visibleAgentCount, 2);
+  assert.equal(activity.activeAgentCount, 1, 'an error does not hide a healthy sibling or count as work');
 });
 
 check('an error-only subtree has no elapsed active timer', () => {
@@ -505,6 +507,7 @@ check('an error-only subtree has no elapsed active timer', () => {
   assert.equal(activity.rows[0].elapsedStartedAt, undefined);
   assert.equal(activity.rows[0].activeDescendantCount, 0);
   assert.equal(activity.visibleAgentCount, 1);
+  assert.equal(activity.activeAgentCount, 0, 'visible errors alone must not keep the session awake');
 });
 
 check('direct rows preserve successful seed order and omit inactive subtrees', () => {
@@ -576,6 +579,7 @@ check('root tracking error suppresses untrusted rows and numeric count', () => {
 
   assert.deepEqual(activity.rows, []);
   assert.equal(activity.visibleAgentCount, 0);
+  assert.equal(activity.activeAgentCount, 0);
   assert.equal(activity.rootTrackingError, true);
   assert.equal(activity.updatedAt.getTime(), 5_000);
 });

@@ -1,6 +1,6 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { tmux } from '../observer/settings.js';
-import { guard } from '../observer/handoff.js';
+import { guard } from '../utils/tmux-server.js';
 import type { Daemon } from '../statusline/daemon.js';
 import { foreground, fixed, type Target } from './pane.js';
 import { canOpenCenter, center, composer, help, promptProblem, resumeKey, sessionList, type Mode, type Screen } from './screen.js';

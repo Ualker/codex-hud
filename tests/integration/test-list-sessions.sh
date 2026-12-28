@@ -44,7 +44,7 @@ case "\$cmd" in
         # fixture is testing directory fallback without an observer.
         printf 'legacy\t\$1\t%s\t%s\t%s\t' "\$pane" "\$pid" "\$dead"
         printf '\t%.0s' {1..11}
-        printf '\t%s\n' "\$cwd"
+        printf '\t24\t%s\n' "\$cwd"
       done <<< "\$STUB_PANES"
     fi
     ;;

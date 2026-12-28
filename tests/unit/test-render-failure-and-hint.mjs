@@ -207,7 +207,7 @@ for (const width of [40, 60, 80]) {
   assert.doesNotMatch(expired.text, /History\/info: /);
   for (const frame of [full, compact, expired]) {
     assert.equal(frame.clickable, true, `${width}: [view] remains clickable`);
-    assert.match(frame.text, /80% left.*↻3/);
+    assert.match(frame.text, /20% used.*↻3/);
     assert.equal(frame.text.split('\n').length, 3);
   }
 }

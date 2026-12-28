@@ -10,6 +10,10 @@
  * deep-idle render interval.
  */
 
+import type { RolloutParseResult } from '../collectors/rollout.js';
+import type { AgentActivity, SessionOverviewItem } from '../types.js';
+import { isWorkingPhase, withDetectorPhases } from './detector-phases.js';
+
 export const DEEP_IDLE_AFTER_MS = 10 * 60_000;
 export const PROJECT_DEEP_IDLE_MS = 5 * 60_000;
 export const PROJECT_STALE_MS = PROJECT_DEEP_IDLE_MS + 30_000;
@@ -23,7 +27,7 @@ export interface CadenceInputs {
    */
   lastActivityMs: number;
   /**
-   * A tool is running, a turn is active, or agents are visible. While the
+   * A tool is running, a turn is active, or agents are starting or running. While the
    * overview is displayed this also covers the sessions it lists: they are
    * what the user is watching, and none of them is the bound one.
    */
@@ -73,6 +77,32 @@ const ROLLOUT_FALLBACK_DEEP_IDLE_MS = 10_000;
 /** Matches the overview snapshot TTL, which was the effective rate anyway. */
 const OVERVIEW_BASE_MS = 5_000;
 const OVERVIEW_DEEP_IDLE_MS = 30_000;
+
+/** Tracking failures stay visible but must not hold an idle session awake.
+ * Only include peer work while the overview is open. */
+export function liveCadence(input: {
+  nowMs: number; lastWakeMs: number; modifiedAt?: Date; gitIsRepo: boolean;
+  rollout: RolloutParseResult | null; agents?: AgentActivity; peers?: SessionOverviewItem[];
+  approval: boolean; interrupted: boolean; exited: boolean;
+}): CadencePlan {
+  const { nowMs, rollout, approval, interrupted, exited, modifiedAt, peers, agents, gitIsRepo } = input;
+  const phase = withDetectorPhases(rollout?.turnActivity, approval, interrupted, exited,
+    rollout?.lastEventTime ?? undefined, nowMs)?.phase;
+  const tools = rollout?.toolActivity;
+  const running = phase !== 'exited' && !approval &&
+    (tools?.runningCalls ?? tools?.recentCalls)?.some(call => call.status === 'running');
+  let hasActiveWork = !!running || isWorkingPhase(phase) || (agents?.activeAgentCount ?? 0) > 0;
+  let lastActivityMs = Math.max(input.lastWakeMs, rollout?.lastEventTime?.getTime() ?? 0,
+    rollout?.turnActivity?.lastActivityAt.getTime() ?? 0, modifiedAt?.getTime() ?? 0);
+  if (peers) {
+    for (const peer of peers) {
+      if (peer.unavailable || peer.freshPrompt) continue;
+      hasActiveWork ||= isWorkingPhase(peer.turnActivity?.phase) || (peer.activeAgentCount ?? 0) > 0;
+      lastActivityMs = Math.max(lastActivityMs, peer.lastActivityAt?.getTime() ?? 0);
+    }
+  }
+  return planCadence({ nowMs, lastActivityMs, hasActiveWork, bound: modifiedAt !== undefined, overviewVisible: !!peers, gitIsRepo });
+}
 
 export function planCadence(inputs: CadenceInputs): CadencePlan {
   const idleForMs = inputs.nowMs - inputs.lastActivityMs;
