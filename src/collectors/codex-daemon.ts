@@ -74,6 +74,10 @@ export interface DaemonConnection {
   client: string | null;
   /** The first selection survives compaction of later requests on the same thread. */
   initial?: ThreadEvent;
+  /** Earliest startup attempt, not selectable until the same request succeeds. */
+  initialRequest?: { atMs: number; method: string; requestId: string };
+  /** Startup-only skills request issued as the first TUI frame is scheduled. */
+  startupSkillsAt?: number;
   /** Process generation paired with this connection; null means contradictory owners. */
   owner?: DaemonClient | null;
   /** User selections, oldest first. */
@@ -85,20 +89,37 @@ export interface DaemonConnection {
 export interface DaemonClient {
   pid: string;
   startMs: number;
-  /** Only corroborates the first resume near a live connect line. */
-  resumeId?: string;
+  /** null denotes a resume picker or --last without an explicit UUID. */
+  resumeId?: string | null;
+  /** Process-owned TUI log timings. Never accepted from another HUD's cache. */
+  resumeFrame?: { startedAt: number; connectedAt: number; frameAt: number };
 }
 
 // Never use turn traffic or a later /new as startup evidence. If the two
 // timestamps point to different TUIs, both claims take part in the same
 // uniqueness check. Widening the interval would also capture neighbours.
-function matchesConnectLine(connection: DaemonConnection, connectedAt: number, resumeId?: string): boolean {
+function matchesConnectLine(connection: DaemonConnection, connectedAt: number, client?: DaemonClient): boolean {
   if (Math.abs(connection.firstMs - connectedAt) <= CONNECT_TOLERANCE_MS) return true;
   const first = connection.initial;
-  if (!first || first.atMs < connection.firstMs || first.atMs - connection.firstMs > STARTUP_WINDOW_MS ||
-    Math.abs(first.atMs - connectedAt) > CONNECT_TOLERANCE_MS) return false;
+  if (!first || first.atMs < connection.firstMs || first.atMs - connection.firstMs > STARTUP_WINDOW_MS) return false;
+  // A slow launch can put the connect line several seconds after the first
+  // RPC and before the result. Anchor only to the same successful request.
+  const request = connection.initialRequest;
+  const sameRequest = request && request.method === first.method && request.requestId === first.requestId;
+  const at = sameRequest ? Math.min(first.atMs, request.atMs) : first.atMs;
+  if (Math.abs(at - connectedAt) > CONNECT_TOLERANCE_MS) return false;
   if (first.method === 'thread/start') return first.requestId?.startsWith('startup-thread-start-') === true;
-  return first.method === 'thread/resume' && !!resumeId && first.threadId === resumeId;
+  if (first.method !== 'thread/resume' || !first.threadId) return false;
+  if (client?.resumeId) return first.threadId === client.resumeId;
+  // A picker has no UUID argument. Require all three clocks from the same
+  // process-owned log and connection. A later /resume cannot predate the
+  // initial frame's startup-only skills request.
+  const frame = client?.resumeFrame;
+  const skills = connection.startupSkillsAt;
+  return client?.resumeId === null && Number.isFinite(client.startMs) && !!frame && frame.connectedAt === connectedAt &&
+    !!sameRequest && request.atMs <= first.atMs && skills !== undefined && first.atMs <= skills &&
+    Math.abs(connection.firstMs - frame.startedAt) <= CONNECT_TOLERANCE_MS &&
+    Math.abs(skills - frame.frameAt) <= CONNECT_TOLERANCE_MS;
 }
 
 /** A later /resume is not the initial reconnect, even on the same thread. */
@@ -120,7 +141,7 @@ export function isRecoveredOwner(
   const owner = connection.owner;
   if (!owner || daemonStartedAtMs === undefined || owner.startMs >= daemonStartedAtMs - START_SLACK_MS) return false;
   const at = connects.get(owner.pid);
-  return at === undefined || !matchesConnectLine(connection, at, owner.resumeId);
+  return at === undefined || !matchesConnectLine(connection, at, owner.resumeId ? owner : undefined);
 }
 
 function mergeOwner(a: DaemonConnection['owner'], b: DaemonConnection['owner']): DaemonConnection['owner'] {
@@ -207,7 +228,13 @@ function parseResumeResponse(row: LedgerRow) {
     requestId: id?.[1] ?? id?.[2] };
 }
 
-type Selections = Pick<DaemonConnection, 'events' | 'initial' | 'temporaryThreadIds'>;
+function startupSpan(atMs: unknown, method: unknown, requestId: unknown): DaemonConnection['initialRequest'] {
+  if (!isFiniteNumber(atMs) || typeof requestId !== 'string' || requestId.length > 128) return;
+  if ((method === 'thread/start' && /^startup-thread-start-[\w-]+$/.test(requestId)) ||
+      (method === 'thread/resume' && /^\d+$/.test(requestId))) return { atMs, method, requestId };
+}
+
+type Selections = Pick<DaemonConnection, 'events' | 'initial' | 'initialRequest' | 'startupSkillsAt' | 'temporaryThreadIds'>;
 
 // A temporary structured request uses the foreground connection, including
 // its thread/started notification. Keep the connection timing but never use
@@ -215,6 +242,13 @@ type Selections = Pick<DaemonConnection, 'events' | 'initial' | 'temporaryThread
 // may have saved the helper without its request ID, and the real startup may
 // now exist only in that same snapshot.
 function mergeSelections(connection: DaemonConnection, incoming: Selections): void {
+  const request = incoming.initialRequest;
+  if (request && (!connection.initialRequest || request.atMs < connection.initialRequest.atMs)) {
+    connection.initialRequest = request;
+  }
+  if (incoming.startupSkillsAt !== undefined) {
+    connection.startupSkillsAt = Math.min(connection.startupSkillsAt ?? Infinity, incoming.startupSkillsAt);
+  }
   const temporary = new Set(connection.temporaryThreadIds);
   for (const id of incoming.temporaryThreadIds ?? []) temporary.add(id);
   const isTemporary = (event: ThreadEvent) => event.requestId?.startsWith('temporary-structured-');
@@ -356,6 +390,12 @@ export function reviveLedgerSnapshot(raw: unknown, daemonStartedAt?: number): Le
     if (initial !== undefined && (!valid(initial) || initial.atMs < firstMs || initial.atMs > lastMs)) return null;
     const connection: DaemonConnection = { firstMs, lastMs, client, events: [],
       ...(owner !== undefined ? { owner: knownOwner as DaemonClient | null } : {}) };
+    const { initialRequest: rawRequest, startupSkillsAt } = item as DaemonConnection;
+    if (isFiniteNumber(startupSkillsAt) && startupSkillsAt >= firstMs && startupSkillsAt <= lastMs) {
+      connection.startupSkillsAt = startupSkillsAt;
+    }
+    const request = startupSpan(rawRequest?.atMs, rawRequest?.method, rawRequest?.requestId);
+    if (request && request.atMs >= firstMs && request.atMs <= lastMs) connection.initialRequest = request;
     mergeSelections(connection, { events: events.filter(valid), initial: initial as ThreadEvent | undefined,
       temporaryThreadIds: Array.isArray(temporaryThreadIds)
         ? temporaryThreadIds.filter(id => typeof id === 'string' && id !== '') : undefined });
@@ -479,6 +519,16 @@ export class DaemonLedger {
         connection.client = span.client;
       }
       const { requestId } = span;
+      if (!row.threadId && span.client === 'codex-tui' && span.method === 'skills/list' &&
+          /^startup-skills-list-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(requestId ?? '') &&
+          /^app_server\.request\{[^}]*\brpc\.transport="unix_socket"/.test(row.body)) {
+        connection.startupSkillsAt = Math.min(connection.startupSkillsAt ?? Infinity, row.tsMs);
+      }
+      if (!row.threadId && span.client === 'codex-tui' && row.tsMs - connection.firstMs <= STARTUP_WINDOW_MS &&
+          (!connection.initialRequest || row.tsMs < connection.initialRequest.atMs)) {
+        const request = startupSpan(row.tsMs, span.method, requestId);
+        if (request) connection.initialRequest = request;
+      }
       const freshStart = !row.threadId && requestId && span.method === 'thread/start' &&
         span.client === 'codex-tui' && row.target === 'codex_app_server::outgoing_message' &&
         /: app-server event: thread\/started(?:\s|$)/.test(row.body);
@@ -672,10 +722,10 @@ export function mapConnectionsToClients(
   const live = new Map(clients.map(client => [client.pid, client]));
   for (const [pid, connectedAt] of connectedAtMs) {
     const client = live.get(pid);
-    const resumeId = client && (!Number.isFinite(client.startMs) ||
+    const startup = client && (!Number.isFinite(client.startMs) ||
       (connectedAt >= client.startMs - START_SLACK_MS && connectedAt <= client.startMs + STARTUP_WINDOW_MS))
-      ? client.resumeId : undefined;
-    const near = candidates.filter(id => matchesConnectLine(connections.get(id)!, connectedAt, resumeId));
+      ? client : undefined;
+    const near = candidates.filter(id => matchesConnectLine(connections.get(id)!, connectedAt, startup));
     // A departed TUI can still own a historical connection. Its line must
     // prevent another live client claiming it, including through startup order.
     if (near.length && client && (!Number.isFinite(client.startMs) || connectedAt >= client.startMs - START_SLACK_MS)) {

@@ -9,6 +9,9 @@ const option = (name, fallback) => {
   return index < 0 ? fallback : process.argv[index + 1];
 };
 const outputDirectory = path.resolve(option('--output-dir', fileURLToPath(new URL('../doc/fig', import.meta.url))));
+// Weekly quota reset labels contain a clock time. Keep checked-in examples
+// byte-identical on developer machines and UTC CI hosts.
+process.env.TZ = 'UTC';
 process.env.CODEX_HUD_THEME = option('--theme', 'default');
 process.env.CODEX_HUD_HIGH_CONTRAST = option('--high-contrast', '0');
 process.env.CODEX_HUD_ASCII = '0';
@@ -17,31 +20,40 @@ delete process.env.COLORFGBG;
 // README examples in their own process with the same dimensions and palette.
 const chinese = process.argv.includes('--zh');
 process.env.CODEX_HUD_LANG = chinese ? 'zh' : 'en';
-// Snapshot the full frame even when the generator is run in a terminal.
-Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
 delete process.env.CODEX_HUD_HIDE_TITLES;
 
 delete process.env.NO_COLOR;
 process.env.TERM = 'xterm-256color';
 process.env.CODEX_HUD_TOOL_DETAILS = 'targets';
 process.env.CODEX_HUD_DETAILS = 'compact';
-process.env.CODEX_HUD_TOGGLE_KEY = 'Prefix+H';
+delete process.env.CODEX_HUD_TOGGLE_KEY;
 const now = Date.parse('2026-09-09T09:00:00Z');
 Date.now = () => now;
 const { renderToStdout, invalidateRenderedFrame } = await import('../dist/render/index.js');
 const { visualLength } = await import('../dist/render/colors.js');
+const { renderStatusline } = await import('../dist/statusline/render.js');
+const { detailLines } = await import('../dist/statusline/details.js');
+const { statuslineFixture } = await import('../tests/fixtures/statusline.mjs');
+const { state, data: stats } = statuslineFixture(now);
+state.thread.model.display_name = 'GPT-6.3 Astra';
+state.thread.model.reasoning_level = 'max';
+stats.keys = 'HS';
+
+const { formatDetails } = await import('../dist/panel/details.js');
+const { used_percentage: percent, used_tokens: used, context_window_size: total } = state.thread.usage.context;
+const { primary_limit: primary, secondary_limit: secondary } = state.account.rate_limits[0];
 const ago = (seconds) => new Date(now - seconds * 1000);
 const calls = ['npm test', 'rg compact src', 'git diff'].map((target, i) => ({
   id: `tool-${i}`, name: 'exec', target, status: 'running', timestamp: ago(12 - i),
 }));
 const data = {
-  config: { model: 'gpt-6-astra', sandbox_mode: 'workspace-write', approval_policy: 'on-request' },
+  config: { model: 'gpt-6.3-astra', sandbox_mode: 'workspace-write', approval_policy: 'on-request' },
   git: { isGitRepo: true, branch: 'main', isDirty: true, modified: 3, added: 1, deleted: 0, untracked: 0, ahead: 0, behind: 0 },
   project: { cwd: '/work/codex-hud', projectName: 'codex-hud', mcpCount: 6, skillsCount: 17, hooksCount: 2 },
-  session: { sandboxMode: 'workspace-write', approvalPolicy: 'on-request', id: 'session-demo-001', model: 'gpt-6-astra', reasoningEffort: 'max', startTime: ago(3600), title: chinese ? '优化紧凑视图和会话操作' : 'Fix compact visibility and session controls', cwd: '/work/codex-hud', cliVersion: '0.153.4' },
-  tokenUsage: { last_token_usage: { total_tokens: 71_093 }, total_token_usage: { total_tokens: 325_845 } },
-  contextUsage: { used: 71_093, total: 258400, percent: 28, compactCount: 3 },
-  rateLimits: { primary: { used_percent: 35, window_minutes: 300, resets_at: now / 1000 + 3600 } },
+  session: { sandboxMode: 'workspace-write', approvalPolicy: 'on-request', id: 'session-demo-001', model: 'gpt-6.3-astra', reasoningEffort: 'max', startTime: ago(3600), title: chinese ? '优化紧凑视图和会话操作' : 'Fix compact visibility and session controls', cwd: '/work/codex-hud', cliVersion: '0.180.0' },
+  tokenUsage: { last_token_usage: { total_tokens: used }, total_token_usage: { total_tokens: 325_845 } },
+  contextUsage: { used, total, percent, compactCount: 3 },
+  rateLimits: { primary, secondary },
   turnActivity: { phase: 'running-tool', since: ago(42), lastActivityAt: ago(1) },
   toolActivity: { turn: { calls: 13, partial: false }, recentCalls: calls, runningCalls: calls, totalCalls: 28, callsByType: {}, lastUpdateTime: ago(1) },
   planProgress: { totalSteps: 7, completedSteps: 4, steps: [{ step: chinese ? '验证布局和交互回归' : 'Verify layout and control regressions', status: 'in_progress' }] },
@@ -50,29 +62,29 @@ const titles = chinese ? ['检查紧凑布局', '验证异步采集', '准备发
   ['Review compact layout', 'Check async collectors', 'Release checklist'];
 const sessions = titles.map((title, i) => ({
   id: `session-demo-00${i + 1}`, projectName: 'codex-hud', cwd: '/work/codex-hud', title,
-  model: 'gpt-6-astra', tmuxSession: `codex-hud-demo-20260909${100000 + i * 1000}-${11223 + i}`,
+  model: 'gpt-6.3-astra', tmuxSession: `codex-hud-demo-20260909${100000 + i * 1000}-${11223 + i}`,
   tmuxPane: `%${11 + i * 2}`, pinned: i === 0, unread: i === 2,
   turnActivity: { phase: ['running-tool', 'awaiting-approval', 'idle'][i] },
-  contextUsage: { used: 1, total: 2, percent: [28, 65, 12][i] }, lastActivityAt: ago([1, 45, 600][i]),
+  contextUsage: { used: 1, total: 2, percent: [percent, 65, 12][i] }, lastActivityAt: ago([1, 45, 600][i]),
 }));
 const escape = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 const palette = { 30: '#161b22', 31: '#ff7b72', 32: '#7ee787', 33: '#e3b341', 34: '#79c0ff', 35: '#d2a8ff', 36: '#56d4dd', 37: '#c9d1d9', 90: '#8b949e', 91: '#ffa198', 92: '#aff5b4', 93: '#f8e3a1', 94: '#a5d6ff', 95: '#e2c5ff', 96: '#a5f3fc', 97: '#f0f6fc' };
 const lightPalette = { ...palette, 30: '#24292f', 31: '#cf222e', 32: '#1a7f37', 33: '#9a6700', 34: '#0969da', 35: '#8250df', 36: '#0e7490', 37: '#57606a', 90: '#6e7781' };
-function preview(name, title, value, columns = 140, rows = 6, light = false) {
-  if (chinese) {
-    if (!['single', 'overview', 'attention', 'agents', 'focus', 'history'].includes(name)) return;
-    name += '-zh';
-  }
-  process.stdout.columns = columns;
-  process.stdout.rows = rows;
+function preview(name, title, value, columns = 116, visibleRows = 7, light = false) {
+  if (chinese && !['single', 'overview', 'attention', 'agents', 'focus', 'history'].includes(name)) return;
+  const tab = value.sessionHistory ? 'history' : value.agentPage != null ? 'agents'
+    : value.overviewPeersOnly ? 'attention' : value.displayMode === 'overview' ? 'overview' : 'current';
+  const rows = visibleRows + 3;
   let raw = '';
-  const write = process.stdout.write;
-  process.stdout.write = (chunk) => { raw += chunk; return true; };
-  try {
-    invalidateRenderedFrame();
-    renderToStdout(value);
-  } finally { process.stdout.write = write; }
-  writePreview(name, title, raw, columns, rows, light);
+  const terminal = { columns, rows, write(chunk) { raw += chunk; } };
+  invalidateRenderedFrame();
+  const details = tab === 'current' ? formatDetails(detailLines(state, stats, chinese), columns) : undefined;
+  renderToStdout(value, { tab, page: 0, terminal, details });
+  // The popup addresses rows absolutely. Capture the first full draw and
+  // preserve its cell positions, including the bottom navigation bar.
+  const lines = raw.split(/\x1b\[\d+;1H/).slice(1);
+  if (lines.length !== rows) throw new Error('Incomplete popup preview: ' + name);
+  writePreview(chinese ? name + '-zh' : name, title, lines.join('\n'), columns, rows, light);
 }
 
 function writePreview(name, title, raw, columns, rows, light = false) {
@@ -146,10 +158,10 @@ function writePreview(name, title, raw, columns, rows, light = false) {
   fs.writeFileSync(output, svg);
   console.log(output);
 }
-preview('single', 'Codex HUD / single session / rendered fixture', {
+preview('single', chinese ? 'Codex HUD / 当前会话 / 示例数据' : 'Codex HUD / Current / sample data', {
   ...data, peerSummary: { approvals: 1, questions: 1, issues: 0 },
-}, 140, 7);
-preview('overview', 'Codex HUD / overview / rendered fixture', { ...data, displayMode: 'overview', overviewSelfSessionId: sessions[0].id, overviewSelectionId: sessions[1].id, overview: { sessions, updatedAt: ago(0), namespace: 'fixture1234567890' } });
+}, 112, 11);
+preview('overview', chinese ? 'Codex HUD / 会话总览 / 示例数据' : 'Codex HUD / Overview / sample data', { ...data, displayMode: 'overview', overviewSelfSessionId: sessions[0].id, overviewSelectionId: sessions[0].id, overview: { sessions, updatedAt: ago(0), namespace: 'fixture1234567890' } });
 preview('single-light', 'Codex HUD / light terminal / rendered fixture', data, 140, 6, true);
 const overviewData = { ...data, displayMode: 'overview', overviewSelfSessionId: sessions[0].id, overviewSelectionId: sessions[0].id,
   overview: { sessions, updatedAt: ago(0), namespace: 'fixture1234567890' } };
@@ -159,11 +171,11 @@ preview('label-edit', 'Codex HUD / inline rename / 60 columns', { ...data, label
 preview('single-narrow', 'Codex HUD / 60 columns', { ...data, partialHistory: true,
   turnActivity: { ...data.turnActivity, phase: 'awaiting-approval' } }, 60, 6);
 
-preview('coexist', 'Codex HUD / companion layout', { ...data, layoutPreset: 'coexist', sessionLabel: 'HUD review' });
+preview('coexist', 'Codex HUD / compact details', { ...data, layoutPreset: 'coexist', sessionLabel: 'HUD review' });
 preview('help', 'Codex HUD / keyboard help', { ...data, helpVisible: true }, 110, 7);
 
-preview('coexist-pressure', 'Codex HUD / coexist / critical context / 5 rows', {
-  ...data, layoutPreset: 'coexist', contextUsage: { ...data.contextUsage, percent: 95, used: 245480 },
+preview('coexist-pressure', 'Codex HUD / coexist / critical context', {
+  ...data, layoutPreset: 'coexist', contextUsage: { ...data.contextUsage, percent: 95, used: Math.round(total * 0.95) },
   turnActivity: { ...data.turnActivity, phase: 'awaiting-approval' },
   agentActivity: { visibleAgentCount: 6, rows: Array.from({ length: 6 }, (_, i) => ({
     threadId: String(i), agentPath: `/root/agent-${i}`, label: `Agent ${i}`, status: 'running',
@@ -174,7 +186,7 @@ preview('coexist-pressure', 'Codex HUD / coexist / critical context / 5 rows', {
 preview('help-narrow', 'Codex HUD / paginated help / 40 columns', { ...data, helpVisible: true }, 40, 5);
 
 preview('inspection', 'Codex HUD / target and diagnostics / 60 columns', { ...overviewData, inspectionVisible: true, hudSession: 'codex-hud-review-20261106120000-12345' }, 60, 5);
-preview('overview-compact', 'Codex HUD / quota and collection warnings / 4 rows', {
+preview('overview-compact', 'Codex HUD / quota and collection warnings', {
   ...overviewData,
   rateLimits: {
     primary: { used_percent: 100, window_minutes: 300, resets_at: now / 1000 + 3000 },
@@ -217,18 +229,13 @@ function nativeGlyph(segment, cell) {
 
 // Use the actual footer's layout decisions and colors, including the idle
 // collapse. These are offline examples, with no dependency on a local login.
-const { renderStatusline } = await import('../dist/statusline/render.js');
-const { statuslineFixture } = await import('../tests/fixtures/statusline.mjs');
-const { state, data: stats } = statuslineFixture();
 const idle = structuredClone(state);
 idle.thread.agent.state = 'ready';
 idle.thread.usage.context = { used_percentage: 22, used_tokens: 110000, context_window_size: 500000 };
 const active = { ...stats, startedAt: stats.now - 42000, plan: { done: 4, total: 7 } };
 const wide = renderStatusline(state, active, 96);
-const persistent = structuredClone(state);
-persistent.thread.model = { ...state.thread.model, display_name: 'GPT-6.3 Astra', reasoning_level: 'persistent' };
-const left = renderStatusline(persistent, stats, 44);
-const right = renderStatusline(idle, { now: stats.now, branch: 'dev', details: true }, 44);
+const left = renderStatusline(state, stats, 44);
+const right = renderStatusline(idle, { now: stats.now, branch: 'dev', keys: 'HS', details: true }, 44);
 function paint({ value, color, background, bold }) {
   const rgb = hex => hex.slice(1).match(/../g).map(s => parseInt(s, 16)).join(';');
   const codes = [0];
@@ -246,7 +253,7 @@ writePreview(chinese ? 'native-zh' : 'native', chinese ? 'Codex HUD / 原生状�
   'Codex HUD / native status line / wide and split examples', frame.map(row => row.map(paint).join('')).join('\n'), 96, frame.length);
 
 if (!chinese) {
-  const pale = renderStatusline(persistent, active, 110, { color: true, ascii: false, light: true });
+  const pale = renderStatusline(state, active, 110, { color: true, ascii: false, light: true });
   writePreview('native-light', 'Codex HUD / native status line / light terminal',
     pale.map(row => row.map(paint).join('')).join('\n'), 110, pale.length, true);
   execFileSync(process.execPath, [...process.argv.slice(1), '--zh'], { stdio: 'inherit' });

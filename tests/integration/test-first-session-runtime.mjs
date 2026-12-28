@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { getSessionsDir } from '../../dist/utils/codex-path.js';
 import { createSessionWatcher } from '../../dist/collectors/file-watcher.js';
-import { visualLength } from '../../dist/render/colors.js';
-import { recordTuiStart } from '../helpers/attached-wrapper.mjs';
+import { recordTuiStart, useControlClient } from '../helpers/attached-wrapper.mjs';
 import { canonicalSessionMeta, readTmuxPaneIdentity, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hf-')));
-const home = path.join(root, 'home'), codexHome = path.join(home, '.codex'), socket = path.join(root, 'tmux');
+const home = path.join(root, 'home'), codexHome = path.join(home, '.codex'), socket = path.join(root, 'socket');
 fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(socket);
 const env = { ...process.env, HOME: home, TMUX_TMPDIR: socket, TERM: 'xterm-256color' };
 for (const key of Object.keys(env)) if (/^(CODEX_HUD_|CMUX_)/.test(key) || ['TMUX', 'TMUX_PANE', 'CODEX_HOME', 'CODEX_SESSIONS_PATH'].includes(key)) delete env[key];
@@ -21,7 +20,7 @@ async function until(check, label) {
   assert.fail(label);
 }
 const oldHome = process.env.CODEX_HOME, oldSessions = process.env.CODEX_SESSIONS_PATH, originalHome = process.env.HOME;
-let watcher;
+let watcher, client;
 try {
   process.env.HOME = home; delete process.env.CODEX_HOME; delete process.env.CODEX_SESSIONS_PATH;
   assert.equal(getSessionsDir(), path.join(codexHome, 'sessions'));
@@ -30,16 +29,25 @@ try {
   delete process.env.CODEX_SESSIONS_PATH;
   watcher = createSessionWatcher();
   const seen = []; watcher.onChange(file => { seen.push(file); }); watcher.start();
-  const session = 'codex-hud-first-use';
-  // Exercise the real liveness and strict checks with a harmless local TUI.
-  fs.writeFileSync(path.join(root, 'codex'), '#!/usr/bin/env node\nsetTimeout(() => {}, 120000);\n', { mode: 0o755 });
-  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', session, '-x', '120', '-y', '30', '-c', root, process.execPath, 'codex']);
+  // Real wrapper, first-use data root and a harmless foreground TUI.
+  Object.assign(env, { PATH: root + path.delimiter + env.PATH, SHELL: '/bin/sh', CODEX_HUD_LOG_FILE: path.join(root, 'hud.log') });
+  const ready = path.join(root, 'ready');
+  fs.writeFileSync(path.join(root, 'codex'),
+    '#!/usr/bin/env node\nrequire("node:fs").writeFileSync("ready",String(process.pid));setTimeout(() => {}, 120000);\n', { mode: 0o755 });
+  useControlClient(root);
+  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120']);
+  const wrapper = path.join(process.cwd(), 'bin/codex-hud');
+  client = spawn(wrapper, ['--new-session', '--no-daemon'], { cwd: root, env, stdio: ['pipe', 'ignore', 'pipe'] });
+  let errors = '';
+  client.stderr.on('data', data => { errors += data; });
+  await until(() => fs.existsSync(ready) || client.exitCode != null, 'start Codex');
+  assert.ok(fs.existsSync(ready), errors);
+  const tuiPid = Number(fs.readFileSync(ready));
+  const session = tmux(['list-sessions', '-F', '#{session_name}']).split('\n').find(s => s.startsWith('codex-hud-'));
   const { server, pane: main } = readTmuxPaneIdentity(tmux, session);
   const mainPid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
-  const command = `cd ${quote(root)} && exec env CODEX_HUD_CWD=${quote(root)} CODEX_HUD_MAIN_PANE=${quote(main)} CODEX_HUD_TMUX_SESSION=${session} CODEX_HUD_HEIGHT_FIT=0 CODEX_HUD_LOG_FILE=${quote(path.join(root, 'hud.log'))} bash ${quote(path.join(process.cwd(), 'bin/codex-hud-renderer'))}`;
-  const hud = tmux(['split-window', '-d', '-v', '-l', '7', '-t', main, '-P', '-F', '#{pane_id}', command]);
-  tmux(['set-option', '-t', session, '@codex_hud_pane', hud]);
-  tmux(['set-option', '-t', session, '@codex_hud_main_pane', main]);
+  const panes = () => tmux(['list-panes', '-s', '-t', session, '-F', '#{pane_id}']);
+  assert.equal(panes(), main);
   const snapshot = key => JSON.parse(Buffer.from(tmux(['show-option', '-qv', '-t', session, '@codex_hud_' + key]), 'base64'));
   const reload = expected => {
     const previous = snapshot('diagnostics').pid;
@@ -52,15 +60,22 @@ try {
     assert.equal(snapshot('bound').ownerPid, next.pid);
     if (!expected) assert.equal(snapshot('bound').freshPrompt, true);
   };
-  const capture = () => tmux(['capture-pane', '-p', '-t', hud]);
-  await until(() => capture().includes('Waiting for a Codex session'), 'renderer survives missing default sessions');
   await until(() => Boolean(tmux(['show-option', '-qv', '-t', session, '@codex_hud_diagnostics'])), 'diagnostics published');
-  assert.throws(() => execFileSync(path.join(process.cwd(), 'bin/codex-hud'), ['--reload', '--target', session],
-    { env, stdio: 'pipe', timeout: 16000 }), /old HUD .* has been replaced.*--doctor --strict/,
+  await until(() => snapshot('diagnostics').binding.lastCheckAt, 'first lookup');
+  const first = snapshot('diagnostics');
+  assert.equal(first.role, 'observer');
+  assert.equal(first.resources.refresh.paintedRows, 0, 'closed popup must not paint');
+  assert.throws(() => execFileSync(wrapper, ['--reload', '--target', session],
+    { env, stdio: 'pipe', timeout: 16000 }), /No verified thread or ready prompt.*--doctor --strict/,
   'an unbound process is not a ready prompt');
+  assert.equal(snapshot('diagnostics').pid, first.pid, 'preflight fails before replacing the owner');
   assert.equal(snapshot('diagnostics').binding.source, 'unbound');
   assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), mainPid);
-  recordTuiStart(codexHome, mainPid);
+  recordTuiStart(codexHome, tuiPid);
+  await until(() => {
+    const s = snapshot('diagnostics').binding;
+    return !s.publicationPending && (s.awaitingSessionId || s.source === 'session-ready');
+  }, 'confirmed first prompt');
   reload(null);
   const id = '019f3333-3333-7333-8333-333333333333';
   fs.mkdirSync(path.join(codexHome, 'shell_snapshots'), { recursive: true });
@@ -69,21 +84,17 @@ try {
   const today = new Date();
   const date = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')];
   const file = writeRolloutFile(codexHome, { sessionId: id, relativeDir: date.join('/'), timestampLabel: `${date.join('-')}T00-00-00`, records: [canonicalSessionMeta({ id, cwd: root, timestamp: today.toISOString() }), taskStarted()] });
-  recordTuiStart(codexHome, mainPid, id);
+  recordTuiStart(codexHome, tuiPid, id);
   await until(() => seen.includes(file), 'watcher detects first sessions directory and rollout');
   await until(() => {
     const value = tmux(['show-option', '-qv', '-t', session, '@codex_hud_bound']);
-    try { return JSON.parse(Buffer.from(value, 'base64')).sessionId === id; } catch { return false; }
+    try { return JSON.parse(Buffer.from(value, 'base64')).sessionId === id && snapshot('diagnostics').binding.sessionId === id && !snapshot('diagnostics').binding.publicationPending; } catch { return false; }
   }, 'renderer binds first rollout without restart');
   reload(id);
-  // Register this renderer exactly as the wrapper would. Exercise the
-  // selective batch guard against real diagnostics, including a live binding.
+  // A batch refresh reuses the same registration and original thread.
   const current = snapshot('diagnostics');
   assert.match(current.build.id, /^[a-f0-9]{64}$/);
   assert.equal(current.build.mtimeMs, fs.statSync(path.join(process.cwd(), 'dist/index.js')).mtimeMs);
-  for (const [key, value] of Object.entries({ root: process.cwd(), namespace: current.namespace, cwd: root })) {
-    tmux(['set-option', '-t', session, '@codex_hud_' + key, value]);
-  }
   const batch = (...args) => execFileSync(path.join(process.cwd(), 'bin/codex-hud'),
     ['--reload', '--all-dirs', ...args], { env, timeout: 15000, encoding: 'utf8' });
   assert.match(batch('--outdated'), /0 succeeded, 0 failed, 1 skipped/);
@@ -93,26 +104,9 @@ try {
   assert.notEqual(refreshed.pid, current.pid);
   assert.equal(refreshed.binding.sessionId, id);
   assert.equal(snapshot('bound').ownerPid, refreshed.pid);
-  // Exercise both ways of opening the bound row in an actual HUD PTY.
-  tmux(['select-pane', '-t', hud]);
-  for (const input of ['Enter', 'click']) {
-    tmux(['send-keys', '-t', hud, 'C-t']);
-    await until(() => capture().split('\n').some(line => line.startsWith('> ') && line.includes('[me]')),
-      'overview highlights the bound session');
-    await delay(150); // Separate intentional Enter from a single pasted Ctrl+T, Enter sequence.
-    if (input === 'Enter') tmux(['send-keys', '-t', hud, 'Enter']);
-    else {
-      const lines = capture().split('\n');
-      const row = lines.findIndex(line => line.includes('[me]'));
-      const col = visualLength(lines[row].split('[me]')[0]) + 2;
-      tmux(['send-keys', '-l', '-t', hud, `\x1b[<0;${col};${row + 1}M\x1b[<0;${col};${row + 1}m`]);
-    }
-    await until(() => capture().includes('View: single') && snapshot('ui').preferences.mode === 'single',
-      input + ' on [me] must open single view');
-    assert.equal(tmux(['display-message', '-p', '-t', session, '#{pane_id}']), hud);
-    assert.equal(snapshot('bound').sessionId, id);
-  }
-  tmux(['select-pane', '-t', main]);
+  // Enter and SGR mouse interaction through the real popup are covered by test-native-panel.
+  assert.equal(panes(), main);
+  process.kill(tuiPid, 0);
   const report = JSON.parse(execFileSync(path.join(process.cwd(), 'bin/codex-hud'), ['--doctor', '--strict', '--json'],
     { env: { ...env, PATH: root + path.delimiter + env.PATH }, timeout: 15000, encoding: 'utf8' }));
   assert.equal(report.strict.ok, true, JSON.stringify(report.strict));
@@ -121,6 +115,7 @@ try {
   assert.doesNotMatch(fs.existsSync(path.join(root, 'hud.log')) ? fs.readFileSync(path.join(root, 'hud.log'), 'utf8') : '', /sessions directory not found/);
   console.log('test-first-session-runtime: PASS (missing root, watcher, real binding, main pane preserved)');
 } finally {
+  client?.stdin.destroy();
   await watcher?.stop();
   try { tmux(['kill-server']); } catch {}
   if (oldHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldHome;

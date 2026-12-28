@@ -43,6 +43,7 @@ export interface Reading extends Activity {
   tps?: number;
   branch?: string;
   details?: boolean;
+  keys?: string;
   now: number;
 }
 

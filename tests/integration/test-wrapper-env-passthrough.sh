@@ -1,199 +1,160 @@
 #!/usr/bin/env bash
-# tmux panes inherit the tmux server's environment, not the launching shell's,
-# so every variable the HUD renderer consumes must be baked into the pane
-# command. Verified live before the fix: with the tmux server running since
-# the previous day, an exported CODEX_HUD_NOTIFY_CMD never reached the HUD
-# process. This proves the bake round-trips tricky values (quotes, spaces) on
-# session creation, and that --reload re-bakes the caller's *current*
-# environment instead of reviving the values frozen at creation.
+# Use a private, long-lived tmux server. Observe the effective environment
+# inside each real observer process, independently of the stored settings.
 set -euo pipefail
-export HUD_TEST_REAL_NODE="$(command -v node)"
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+node --input-type=module <<'JS'
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { recordTuiStart, useControlClient } from './tests/helpers/attached-wrapper.mjs';
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FAKE_TMUX_DIR="$SCRIPT_DIR/fake-tmux"
-FAKE_BIN_DIR="$(mktemp -d)"
+const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-env-'));
+const dir = name => fs.mkdirSync(path.join(root, name), { recursive: true, mode: 0o700 });
+const bin = dir('bin');
+const wrapper = path.resolve('bin/codex-hud');
+const env = {
+  HOME: dir('home'), TMUX_TMPDIR: dir('socket'), TMPDIR: root, SHELL: '/bin/sh',
+  TERM: 'xterm-256color', PATH: bin + path.delimiter + process.env.PATH, LANG: 'C.UTF-8',
+  NODE_OPTIONS: '--require=' + root + '/capture.cjs', npm_config_offline: 'true',
+};
+const options = { env, encoding: 'utf8', stdio: 'pipe', cwd: root, timeout: 30_000 };
+const tmux = (...args) => execFileSync('tmux', args, options).trim();
+const start = {
+  CODEX_HUD_NOTIFY_CMD: String.raw`printf "%s" "it'\''s done: $CODEX_HUD_EVENT"`,
+  CODEX_HUD_TOOL_DETAILS: 'full', CODEX_HUD_DETAILS: 'full', CODEX_HUD_LANG: 'zh',
+  CHOKIDAR_USEPOLLING: '1', CHOKIDAR_INTERVAL: '333', NO_COLOR: '1',
+};
+const update = { CODEX_HUD_NOTIFY_CMD: 'printf "updated"', CODEX_HUD_LANG: 'en' };
+const watched = [...Object.keys(start), 'CODEX_HUD_LOG_FILE'];
+let client, name, stderr = '';
 
-cleanup() {
-  rm -rf "$FAKE_BIN_DIR"
-}
-trap cleanup EXIT
-
-cat > "$FAKE_BIN_DIR/codex" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-# The pane command execs `env ... node dist/index.js`; this stub receives that
-# exec and prints the variables under test, proving the values survive the
-# quoting round trip exactly.
-cat > "$FAKE_BIN_DIR/node" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == */dist/namespace.js ]]; then exec "$HUD_TEST_REAL_NODE" "$@"; fi
-if [[ "${1:-}" == "--version" ]]; then
-  echo "v20.19.0"
-  exit 0
-fi
-if [[ "${1:-}" == "-e" ]]; then
-  exit 0
-fi
-printf 'NOTIFY<%s>\n' "${CODEX_HUD_NOTIFY_CMD:-}"
-printf 'DENSITY<%s>\n' "${CODEX_HUD_DETAILS:-}"
-printf 'DETAILS<%s>\n' "${CODEX_HUD_TOOL_DETAILS:-}"
-printf 'NOCOLOR<%s>\n' "${NO_COLOR:-}"
-printf 'LOGFILE<%s>\n' "${CODEX_HUD_LOG_FILE:-}"
-printf 'LANGUAGE<%s>\n' "${CODEX_HUD_LANG:-}"
-printf 'POLL<%s>\n' "${CHOKIDAR_INTERVAL:-}"
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/npm" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/tput" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "lines" ]]; then echo "24"; exit 0; fi
-if [[ "${1:-}" == "cols" ]]; then echo "80"; exit 0; fi
-echo "0"
-FAKE
-
-chmod +x "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_BIN_DIR/tput"
-
-export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
-export CODEX_HUD_HEIGHT="5"
-export CODEX_HUD_HEIGHT_AUTO="0"
-# The caller clears these values before reload, even when the developer's
-# shell has them exported. The simulated tmux server below still has them.
-unset TMUX NO_COLOR CODEX_HUD_DETAILS CODEX_HUD_TOOL_DETAILS CODEX_HUD_LOG_FILE
-
-log_file="$FAKE_BIN_DIR/tmux.log"
-export TMUX_LOG_FILE="$log_file"
-export TMUX_HUD_ROOT="$ROOT_DIR"
-export TMUX_MAIN_PANE_ID="%1"
-export TMUX_PANE_ID="%2"
-export TMUX_PANES=$'%1\n%2'
-export TMUX_SPLIT_PANE_ID="%2"
-export TMUX_BASE_HEIGHT="5"
-export TMUX_HEIGHT="5"
-export TMUX_HEIGHT_MIN="5"
-export TMUX_HEIGHT_MAX="12"
-export TMUX_AUTO="0"
-export TMUX_PANE_WIDTH="120"
-export TMUX_PANE_HEIGHT="5"
-export TMUX_WINDOW_HEIGHT="24"
-
-# The value every naive interpolation breaks on: a single quote, double
-# quotes, spaces, and a $ that must stay literal until the notify hook runs.
-TRICKY_CMD='osascript -e "display notification \"it'\''s done: $CODEX_HUD_EVENT\""'
-
-failures=0
-fail() {
-  echo "  FAIL: $1" >&2
-  failures=$((failures + 1))
+async function until(test, message) {
+  for (let i = 0; i < 200; ++i) {
+    if (test()) return;
+    if (client.exitCode !== null) break;
+    await delay(50);
+  }
+  assert.fail(message + ': ' + stderr);
 }
 
-run_pane_command() {
-  # Re-execute the logged pane command the way tmux would; the node stub
-  # prints the environment it received.
-  local line="$1"
-  local pane_cmd="${line#* -P -F #\{pane_id\} bash -c }"
-  if [[ "$pane_cmd" == "$line" ]]; then
-    echo "could not extract pane command from: $line" >&2
-    return 1
-  fi
-  env CODEX_HUD_LOG_FILE=stale-server-log bash -c "$pane_cmd"
+try {
+  useControlClient(bin);
+  const ready = path.join(env.HOME, 'ready');
+  fs.writeFileSync(path.join(bin, 'codex'), `#!/usr/bin/env node
+require('node:fs').writeFileSync(process.env.HOME + '/ready', String(process.pid));
+setTimeout(() => {}, 120000);
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(root, 'capture.cjs'), `
+if (process.argv[2] === '--observe') {
+  const timer = setInterval(() => {
+    if (!process.env.CODEX_HUD_MAIN_PANE) return;
+    clearInterval(timer);
+    const fields = ${JSON.stringify(watched)}.concat('CODEX_HUD_MAIN_PANE', 'CODEX_HUD_TMUX_SESSION');
+    const values = Object.fromEntries(fields.map(key => [key, process.env[key]]));
+    require('node:fs').writeFileSync(process.env.HOME + '/' + process.pid, JSON.stringify(values));
+  }, 10);
+  timer.unref();
 }
+`);
+  execFileSync('tmux', ['-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 120'], {
+    ...options,
+    env: { ...env, CHOKIDAR_USEPOLLING: '0', CODEX_HUD_LOG_FILE: root + '/stale-log', CODEX_HUD_LANG: 'en',
+      CODEX_HUD_DETAILS: 'full', CODEX_HUD_TOOL_DETAILS: 'full', NO_COLOR: '1' },
+  });
+  client = spawn(wrapper, ['--new-session', '--no-daemon'],
+    { cwd: root, env: { ...env, ...start }, stdio: ['pipe', 'ignore', 'pipe'] });
+  client.stderr.on('data', data => { stderr += data; });
+  await until(() => {
+    name = tmux('list-sessions', '-F', '#{session_name}').split('\n').find(n => n.startsWith('codex-hud-'));
+    return name && fs.existsSync(ready);
+  }, 'missing attached Codex client');
+  const codex = fs.readFileSync(ready, 'utf8');
+  recordTuiStart(path.join(env.HOME, '.codex'), Number(codex));
+  const main = tmux('show-option', '-qv', '-t', name, '@codex_hud_main_pane');
+  const panes = () => tmux('list-panes', '-s', '-t', name, '-F', '#{pane_id}:#{pane_pid}:#{pane_dead}');
+  const initial = panes();
+  assert.match(initial, /^%\d+:\d+:0$/);
+  assert.equal(initial.split(':')[0], main);
+  const option = key => tmux('show-option', '-qv', '-t', main, '@codex_hud_' + key);
+  const decode = key => {
+    const encoded = option(key);
+    return encoded && JSON.parse(Buffer.from(encoded, 'base64').toString());
+  };
+  const owner = () => decode('diagnostics')?.pid;
+  const check = async expected => {
+    await until(() => {
+      const binding = decode('bound');
+      const runtime = decode('diagnostics');
+      return binding?.freshPrompt && binding.ownerPid === runtime?.pid &&
+        runtime.binding.awaitingSessionId && !runtime.binding.waitingReason &&
+        fs.existsSync(path.join(env.HOME, String(runtime.pid)));
+    }, 'missing verified observer');
+    const pid = owner();
+    const actual = JSON.parse(fs.readFileSync(path.join(env.HOME, String(pid)), 'utf8'));
+    assert.deepEqual(actual, { ...expected, CODEX_HUD_MAIN_PANE: main, CODEX_HUD_TMUX_SESSION: name });
+    const resources = decode('diagnostics').resources;
+    assert.equal(Boolean(resources.subscriptions.pollMs), expected.CHOKIDAR_USEPOLLING === '1');
+    if (expected.CHOKIDAR_INTERVAL) assert.equal(resources.subscriptions.pollMs, Number(expected.CHOKIDAR_INTERVAL));
+    assert.equal(panes(), initial);
+    assert.equal(fs.readFileSync(ready, 'utf8'), codex);
+    process.kill(Number(codex), 0);
+    return pid;
+  };
+  const first = await check(start);
+  assert.ok(option('settings'), 'missing observer settings');
+  const program = tmux('display-message', '-p', '-t', main, '#{pane_start_command}');
+  assert.doesNotMatch(program, /CODEX_HUD_(LOG_FILE|NOTIFY_CMD)|CODEX_HUD_EVENT/);
+  assert.ok(!program.includes(option('settings')), 'encoded settings must stay out of the launch command');
 
-echo "session creation bakes the caller's environment:"
-: > "$log_file"
-env \
-  CODEX_HUD_NOTIFY_CMD="$TRICKY_CMD" \
-  CODEX_HUD_TOOL_DETAILS="full" \
-  CODEX_HUD_DETAILS="full" \
-  CODEX_HUD_LANG="zh" \
-  CHOKIDAR_INTERVAL="333" \
-  NO_COLOR="1" \
-  "$ROOT_DIR/bin/codex-hud" >/dev/null 2>&1 || true
+  // Reject invalid settings without changing the running observer.
+  const saved = option('settings');
+  const rejected = spawnSync(wrapper, ['--reload'], {
+    ...options, env: { ...env, CODEX_HUD_LANG: 'unknown' },
+  });
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /CODEX_HUD_LANG must be en or zh/);
+  assert.equal(option('settings'), saved);
+  assert.equal(owner(), first);
 
-split_line="$(grep '^split-window ' "$log_file" | head -n1 || true)"
-if [[ -z "$split_line" ]]; then
-  fail "no split-window recorded"
-else
-  out="$(run_pane_command "$split_line" || true)"
-  [[ "$out" == *"NOTIFY<$TRICKY_CMD>"* ]] \
-    || fail "NOTIFY_CMD did not round-trip: $out"
-  [[ "$out" == *'DENSITY<full>'* ]] || fail "HUD density not baked: $out"
-  [[ "$out" == *'POLL<333>'* ]] || fail "poll interval not baked: $out"
-  [[ "$out" == *'LANGUAGE<zh>'* ]] || fail "HUD language not baked: $out"
-  [[ "$out" == *'DETAILS<full>'* ]] || fail "TOOL_DETAILS not baked: $out"
-  [[ "$out" == *'NOCOLOR<1>'* ]] || fail "NO_COLOR not baked: $out"
-  # Unset in the launching shell means absent from the command: the pane must
-  # not inherit a stale value baked as an empty string.
-  [[ "$out" == *'LOGFILE<>'* ]] || fail "unset LOG_FILE leaked a value: $out"
-  [[ "$split_line" != *'CODEX_HUD_LOG_FILE='* ]] \
-    || fail "unset LOG_FILE appears in the pane command"
-fi
+  const output = execFileSync(wrapper, ['--reload'], { ...options, env: { ...env, ...update } });
+  assert.match(output, /Reloaded observer/);
+  assert.doesNotMatch(output, /printf|CODEX_HUD_EVENT/);
+  // A non-interactive reload does not necessarily read the same shell rc.
+  const second = await check({ ...update, CHOKIDAR_USEPOLLING: '1' });
+  assert.notEqual(second, first);
+  const invalid = spawnSync(wrapper, ['--reload'], { ...options, env: { ...env, CHOKIDAR_USEPOLLING: 'oops' } });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /CHOKIDAR_USEPOLLING must be a boolean/);
+  assert.equal(owner(), second);
+  const off = { ...env, CHOKIDAR_USEPOLLING: 'off' };
+  assert.match(execFileSync(wrapper, ['--reload', '--dry-run'], { ...options, env: off }), /watcher native/);
+  assert.equal(owner(), second);
+  execFileSync(wrapper, ['--reload'], { ...options, env: off });
+  assert.notEqual(await check({ CHOKIDAR_USEPOLLING: '0' }), second);
+  assert.equal(fs.existsSync(root + '/stale-log'), false);
 
-# The prefix computation mirrors the wrapper's session naming so --reload
-# finds "an existing session for this directory".
-slug="$(basename "$PWD" | LC_ALL=C tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
-slug="${slug:0:32}"
-if command -v md5sum >/dev/null 2>&1; then
-  hash="$(printf "%s" "$PWD" | md5sum | awk '{print $1}')"
-else
-  hash="$(printf "%s" "$PWD" | md5 -q)"
-fi
-export TMUX_SESSION_LIST="codex-hud-${slug}-${hash:0:8}-20260821000000-1"
-
-echo "--reload re-bakes the current environment:"
-: > "$log_file"
-export TMUX_STORED_CWD="$PWD"
-export TMUX_STORED_SESSION_START="1787280000"
-export TMUX_PANE_START_COMMAND="bash $(printf '%q' "$ROOT_DIR/bin/codex-hud-renderer")"
-export TMUX_PANE_PID=12345
-env \
-  CODEX_HUD_NOTIFY_CMD="tmux display-message updated" \
-  CODEX_HUD_LANG="en" \
-  "$ROOT_DIR/bin/codex-hud" --reload >/dev/null 2>&1 || true
-
-respawn_line="$(grep '^respawn-pane ' "$log_file" | head -n1 || true)"
-if [[ -z "$respawn_line" ]]; then
-  fail "no respawn-pane recorded for --reload"
-else
-  pane_cmd="${respawn_line#respawn-pane -k -t %2 bash -c }"
-  if [[ "$pane_cmd" == "$respawn_line" || -z "$pane_cmd" ]]; then
-    fail "--reload did not rebuild the pane command: $respawn_line"
-  else
-    out="$(env CODEX_HUD_DETAILS=full CODEX_HUD_TOOL_DETAILS=full NO_COLOR=1 bash -c "$pane_cmd" || true)"
-    [[ "$out" == *'NOTIFY<tmux display-message updated>'* ]] \
-      || fail "--reload kept a stale NOTIFY_CMD: $out"
-    [[ "$out" == *'DENSITY<>'* ]] || fail "reload retained a stale HUD density: $out"
-    [[ "$out" == *'LANGUAGE<en>'* ]] || fail "reload failed to update HUD language: $out"
-    [[ "$out" == *'NOCOLOR<>'* ]] || fail "reload retained a stale NO_COLOR: $out"
-    [[ "$out" == *'DETAILS<>'* ]] \
-      || fail "--reload carried a value the caller no longer sets: $out"
-  fi
-fi
-
-echo "sessions from older wrappers keep their original command:"
-: > "$log_file"
-if CODEX_HUD_LANG=unknown "$ROOT_DIR/bin/codex-hud" --reload > "$FAKE_BIN_DIR/invalid" 2>&1 ||
-   ! grep -q 'CODEX_HUD_LANG must be en or zh' "$FAKE_BIN_DIR/invalid" ||
-   grep -q '^respawn-pane' "$log_file"; then
-  fail 'invalid HUD language must be rejected before replacement'
-fi
-: > "$log_file"
-unset TMUX_STORED_CWD TMUX_STORED_SESSION_START
-"$ROOT_DIR/bin/codex-hud" --reload >/dev/null 2>&1 || true
-legacy_line="$(grep '^respawn-pane ' "$log_file" | head -n1 || true)"
-if [[ "$legacy_line" != "respawn-pane -k -t %2" ]]; then
-  fail "legacy session should respawn without a command: $legacy_line"
-fi
-
-if [[ "$failures" -gt 0 ]]; then
-  echo "test-wrapper-env-passthrough: FAIL ($failures)"
-  exit 1
-fi
-echo "test-wrapper-env-passthrough: PASS"
+  // Older split sessions have no observer. Preserve both original commands.
+  const legacy = 'codex-hud-legacy';
+  const oldMain = tmux('new-session', '-d', '-s', legacy, '-P', '-F', '#{pane_id}', 'exec sleep 120');
+  const oldHud = tmux('split-window', '-d', '-t', oldMain, '-P', '-F', '#{pane_id}', 'exec sleep 120');
+  tmux('set-option', '-t', legacy, '@codex_hud_main_pane', oldMain);
+  tmux('set-option', '-t', legacy, '@codex_hud_pane', oldHud);
+  const oldPanes = () => tmux('list-panes', '-t', legacy, '-F', '#{pane_id}:#{pane_pid}:#{pane_start_command}');
+  const before = oldPanes();
+  const result = spawnSync(wrapper, ['--reload', '--target', legacy], options);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /No registered single-pane observer/);
+  const sweep = execFileSync(wrapper, ['--reload', '--all-dirs', '--outdated'], options);
+  assert.match(sweep, /Skipped codex-hud-legacy .legacy split/);
+  assert.match(sweep, /0 succeeded, 0 failed, 2 skipped/);
+  assert.equal(oldPanes(), before);
+  console.log('test-wrapper-env-passthrough: PASS');
+} finally {
+  client?.stdin.destroy();
+  spawnSync('tmux', ['kill-server'], options);
+  fs.rmSync(root, { recursive: true, force: true });
+}
+JS

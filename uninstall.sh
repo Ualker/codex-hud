@@ -49,7 +49,7 @@ show_help() {
 Codex HUD uninstaller
 
 Usage:
-  ./uninstall.sh        Remove codex-hud aliases and stop HUD panes (keep Codex running)
+  ./uninstall.sh        Remove aliases and stop owned HUD observers (keep Codex running)
   ./uninstall.sh --help Show this help message
 
 Quick command wrapper:
@@ -112,16 +112,19 @@ remove_alias() {
     rewrite_managed_aliases "$rc" "$shell_name"
 }
 
-# Stop only this checkout's registered HUD panes, leaving main panes alive.
+# Retire only this checkout's publications. Never signal the foreground CLI.
 kill_sessions() {
     command -v tmux >/dev/null 2>&1 || return 0
+    source "$SCRIPT_DIR/bin/lib/cmux.sh"
     source "$SCRIPT_DIR/bin/lib/tmux-session.sh"
-    local session hud main command owner actual pane_session id state cleanup key guard result target panes
+    local session hud main command owner actual pane_session id state cleanup key guard result target panes layout proof stopped_id stopped_main
     while IFS= read -r session; do
         [[ -n "$session" ]] || continue
         hud=$(tmux show-option -t "$session" -qv @codex_hud_pane 2>/dev/null || true)
         main=$(tmux show-option -t "$session" -qv @codex_hud_main_pane 2>/dev/null || true)
-        [[ "$hud" =~ ^%[0-9]+$ && "$main" =~ ^%[0-9]+$ && "$hud" != "$main" ]] || continue
+        [[ "$main" =~ ^%[0-9]+$ && "$hud" != "$main" ]] || continue
+        layout=$(tmux show-option -t "$session" -qv @codex_hud_layout 2>/dev/null || true)
+        [[ "$hud" =~ ^%[0-9]+$ || ( -z "$hud" && "$layout" == native ) ]] || continue
         id=$(tmux display-message -p -t "=$session:" '#{session_id}') || continue
         [[ "$id" =~ ^\$[0-9]+$ ]] || continue
         owner=$(LC_ALL=C.UTF-8 tmux show-option -t "$session" -qv @codex_hud_root 2>/dev/null || true)
@@ -132,13 +135,28 @@ kill_sessions() {
         guard="#{&&:#{==:#{session_id},$id},#{==:#{@codex_hud_main_pane},$main}}"
         guard="#{&&:$guard,#{==:#{@codex_hud_pane},$hud}}"
         cleanup="set-option -q -t '$id' @codex_hud_unmanaged 1"
-        pane_session=$(tmux display-message -p -t "$hud" '#{session_name}' 2>/dev/null || true)
-        if [[ -z "$pane_session" && "$owner" -ef "$SCRIPT_DIR" ]]; then
+        if [[ -z "$hud" ]]; then
+            [[ "$owner" -ef "$SCRIPT_DIR" ]] || continue
+            if ! proof=$(node "$SCRIPT_DIR/dist/observer/control.js" stop "$session"); then
+                warn "Keeping $session. Could not confirm its observer stopped."
+                continue
+            fi
+            read -r stopped_id stopped_main state <<< "$proof"
+            [[ "$stopped_id" == "$id" && "$stopped_main" == "$main" && "$state" =~ ^[1-9][0-9]*$ ]] || continue
+            target="$main"
+            guard="#{&&:$guard,#{==:#{pane_pid},$state}}"
+            guard="#{&&:$guard,#{==:#{@codex_hud_layout},native}}"
+            guard="#{&&:$guard,#{==:#{@codex_hud_supervisor},}}"
+            guard="#{&&:$guard,#{==:#{@codex_hud_channel},}}"
+        else
+            pane_session=$(tmux display-message -p -t "$hud" '#{session_name}' 2>/dev/null || true)
+        fi
+        if [[ -n "$hud" && -z "$pane_session" && "$owner" -ef "$SCRIPT_DIR" ]]; then
             panes=$(tmux list-panes -a -F '#{pane_id}') || continue
             if grep -Fxq "$hud" <<< "$panes"; then continue; fi
             target="$main"
             actual="$SCRIPT_DIR"
-        else
+        elif [[ -n "$hud" ]]; then
             [[ "$pane_session" == "$session" ]] || continue
             # A root marker alone cannot authorize killing a reused pane.
             state=$(tmux display-message -p -t "$hud" '#{?pane_dead,dead,#{pane_pid}}') || continue
@@ -171,6 +189,10 @@ kill_sessions() {
             warn "Registration changed during uninstall in $session. Check the session before retrying."
             continue
         fi
+        if [[ -z "$hud" ]]; then
+            info "Stopped HUD observer, preserved main pane $main"
+            continue
+        fi
         remove_resize_hooks "$session" "$actual"
         if [[ -n "$owner" && ! "$owner" -ef "$SCRIPT_DIR" ]]; then
             remove_resize_hooks "$session" "$owner"
@@ -178,9 +200,9 @@ kill_sessions() {
         info "Removed HUD registration for $hud; preserved main pane $main"
     done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
     # Other checkouts may still depend on the shared binding.
-    if ! tmux list-panes -a -F '#{@codex_hud_pane}' 2>/dev/null | grep -q '%'; then
+    if ! tmux list-panes -a -F '#{@codex_hud_pane}#{@codex_hud_main_pane}' 2>/dev/null | grep -q '%'; then
         local key
-        for key in H N; do
+        for key in H S N; do
             case "$(hud_binding "$key")" in
                 hud|legacy) tmux unbind-key -T prefix "$key" 2>/dev/null || true ;;
             esac
@@ -228,7 +250,7 @@ main() {
     local rc_file
     rc_file=$(get_rc_file "$shell_name")
     
-    # Kill existing sessions first (before removing aliases)
+    # Stop observers before removing aliases.
     kill_sessions
     
     with_shell_config_lock unconfigure_shells
@@ -251,8 +273,10 @@ main() {
     fi
     
     echo ""
-    echo "To completely remove codex-hud, you can delete this directory:"
-    echo -e "  ${YELLOW}rm -rf $SCRIPT_DIR${NC}"
+    echo "The MCP registration, if present, is kept for running Codex clients."
+    echo "After they exit, verify that codex mcp get codex-hud points to this checkout:"
+    printf '  %s\n' "$SCRIPT_DIR"
+    echo "Only then run codex mcp remove codex-hud before deleting the checkout."
 }
 
 case "${1:-}" in

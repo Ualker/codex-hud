@@ -166,7 +166,12 @@ try {
 }
 
 {
-  const { RefreshMetrics, REFRESH_REASONS } = await import('../../dist/utils/refresh-metrics.js');
+  const { RefreshMetrics, REFRESH_REASONS, collectorDue, COLLECTOR_TICK_MS } = await import('../../dist/utils/refresh-metrics.js');
+  const tick = COLLECTOR_TICK_MS;
+  assert.equal(collectorDue(tick * 2 - 15, tick, tick), true, 'an early tick must still expire inactive agents');
+  assert.equal(collectorDue(tick * 2 - 15, tick, 5 * tick), false, 'preserve idle backoff');
+  assert.equal(collectorDue(6 * tick, tick, 5 * tick), true);
+  assert.equal(collectorDue(tick - 1, tick, 5 * tick), true, 'recover from wall clock rollback');
   const metrics = new RefreshMetrics();
   const base = performance.now();
   metrics.tick(base + 1000);

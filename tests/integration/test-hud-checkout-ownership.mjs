@@ -1,170 +1,173 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { publishDiagnostics, useControlClient } from '../helpers/attached-wrapper.mjs';
+import { until, withNativeWrapper } from '../helpers/native-wrapper-fixture.mjs';
 
-const repo = fileURLToPath(new URL('../..', import.meta.url));
-const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-owners-'));
-const home = path.join(root, 'home'), tools = path.join(root, 'tools'), project = path.join(root, 'project');
-const socket = path.join(root, 'tmux');
-for (const dir of [home, tools, project, socket]) fs.mkdirSync(dir, { mode: 0o700 });
-const realTmux = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim();
-const env = { HOME: home, SHELL: '/bin/sh', TMPDIR: root, TMUX_TMPDIR: socket, LANG: 'C', TERM: 'xterm-256color',
-  PATH: tools + path.delimiter + process.env.PATH };
-const tmux = (...args) => execFileSync(realTmux, args, { cwd: project, env: { ...env, LC_ALL:'C.UTF-8' }, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
-const option = (s, key) => tmux('show-option', '-qv', '-t', s, '@codex_hud_' + key);
-const clients = [];
-const pause = () => new Promise(resolve => setTimeout(resolve, 40));
-async function waitFor(check, message) {
-  for (let n=0; n<200; n++) { if (check()) return; await pause(); }
-  assert.fail(message);
-}
-function checkout(name) {
-  const dir = path.join(root, name, 'codex-hud');
-  fs.mkdirSync(dir, { recursive: true });
-  for (const file of ['bin','scripts','install.sh','uninstall.sh']) fs.cpSync(path.join(repo,file), path.join(dir,file), { recursive:true });
-  for (const name of ['src','dist','node_modules/.codex-hud-inputs']) fs.mkdirSync(path.join(dir,name),{recursive:true});
-  for (const name of ['package.json','package-lock.json']) {
-    fs.copyFileSync(path.join(repo,name),path.join(dir,name));
-    fs.copyFileSync(path.join(repo,name),path.join(dir,'node_modules/.codex-hud-inputs',name));
-  }
-  fs.writeFileSync(path.join(dir,'node_modules/.codex-hud-inputs/required'),'');
-  fs.writeFileSync(path.join(dir,'dist/namespace.js'), "console.log('0123456789abcdef');\n");
-  fs.mkdirSync(path.join(dir, 'dist/utils'));
-  fs.copyFileSync(path.join(repo, 'dist/utils/diagnostics-contract.js'), path.join(dir, 'dist/utils/diagnostics-contract.js'));
-  fs.writeFileSync(path.join(dir,'dist/index.js'), publishDiagnostics + 'setInterval(() => {}, 1000);\n');
-  return dir;
-}
-function launch(dir, ...args) {
-  const client = spawn(path.join(dir,'bin/codex-hud'), args, { cwd:project, env, stdio:['pipe','pipe','pipe'] });
-  client.stdout.resume(); client.stderr.resume(); clients.push(client);
-}
-function control(dir, command, ...args) {
-  return execFileSync(path.join(dir,'bin',command), args, { cwd:project, env, encoding:'utf8', stdio:['pipe','pipe','pipe'] });
-}
-const list = () => tmux('list-sessions','-F','#{session_name}').split('\n').filter(s => s.startsWith('codex-hud-'));
-const attached = name => Number(tmux('display','-p','-t',name+':','#{session_attached}'));
-const hooks = (name, hook) => tmux('show-hooks','-t',name,hook).split('\n').filter(s => s.includes('codex-hud-resize'));
-try {
-  const a = checkout("original's checkout 中文 $literal"), b = checkout('second 副本');
-  fs.writeFileSync(path.join(tools,'codex'), '#!/bin/sh\nexec sleep 90\n', { mode:0o755 });
-  useControlClient(tools);
-  tmux('-f','/dev/null','new-session','-d','-s','bootstrap','exec sleep 120');
-  const toggle = () => tmux('list-keys', '-T', 'prefix').split('\n')
-    .find(row => /^bind-key\s+(?:-r\s+)?-T\s+prefix\s+H\s/.test(row));
-  launch(a,'--new-session');
-  await waitFor(() => list().length === 1 && attached(list()[0])===1, 'original HUD attaches');
-  const name=list()[0], hud=option(name,'pane'), main=option(name,'main_pane');
-  const mainPid=tmux('display','-pt',main,'#{pane_pid}');
-  assert.match(toggle(), /codex_hud_pane/);
-  const firstCommand=tmux('display','-pt',hud,'#{pane_start_command}');
-  assert.match(firstCommand, /^bash -c "cd /, 'the quoted command must run with Bash even when the server uses /bin/sh');
-  assert.equal(tmux('display','-pt',hud,'#{pane_dead}'), '0');
-  await waitFor(() => Boolean(option(name, 'diagnostics')), 'the original renderer started in the non-ASCII checkout');
-  const hook=hooks(name,'client-resized')[0];
-  assert.ok(hook);
-  tmux('set-hook','-t',name,'client-resized[23]','display-message user-hook');
-  tmux('detach-client','-s','='+name);
-  await waitFor(()=>!attached(name),'detach original');
-  // An older cross-checkout attach left an incorrect root and one extra hook.
-  tmux('set-option','-t',name,'@codex_hud_root',b);
-  const stale = execFileSync('bash',['-c','source "$1"; resize_hook_command "$2/bin/codex-hud-resize" "$3" client-resized','test',
-     path.join(repo,'bin/lib/tmux-session.sh'),b,name],{env,encoding:'utf8'});
-  tmux('set-hook','-t',name,'client-resized[17]',stale);
-  launch(b,'--attach');
-  await waitFor(()=>attached(name)===1,'other checkout attaches the original session');
-  assert.equal(option(name,'root'),a);
-  assert.equal(tmux('display','-pt',hud,'#{pane_start_command}'),firstCommand);
-  assert.deepEqual(hooks(name,'client-resized'),[hook]);
-  assert.match(tmux('show-hooks','-t',name,'client-resized'),/user-hook/);
-  tmux('detach-client','-s','='+name);
-  await waitFor(()=>!attached(name),'detach second client');
-  const rendererPid=tmux('display','-pt',hud,'#{pane_pid}');
-  control(b,'codex-hud','--reload','--target',name);
-  assert.notEqual(tmux('display','-pt',hud,'#{pane_pid}'),rendererPid);
-  assert.equal(tmux('display','-pt',hud,'#{pane_start_command}'),firstCommand);
-  control(b,'codex-hud-uninstall');
-  assert.equal(option(name,'pane'),hud);
-  assert.match(toggle(), /codex_hud_pane/, 'a remaining HUD still uses the toggle');
-  control(a,'codex-hud-uninstall');
-  assert.equal(option(name,'pane'),'');
-  assert.equal(option(name,'unmanaged'),'1');
-  for (const key of ['main_pane','root','namespace','cwd','bound','diagnostics']) assert.equal(option(name,key),'');
-  assert.doesNotMatch(control(a,'codex-hud','--list'), /HUD: missing/);
-  assert.throws(() => control(a, 'codex-hud', '--kill', '--target', name), /No exact codex-hud/);
-  control(a,'codex-hud','--kill','--all');
-  assert.equal(toggle(), undefined, 'removing the last HUD removes its own key');
-  assert.equal(hooks(name,'client-resized').length,0);
-  assert.equal(hooks(name,'after-resize-pane').length,0);
-  assert.match(tmux('show-hooks','-t',name,'client-resized'),/user-hook/);
-  assert.equal(tmux('display','-pt',main,'#{pane_pid}'),mainPid);
+await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, sessions, launch, start }) => {
+  const project = dir('project');
+  const second = dir('second 副本');
+  fs.cpSync(checkout, second, { recursive: true, verbatimSymlinks: true });
+  env.CODEX_HUD_BIND_TOGGLE = 'auto';
+  tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 180');
+  const run = (root, command, args = [], expected = 0) => {
+    const result = spawnSync(path.join(root, 'bin', command), args, {
+      cwd: project, env, encoding: 'utf8', stdio: 'pipe', timeout: 30_000,
+    });
+    if (result.error) throw result.error;
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, expected, output);
+    return output;
+  };
+  const key = letter => tmux('list-keys', '-T', 'prefix').split('\n')
+    .find(row => new RegExp('^bind-key\\s+(?:-r\\s+)?-T\\s+prefix\\s+' + letter + '\\s').test(row));
+  const attached = session => pane(session + ':', '#{session_attached}') === '1';
+  const gone = pid => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+  };
+  const original = async installation => {
+    const host = await launch({ installation, cwd: project });
+    const { main, session, codex, diagnostics } = host;
+    const { pid, parentPid } = diagnostics();
+    const mainState = () => pane(main, '#{pane_pid}|#{pane_dead}|#{pane_start_command}');
+    const before = mainState();
+    assert.equal(option(session, 'root'), installation);
+    assert.equal(diagnostics().build.root, installation);
+    const checkMain = () => {
+      assert.equal(mainState(), before, 'the shell and CLI command must survive');
+      assert.equal(gone(codex.pid), false);
+    };
+    const retired = async () => {
+      await until(() => gone(pid) && gone(parentPid), 'observer and supervisor must both exit');
+      assert.equal(option(session, 'unmanaged'), '1');
+      for (const name of ['main_pane', 'layout', 'root', 'namespace', 'cwd', 'settings', 'bound', 'diagnostics']) {
+        assert.equal(option(session, name), '', 'uninstall clears ' + name);
+      }
+      assert.equal(pane(main, '#{@codex_hud_supervisor}#{@codex_hud_channel}#{@codex_hud_main_pid}'), '');
+      checkMain();
+    };
+    return { ...host, pid, checkMain, retired };
+  };
 
-  // A reused pane keeps its original %ID, checkout and session metadata.
-  tmux('bind-key', '-T', 'prefix', 'H', 'display-message', 'my key #{@codex_hud_pane}');
-  const userKey = toggle();
-  assert.match(userKey, /my key/);
-  launch(a,'--attach');
-  await waitFor(() => list().length === 2 && list().some(s => s !== name && attached(s) === 1), 'new attached session');
-  assert.equal(attached(name), 0, 'do not reclaim the retired Codex session');
-  const reused = list().find(s => s !== name), pane = option(reused, 'pane');
-  assert.equal(toggle(), userKey, 'auto install must not replace a custom binding that mentions the HUD');
-  assert.equal(option(reused, 'toggle_key'), '', 'no misleading keyboard hint');
-  tmux('respawn-pane', '-k', '-t', pane, 'exec sleep 90');
-  const userPid = tmux('display', '-pt', pane, '#{pane_pid}');
-  for (const checkout of [a, b]) {
-    assert.throws(() => control(checkout, 'codex-hud', '--reload', '--target', reused),
-      error => error.status !== 0 && error.stderr.includes('Cannot verify the HUD entrypoint'));
-    assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), userPid);
-    assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
+  tmux('bind-key', '-T', 'prefix', 'N', 'display-message', 'my key #{@codex_hud_channel}');
+  const userN = key('N');
+  const a = await original(checkout);
+  const b = await original(second);
+  const sharedKeys = [key('H'), key('S')];
+  for (const line of sharedKeys) assert.match(line, /codex_hud_channel.*display-popup.*panel\/client\.js/);
+  const hook = () => tmux('show-hooks', '-t', a.session, 'client-resized');
+  tmux('set-hook', '-t', a.session, 'client-resized[23]', 'display-message user-hook');
+  const userHook = hook();
+  assert.match(userHook, /user-hook/);
+  assert.doesNotMatch(userHook, /codex-hud-resize/);
+
+  // Attaching through another checkout can select the existing session.
+  // It must not adopt the observer, rewrite the root, or add a new CLI.
+  tmux('detach-client', '-s', '=' + a.session);
+  await until(() => !attached(a.session), 'detach original client');
+  const before = sessions();
+  const other = start(['--attach'], env, project, second);
+  await until(() => {
+    assert.equal(other.exitCode, null, other.output);
+    return attached(a.session);
+  }, 'other installation attaches existing session');
+  assert.deepEqual(sessions(), before);
+  assert.equal(option(a.session, 'root'), checkout);
+  for (const flags of [['--dry-run'], []]) {
+    assert.match(run(second, 'codex-hud', ['--reload', '--target', a.session, ...flags], 1),
+      /different checkout or Codex home/);
   }
-  const app = path.join(project, 'dist', 'index.js');
-  fs.mkdirSync(path.dirname(app));
-  fs.writeFileSync(app, 'setInterval(() => {}, 1000);');
-  tmux('respawn-pane', '-k', '-t', pane, 'node', app);
-  const appPid = tmux('display', '-pt', pane, '#{pane_pid}');
-  for (const action of ['--toggle-mode', '--cycle-details']) {
-    assert.throws(() => control(a, 'codex-hud', action, '--target', reused),
-      error => error.status !== 0 && error.stderr.includes('No signal sent'));
-    assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), appPid);
-    assert.equal(tmux('display', '-pt', pane, '#{pane_dead}'), '0');
+  assert.equal(a.diagnostics().pid, a.pid);
+  a.assertIntact();
+  a.checkMain();
+
+  // Spoofing the session marker cannot authorize a different installation.
+  // The observer itself attests its original build location.
+  tmux('set-option', '-t', a.session, '@codex_hud_root', second);
+  assert.match(run(second, 'codex-hud', ['--reload', '--target', a.session], 1), /Observer checkout mismatch/);
+  const removed = run(second, 'codex-hud-uninstall');
+  assert.match(removed, /Stopped HUD observer/);
+  assert.match(removed, /Could not confirm its observer stopped/);
+  await b.retired();
+  assert.equal(a.diagnostics().pid, a.pid);
+  assert.equal(gone(a.pid), false);
+  a.assertIntact();
+  assert.deepEqual([key('H'), key('S')], sharedKeys, 'a remaining checkout still uses shared panel keys');
+  assert.equal(key('N'), userN);
+  tmux('set-option', '-t', a.session, '@codex_hud_root', checkout);
+  assert.match(run(checkout, 'codex-hud-uninstall'), /Stopped HUD observer/);
+  await a.retired();
+  b.checkMain();
+  assert.equal(hook(), userHook);
+  assert.equal(key('H'), undefined);
+  assert.equal(key('S'), undefined);
+  assert.equal(key('N'), userN);
+  const listing = run(checkout, 'codex-hud', ['--list']);
+  for (const host of [a, b]) {
+    assert.ok(!listing.includes(host.session));
+    assert.match(run(checkout, 'codex-hud', ['--kill', '--target', host.session], 1), /No exact codex-hud/);
+    tmux('detach-client', '-s', '=' + host.session);
   }
-  const userMain = option(reused, 'main_pane');
-  const userMainPid = tmux('display', '-pt', userMain, '#{pane_pid}');
-  for (const flags of [['--target', reused], ['--all']]) {
-    assert.throws(() => control(a, 'codex-hud', '--kill', ...flags), /Cannot verify the registered HUD/);
-    assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), appPid);
+  run(checkout, 'codex-hud', ['--kill', '--all']);
+  a.checkMain();
+  b.checkMain();
+
+  // An independent user key mentioning the HUD is not our binding.
+  tmux('bind-key', '-T', 'prefix', 'H', 'display-message', 'my key #{@codex_hud_main_pane}');
+  const userH = key('H');
+  assert.match(userH, /my key/);
+  const retiredSessions = sessions();
+  const reattach = start(['--attach', '--no-daemon'], env, project);
+  let session, main;
+  await until(() => {
+    assert.equal(reattach.exitCode, null, reattach.output);
+    session = sessions().find(name => !retiredSessions.includes(name));
+    main = session && option(session, 'main_pane');
+    return main && attached(session) && option(session, 'diagnostics') && pane(main, '#{@codex_hud_channel}');
+  }, 'a new session must be created instead of reclaiming either retired shell');
+  assert.equal(key('H'), userH);
+  assert.equal(option(session, 'keys'), 'S', 'no hint for a user-owned key');
+  assert.equal(attached(a.session), false);
+  assert.equal(attached(b.session), false);
+  // A user program can inherit the same %ID, shell metadata and stale
+  // observer options. Neither a reload nor a kill may replace that program.
+  const app = path.join(dir('project/dist'), 'index.js');
+  fs.writeFileSync(app, 'setTimeout(() => {}, 90000);');
+  tmux('respawn-pane', '-k', '-t', main, process.execPath, app);
+  const replacement = pane(main, '#{pane_pid}');
+  const checkReplacement = () => assert.equal(pane(main, '#{pane_pid}|#{pane_dead}'), replacement + '|0');
+  for (const installation of [checkout, second]) {
+    assert.match(run(installation, 'codex-hud', ['--reload', '--target', session], 1),
+      /No fresh observer diagnostics|different checkout or Codex home/);
+    checkReplacement();
   }
-  control(b, 'codex-hud-uninstall');
-  assert.equal(option(reused, 'pane'), pane, 'a foreign uninstaller must not retire this registration');
-  control(a, 'codex-hud-uninstall');
-  assert.equal(option(reused, 'unmanaged'), '1');
-  for (const key of ['main_pane', 'pane', 'root', 'namespace', 'cwd', 'bound', 'diagnostics']) {
-    assert.equal(option(reused, key), '');
+  for (const flags of [['--target', session], ['--all']]) {
+    assert.match(run(checkout, 'codex-hud', ['--kill', ...flags], 1), /Cannot verify the registered HUD/);
+    checkReplacement();
   }
-  assert.equal(hooks(reused, 'after-resize-pane').length, 0);
-  assert.ok(!control(a, 'codex-hud', '--list').includes(reused));
-  assert.throws(() => control(a, 'codex-hud', '--kill', '--target', reused), /No exact codex-hud/);
-  control(a, 'codex-hud', '--kill', '--all');
-  assert.equal(tmux('display', '-pt', pane, '#{pane_pid}'), appPid);
-  assert.equal(tmux('display', '-pt', userMain, '#{pane_pid}'), userMainPid);
-  tmux('kill-session', '-t', reused);
+  run(second, 'codex-hud-uninstall');
+  assert.equal(option(session, 'main_pane'), main);
+  assert.match(run(checkout, 'codex-hud-uninstall'), /Could not confirm its observer stopped/);
+  checkReplacement();
+  tmux('kill-session', '-t', session);
+
+  // Even a pre-migration split that was closed earlier must never be revived.
   const closed = 'codex-hud-closed';
-  const kept = tmux('new-session', '-d', '-s', closed, '-P', '-F', '#{pane_id}', 'sleep 90');
-  const missing = tmux('split-window', '-d', '-t', kept, '-P', '-F', '#{pane_id}', 'sleep 90');
-  for (const [key, value] of Object.entries({ root: a, pane: missing, main_pane: kept, previous: 'old' })) {
-    tmux('set-option', '-t', closed, '@codex_hud_' + key, value);
+  const kept = tmux('new-session', '-ds', closed, '-P', '-F', '#{pane_id}', 'exec sleep 90');
+  const missing = tmux('split-window', '-d', '-t', kept, '-P', '-F', '#{pane_id}', 'exec sleep 90');
+  for (const [name, value] of Object.entries({ root: checkout, pane: missing, main_pane: kept, previous: 'old' })) {
+    tmux('set-option', '-t', closed, '@codex_hud_' + name, value);
   }
   tmux('kill-pane', '-t', missing);
-  control(a, 'codex-hud-uninstall');
+  run(checkout, 'codex-hud-uninstall');
   assert.equal(option(closed, 'unmanaged'), '1');
   assert.equal(option(closed, 'previous'), '');
-  assert.equal(tmux('display', '-pt', kept, '#{pane_dead}'), '0');
-  assert.equal(toggle(), userKey, 'uninstall must leave the custom binding intact');
-  console.log('test-hud-checkout-ownership: PASS');
-} finally {
-  try { tmux('kill-server'); } catch {}
-  for (const client of clients) if (client.exitCode===null) client.kill();
-  fs.rmSync(root,{recursive:true,force:true});
-}
+  assert.equal(pane(kept, '#{pane_dead}|#{window_panes}'), '0|1');
+  assert.equal(key('H'), userH);
+  assert.equal(key('N'), userN);
+  assert.equal(hook(), userHook);
+  a.checkMain();
+  b.checkMain();
+});
+console.log('test-hud-checkout-ownership: PASS');

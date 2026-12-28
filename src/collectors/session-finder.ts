@@ -350,7 +350,7 @@ interface ProcessTreeSnapshot {
   multipleTmuxServers: boolean;
   /** Innermost interactive Codex processes anywhere in the process table. */
   tuiPids: string[];
-  resumeIds?: Map<string, string>;
+  resumeIds?: Map<string, string | null>;
 }
 
 /**
@@ -411,10 +411,10 @@ async function getProcessTreeSnapshot(
   const tuiPids = [...interactive].filter(
     (pid) => !(childrenByParent.get(pid) ?? []).some((child) => interactive.has(child))
   );
-  const resumeIds = new Map<string, string>();
+  const resumeIds = new Map<string, string | null>();
   for (const pid of tuiPids) {
     const id = readCodexInvocation(commandsByPid.get(pid)!)?.resumeId;
-    if (id) resumeIds.set(pid, id);
+    if (id !== undefined) resumeIds.set(pid, id);
   }
 
   const result: string[] = [];
@@ -1661,7 +1661,9 @@ export class SessionFinder {
     const clients: DaemonClient[] = tree.tuiPids
       .filter((pid) => !inProcess.has(pid))
       .map((pid) => ({ pid, startMs: starts.get(pid) ?? Number.NaN, resumeId: tree.resumeIds?.get(pid) }));
-    const fileConnects = await readTuiConnectTimes(clients);
+    const frames = new Map<string, NonNullable<DaemonClient['resumeFrame']>>();
+    const fileConnects = await readTuiConnectTimes(clients, frames);
+    for (const client of clients) if (client.resumeId === null) client.resumeFrame = frames.get(client.pid);
     let match: DaemonLink | null = null;
     let incomplete = false;
     for (const daemonPid of tree.daemonPids) {

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,7 +10,7 @@ import { sanitizeDisplayText } from '../../dist/utils/display-text.js';
 import { extractCommandHead } from '../../dist/utils/command-head.js';
 import { findJsStringContaining, parseJsLiteral } from '../../dist/utils/js-literal.js';
 import { fileWasReplaced } from '../../dist/utils/file-version.js';
-import { HeightFitPolicy } from '../../dist/utils/height-fit.js';
+import { observerMatches } from '../../dist/utils/diagnostics-contract.js';
 import { LineEditor } from '../../dist/ui/line-editor.js';
 import { createTerminalReader } from '../../dist/ui/terminal-input.js';
 import { interpretMouseInput } from '../../dist/utils/mouse-input.js';
@@ -118,19 +117,17 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
   assert.match(found ?? '', /foo\.ts/, 'apostrophe inside line comment must not break JS string scan');
 }
 
-// 5. FileVersion ctimeMs resilience & HeightFitter SIGWINCH grace/clamp
+// 5. FileVersion ctimeMs resilience
 {
   const v1 = { dev: 1, ino: 2, size: 100, mtimeMs: 1000, ctimeMs: 1000 };
   const v2 = { dev: 1, ino: 2, size: 100, mtimeMs: 1000, ctimeMs: 2000 };
   assert.equal(fileWasReplaced(v1, v2), false, 'pure ctimeMs change must not look like file replacement');
 
-  const fitter = new HeightFitPolicy({ maxRows: 12 });
-  assert.equal(fitter.observe(8, 5, 1000, 'standard'), 8);
-  fitter.resizeCompleted(8, true, 1050, 7); // tmux clamped to 7 rows
-  // Stale SIGWINCH observing previous height (5) within 500ms grace must not trigger manual mode
-  assert.equal(fitter.observe(8, 5, 1200, 'standard'), null);
-  // Requesting 10 later should still auto-fit (not stuck in manual mode)
-  assert.equal(fitter.observe(10, 7, 2000, 'standard'), 10);
+  const observer = { role: 'observer', mainPid: 100, parentPid: 101 };
+  assert.equal(observerMatches(observer, '100', '101'), true);
+  assert.equal(observerMatches(observer, '102', '101'), false);
+  assert.equal(observerMatches(observer, '100', '102'), false);
+  assert.equal(observerMatches({ ...observer, role: 'renderer' }, '100', '101'), false);
 }
 
 // 6. LineEditor cursor navigation, Alt/SS3 safety, vertical navigation, paste Ctrl+C escape
@@ -232,7 +229,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 }
 
 // 8. Shell wrapper security: resize_hook_command #/dash safety, hud_checkout_from_command with " bash ",
-//    hud_process_from_table with spaces in Node path, and CLI option conflict / equals syntax
+//    CLI option conflict and equals syntax
 {
   const shTest = spawnSync('bash', ['-c', `
     set -euo pipefail
@@ -246,15 +243,6 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
   assert.match(shTest.stdout, /HOOK=run-shell ".*##P.*sess-##1/, 'resize_hook_command escapes # as ##');
   assert.doesNotMatch(shTest.stdout, /\$'/, 'resize_hook_command avoids Bash-only ANSI-C quoting for /bin/sh (dash) safety');
   assert.match(shTest.stdout, /CHECKOUT=\/tmp\/my bash 中文/, 'hud_checkout_from_command handles paths containing " bash " and UTF-8');
-
-  const wrapperSrc = fs.readFileSync(path.join(repoRoot, 'bin/codex-hud'), 'utf8');
-  const fnStart = wrapperSrc.indexOf('hud_process_from_table() {');
-  const fnEnd = wrapperSrc.indexOf('\n}\n', fnStart) + 3;
-  const procTest = spawnSync('bash', ['-c', `${wrapperSrc.slice(fnStart, fnEnd)}
-    printf '100 1 00:10 bash\\n101 100 00:09 /Users/me/Library/Application Support/fnm/node-versions/v22/installation/bin/node /work/codex-hud/dist/index.js\\n' | hud_process_from_table 100
-  `], { encoding: 'utf8' });
-  assert.equal(procTest.status, 0, procTest.stderr);
-  assert.equal(procTest.stdout.trim(), '101 00:09', 'hud_process_from_table matches Node paths containing spaces');
 
   const conflict = spawnSync(path.join(repoRoot, 'bin/codex-hud'), ['--attach', '--new-session'], { encoding: 'utf8' });
   assert.notEqual(conflict.status, 0);

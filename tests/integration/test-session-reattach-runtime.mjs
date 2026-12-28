@@ -2,38 +2,40 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Real tmux, isolated from the user's server. Control-mode clients exercise
 // attachment without needing a terminal or making real Codex requests.
 const project = fileURLToPath(new URL('../..', import.meta.url));
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ha-')));
+const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-attach-'));
 const bin = path.join(root, 'bin');
 const cwd = path.join(root, 'project');
 const socketDir = path.join(root, 'tmux');
 for (const dir of [bin, cwd, socketDir]) fs.mkdirSync(dir);
 const realTmux = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim();
-const env = { ...process.env, TMUX_TMPDIR: socketDir, SHELL: '/bin/sh', TERM: 'xterm-256color' };
-for (const key of Object.keys(env)) {
-  if (/^(CODEX_HUD_|CMUX_)/.test(key) || key === 'TMUX' || key === 'TMUX_PANE') delete env[key];
-}
+const env = {
+  HOME: root, TMPDIR: root, TMUX_TMPDIR: socketDir, SHELL: '/bin/sh', TERM: 'xterm-256color',
+  PATH: process.env.PATH, LANG: process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8',
+  npm_config_offline: 'true', CODEX_HUD_BIND_TOGGLE: '0',
+};
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const tmux = (args) => execFileSync(realTmux, args, { env, encoding: 'utf8', timeout: 10_000 }).trim();
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const children = [];
 async function waitFor(check, message) {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 400; i++) {
     if (check()) return;
     await delay(25);
   }
   assert.fail(`${message}\n${children.map((child) => child.output).join('\n')}`);
 }
 for (const [name, script] of Object.entries({
-  codex: 'exec sleep 120',
-  npm: 'exit 0',
-  node: `if [ "$1" = ${quote(path.join(project, 'dist/index.js'))} ]; then exec sleep 120; else exec ${quote(process.execPath)} "$@"; fi`,
+  // Plain launches must have no arguments for automatic reattachment.
+  // Decline daemon startup, then record only actual foreground launches.
+  codex: `[ "$1" != app-server ] || exit 1
+    printf '%s\\n' "$TMUX_PANE" >> "$HOME/starts"
+    exec sleep 120`,
   tput: 'case "$1" in lines) echo 24;; cols) echo 120;; *) echo 0;; esac',
   tmux: `if [ "$1" = attach-session ]; then
     [ -z "$ATTACH_DELAY" ] || sleep "$ATTACH_DELAY"
@@ -42,7 +44,7 @@ for (const [name, script] of Object.entries({
   fi
   exec ${quote(realTmux)} "$@"`,
 })) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-const launchEnv = { ...env, PATH: `${bin}:${env.PATH}`, CODEX_HUD_HEIGHT: '5', CODEX_HUD_HEIGHT_AUTO: '0' };
+const launchEnv = { ...env, PATH: `${bin}:${env.PATH}` };
 function track(child) {
   child.output = '';
   child.stdout.on('data', (data) => { child.output += data; });
@@ -66,6 +68,19 @@ const here = () => sessions().filter((name) => name.startsWith(`${prefix}-`) || 
 async function detach(name) {
   tmux(['detach-client', '-s', `=${name}`]);
   await waitFor(() => attached(name) === 0, `${name} must detach`);
+}
+function starts() {
+  const file = path.join(root, 'starts');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n') : [];
+}
+async function nativeSession(name) {
+  const pane = tmux(['show-option', '-qv', '-t', name, '@codex_hud_main_pane']);
+  assert.match(pane, /^%\d+$/);
+  await waitFor(() => starts().includes(pane), 'foreground Codex must launch on successful attachment');
+  const layout = tmux(['list-panes', '-s', '-t', name, '-F',
+    '#{pane_id}|#{pane_active}|#{pane_dead}|#{@codex_hud_layout}|#{@codex_hud_provider}|#{@codex_hud_pane}']);
+  assert.equal(layout, pane + '|1|0|native|embedded|', 'one live pane after shared daemon fallback');
+  assert.equal(starts().filter(id => id === pane).length, 1, 'reattach must never start a second Codex');
 }
 function seed(name) {
   const main = tmux(['new-session', '-d', '-s', name, '-P', '-F', '#{pane_id}', 'exec sleep 120']);
@@ -91,6 +106,8 @@ try {
   assert.match(tmux(['show-option', '-qv', '-t', created, '@codex_hud_attach_owner']), /^\d+-\d+-\d+$/,
     'a new detached session must be reserved from its creation until attach');
   await waitFor(() => attached(created) === 1, 'new session must attach');
+  await nativeSession(created);
+  assert.equal(starts().length, 1, 'reused sessions do not start Codex');
   assert.equal(attached(other), 0, 'another project must remain detached');
 
   await detach(oldest);
@@ -116,6 +133,9 @@ try {
     return count === 5;
   }, 'concurrent launches must consume both detached sessions before creating one more');
   await waitFor(() => here().every((name) => attached(name) === 1), 'every launch must get exactly one distinct session');
+  const concurrentNew = here().find(name => !originalPids.has(name) && name !== created);
+  await nativeSession(concurrentNew);
+  assert.equal(starts().length, 2);
   assert.ok(concurrent.every((child) => child.exitCode === null), 'clients must stay attached');
   for (const name of here()) {
     assert.equal(tmux(['show-option', '-qv', '-t', name, '@codex_hud_attach_owner']), '',
@@ -152,6 +172,9 @@ try {
   assert.equal(tmux(['show-option', '-qv', '-t', linked, '@codex_hud_cwd']), linkedProject);
   const registeredMain = () => tmux(['show-option', '-qv', '-t', linked, '@codex_hud_main_pane']);
   const main = registeredMain();
+  await nativeSession(linked);
+  const originalMainPid = tmux(['display-message', '-p', '-t', main, '#{pane_pid}']);
+  const survivor = tmux(['new-window', '-t', linked, '-P', '-F', '#{pane_id}', 'exec sleep 90']);
   const otherPane = tmux(['new-window', '-t', linked, '-P', '-F', '#{pane_id}', 'exec sleep 90']);
   await detach(linked);
   launchAlias();
@@ -159,17 +182,25 @@ try {
   assert.equal(sessions().length, before.length + 1);
   assert.equal(tmux(['display-message', '-pt', linked + ':', '#{pane_id}']), main,
     'reattaching selects the registered Codex window, not the last unrelated window');
+  assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), originalMainPid);
+  assert.equal(starts().length, 3, 'a directory alias cannot start a duplicate');
   await detach(linked);
+  // The session can outlive its main pane while one or more user windows
+  // remain. Neither of those windows may be promoted to a managed pane.
   for (const pane of [main, otherPane]) {
     tmux(['kill-pane', '-t', pane]);
     const oldNames = sessions();
     launchAlias();
     await waitFor(() => sessions().some(name => !oldNames.includes(name) && attached(name) === 1),
-      'a vanished registered main is skipped even with another window or only the HUD left');
+      'a vanished registered main is skipped while user windows remain');
+    const fresh = sessions().find(name => !oldNames.includes(name));
+    await nativeSession(fresh);
+    assert.equal(tmux(['display-message', '-p', '-t', survivor, '#{session_name}|#{pane_dead}']), linked + '|0');
     assert.equal(registeredMain(), main, 'never promote another process into the missing Codex slot');
     assert.equal(attached(linked), 0);
     assert.equal(tmux(['show-option', '-qv', '-t', linked, '@codex_hud_attach_owner']), '');
   }
+  assert.equal(starts().length, 5, 'one foreground launch per newly created session');
   console.log('test-session-reattach-runtime: PASS (oldest first, no duplicates, directory scope, concurrent launches, retry after failure, process preservation)');
 } finally {
   for (const child of children) child.stdin.destroy();

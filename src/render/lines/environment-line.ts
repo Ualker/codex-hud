@@ -122,7 +122,12 @@ function environmentCells(data: HudData, options: EnvironmentOptions, width = In
       ? null
       : theme.value(text(fastDisplay, '快速模式已开启'));
 
-  const details = [badgePart, approvalPart, sandboxPart, fastPart]
+  // A native snapshot already names the effective tier and permissions.
+  // Keep explicit permission evidence (especially FULL ACCESS), omit guesses.
+  const native = data.panelIdentity === 'native';
+  const details = [badgePart, native && approvalUncertain ? null : approvalPart,
+    native && sandbox === undefined ? null : sandboxPart,
+    native || (data.panelIdentity && runtimeServiceTier === undefined) ? null : fastPart]
     .filter((part): part is string => Boolean(part));
   if (options.compact) return details;
 

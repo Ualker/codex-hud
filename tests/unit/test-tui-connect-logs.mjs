@@ -25,6 +25,9 @@ const hold = (name, mode = 'a') => {
 const start = Date.now() - 60_000;
 const connect = ms => new Date(start + ms).toISOString().replace('Z', '137Z') +
   ' DEBUG connected app-server platform has_platform_family=true has_platform_os=true\n';
+const frame = (ms, duration, bootstrap) => new Date(start + ms).toISOString().replace('Z', '137Z') +
+  `  INFO tui startup initial frame scheduled duration_ms=${duration} bootstrap_ms=${bootstrap}` +
+  ' thread_and_widget_ms=79 initial_session_ms=1 event_stream_ms=0\n';
 const pid = String(process.pid);
 const daemon = '710000';
 const successor = '710001';
@@ -38,6 +41,12 @@ try {
   assert.equal(readCodexInvocation(`codex --cd /tmp --sandbox danger-full-access resume ${a}`).resumeId, a);
   for (const prefix of ['codex ask about resume', 'codex -- resume', 'codex resume --last', 'codex -m resume']) {
     assert.equal(readCodexInvocation(prefix + ' ' + a).resumeId, undefined);
+  }
+  for (const args of ['', ' --last', ' --all', ' --all --last', ' --include-non-interactive']) {
+    assert.equal(readCodexInvocation('codex --remote unix:// resume' + args).resumeId, null);
+  }
+  for (const args of ['resume --last prompt', 'resume named', 'resume --invalid', 'ask about resume', '-- resume']) {
+    assert.equal(readCodexInvocation('codex ' + args).resumeId, undefined);
   }
   const slow = new Map([[5, { firstMs: start + 100, client: 'codex-tui', events: [{}],
     initial: { method: 'thread/resume', atMs: start + 2820, threadId: a } }]]);
@@ -109,11 +118,31 @@ try {
   const rotated = path.join(another, 'log', 'tui', randomUUID());
   fs.mkdirSync(path.dirname(rotated), { recursive: true });
   process.env.CODEX_HOME = another;
-  fs.writeFileSync(rotated + '.1.log', connect(5600));
+  fs.writeFileSync(rotated + '.1.log', connect(5600) + frame(5700, 3600, 3500));
   hold(rotated + '.2.log');
   assert.equal((await read()).get(pid), start + 5600.137, 'cold recovery from an earlier segment of this writer');
   fs.unlinkSync(rotated + '.1.log');
   assert.equal((await read()).get(pid), start + 5600.137, 'confirmed timestamp survives rotation');
+  const frames = new Map();
+  const inspect = () => readTuiConnectTimes([{ pid, startMs: start, resumeId: null }], frames);
+  await inspect();
+  assert.deepEqual(frames.get(pid), { startedAt: start + 2100.137, connectedAt: start + 5600.137,
+    frameAt: start + 5700.137 }, 'a verified frame survives rotation');
+  frames.clear();
+  for (const [i, text] of [
+    connect(6000) + frame(6100, 2100, 100),
+    frame(6100, 2100, 2000) + connect(6000),
+    connect(6000) + frame(6100, 2100, 2000).trimEnd(),
+    connect(6000) + 'quoted ' + frame(6100, 2100, 2000),
+  ].entries()) {
+    const bad = path.join(home, 'bad-' + i);
+    fs.mkdirSync(path.join(bad, 'log', 'tui'), { recursive: true });
+    process.env.CODEX_HOME = bad;
+    const fd = hold(path.join(bad, 'log', 'tui', path.basename(first)));
+    fs.writeSync(fd, text);
+    assert.equal((await inspect()).get(pid), start + 6000.137);
+    assert.equal(frames.size, 0, 'incomplete, inconsistent or quoted frame is not startup evidence');
+  }
   const partial = path.join(home, 'partial');
   fs.mkdirSync(path.join(partial, 'log', 'tui'), { recursive: true });
   process.env.CODEX_HOME = partial;
@@ -125,6 +154,13 @@ try {
   try {
     Date.now = () => realNow() + 4000;
     assert.equal((await read()).get(pid), start + 6000.137, 'a missing header is retried');
+    fs.writeSync(pending, frame(6100, 2100, 2000));
+    await inspect();
+    assert.equal(frames.size, 0, 'bounded retries wait for the next probe');
+    Date.now = () => realNow() + 8000;
+    await inspect();
+    assert.deepEqual(frames.get(pid), { startedAt: start + 4000.137, connectedAt: start + 6000.137,
+      frameAt: start + 6100.137 }, 'the first frame may arrive after the connect line');
   } finally {
     Date.now = realNow;
   }

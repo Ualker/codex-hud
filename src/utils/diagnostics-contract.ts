@@ -8,6 +8,12 @@ export function recentDiagnostic(at: unknown, now = Date.now()): boolean {
 
 type Data = Record<string, unknown>;
 
+/** A live observer is a child of the pane's registered supervisor. */
+export function observerMatches(runtime: Data, pid: string, supervisor: string): boolean {
+  return runtime.role === 'observer' && /^[1-9]\d*$/.test(pid) && runtime.mainPid === Number(pid) &&
+    /^[1-9]\d*$/.test(supervisor) && runtime.parentPid === Number(supervisor);
+}
+
 /** Both a deployment and a just-restarted HUD must own a verified publication. */
 export function bindingIssues(
   session: { session: string; main: string; namespace: string },

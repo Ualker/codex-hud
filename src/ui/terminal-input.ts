@@ -106,5 +106,5 @@ export function createTerminalReader(onKey: (key: string) => void, onPaste: (tex
     }
   }
 
-  return { write, flush };
+  return { write, flush, dispose: () => endPaste(true) };
 }

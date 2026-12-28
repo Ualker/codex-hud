@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Sibling of the foreground Codex CLI. It never reads the terminal, owns a
+# split or injects input. Reload only replaces this process's own child.
+set -eu
+exec </dev/null >/dev/null 2>&1
+unset CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_LAUNCH_CREDENTIAL CMUX_TUI_SHELL_STATE CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN
+root=$(cd -P "$(dirname "$0")/.." && pwd)
+[[ "$TMUX_PANE" =~ ^%[0-9]+$ && "$PPID" -gt 1 ]] || exit 1
+export CODEX_HUD_MAIN_PID="$PPID"
+export NODE_COMPILE_CACHE="$root/.cache/node-compile"
+target="$TMUX_PANE"
+guard="#{&&:#{==:#{pane_pid},$PPID},#{==:#{@codex_hud_main_pane},$target}}"
+guard="#{&&:$guard,#{==:#{@codex_hud_layout},native}}"
+guard="#{&&:$guard,#{||:#{==:#{@codex_hud_supervisor},},#{==:#{@codex_hud_supervisor},$$}}}"
+claimed=$(tmux if-shell -F -t "$target" "$guard" \
+    "set-option -p -t $target @codex_hud_supervisor $$ ; set-option -p -t $target @codex_hud_main_pid $PPID ; display-message -p claimed" '')
+[[ "$claimed" == claimed ]] || exit 1
+
+# A fatal exit (including SIGKILL) can leave a filesystem socket. Retire
+# only this supervisor's private generation. Never scan another session.
+owned="#{&&:#{==:#{@codex_hud_supervisor},$$},#{==:#{pane_pid},$PPID}}"
+retire_channel() {
+    local channel dir="/tmp/codex-hud-panels-$UID"
+    channel=$(tmux if-shell -F -t "$target" "$owned" \
+        "display-message -p -t $target '#{@codex_hud_channel}' ; set-option -puq -t $target @codex_hud_channel" '') || return 0
+    if [[ "$channel" =~ ^[a-f0-9]{32}$ && -O "$dir" && ! -L "$dir" && -S "$dir/$channel.sock" ]]; then
+        rm -f -- "$dir/$channel.sock"
+    fi
+}
+retire() {
+    local status=$?
+    retire_channel
+    if (( status != 0 )); then
+        tmux if-shell -F -t "$target" "$owned" \
+            "display-message -t $target 'HUD observer stopped. Check codex-hud --doctor.'" '' || true
+    fi
+    tmux if-shell -F -t "$target" "$owned" \
+        "set-option -puq -t $target @codex_hud_supervisor ; set-option -puq -t $target @codex_hud_main_pid" '' || true
+}
+trap retire EXIT
+child=''
+stop() {
+    trap '' TERM INT HUP
+    if [[ -n "$child" ]]; then
+        kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    exit 0
+}
+trap stop TERM HUP
+restarts=0
+while :; do
+    node_bin=$(tmux -u show-option -qv -t "$target" @codex_hud_node)
+    path=$(tmux -u show-option -qv -t "$target" @codex_hud_path)
+    cwd=$(tmux -u show-option -qv -t "$target" @codex_hud_cwd)
+    [[ -x "$node_bin" && -n "$path" && "$cwd" == /* ]] || exit 1
+    cd -- "$cwd"
+    started=$SECONDS
+    PATH="$path" "$node_bin" "$root/dist/index.js" --observe &
+    child=$!
+    status=0
+    wait "$child" || status=$?
+    child=''
+    retire_channel
+    case "$status" in
+        76) exec bash "$root/bin/codex-hud-observer" ;;
+        75|137|139) ;;
+        *) exit "$status" ;;
+    esac
+    if (( SECONDS - started >= 60 )); then restarts=0; fi
+    restarts=$((restarts + 1))
+    if (( restarts > 3 )); then exit 75; fi
+    sleep "$restarts"
+done

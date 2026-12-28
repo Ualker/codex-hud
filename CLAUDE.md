@@ -1,9 +1,8 @@
 # Repository guidance
 
-This is a TypeScript/Node.js HUD rendered with ANSI text inside tmux. The Bash wrapper in `bin/codex-hud` launches Codex and manages HUD panes. Rendered session state comes from rollout JSONL files; SQLite/log metadata is used for session binding, not as an alternate rendering source.
+The Bash launcher starts a single managed tmux pane. The native footer consumes Codex status line snapshots through the MCP provider in `src/statusline/`. A supervised TypeScript observer maintains session state and feeds the optional tmux popup. SQLite and TUI logs establish ownership. The panel reads session activity from JSONL.
 
-- Build: `npm run build`; type check: `npm run typecheck`.
-- Full validation: `npm test` (unit tests in `tests/unit`, integration tests in `tests/integration`). The suite normalizes inherited HUD/color overrides; fixtures use fake tmux or private tmux sockets. Never run legacy manual tmux/e2e scripts against an active user server.
-- For wrapper/control changes, test selection with multiple sessions and verify the main Codex pane remains alive. Source/build changes do not reload existing HUD processes.
-- Keep dependency versions in `package-lock.json`; install with `npm ci`. `node_modules` and `dist` are generated and ignored.
-- User-facing behavior and configuration are documented in `README.md` and `README.zh.md`.
+- Build with `npm run build` and check types with `npm run typecheck`. Install locked dependencies with `npm ci`. Generated `node_modules` and `dist` stay out of version control.
+- Run `npm test` and `node tests/e2e/test-agent-status-hud.mjs` on a separate checkout with private home, temporary and tmux directories. Never run manual tmux or end-to-end scripts on an active user server.
+- Verify input on a real PTY. Test selection with multiple attached clients, conflicting keys and a repurposed pane. Test native file events and polling in the same source tree. Observer reload must preserve the Codex process, pane and draft. Building alone leaves existing processes running.
+- Keep the current commands and configuration in the translated READMEs and `docs/CONFIGURATION.md`. Regenerate terminal examples with `npm run docs:previews`.

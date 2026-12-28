@@ -1,0 +1,40 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { Daemon } from './daemon.js';
+import { listPanes } from './panes.js';
+import { getCodexHome } from '../utils/codex-path.js';
+import { tmux } from '../observer/settings.js';
+
+async function manage() {
+  const [action, cli] = process.argv.slice(2);
+  if (action !== 'launch' && action !== 'preview' && action !== 'reload') throw new Error('Unknown provider action');
+  const node = process.argv0;
+  if (!node.startsWith('/') || realpathSync(node) !== process.execPath) throw new Error('Expected an absolute Node executable');
+  const socket = tmux('display-message', '-p', '#{socket_path}');
+  if (!socket || !socket.startsWith('/')) throw new Error('Cannot locate the tmux server');
+  const launch = action === 'launch';
+  const targets = launch ? [] : (await listPanes(socket)).filter(p => !p.embedded);
+  const bad = targets.find(p => p.problem);
+  if (bad) throw new Error('Unverified HUD ' + bad.main + ' (' + bad.problem + ')');
+  // The local unix:// transport keeps normal TUI launches on the shared
+  // daemon even when the CLI is given per-invocation display overrides.
+  if (launch && !existsSync(join(getCodexHome(), 'app-server-control/app-server-control.sock'))) {
+    execFileSync(cli, ['app-server', 'daemon', 'start'], { stdio: 'ignore', timeout: 15_000 });
+  }
+  const daemon = new Daemon();
+  try {
+    await daemon.open();
+    const { changed, build } = await daemon.prepare(targets.map(p => p.thread), socket, true, node, action);
+    if (!launch) console.log((action === 'preview' ? 'Preview' : 'Verified') + ' native provider ' + build +
+      ' (' + targets.length + (targets.length === 1 ? ' thread' : ' threads') +
+      ', registration ' + (changed ? 'update' : 'unchanged') + ')');
+  } finally { daemon.close(); }
+}
+
+manage().catch(error => {
+  // Avoid leaking either the command line or any layer of config/read.
+  const reason = error instanceof Error && !('code' in error) ? error.message : 'local daemon unavailable';
+  console.error('Codex HUD: ' + reason);
+  process.exitCode = 1;
+});

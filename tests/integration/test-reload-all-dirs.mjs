@@ -1,292 +1,227 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { useControlClient } from '../helpers/attached-wrapper.mjs';
+import { until, withNativeWrapper } from '../helpers/native-wrapper-fixture.mjs';
+import { recordTuiStart } from '../helpers/attached-wrapper.mjs';
+import { canonicalSessionMeta, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
 
-const repo = fileURLToPath(new URL('../..', import.meta.url));
-const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-reload-'));
-const directory = name => fs.mkdirSync(path.join(root, name), { recursive: true, mode: 0o700 });
-const tools = directory('tools'), here = directory('here'), there = directory('other 项目');
-const projectTools = directory("saved-private '路径"), callerTools = directory('caller-private');
-const env = {
-  HOME: directory('home'), SHELL: '/bin/sh', TMPDIR: root, TMUX_TMPDIR: directory('socket'),
-  PATH: tools + path.delimiter + process.env.PATH, TERM: 'xterm-256color', LANG: 'C.UTF-8',
-};
-const opts = { env, encoding: 'utf8', cwd: here, stdio: ['ignore', 'pipe', 'pipe'] };
-const tmux = (...args) => execFileSync('tmux', args, opts).trim();
-const option = (name, key) => tmux('show-option', '-qv', '-t', name, '@codex_hud_' + key);
-const set = (name, key, value) => tmux('set-option', '-q', '-t', name, '@codex_hud_' + key, value);
-const pane = (id, format) => tmux('display-message', '-pt', id, '#{' + format + '}');
-const pid = id => pane(id, 'pane_pid');
-const decode = data => JSON.parse(Buffer.from(data, 'base64').toString('utf8'));
-const clients = [];
-function checkout(name) {
-  const dir = directory(name);
-  for (const item of ['bin', 'scripts']) fs.cpSync(path.join(repo, item), path.join(dir, item), { recursive: true });
-  for (const item of ['src', 'dist', 'node_modules/.codex-hud-inputs']) fs.mkdirSync(path.join(dir, item), { recursive: true });
-  const stamp = path.join(dir, 'node_modules/.codex-hud-inputs');
-  for (const item of ['package.json', 'package-lock.json']) {
-    fs.copyFileSync(path.join(repo, item), path.join(dir, item));
-    fs.copyFileSync(path.join(repo, item), path.join(stamp, item));
-  }
-  fs.writeFileSync(path.join(stamp, 'required'), '');
-  fs.writeFileSync(path.join(dir, 'dist/namespace.js'), "console.log('0123456789abcdef')\n");
-  fs.mkdirSync(path.join(dir, 'dist/utils'));
-  fs.copyFileSync(path.join(repo, 'dist/utils/diagnostics-contract.js'), path.join(dir, 'dist/utils/diagnostics-contract.js'));
-  fs.writeFileSync(path.join(dir, 'dist/index.js'), `
-    import { execFileSync } from 'node:child_process';
-    const session = process.env.CODEX_HUD_TMUX_SESSION;
-    process.env.HUD_TEST_THREAD_ID = session + '-original-thread';
-    const forbidden = ['CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PASSWORD', 'CMUX_SESSION_OUTER_ZSH', 'CMUX_SESSION_PLAN'];
-    execFileSync('tmux', ['set-option', '-t', session, '@codex_hud_isolated',
-      forbidden.some(name => name in process.env) ? 'no' : 'yes']);
-    execFileSync('tmux', ['set-option', '-t', session, '@codex_hud_test', JSON.stringify([
-      process.cwd(), process.env.CODEX_HUD_CWD, process.env.CODEX_HUD_NOTIFY_CMD,
-      execFileSync('project-tool', [], { encoding: 'utf8' }).trim(),
-    ])]);
-    await import(${JSON.stringify(new URL('../helpers/fixture-diagnostics.mjs', import.meta.url).href)});
-    setInterval(() => {}, 1000);
-  `);
-  return dir;
-}
-const local = checkout("local's HUD 中文"), foreign = checkout('foreign');
-const wrapper = (dir = local) => path.join(dir, 'bin/codex-hud');
-function run(args, expected = 0, overrides = {}) {
-  const result = spawnSync(wrapper(), args, {
-    ...opts, env: { ...env, PATH: callerTools + ':' + env.PATH,
-      CODEX_HUD_NOTIFY_CMD: 'caller-secret', CODEX_HUD_HEIGHT: '9', ...overrides }, timeout: 30000,
-  });
-  const output = result.stdout + result.stderr;
-  assert.equal(result.status, expected, args.join(' ') + '\n' + output);
-  assert.doesNotMatch(output, /caller-secret|project-secret|original-thread|saved-private|caller-private/);
-  return output;
-}
-async function launch(dir, cwd) {
-  const names = () => tmux('list-sessions', '-F', '#{session_name}').split('\n');
-  const before = names();
-  const child = spawn(wrapper(dir), ['--new-session'], {
-    cwd, env: { ...env, PATH: projectTools + ':' + env.PATH, CODEX_HUD_NOTIFY_CMD: 'project-secret' },
-    stdio: ['pipe', 'ignore', 'pipe'],
-  });
-  clients.push(child);
-  let stderr = '';
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  for (let i = 0; i < 250; i++) {
-    const name = names().find(n => !before.includes(n));
-    if (name && option(name, 'diagnostics') && tmux('display-message', '-pt', name + ':', '#{session_attached}') === '1') {
-      const hud = option(name, 'pane'), main = option(name, 'main_pane');
-      return { name, hud, main, mainPid: pid(main), hudPid: pid(hud), command: pane(hud, 'pane_start_command') };
-    }
-    if (child.exitCode !== null) break;
-    await new Promise(resolve => setTimeout(resolve, 40));
-  }
-  assert.fail('HUD failed to start: ' + stderr);
-}
-try {
-  fs.writeFileSync(path.join(tools, 'codex'), '#!/bin/sh\nexec sleep 180\n', { mode: 0o755 });
-  for (const [dir, name] of [[projectTools, 'project'], [callerTools, 'caller'], [tools, 'server']]) {
-    fs.writeFileSync(path.join(dir, 'project-tool'), '#!/bin/sh\necho ' + name + '\n', { mode: 0o755 });
-  }
-  useControlClient(tools);
+await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapshot, launch }) => {
+  const here = dir('here'), there = dir('other 项目');
+  const savedTools = dir("saved-private '路径"), callerTools = dir('caller-private');
+  const foreign = dir('other installation');
+  fs.cpSync(checkout, foreign, { recursive: true, verbatimSymlinks: true });
+  const saved = {
+    ...env, PATH: savedTools + path.delimiter + env.PATH, CODEX_HUD_NOTIFY_CMD: 'printf project-secret',
+    CMUX_SOCKET_CAPABILITY: 'synthetic', CMUX_SOCKET_PASSWORD: 'synthetic', CMUX_SESSION_PLAN: 'synthetic',
+    CODEX_HUD_LABEL: 'project-label', CODEX_HUD_TOOL_DETAILS: 'off', CODEX_HUD_TMUX_STYLE: 'blue-purple',
+    CHOKIDAR_USEPOLLING: 'yes',
+  };
+  const caller = {
+    ...env, PATH: callerTools + path.delimiter + env.PATH, CODEX_HUD_NOTIFY_CMD: 'printf caller-secret',
+    CODEX_HUD_LABEL: 'sensitive-name', CODEX_HUD_TOOL_DETAILS: 'full',
+  };
+  const thread = '019f3333-3333-7333-8333-333333333333';
+  const run = (args, expected = 0) => {
+    const result = spawnSync(path.join(checkout, 'bin/codex-hud'), args, {
+      cwd: here, env: caller, encoding: 'utf8', stdio: 'pipe', timeout: 45_000,
+    });
+    if (result.error) throw result.error;
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, expected, args.join(' ') + '\n' + output);
+    assert.doesNotMatch(output, /caller-secret|project-secret|saved-private|caller-private|sensitive-name|project-label/);
+    assert.ok(!output.includes(thread), 'a reload never prints a private thread ID');
+    return output;
+  };
+  const set = (host, key, value) => tmux('set-option', '-t', host.session, '@codex_hud_' + key, value);
+  const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64');
+  const owner = host => host.diagnostics().pid;
+  const stable = ({ main, diagnostics }) => {
+    const live = diagnostics();
+    return {
+      pane: pane(main, '#{pane_pid}|#{pane_dead}|#{window_panes}|#{@codex_hud_supervisor}|#{@codex_hud_channel}|#{session_attached}'),
+      config: pane(main, '#{@codex_hud_root}|#{@codex_hud_node}|#{@codex_hud_path}|#{@codex_hud_settings}|#{@codex_hud_cwd}'),
+      pid: live.pid, build: live.build.id, thread: live.binding.sessionId,
+    };
+  };
   tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'bootstrap', 'exec sleep 180');
-  for (const args of [['--kill', '--all-dirs'], ['--kill', '--outdated'], ['--toggle-mode', '--dry-run'],
+  for (const args of [['--kill', '--all-dirs'], ['--kill', '--outdated'], ['--panel', '--dry-run'],
     ['--reload', '--all', '--all-dirs'], ['--reload', '--target', 'bootstrap', '--all-dirs']]) run(args, 1);
-
-  const a = await launch(local, here), b = await launch(local, there);
-  tmux('detach-client', '-s', '=' + b.name);
-  // Reinstalling the same code is a no-op. Then change a non-entry module
-  // while leaving the entry untouched and the module timestamp unchanged.
-  const entry = path.join(local, 'dist/index.js');
-  const mtime = fs.statSync(entry).mtimeMs / 1000 + 10;
-  fs.utimesSync(entry, mtime, mtime);
+  const a = await launch({ cwd: here, caller: saved });
+  const b = await launch({ cwd: there, caller: saved });
+  tmux('detach-client', '-s', '=' + b.session);
   const all = ['--reload', '--all-dirs'], filtered = [...all, '--outdated'];
+  const target = host => ['--reload', '--target', host.session];
+
+  // Move one ready prompt to a real, verified rollout before replacing its
+  // observer. Other windows stay on their own independent fresh prompts.
+  const home = path.join(env.HOME, '.codex');
+  const timestamp = new Date().toISOString();
+  writeRolloutFile(home, { sessionId: thread, relativeDir: timestamp.slice(0, 10).replaceAll('-', '/'),
+    timestampLabel: timestamp.slice(0, 10) + 'T00-00-00', records: [
+      canonicalSessionMeta({ id: thread, cwd: here, timestamp }),
+      taskStarted({ timestamp, startedAt: Math.floor(Date.now() / 1000) }),
+    ] });
+  recordTuiStart(home, a.codex.pid, thread);
+  await until(() => snapshot(a.session, 'bound')?.sessionId === thread &&
+    a.diagnostics().binding.sessionId === thread, 'a fresh prompt must become a verified thread');
+
+  // Merely touching the entry point is a no-op. Compile a second build
+  // changing only a non-entry module and restore its original timestamp.
+  const entry = path.join(checkout, 'dist/index.js');
+  const future = new Date(Date.now() + 10_000);
+  fs.utimesSync(entry, future, future);
   assert.match(run([...filtered, '--dry-run']), /0 would reload, 0 failed, 2 skipped/);
-  const module = path.join(local, 'dist/namespace.js');
+  const source = path.join(checkout, 'src/namespace.ts');
+  const module = path.join(checkout, 'dist/namespace.js');
   const original = fs.statSync(module);
-  fs.appendFileSync(module, '// changed build\n');
+  const before = [a, b].map(stable);
+  fs.appendFileSync(source, '\nexport const fixtureRevision = 2;\n');
+  const pending = run([...filtered, '--dry-run']);
+  assert.match(pending, /Build pending/);
+  assert.match(pending, /0 would reload, 0 failed, 2 skipped/);
+  assert.deepEqual([a, b].map(stable), before);
+  assert.equal(fs.readFileSync(module, 'utf8').includes('fixtureRevision'), false);
+  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: checkout, env, stdio: 'pipe', timeout: 30_000 });
   fs.utimesSync(module, original.atime, original.mtime);
-  const c = await launch(local, there), d = await launch(foreign, there);
-  const sessions = [a, b, c, d];
-  const snapshot = () => sessions.map(s => [pid(s.main), pid(s.hud), pane(s.hud, 'pane_start_command'),
-    option(s.name, 'root'), option(s.name, 'height'), option(s.name, 'bound')]);
-  const initial = snapshot();
-  const binding = decode(option(a.name, 'bound'));
-  const inspect = changes => spawnSync(process.execPath, [path.join(local, 'bin/lib/reload-check.mjs'), '--inspect',
-    a.name, a.hud, a.main, a.mainPid, a.hudPid, String(binding.ownerPid),
-    Buffer.from(JSON.stringify({ ...binding, ...changes })).toString('base64'), '0', local, binding.namespace], opts);
-  assert.equal(inspect({ approvalNeeded: true, activeAgentCount: 3, label: 'new label' }).status, 0,
-    'ordinary activity does not change ownership');
-  for (const change of [{ sessionId: 'different' }, { ownerPid: 1 }, { ownerStartedAt: 1 },
-    { tmuxSession: b.name }, { namespace: 'aaaaaaaaaaaaaaaa' }, { codexExited: true }]) {
-    assert.match(inspect(change).stderr, /HUD changed during reload preparation/);
-  }
-  assert.equal(run(['--list']).match(/HUD: outdated/g)?.length, 2, 'the live list agrees with selective reload');
+  const c = await launch({ cwd: there, caller: saved });
+  const d = await launch({ cwd: there, caller: saved, installation: foreign });
+  const e = await launch({ cwd: here, caller: { ...saved, CODEX_HOME: dir('other-account') } });
+  const hosts = [a, b, c, d, e];
+  const state = () => hosts.map(stable);
+  const initial = state();
+  const current = c.diagnostics().build.id;
+  assert.notEqual(a.diagnostics().build.id, current);
+  assert.notEqual(option(a.session, 'namespace'), option(e.session, 'namespace'));
+  assert.equal(run(['--list']).match(/HUD: outdated/g)?.length, 2);
   const preview = run([...filtered, '--dry-run']);
-  assert.match(preview, /main %\d+ \| HUD %\d+ \(\d+ rows\) \| running [a-f0-9]{12} -> disk [a-f0-9]{12}/);
-  assert.match(preview, /replay command .*height preserved .*notifications on/);
-  assert.match(preview, /Node v[\d.]+ \(preflight, unchanged\) \| PATH saved \(saved differs from caller\) \| preferences defaults \+ launch settings/);
-  const targeted = run(['--reload', '--target', a.name, '--dry-run'], 0,
-    { CODEX_HUD_HIDE_TITLES: '1', CODEX_HUD_LABEL: 'sensitive-name' });
-  assert.match(targeted, /rebuild command .*titles visible -> hidden .*height fixed 9/);
-  assert.match(targeted, /PATH caller .*preferences defaults \+ caller settings/);
-  assert.doesNotMatch(targeted, /sensitive-name/);
-  assert.match(preview, /2 would reload, 0 failed, 2 skipped/);
-  for (const s of [a, b]) assert.ok(preview.includes('Would reload ' + s.name + ' (build: outdated)'));
-  assert.ok(preview.includes('Skipped ' + c.name + ' (build: current)'));
-  assert.ok(preview.includes('Skipped ' + d.name));
-  assert.ok(preview.includes(there));
+  assert.match(preview, /main %\d+ \| running [a-f0-9]{12} -> disk [a-f0-9]{12}/);
+  assert.match(preview, /watcher polling .*notifications on .*Node v[\d.]+ \(preflight, unchanged\) \| PATH saved \(saved differs from caller\) \| settings unchanged/);
+  assert.match(preview, /2 would reload, 0 failed, 3 skipped/);
+  for (const host of [a, b]) assert.ok(preview.includes('Would reload ' + host.session + ' (build: outdated)'));
+  assert.ok(preview.includes('Skipped ' + c.session + ' (build: current)'));
+  for (const host of [d, e]) assert.ok(preview.includes('Skipped ' + host.session + ' (foreign checkout or Codex home)'));
+  assert.match(run([...target(a), '--dry-run']), /PATH caller .*settings changed/);
   assert.match(run(['--reload', '--all', '--dry-run']), /1 would reload, 0 failed, 0 skipped/);
-  const source = path.join(local, 'src/index.ts');
-  fs.writeFileSync(source, '// pending');
-  assert.match(run([...filtered, '--dry-run']), /Build pending/);
-  fs.unlinkSync(source);
-  assert.deepEqual(snapshot(), initial, 'preview does not mutate sessions or delegate to a foreign checkout');
+  assert.deepEqual(state(), initial, 'previews do not replace observers or rewrite saved context');
 
-  const moved = directory('after resume');
-  set(b.name, 'cwd', moved);
-  assert.match(run(filtered), /2 succeeded, 0 failed, 2 skipped/);
-  for (const s of [a, b]) {
-    assert.notEqual(pid(s.hud), s.hudPid);
-    assert.equal(pane(s.hud, 'pane_start_command'), s.command);
-    const cwd = s === a ? here : moved;
-    assert.deepEqual(JSON.parse(option(s.name, 'test')), [cwd, cwd, 'project-secret', 'project']);
-    const bound = decode(option(s.name, 'bound'));
-    assert.equal(bound.sessionId, s.name + '-original-thread');
-    assert.equal(bound.ownerPid, decode(option(s.name, 'diagnostics')).pid);
-  }
-  for (const s of [c, d]) assert.equal(pid(s.hud), s.hudPid);
-  const after = snapshot();
-  assert.doesNotMatch(run(['--list']), /HUD: outdated/);
-  assert.match(run(filtered), /0 succeeded, 0 failed, 4 skipped/);
-  assert.deepEqual(snapshot(), after);
-
-  // A batch replay must first cd to the original path, even after /resume.
-  // If it vanished, report the failure before replacing the live HUD.
-  fs.renameSync(there, there + '-gone');
-  assert.match(run([...all, '--dry-run'], 1), /1 would reload, 2 failed, 1 skipped/);
-  fs.renameSync(there + '-gone', there);
-  assert.deepEqual(snapshot(), after);
-
-  const unknown = decode(option(c.name, 'diagnostics'));
-  delete unknown.build.id;
-  set(c.name, 'diagnostics', Buffer.from(JSON.stringify(unknown)).toString('base64'));
-  assert.match(run(['--reload', '--outdated', '--target', c.name]), /build: unknown/);
-  assert.equal(pid(c.hud), c.hudPid);
-  set(c.name, 'namespace', 'aaaaaaaaaaaaaaaa');
-  // A dead renderer has no running build. A filtered command leaves it
-  // alone, while an explicit unfiltered batch can still revive it.
-  tmux('send-keys', '-t', a.hud, 'C-c');
-  for (let i = 0; i < 200 && pane(a.hud, 'pane_dead') !== '1'; i++) {
-    await new Promise(resolve => setTimeout(resolve, 40));
-  }
-  assert.equal(pane(a.hud, 'pane_dead'), '1');
-  assert.match(run(['--reload', '--outdated', '--target', a.name]), /build: unknown/);
-  assert.equal(pane(a.hud, 'pane_dead'), '1');
-  // A stale marker alone must not authorize the foreign renderer.
-  set(d.name, 'root', local);
-  tmux('respawn-pane', '-k', '-t', b.hud, 'exec sleep 180');
-  const userPid = pid(b.hud), previous = pid(a.hud);
-  const partial = run(all, 1);
-  assert.match(partial, /1 succeeded, 2 failed, 1 skipped/);
-  assert.equal(pane(a.hud, 'pane_dead'), '0');
-  assert.notEqual(pid(a.hud), previous);
-  assert.equal(pid(b.hud), userPid, 'do not replace a repurposed pane');
-  assert.equal(pid(c.hud), c.hudPid, 'do not replace another namespace');
-  assert.equal(pid(d.hud), d.hudPid, 'do not replace another installation');
-  for (const s of sessions) assert.equal(pid(s.main), s.mainPid);
-
-  // A pre-isolation supervisor command has no env -u prefix. A batch reuses
-  // that command, so the supervisor must clean the child on every replay.
-  for (const other of [b, c, d]) tmux('kill-session', '-t', other.name);
-  // A legacy worker never recorded its PATH. Neither the server nor caller
-  // environment is evidence of what that worker used.
-  const savedPath = option(a.name, 'path'), unchanged = pid(a.hud);
-  tmux('set-option', '-u', '-t', a.name, '@codex_hud_path');
-  for (const flags of [['--dry-run'], []]) {
-    assert.match(run([...all, ...flags]), /No saved renderer PATH.*--reload --target/);
-    assert.equal(pid(a.hud), unchanged);
-    assert.equal(option(a.name, 'path'), '');
-  }
-  set(a.name, 'path', '/no-such-directory');
-  assert.match(run([...all, '--dry-run'], 1), /Saved PATH cannot resolve tmux/);
-  assert.equal(pid(a.hud), unchanged);
-  set(a.name, 'path', savedPath);
-  for (const key of ['CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PASSWORD', 'CMUX_SESSION_OUTER_ZSH', 'CMUX_SESSION_PLAN']) {
-    tmux('set-environment', '-t', a.name, key, 'synthetic');
-  }
-  const oldRoot = path.join(root, 'old-launcher');
-  fs.symlinkSync(local, oldRoot);
-  async function startLegacy(runtime, entry) {
-    const previous = option(a.name, 'diagnostics');
-    const command = `cd ${here} && exec env CODEX_HUD_MAIN_PANE=${a.main} CODEX_HUD_TMUX_SESSION=${a.name} ${runtime} ${oldRoot}/${entry}`;
-    tmux('respawn-pane', '-k', '-t', a.hud, 'bash', '-c', command);
-    for (let i = 0; i < 150; i++) {
-      if (option(a.name, 'diagnostics') !== previous) return;
-      await new Promise(resolve => setTimeout(resolve, 40));
+  const moved = dir('after resume');
+  set(b, 'cwd', moved);
+  assert.match(run(filtered), /2 succeeded, 0 failed, 3 skipped/);
+  for (const [index, host] of [a, b].entries()) {
+    const cwd = host === a ? here : moved;
+    const observer = host.observer();
+    assert.notEqual(observer.pid, before[index].pid);
+    assert.equal(host.diagnostics().build.id, current);
+    assert.equal(observer.cwd, cwd);
+    assert.equal(observer.CODEX_HUD_CWD, cwd);
+    assert.equal(observer.path, saved.PATH);
+    assert.equal(observer.isolated, true);
+    for (const key of ['CODEX_HUD_LABEL', 'CODEX_HUD_TOOL_DETAILS', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_NOTIFY_CMD']) {
+      assert.equal(observer[key], saved[key]);
     }
-    assert.fail('legacy renderer did not publish new diagnostics');
+    assert.equal(snapshot(host.session, 'bound').sessionId, host === a ? thread : null);
+    host.assertIntact();
   }
-  await startLegacy('bash', 'bin/codex-hud-renderer');
-  const legacyPid = pid(a.hud);
-  const legacyCmd = pane(a.hud, 'pane_start_command');
-  assert.doesNotMatch(legacyCmd, /-u CMUX_/);
-  assert.match(run(all), /1 succeeded, 0 failed/);
-  assert.notEqual(pid(a.hud), legacyPid);
-  assert.equal(pane(a.hud, 'pane_start_command'), legacyCmd);
-  assert.equal(option(a.name, 'isolated'), 'yes');
+  assert.equal(pane(b.main, '#{session_attached}'), '0');
+  assert.deepEqual([c, d, e].map(stable), initial.slice(2));
+  const after = state();
+  assert.doesNotMatch(run(['--list']), /HUD: outdated/);
+  assert.match(run(filtered), /0 succeeded, 0 failed, 5 skipped/);
+  assert.deepEqual(state(), after);
 
-  const start = option(a.name, 'session_start'), beforePrivacy = pid(a.hud);
-  tmux('set-option', '-u', '-t', a.name, '@codex_hud_session_start');
-  for (const flags of [[], ['--dry-run']]) {
-    const refusal = run(['--reload', '--target', a.name, ...flags], 1, { CODEX_HUD_HIDE_TITLES: '1' });
-    assert.match(refusal, /Cannot change title privacy/);
-    assert.equal(pid(a.hud), beforePrivacy);
-    assert.equal(option(a.name, 'hide_titles'), '0');
+  // Do not infer an outdated build from a live observer with no build ID.
+  const shim = path.join(callerTools, 'tmux');
+  const real = path.join(env.PATH.split(path.delimiter)[0], 'tmux');
+  function intercept(script, check) {
+    fs.writeFileSync(shim, '#!/bin/sh\nset -eu\nreal="' + real + '"\n' + script + '\nexec "$real" "$@"\n', { mode: 0o755 });
+    try { return check(); } finally { fs.unlinkSync(shim); }
   }
-  set(a.name, 'session_start', start);
+  // Publish each synthetic option and query it in the same private tmux
+  // command queue, so periodic observer updates cannot race the inspection.
+  function inspect(host, name, value, check) {
+    const original = option(host.session, name);
+    try {
+      return intercept(`if [ "$1" = -u ] && [ "$2" = list-panes ] && [ "$3" = -s ]; then
+        shift
+        exec "$real" -u set-option -t ${host.main} @codex_hud_${name} ${encoded(value)} \\; "$@"
+      fi`, check);
+    } finally { set(host, name, original); }
+  }
+  const unknown = c.diagnostics();
+  delete unknown.build.id;
+  assert.match(inspect(c, 'diagnostics', unknown, () => run([...target(c), '--outdated'])), /build: unknown/);
+  assert.equal(owner(c), unknown.pid);
+  const binding = snapshot(a.session, 'bound');
+  const inspectBinding = (changes, status = 1) => inspect(a, 'bound', { ...binding, ...changes },
+    () => run([...target(a), '--dry-run'], status));
+  assert.match(inspectBinding({ approvalNeeded: true, label: 'new label' }, 0), /Would reload/);
+  for (const change of [{ ownerPid: 1 }, { namespace: 'aaaaaaaaaaaaaaaa' }, { tmuxSession: b.session }]) {
+    assert.match(inspectBinding(change), /Stale HUD binding/);
+  }
+  assert.match(inspectBinding({ sessionId: 'different' }), /published binding does not match/);
+  assert.match(inspectBinding({ ownerStartedAt: 1 }), /process generation changed/);
+  assert.match(inspectBinding({ codexExited: true }), /bound Codex process exited/);
+  assert.deepEqual(state(), after);
 
-  // An even older direct Node command has no such isolation point. It can
-  // only be upgraded by a targeted reload using the saved launch metadata.
-  await startLegacy('node', 'dist/index.js');
-  const directPid = pid(a.hud);
-  assert.equal(option(a.name, 'isolated'), 'no');
-  assert.match(run(all, 1), /Cannot verify the HUD entrypoint/);
-  assert.equal(pid(a.hud), directPid);
-  run(['--reload', '--target', a.name]);
-  assert.equal(option(a.name, 'path'), callerTools + ':' + env.PATH, 'targeted reload updates the saved PATH');
-  assert.equal(JSON.parse(option(a.name, 'test'))[3], 'caller');
-  assert.match(run([...all, '--dry-run']), /PATH saved \(saved matches caller\)/);
-  assert.equal(option(a.name, 'isolated'), 'yes');
-  assert.match(pane(a.hud, 'pane_start_command'), /bin\/codex-hud-renderer/);
-  const peer = await launch(local, here);
-  const [short, tall] = [a, peer].sort((left, right) => left.name < right.name ? -1 : 1);
-  tmux('resize-window', '-t', short.name + ':', '-y', '7');
-  tmux('resize-window', '-t', tall.name + ':', '-y', '40');
-  assert.match(run(['--reload', '--all']), /2 succeeded/);
-  assert.equal(option(short.name, 'base_height'), '5');
-  assert.equal(option(tall.name, 'base_height'), '9', 'the first window cannot clip another session’s fixed height');
-  assert.equal(pane(tall.hud, 'pane_height'), '9');
-  // Reuse the same %ID after external PID checks, immediately before the
-  // server evaluates the final guarded respawn. Never kill this occupant.
-  const realTmux = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim();
-  fs.writeFileSync(path.join(tools, 'tmux'), `#!/bin/sh
-if [ "$1" = if-shell ] && [ "$4" = "${tall.hud}" ]; then
-  case "$6" in *'respawn-pane -k '*)
-    "${realTmux}" respawn-pane -k -t "$4" 'exec sleep 90'
-    "${realTmux}" display-message -pt "$4" '#{pane_pid}' > "$HOME/user-pid" ;;
-  esac
-fi
-exec "${realTmux}" "$@"
-`);
-  assert.match(run(['--reload', '--target', tall.name], 1), /No pane was replaced/);
-  const replacement = fs.readFileSync(path.join(env.HOME, 'user-pid'), 'utf8').trim();
-  assert.equal(pid(tall.hud), replacement);
-  assert.equal(pid(tall.main), tall.mainPid);
-  console.log('test-reload-all-dirs: PASS');
-} finally {
-  spawnSync('tmux', ['kill-server'], opts);
-  for (const client of clients) client.stdin.destroy();
-  fs.rmSync(root, { recursive: true, force: true });
-}
+  // The moved observer no longer needs its original directory. Another
+  // observer still does. A failure must leave it alive and let later work run.
+  const old = hosts.map(owner);
+  fs.renameSync(there, there + '-gone');
+  try {
+    const dry = run([...all, '--dry-run'], 1);
+    assert.ok(dry.includes('Missing saved working directory: ' + there));
+    assert.match(dry, /2 would reload, 1 failed, 2 skipped/);
+    assert.deepEqual(state(), after);
+    assert.match(run(all, 1), /2 succeeded, 1 failed, 2 skipped/);
+  } finally {
+    fs.renameSync(there + '-gone', there);
+  }
+  assert.notEqual(owner(a), old[0]);
+  assert.notEqual(owner(b), old[1]);
+  assert.deepEqual([c, d, e].map(stable), initial.slice(2));
+  assert.equal(b.observer().cwd, moved);
+  assert.equal(a.diagnostics().binding.sessionId, thread);
+  for (const host of hosts) host.assertIntact();
+
+  // Missing launch metadata cannot be replaced by defaults from either
+  // the caller or the tmux server. A targeted reload can supply a new PATH.
+  const previous = hosts.map(owner);
+  set(a, 'path', '');
+  set(b, 'path', '/no-such-directory');
+  set(c, 'session_start', '');
+  set(d, 'root', checkout);
+  for (const flags of [['--dry-run'], []]) {
+    const output = run([...all, ...flags], 1);
+    assert.match(output, /No saved observer PATH.*--reload --target/);
+    assert.match(output, /Saved PATH cannot resolve tmux/);
+    assert.match(output, /Missing saved start time/);
+    assert.match(output, /Observer checkout mismatch/);
+    assert.match(output, /4 failed, 1 skipped/);
+    assert.deepEqual(hosts.map(owner), previous);
+    assert.equal(option(a.session, 'path'), '');
+  }
+  assert.match(run(target(a)), /Reloaded observer/);
+  assert.notEqual(owner(a), previous[0]);
+  assert.equal(option(a.session, 'path'), caller.PATH);
+  assert.equal(a.observer().path, caller.PATH);
+  assert.equal(a.observer().CODEX_HUD_NOTIFY_CMD, caller.CODEX_HUD_NOTIFY_CMD);
+  assert.equal(a.observer().isolated, true);
+  assert.equal(snapshot(a.session, 'settings').CHOKIDAR_USEPOLLING, '1');
+  assert.equal(a.diagnostics().binding.sessionId, thread);
+  for (const host of hosts) host.assertIntact();
+
+  // Race the final compare-and-set, after the external owner checks passed.
+  // A replacement keeps the pane ID but must never receive a reload.
+  const settings = option(a.session, 'settings');
+  const raced = intercept(`if [ "$1" = -u ] && [ "$2" = source-file ] && [ "$3" = - ]; then
+    "$real" respawn-pane -k -t ${a.main} 'exec sleep 90'
+    "$real" display-message -pt ${a.main} '#{pane_pid}' > "$HOME/replacement"
+  fi`, () => run(target(a), 1));
+  assert.match(raced, /Pane changed while saving HUD settings/);
+  const pid = fs.readFileSync(path.join(env.HOME, 'replacement'), 'utf8').trim();
+  assert.equal(pane(a.main, '#{pane_pid}|#{pane_dead}'), pid + '|0');
+  assert.equal(option(a.session, 'settings'), settings);
+  for (const host of [b, c, d, e]) host.assertIntact();
+});
+console.log('test-reload-all-dirs: PASS');

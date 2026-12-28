@@ -1,90 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export HUD_TEST_REAL_NODE="$(command -v node)"
+source "$(dirname "${BASH_SOURCE[0]}")/fake-tmux/fixture.sh"
+TEST_TMP_DIR="$TEST_ROOT"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FAKE_TMUX_DIR="$SCRIPT_DIR/fake-tmux"
-TEST_TMP_DIR="$(mktemp -d)"
-FAKE_BIN_DIR="$TEST_TMP_DIR/bin"
-TMUX_LOG_FILE="$TEST_TMP_DIR/tmux.log"
-
-cleanup() {
-  rm -rf "$TEST_TMP_DIR"
-}
-trap cleanup EXIT
-
-mkdir -p "$FAKE_BIN_DIR"
-
-cat > "$FAKE_BIN_DIR/codex" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/cmux-codex-shim" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/cmux-codex-wrapper" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/cmux" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/node" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == */dist/namespace.js ]]; then exec "$HUD_TEST_REAL_NODE" "$@"; fi
-if [[ "${1:-}" == "--version" ]]; then
-  echo "v20.19.0"
-fi
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/npm" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/tput" <<'FAKE'
-#!/usr/bin/env bash
-case "${1:-}" in
-  lines) echo "24" ;;
-  cols) echo "80" ;;
-  *) echo "0" ;;
-esac
-FAKE
-
-chmod +x \
-  "$FAKE_BIN_DIR/codex" \
-  "$FAKE_BIN_DIR/cmux-codex-shim" \
-  "$FAKE_BIN_DIR/cmux-codex-wrapper" \
-  "$FAKE_BIN_DIR/cmux" \
-  "$FAKE_BIN_DIR/node" \
-  "$FAKE_BIN_DIR/npm" \
-  "$FAKE_BIN_DIR/tput"
-
-# Keep the fixture independent from any real cmux/tmux session running the tests.
-unset TMUX TMUX_PANE
-while IFS= read -r name; do
-  unset "$name"
-done < <(env | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort -u)
-
-export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
-export TMUX_LOG_FILE
-export TMUX_MAIN_PANE_ID="%1"
-export TMUX_PANE_ID="%2"
-export TMUX_PANES=$'%1\n%2'
-export TMUX_SPLIT_PANE_ID="%2"
-export TMUX_PANE_WIDTH="120"
-export TMUX_PANE_HEIGHT="5"
+for executable in cmux-codex-shim cmux-codex-wrapper cmux; do
+  cp "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/$executable"
+done
 export TMUX_SUPPORTS_NEW_SESSION_ENV="1"
-export CODEX_HUD_HEIGHT="5"
-export CODEX_HUD_HEIGHT_AUTO="0"
 
 export CMUX_WORKSPACE_ID="workspace-current"
 export CMUX_SURFACE_ID="surface-current"
@@ -104,8 +26,17 @@ export CMUX_CODEX_HOOK_ROUTER="$TEST_TMP_DIR/missing-live-router"
 "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_TMP_DIR/wrapper.log" 2>&1
 
 new_session_line=$(grep '^new-session ' "$TMUX_LOG_FILE")
-launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE")
-split_line=$(grep '^split-window ' "$TMUX_LOG_FILE")
+launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 env .* bash -c ' "$TMUX_LOG_FILE")
+observer_env="${launch_line%% bash -c *}"
+foreground="${launch_line#* & cd }"
+foreground="${foreground%% || :*}"
+resume="${launch_line#*; exec }"
+overview=$(grep '^bind-key -T prefix H ' "$TMUX_LOG_FILE")
+current=$(grep '^bind-key -T prefix S ' "$TMUX_LOG_FILE")
+if [[ "$launch_line" != *" bash -c bash "*"/bin/codex-hud-observer"*' & cd '*' || :; exec env '* ]]; then
+  echo "expected a background observer, foreground Codex and shell fallback" >&2
+  exit 1
+fi
 
 for expected in \
   "CMUX_WORKSPACE_ID=workspace-current" \
@@ -152,17 +83,19 @@ if grep '^source-file-stdin:' "$TMUX_LOG_FILE" | grep -Eq 'CMUX_SESSION_(OUTER_Z
 fi
 
 for unset_var in CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_LAUNCH_CREDENTIAL CMUX_TUI_SHELL_STATE CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN; do
-  if [[ "$launch_line" != *"-u $unset_var"* ]]; then
-    echo "expected Codex launch command to unset $unset_var" >&2
-    cat "$TMUX_LOG_FILE" >&2
-    exit 1
-  fi
-  if [[ "$split_line" != *"-u $unset_var"* ]]; then
-    echo "expected HUD pane command to unset $unset_var" >&2
-    cat "$TMUX_LOG_FILE" >&2
-    exit 1
-  fi
+  for command in "$observer_env" "$foreground" "$resume" "$overview" "$current"; do
+    if [[ "$command " != *"-u $unset_var "* ]]; then
+      echo "expected observer, Codex, resumed shell and both panels to unset $unset_var" >&2
+      cat "$TMUX_LOG_FILE" >&2
+      exit 1
+    fi
+  done
 done
+
+if grep -v '^source-file-stdin:' "$TMUX_LOG_FILE" | grep -Eq 'capability-current|password-current|launch-jwt-current|shell-state-current|plan-current'; then
+  echo "raw cmux credentials or bootstrap values leaked into tmux argv" >&2
+  exit 1
+fi
 
 if grep -q '^send-keys ' "$TMUX_LOG_FILE"; then
   echo "expected Codex launch not to be injected with send-keys" >&2
@@ -189,7 +122,7 @@ export TMUX_SUPPORTS_NEW_SESSION_ENV="0"
 "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_TMP_DIR/wrapper-legacy-tmux.log" 2>&1
 
 new_session_line=$(grep '^new-session ' "$TMUX_LOG_FILE")
-launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE")
+launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 env .* bash -c ' "$TMUX_LOG_FILE")
 
 if [[ "$new_session_line" == *"-e CMUX_"* ]]; then
   echo "expected legacy tmux fallback not to use new-session -e" >&2
@@ -237,7 +170,7 @@ fi
 
 set_env_line_number=$(grep -n '^set-environment ' "$TMUX_LOG_FILE" | tail -n1 | cut -d: -f1)
 respawn_line_number=$(grep -n '^respawn-pane -k -t %1$' "$TMUX_LOG_FILE" | cut -d: -f1)
-launch_line_number=$(grep -n '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE" | cut -d: -f1)
+launch_line_number=$(grep -n '^attach-session .*; respawn-pane -k -t %1 env .* bash -c ' "$TMUX_LOG_FILE" | cut -d: -f1)
 if (( set_env_line_number >= respawn_line_number || respawn_line_number >= launch_line_number )); then
   echo "expected legacy tmux environment, respawn, and Codex launch in that order" >&2
   cat "$TMUX_LOG_FILE" >&2
@@ -272,7 +205,7 @@ unset CMUX_LIVE_TMUX_CONTEXT_REAL_CLI
 "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_TMP_DIR/wrapper-inject-router.log" 2>&1
 
 new_session_line=$(grep '^new-session ' "$TMUX_LOG_FILE")
-launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE")
+launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 env .* bash -c ' "$TMUX_LOG_FILE")
 for expected in \
   "CMUX_BUNDLED_CLI_PATH=$fake_live_router" \
   "CMUX_LIVE_TMUX_CONTEXT_REAL_CLI=$FAKE_BIN_DIR/cmux" \
@@ -299,7 +232,7 @@ export CMUX_CODEX_WRAPPER_SHIM="$TEST_TMP_DIR/missing-cmux-codex-shim"
 export CMUX_BUNDLED_CLI_PATH="$FAKE_BIN_DIR/cmux"
 "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_TMP_DIR/wrapper-stale-shim.log" 2>&1
 
-launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE")
+launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 env .* bash -c ' "$TMUX_LOG_FILE")
 if [[ "$launch_line" != *"$FAKE_BIN_DIR/cmux-codex-wrapper"* ]]; then
   echo "expected a stale cmux shim to fall back to the stable cmux-codex-wrapper" >&2
   cat "$TMUX_LOG_FILE" >&2
@@ -328,7 +261,7 @@ fi
 export CMUX_CODEX_HOOKS_DISABLED="1"
 export CMUX_CODEX_WRAPPER_SHIM="$FAKE_BIN_DIR/cmux-codex-shim"
 "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_TMP_DIR/wrapper-hooks-disabled.log" 2>&1
-launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$TMUX_LOG_FILE")
+launch_line=$(grep '^attach-session .*; respawn-pane -k -t %1 env .* bash -c ' "$TMUX_LOG_FILE")
 if [[ "$launch_line" != *"$FAKE_BIN_DIR/codex"* || \
       "$launch_line" == *"cmux-codex-shim"* || \
       "$launch_line" == *"cmux-codex-wrapper"* ]]; then

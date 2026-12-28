@@ -1,5 +1,6 @@
+import type { PanelTab } from '../render/panel-chrome.js';
 /** One complete SGR mouse report from the terminal decoder. */
-export type MouseControl = 'view' | 'help' | 'attention' | { historyIndex: number } |
+export type MouseControl = 'view' | 'help' | 'close' | PanelTab | { historyIndex: number } |
   { id: string; tmuxSession?: string; tmuxPane?: string };
 type HitTest = (column: number, row: number) => MouseControl | null;
 

@@ -1,270 +1,129 @@
 #!/usr/bin/env bash
-set -e
+set -eu
 
+[[ "$1" != -u ]] || shift
 cmd="$1"
-shift || true
+shift
+printf '%s %s\n' "$cmd" "$*" >> "$TMUX_LOG_FILE"
 
-append_log() {
-  if [[ -n "${TMUX_LOG_FILE:-}" ]]; then
-    echo "$1" >> "${TMUX_LOG_FILE}"
-  fi
-}
-
-extract_target() {
-  local args=("$@")
-  local idx=0
-  while [[ $idx -lt ${#args[@]} ]]; do
-    if [[ "${args[$idx]}" == "-t" ]]; then
-      local next_idx=$((idx + 1))
-      if [[ $next_idx -lt ${#args[@]} ]]; then
-        echo "${args[$next_idx]}"
-        return 0
-      fi
-    fi
-    idx=$((idx + 1))
+target() {
+  while (( $# )); do
+    if [[ "$1" == -t ]]; then printf '%s' "$2"; return; fi
+    shift
   done
-  echo ""
 }
 
 case "$cmd" in
   list-commands)
-    if [[ "${TMUX_SUPPORTS_NEW_SESSION_ENV:-1}" == "1" ]]; then
-      echo "new-session (new) [-AdDEPX] [-c start-directory] [-e environment] [-F format] [-f flags] [-n window-name] [-s session-name] [-t target-session] [-x width] [-y height] [shell-command]"
-    else
-      echo "new-session (new) [-AdDEPX] [-c start-directory] [-F format] [-n window-name] [-s session-name] [-t target-session] [-x width] [-y height] [shell-command]"
-    fi
+    flags=''
+    [[ "${TMUX_SUPPORTS_NEW_SESSION_ENV:-1}" == 0 ]] || flags='[-e environment]'
+    echo "new-session (new) [-AdDEPX] [-c start-directory] $flags [-s session-name] [shell-command]"
     ;;
   show-option)
-    opt="${@: -1}"
-    case "$opt" in
-      @codex_hud_pane)
-        echo "${TMUX_PANE_ID:-}"
-        ;;
-      @codex_hud_root)
-        echo "${TMUX_HUD_ROOT:-}"
-        ;;
-      @codex_hud_base_height)
-        echo "${TMUX_BASE_HEIGHT:-}"
-        ;;
-      @codex_hud_height)
-        echo "${TMUX_HEIGHT:-}"
-        ;;
-      @codex_hud_auto)
-        echo "${TMUX_AUTO:-}"
-        ;;
-      @codex_hud_height_adaptive)
-        echo "${TMUX_ADAPTIVE:-}"
-        ;;
-      @codex_hud_height_max)
-        echo "${TMUX_HEIGHT_MAX:-}"
-        ;;
-      @codex_hud_height_min)
-        echo "${TMUX_HEIGHT_MIN:-}"
-        ;;
-      @codex_hud_main_pane)
-        echo "${TMUX_STORED_MAIN_PANE:-${TMUX_MAIN_PANE_ID:-}}"
-        ;;
-      @codex_hud_focus_main)
-        echo "${TMUX_FOCUS_MAIN:-}"
-        ;;
-      @codex_hud_cwd)
-        echo "${TMUX_STORED_CWD:-${TMUX_SHOW_OPTION_DEFAULT:-}}"
-        ;;
-      @codex_hud_session_start)
-        echo "${TMUX_STORED_SESSION_START:-${TMUX_SHOW_OPTION_DEFAULT:-}}"
-        ;;
-      @codex_hud_toggle_key)
-        echo "${TMUX_STORED_TOGGLE_KEY:-${TMUX_SHOW_OPTION_DEFAULT:-}}"
-        ;;
-      @codex_hud_fit_height)
-        echo "${TMUX_FIT_HEIGHT:-}"
-        ;;
-      @codex_hud_manual_height)
-        echo "${TMUX_MANUAL_HEIGHT:-}"
-        ;;
-      *)
-        echo "${TMUX_SHOW_OPTION_DEFAULT:-}"
-        ;;
+    case "${@: -1}" in
+      @codex_hud_main_pane) echo "${TMUX_STORED_MAIN_PANE:-$TMUX_MAIN_PANE_ID}" ;;
+      @codex_hud_pane) echo "${TMUX_STORED_HUD_PANE:-}" ;;
+      @codex_hud_cwd) echo "${TMUX_STORED_CWD:-}" ;;
     esac
     ;;
-  display|display-message)
-    format="${@: -1}"
-    target=$(extract_target "$@")
-    case "$format" in
-      "#{pane_width}")
-        echo "${TMUX_PANE_WIDTH:-}"
-        ;;
-      "#{pane_start_command}")
-        echo "${TMUX_PANE_START_COMMAND:-}"
-        ;;
-      "#{pane_dead}")
-        echo "${TMUX_PANE_DEAD:-0}"
-        ;;
-      "#{pane_pid}"|"#{?pane_dead,dead,#{pane_pid}}")
-        echo "${TMUX_PANE_PID:-}"
-        ;;
-      "#{pane_height}")
-        echo "${TMUX_PANE_HEIGHT:-}"
-        ;;
-      "#{window_height}")
-        echo "${TMUX_WINDOW_HEIGHT:-}"
-        ;;
-      "#{pane_in_mode}")
-        if [[ -n "${TMUX_MAIN_PANE_ID:-}" && "$target" == "${TMUX_MAIN_PANE_ID}" ]]; then
-          echo "${TMUX_MAIN_PANE_IN_MODE:-0}"
-        else
-          echo "${TMUX_PANE_IN_MODE:-0}"
-        fi
-        ;;
-      "#{session_name}")
-        echo "${TMUX_SESSION_NAME:-}"
-        ;;
-      "#{session_id}")
-        echo '$0'
-        ;;
-      *)
-        echo "${TMUX_DISPLAY_DEFAULT:-}"
-        ;;
+  display-message)
+    case "${@: -1}" in
+      '#{prefix}') echo "${TMUX_PREFIX:-C-b}" ;;
+      '#{pane_dead}') echo "${TMUX_PANE_DEAD:-0}" ;;
+      '#{session_name}') echo "${TMUX_SESSION_NAME:-}" ;;
+      *'#{@codex_hud_layout}'*'#{?@codex_hud_channel,1,0}'*) echo "${TMUX_PANEL_READY:-0}" ;;
     esac
+    ;;
+  list-clients)
+    printf '%s\n' "${TMUX_CLIENTS:-}"
     ;;
   list-panes)
-    append_log "list-panes $*"
-    if [[ "${@: -1}" == '#{pane_id}|#{pane_pid}|#{@codex_hud_supervisor}|'* ]]; then
-      owner="${TMUX_PANE_ID:-%2}|${TMUX_STORED_MAIN_PANE:-${TMUX_MAIN_PANE_ID:-%1}}|\$0"
-      policy="${TMUX_BASE_HEIGHT:-}|${TMUX_HEIGHT:-}|${TMUX_AUTO:-}|${TMUX_ADAPTIVE:-}|${TMUX_HEIGHT_MAX:-}|${TMUX_HEIGHT_MIN:-}|${TMUX_FIT_HEIGHT:-}|${TMUX_MANUAL_HEIGHT:-}"
-      rows=${TMUX_WINDOW_HEIGHT:-24}
-      current=${TMUX_PANE_HEIGHT:-5}
-      if (( current > rows - 2 )); then current=$((rows - 2)); fi
-      printf '%s\n' "${TMUX_MAIN_PANE_ID:-%1}|100||$((rows-current-1))|$rows|${TMUX_PANE_WIDTH:-80}|${TMUX_MAIN_PANE_IN_MODE:-0}|0|@0|0|0|$owner|$policy|"
-      printf '%s\n' "${TMUX_PANE_ID:-%2}|101||$current|$rows|${TMUX_PANE_WIDTH:-80}|0|0|@0|$((rows-current))|0|$owner|$policy|"
-    elif [[ -n "${TMUX_PANES:-}" ]]; then
-      printf "%b\n" "${TMUX_PANES}"
-    elif [[ -n "${TMUX_MAIN_PANE_ID:-}" || -n "${TMUX_PANE_ID:-}" ]]; then
-      printf "%s\n" "${TMUX_MAIN_PANE_ID:-%1}" "${TMUX_PANE_ID:-%2}"
-    fi
+    case "${@: -1}" in
+      '#{pane_id}') printf '%s\n' "${TMUX_PANES:-$TMUX_MAIN_PANE_ID}" ;;
+      '#{session_name}'$'\t''#{session_id}'$'\t''#{pane_id}'*)
+        # Reconstruct the option values the wrapper actually registered
+        # before calling observer/control.js init. No observer is running yet.
+        session=$(target "$@")
+        session="${session#=}"
+        awk -v session="${session%:}" -v pane="$TMUX_MAIN_PANE_ID" '
+          /^@codex_hud_/ {
+            eq = index($0, "=")
+            options[substr($0, 1, eq-1)] = substr($0, eq+1)
+          }
+          END {
+            OFS = "\t"
+            print session, "$0", pane, 100, 0, options["@codex_hud_main_pane"],
+              options["@codex_hud_layout"], options["@codex_hud_pane"], options["@codex_hud_root"],
+              options["@codex_hud_namespace"], "", "", "", "", "", options["@codex_hud_provider"],
+              options["@codex_hud_session_start"]
+          }
+        ' "$TMUX_LOG_FILE"
+        ;;
+      *) exit 1 ;;
+    esac
     ;;
   list-sessions)
-    append_log "list-sessions $*"
     if [[ "${@: -1}" == *'#{session_created}|#{session_id}|#{session_attached}|#{@codex_hud_attach_owner}|#{session_name}|#{@codex_hud_namespace}|#{@codex_hud_cwd}'* ]]; then
-      if [[ -n "${TMUX_SESSION_ROWS:-}" ]]; then
-        printf '%s\n' "$TMUX_SESSION_ROWS"
-      elif [[ -n "${TMUX_SESSION_LIST:-}" ]]; then
+      if [[ -n "${TMUX_SESSION_LIST:-}" ]]; then
         index=0
         while IFS= read -r name; do
           printf '%s|$%s|0||%s||%s\n' "$index" "$index" "$name" "${TMUX_STORED_CWD:-}"
           index=$((index + 1))
-        done < <(printf '%b\n' "$TMUX_SESSION_LIST")
+        done <<< "$TMUX_SESSION_LIST"
       fi
-    elif [[ -n "${TMUX_SESSION_LIST:-}" ]]; then
-      printf "%b\n" "${TMUX_SESSION_LIST}"
+    else
+      printf '%s\n' "${TMUX_SESSION_LIST:-}"
     fi
     ;;
   if-shell)
-    append_log "if-shell $*"
-    if [[ "${5:-}" == *'; respawn-pane '* ]]; then
-      respawn="respawn-pane ${5#*; respawn-pane }"
-      if [[ "$respawn" == *' bash -c '* ]]; then
-        source "$TMUX_HUD_ROOT/bin/lib/tmux-session.sh"
-        respawn="${respawn%% bash -c *} bash -c $(hud_command_text "${respawn#* bash -c }")"
-      fi
-      append_log "$respawn"
-    fi
-    if [[ "${@: -1}" == *'display-message -p claimed'* ]]; then
-      echo claimed
-    fi
+    if [[ "${@: -1}" == *'display-message -p claimed'* ]]; then echo claimed; fi
     ;;
-  split-window)
-    append_log "split-window $*"
-    echo "${TMUX_SPLIT_PANE_ID:-${TMUX_PANE_ID:-%2}}"
-    ;;
-  set-option)
-    append_log "set-option $*"
-    opt="${@: -2:1}"
-    val="${@: -1}"
-    if [[ -n "${TMUX_LOG_FILE:-}" ]]; then
-      echo "${opt}=${val}" >> "${TMUX_LOG_FILE}"
+  set-option|set-window-option)
+    prefix=''
+    if [[ "$cmd" == set-window-option ]]; then
+      if [[ "${TMUX_REJECT_TARGET_0:-0}" == 1 && "$(target "$@")" == *:0 ]]; then exit 1; fi
+      prefix='window:'
     fi
-    ;;
-  set-window-option)
-    target=$(extract_target "$@")
-    if [[ "${TMUX_REJECT_TARGET_0:-0}" == "1" && "$target" == *:0 ]]; then
-      echo "no such window: ${target}" >&2
-      exit 1
-    fi
-
-    append_log "set-window-option $*"
-    if [[ -n "${TMUX_LOG_FILE:-}" ]]; then
-      opt="${@: -2:1}"
-      val="${@: -1}"
-      echo "window:${opt}=${val}" >> "${TMUX_LOG_FILE}"
-    fi
-    ;;
-  resize-pane)
-    append_log "resize-pane $*"
-    while [[ "${1:-}" != "" ]]; do
-      if [[ "$1" == "-y" ]]; then
-        shift
-        if [[ -n "${TMUX_LOG_FILE:-}" ]]; then
-          echo "resize=${1}" >> "${TMUX_LOG_FILE}"
-        fi
-        break
-      fi
-      shift
-    done
-    ;;
-  set-hook)
-    append_log "$cmd $*"
-    if [[ "${TMUX_FAIL_SET_HOOK:-0}" == "1" ]]; then
-      echo "set-hook failed" >&2
-      exit 1
-    fi
+    printf '%s%s=%s\n' "$prefix" "${@: -2:1}" "${@: -1}" >> "$TMUX_LOG_FILE"
     ;;
   bind-key)
-    append_log "$cmd $*"
-    if [[ "${TMUX_FAIL_BIND_KEY:-0}" == "1" ]]; then
-      echo "bind-key failed" >&2
-      exit 1
-    fi
+    [[ "${TMUX_FAIL_BIND_KEY:-0}" != 1 ]] || exit 1
+    # list-keys normalizes quotes. A newly installed binding takes precedence
+    # over the initial key table when the launcher verifies what is active.
+    printf 'bind-key %s %s %s %s %s "%s" "%s" "%s"\n' "$@" >> "$TMUX_LOG_FILE.keys"
     ;;
   list-keys)
-    append_log "$cmd $*"
     [[ "${TMUX_FAIL_LIST_KEYS:-0}" != 1 ]] || exit 1
-    [[ "$*" == '-T prefix' ]] || exit 0
-    if [[ -n "${TMUX_LIST_KEYS_OUTPUT:-}" ]]; then
-      printf '%s\n' "${TMUX_LIST_KEYS_OUTPUT}"
-      exit 0
-    fi
-    exit 0
-    ;;
-  unbind-key)
-    append_log "$cmd $*"
+    [[ "$*" == '-T prefix' ]] || exit 1
+    if [[ -f "$TMUX_LOG_FILE.keys" ]]; then cat "$TMUX_LOG_FILE.keys"; fi
+    printf '%s\n' "${TMUX_LIST_KEYS_OUTPUT:-}"
     ;;
   show-environment)
-    append_log "$cmd $*"
-    if [[ "${1:-}" == "-g" && -n "${TMUX_GLOBAL_ENV:-}" ]]; then
-      printf '%b\n' "${TMUX_GLOBAL_ENV}"
-    fi
+    if [[ "$1" == -g && -n "${TMUX_GLOBAL_ENV:-}" ]]; then printf '%s\n' "$TMUX_GLOBAL_ENV"; fi
     ;;
   source-file)
-    append_log "$cmd $*"
-    if [[ "${1:-}" == "-" ]]; then
-      while IFS= read -r line; do
-        append_log "source-file-stdin: $line"
+    [[ "$1" == - ]] || exit 1
+    has_guard=0
+    has_settings=0
+    while IFS= read -r line; do
+      printf 'source-file-stdin: %s\n' "$line" >> "$TMUX_LOG_FILE"
+      case "$line" in
+        "if-shell -F -t $TMUX_MAIN_PANE_ID "*) has_guard=1 ;;
+        "set-option -t $TMUX_MAIN_PANE_ID @codex_hud_settings "*) has_settings=1 ;;
+        'display-message -p applied')
+          if (( has_guard && has_settings )); then echo applied; fi ;;
+      esac
+    done
+    ;;
+  attach-session)
+    # Preserve the exact bash program as one argument even with embedded newlines.
+    if [[ -n "${TMUX_PANE_SCRIPT:-}" ]]; then
+      while (( $# >= 3 )); do
+        if [[ "$1" == bash && "$2" == -c ]]; then printf '%s' "$3" > "$TMUX_PANE_SCRIPT"; break; fi
+        shift
       done
     fi
     ;;
-  new-session|send-keys|select-pane|attach-session|kill-session)
-    append_log "$cmd $*"
-    ;;
-  has-session)
-    append_log "has-session $*"
-    if [[ "${TMUX_HAS_SESSION:-0}" == "1" ]]; then
-      exit 0
-    fi
-    exit 1
-    ;;
-  *)
-    append_log "$cmd $*"
-    exit 0
-    ;;
+  new-session|show-options|set-environment|respawn-pane|select-window|unbind-key|run-shell) ;;
+  *) echo "Unexpected tmux command: $cmd" >&2; exit 1 ;;
 esac

@@ -8,15 +8,17 @@ import { bindingIssues } from './diagnostics-contract.js';
 const exec = promisify(execFile);
 type Data = Record<string, unknown>;
 type Issue = { code: string; message: string; tmuxSession?: string; pane?: string };
-type Pane = { pid: number; dead: boolean };
+type Pane = { pid: number; dead: boolean; supervisor: number };
 type Observation = { tmuxSession: string; pane: string; diagnosticsStatus: string; buildStatus: string };
 export interface Registration {
   session: string;
   checkout: string;
   namespace: string;
-  hud: string;
+  native: boolean;
+  companion: string;
   main: string;
-  bound: string;
+  publisher: string;
+  bound: Data | null;
   runtime: Data | null;
   panes: Map<string, Pane>;
 }
@@ -51,11 +53,14 @@ function codexAvailable(root: string): boolean {
 
 // Only the tmux server being checked defines the set of panes. Other sockets
 // may be running the same checkout, with exactly the same pane IDs.
-function rendererInventory(table: string, sessions: Registration[]) {
+function publisherTree(table: string, sessions: Registration[]) {
   const parents = new Map<number, number>();
-  const renderers = new Map<number, string>();
+  const commands = new Map<number, RegExpExecArray>();
+  const publishers = new Map<number, { checkout: string; observer: boolean }>();
   const panes = new Map<number, string>();
+  const nativeMains = new Set<string>();
   for (const session of sessions) {
+    if (session.native) nativeMains.add(session.main);
     for (const [id, pane] of session.panes) if (!pane.dead && pane.pid) panes.set(pane.pid, id);
   }
   for (const row of table.split('\n')) {
@@ -63,53 +68,105 @@ function rendererInventory(table: string, sessions: Registration[]) {
     if (!match) continue;
     const pid = Number(match[1]);
     parents.set(pid, Number(match[2]));
-    // Match the actual renderer argv. A prompt or shell mentioning index.js
+    // Match the actual publisher argv. A prompt or shell mentioning index.js
     // is not evidence. Never copy command lines into diagnostic output.
     const argv = match[3].startsWith(process.execPath + ' ') ? 'node' + match[3].slice(process.execPath.length) : match[3];
     // Support Node executables installed under paths with spaces (e.g. macOS Application Support/fnm).
-    const entry = /^(?:\/.+\/)?node(?:js)?\s+(\/.+)\/dist\/index\.js$/.exec(argv);
-    if (entry) renderers.set(pid, entry[1]);
+    const entry = /^((?:\/.+\/)?node(?:js)?)\s+(\/.+)\/dist\/index\.js( --observe)?$/.exec(argv);
+    if (entry) commands.set(pid, entry);
   }
-  function paneFor(pid: number) {
+  function paneFor(pid: number, exclude?: number) {
     const seen = new Set<number>();
-    while (pid && !seen.has(pid)) {
+    while (pid && pid !== exclude && !seen.has(pid)) {
       if (panes.has(pid)) return panes.get(pid);
       seen.add(pid);
       pid = parents.get(pid) ?? 0;
     }
   }
   const byPane = new Map<string, Set<string>>();
-  for (const [pid, raw] of renderers) {
+  for (const [pid, [, executable, raw, flag]] of commands) {
     const pane = paneFor(pid);
     // Do not probe arbitrary paths from unrelated command lines. A path
     // mangled by a restricted process listing is not a checkout mismatch.
-    if (!pane || !fs.existsSync(path.join(raw, 'dist', 'index.js'))) {
-      renderers.delete(pid);
-      continue;
-    }
+    if (!pane || (/\s/.test(executable) && !fs.existsSync(executable)) ||
+        !fs.existsSync(path.join(raw, 'dist', 'index.js'))) continue;
+    // Ordinary projects launched by Codex can also run node dist/index.js.
+    if (!flag && nativeMains.has(pane) && !fs.existsSync(path.join(raw, 'bin', 'codex-hud'))) continue;
     const checkout = canonical(raw)!;
-    renderers.set(pid, checkout);
+    publishers.set(pid, { checkout, observer: !!flag });
     const roots = byPane.get(pane) ?? new Set<string>();
     roots.add(checkout);
     byPane.set(pane, roots);
   }
-  return { parents, renderers, paneFor, byPane };
+  return { parents, publishers, paneFor, byPane };
+}
+
+// A single process walk per report covers both the normal observer health
+// check and the stricter deployment checks. Never return process arguments.
+export async function inspectProcesses(sessions: Registration[], strict: boolean) {
+  if (!sessions.length || (!strict && !sessions.some(s => s.native))) {
+    return { ...publisherTree('', sessions), starts: undefined };
+  }
+  const table = await readProcessTable();
+  const pids = new Set<string>();
+  for (const { runtime } of sessions) {
+    if (typeof runtime?.pid === 'number') pids.add(String(runtime.pid));
+    if (!strict) continue;
+    const binding = object(runtime?.binding);
+    const daemon = pidOfProcessUuid(binding.daemonProcessUuid);
+    if (daemon) pids.add(daemon);
+    if (typeof binding.tuiPid === 'number') pids.add(String(binding.tuiPid));
+  }
+  const starts = (await processTableStarts())?.births ?? readProcStartTimes(pids) ?? undefined;
+  return { ...publisherTree(table ?? '', sessions), starts };
+}
+
+type Inventory = Awaited<ReturnType<typeof inspectProcesses>>;
+
+// The observer shares the Codex pane, never its input stream. Verify the
+// whole main -> supervisor -> observer chain, including the process birth,
+// before attributing memory or CPU to a live native HUD.
+export function publisherIssue(session: Registration, pane: Pane, inventory: Inventory) {
+  const { runtime, main, bound } = session;
+  if (!session.native) {
+    if (runtime?.role === 'observer' || (runtime?.parentPid !== undefined &&
+        runtime.pid !== pane.pid && runtime.parentPid !== pane.pid)) return 'pane-changed';
+    return;
+  }
+  if (session.companion || runtime?.role !== 'observer' || runtime.schemaVersion !== 1 ||
+      runtime.namespace !== session.namespace || !pane.pid ||
+      runtime.mainPane !== main || runtime.mainPid !== pane.pid || runtime.parentPid !== pane.supervisor ||
+      !Number.isSafeInteger(pane.supervisor) || pane.supervisor <= 0) return 'pane-changed';
+  const pid = Number(runtime.pid);
+  const publisher = inventory.publishers.get(pid);
+  if (!publisher?.observer || publisher.checkout !== canonical(session.checkout)) {
+    return 'renderer-unverified';
+  }
+  if (inventory.parents.get(pid) !== pane.supervisor || inventory.parents.get(pane.supervisor) !== pane.pid ||
+      inventory.paneFor(pid) !== main) return 'renderer-owner';
+  const binding = object(runtime.binding);
+  if (binding.sessionId && !bound) return 'binding-owner';
+  if (bound) {
+    if (bound.ownerPid !== pid || bound.tmuxSession !== session.session || bound.namespace !== session.namespace ||
+        bound.sessionId !== binding.sessionId) return 'binding-owner';
+    const birth = inventory.starts?.get(String(pid));
+    if (!birth || bound.ownerStartedAt !== birth) return 'binding-generation';
+  }
 }
 
 function checkBinding(
-  session: Registration, runtime: Data, bound: Data | null,
-  inventory: ReturnType<typeof rendererInventory> & { starts?: ReadonlyMap<string, number> },
+  session: Registration, runtime: Data, inventory: Inventory,
   issue: (code: string, message: string) => void,
 ) {
-  const { main } = session;
+  const { main, bound } = session;
   const pid = Number(runtime.pid);
   const binding = object(runtime.binding);
   for (const problem of bindingIssues(session, runtime, bound)) issue(problem.code, problem.message);
   const started = inventory.starts?.get(String(pid));
-  if (started !== undefined && bound?.ownerStartedAt !== undefined && bound.ownerStartedAt !== started) {
+  if (!session.native && started !== undefined && bound?.ownerStartedAt !== undefined && bound.ownerStartedAt !== started) {
     issue('binding-generation', 'The binding was published by another process generation.');
   }
-  for (const key of ['renderer', 'rollout', 'session']) {
+  for (const key of ['renderer', 'observer', 'rollout', 'session']) {
     if (object(object(runtime.collectors)[key]).status === 'error') issue('collector-error', 'Current collector failure in ' + key + '.');
   }
   const access = object(object(runtime.sqlite).access);
@@ -121,12 +178,14 @@ function checkBinding(
   const identities = ['renderer/' + pid];
   if (typeof binding.tuiPid === 'number' && binding.tuiPid > 0) {
     identities.push('client/' + binding.tuiPid);
-    const actual = inventory.paneFor(binding.tuiPid);
+    // A helper under the observer must never be accepted as the Codex client.
+    const actual = inventory.paneFor(binding.tuiPid, session.native ? Number(runtime.parentPid) : undefined);
     if (inventory.parents.size && (!inventory.parents.has(binding.tuiPid) || !actual)) {
       issue('client-unverified', 'Unable to trace the reported Codex client to its main pane.');
     } else if (actual && actual !== main) issue('client-owner', 'The Codex client belongs to another pane.');
     const birth = inventory.starts?.get(String(binding.tuiPid));
-    if (birth !== undefined && typeof binding.tuiStartedAt === 'number' && binding.tuiStartedAt !== birth) {
+    if ((session.native || (birth !== undefined && typeof binding.tuiStartedAt === 'number')) &&
+        (!birth || binding.tuiStartedAt !== birth)) {
       issue('client-generation', 'The registered Codex client PID has been reused.');
     }
   }
@@ -147,7 +206,7 @@ function checkBinding(
 
 export async function checkDeployment(
   root: string, namespace: string, buildPending: boolean,
-  sessions: Registration[], observations: Observation[], errors: string[],
+  sessions: Registration[], observations: Observation[], inventory: Inventory, errors: string[],
 ) {
   const issues: Issue[] = errors.map(message => ({ code: 'environment', message }));
   if (buildPending) issues.push({ code: 'build-pending', message: 'Compiled files do not match this checkout. Run npm run build.' });
@@ -158,17 +217,6 @@ export async function checkDeployment(
     issues.push({ code: 'dependencies', message: 'Could not verify the lockfile or load the HUD dependencies.' });
   }
 
-  const table = sessions.length ? await readProcessTable() : null;
-  const pids = new Set<string>();
-  for (const { runtime } of sessions) {
-    const binding = object(runtime?.binding);
-    const daemon = pidOfProcessUuid(binding.daemonProcessUuid);
-    if (daemon) pids.add(daemon);
-    if (typeof binding.tuiPid === 'number') pids.add(String(binding.tuiPid));
-    if (typeof runtime?.pid === 'number') pids.add(String(runtime.pid));
-  }
-  const starts = (await processTableStarts())?.births ?? readProcStartTimes(pids) ?? undefined;
-  const inventory = { ...rendererInventory(table ?? '', sessions), starts };
   const processScan = inventory.parents.size > 0;
   const liveBySession = new Map(observations.map(item => [item.tmuxSession, item]));
   let checked = 0;
@@ -177,9 +225,8 @@ export async function checkDeployment(
   const verified = new Set<number>();
 
   for (const session of sessions) {
-    const { hud, main, runtime, panes } = session;
+    const { publisher: hud, main, runtime, panes, bound } = session;
     const registered = panes.get(hud);
-    const bound = decodeOption(session.bound);
     const roots = [canonical(session.checkout), canonical(object(runtime?.build).root),
       ...(inventory.byPane.get(hud) ?? [])].filter(Boolean);
     const scopes = [session.namespace, runtime?.namespace, bound?.namespace].filter(Boolean);
@@ -188,7 +235,7 @@ export async function checkDeployment(
       for (const id of panes.keys()) skipped.add(id);
       continue;
     }
-    if (!hud && !main && !session.checkout && !session.namespace && !runtime && !session.bound) continue;
+    if (!session.native && !hud && !main && !session.checkout && !session.namespace && !runtime && !session.bound) continue;
     const issue = (code: string, message: string) =>
       issues.push({ code, message, tmuxSession: session.session, ...(hud ? { pane: hud } : {}) });
     checked++;
@@ -200,11 +247,11 @@ export async function checkDeployment(
       issue('namespace-mismatch', 'Codex data ownership is missing or inconsistent.');
     }
     if (!registered) {
-      issue('hud-missing', 'Registered HUD pane is missing from this session.');
+      issue('hud-missing', 'Registered HUD publisher pane is missing from this session.');
       continue;
     }
-    if (!main || main === hud || !panes.has(main) || panes.get(main)?.dead) {
-      issue('main-pane', 'The registered main pane is missing, dead or identical to its HUD.');
+    if (!main || (!session.native && main === hud) || !panes.has(main) || panes.get(main)?.dead) {
+      issue('main-pane', 'The registered main pane is missing, dead or identical to its companion.');
     }
     const live = liveBySession.get(session.session);
     if (!live || live.pane !== hud || live.diagnosticsStatus !== 'fresh' || !runtime) {
@@ -214,28 +261,28 @@ export async function checkDeployment(
     }
     if (live.buildStatus !== 'current') issue('build-' + live.buildStatus, 'Running build is ' + live.buildStatus + '.');
     const pid = Number(runtime.pid);
-    if (processScan && !inventory.renderers.has(pid)) {
-      issue('renderer-unverified', 'Unable to confirm the Node renderer command and pane for this PID.');
+    if (processScan && inventory.publishers.get(pid)?.observer !== session.native) {
+      issue('renderer-unverified', 'Unable to confirm the HUD publisher command and pane for this PID.');
     } else if (processScan && inventory.paneFor(pid) !== hud) {
       issue('renderer-owner', 'The diagnostic process belongs to another pane.');
     }
     verified.add(pid);
-    const identities = checkBinding(session, runtime, bound, inventory, issue);
+    const identities = checkBinding(session, runtime, inventory, issue);
     for (const identity of identities) {
       const other = claimed.get(identity);
       if (other && other !== hud) issue('identity-conflict', 'A process or connection is already claimed by ' + other + '.');
       claimed.set(identity, hud);
     }
   }
-  for (const [pid, checkout] of inventory.renderers) {
+  for (const [pid, { checkout }] of inventory.publishers) {
     if (checkout !== root || verified.has(pid)) continue;
     const pane = inventory.paneFor(pid);
     if (!pane || skipped.has(pane)) continue;
     const session = sessions.find(item => item.panes.has(pane));
-    issues.push({ code: 'renderer-unregistered', message: 'A renderer has no matching HUD registration.',
+    issues.push({ code: 'renderer-unregistered', message: 'A HUD publisher has no matching registration.',
       tmuxSession: session?.session, pane });
   }
-  if (checked && !processScan) issues.push({ code: 'process-scan-unavailable', message: 'Cannot verify renderer ownership. Check access to ps.' });
+  if (checked && !processScan) issues.push({ code: 'process-scan-unavailable', message: 'Cannot verify HUD ownership. Check access to ps.' });
   if (!checked && !errors.length) issues.push({ code: 'no-huds', message: 'No HUDs to verify for this checkout and Codex data on this tmux server.' });
   return { ok: !issues.length, checked, processScan, issues };
 }

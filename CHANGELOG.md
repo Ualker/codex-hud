@@ -2,6 +2,10 @@
 
 ## 2026-12-28
 
+- Use one native footer and an on-demand panel for managed sessions. Prefix H opens Overview. Prefix S opens Current if available. A click or Enter on the first visible `[me]` row works while other sessions are still loading. The new launcher retires the previous split toggle described below.
+- Reload the observer without restarting Codex. Retain the original thread and draft, preserve an explicit polling choice and skip older split sessions in cross-directory sweeps.
+- 默认使用一个原生底栏，按需打开总览或当前会话。首帧即可点击 `[me]` 或按回车进入当前页。单独重载观察进程时保留主窗格、原线程和轮询选择。下列旧分屏切换方式已退役。
+
 - Switch an existing tmux HUD with `Prefix+N` or `--switch native|classic`. Verify the original client and footer before changing the layout. / 为现有 tmux 会话增加原生底栏热切换，核对客户端和底栏后再切换布局，支持按会话预检和回退。
 
 ## 2026-12-27

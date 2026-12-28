@@ -19,6 +19,7 @@ trap cleanup EXIT
 cat > "$FAKE_BIN_DIR/tmux" <<FAKE
 #!/usr/bin/env bash
 if [[ -n "\${STUB_QUERY_LOG:-}" ]]; then printf 'tmux %s\n' "\${1:-}" >> "\$STUB_QUERY_LOG"; fi
+if [[ "\${1:-}" == -u ]]; then shift; fi
 cmd="\${1:-}"
 shift || true
 case "\$cmd" in
@@ -36,30 +37,21 @@ case "\$cmd" in
     ;;
   list-panes)
     if [[ -n "\${STUB_PANES:-}" ]]; then
-      printf '%s\n' "\$STUB_PANES" |
-        awk -F'|' -v diagnostic="\${STUB_DIAGNOSTICS:-}" 'BEGIN { OFS = "|" }
-          { prefix = \$1 "|" \$2 "|" \$3 "|"; print \$1, \$2, \$3, (\$1 == "%2" ? diagnostic : ""), substr(\$0, length(prefix)+1) }'
+      while IFS='|' read -r pane live pid cwd; do
+        dead=0
+        if [[ "\$live" == dead ]]; then dead=1; fi
+        # Observer control's live inventory. Use a legacy row when a
+        # fixture is testing directory fallback without an observer.
+        printf 'legacy\t\$1\t%s\t%s\t%s\t' "\$pane" "\$pid" "\$dead"
+        printf '\t%.0s' {1..11}
+        printf '\t%s\n' "\$cwd"
+      done <<< "\$STUB_PANES"
     fi
     ;;
 esac
 exit 0
 FAKE
 chmod +x "$FAKE_BIN_DIR/tmux"
-
-# Match a published build only to the renderer below this actual pane.
-cat > "$FAKE_BIN_DIR/ps" <<FAKE
-#!/usr/bin/env bash
-if [[ -n "\${STUB_QUERY_LOG:-}" ]]; then printf 'ps %s\n' "\${1:-}" >> "\$STUB_QUERY_LOG"; fi
-case "\${1:-}" in
-  -axww)
-    if [[ -n "\${STUB_PS_TABLE:-}" ]]; then
-      printf '%s\n' "\$STUB_PS_TABLE"
-    fi
-    ;;
-esac
-exit 0
-FAKE
-chmod +x "$FAKE_BIN_DIR/ps"
 
 export PATH="$FAKE_BIN_DIR:$PATH"
 export HOME="$TEST_HOME"
@@ -140,17 +132,17 @@ codex-hud-api-9f3c1a20-20260812151832-33905|%5|%6|detached" \
 %4|live|4100|/x
 %5|live|4100|/srv/api
 %6|live|4100|/srv/api")"
-assert_contains "$out" "$here_new  /x  [attached]  (newest here" "the newest session of this directory is marked"
-assert_missing "$out" "$here_old  /x  [attached]  (newest" "the older one is not"
-assert_missing "$out" "33905  /srv/api  [detached]  (newest" "another directory's session is not"
+assert_contains "$out" "$here_new  /x  [attached]  HUD: legacy split  (newest here" "the newest session of this directory is marked"
+assert_missing "$out" "$here_old  /x  [attached]  HUD: legacy split  (newest" "the older one is not"
+assert_missing "$out" "33905  /srv/api  [detached]  HUD: legacy split  (newest" "another directory's session is not"
 assert_missing "$out" "codex attach target" "an attached newest session must not be advertised as the automatic target"
 
 # A HUD pane that exited leaves a dead pane behind (remain-on-exit). That is
-# exactly the state where the pane looks frozen and the fix is one command.
+# different from a live observer. Do not advertise live reload for this pane.
 panes_dead="%1|live|4100|$TEST_HOME/Desktop/prj
 %2|dead|4200|$TEST_HOME/Desktop/prj"
 out="$(run_list "codex-hud-prj-2a51592d-20260812135511-57225|%1|%2|attached" "$panes_dead")"
-assert_contains "$out" "HUD: dead (codex-hud --reload)" "a dead HUD pane is named, with the fix"
+assert_contains "$out" "HUD: dead (legacy split)" "the retired split must not offer a destructive reload"
 
 # A working directory containing the field separator must survive intact: the
 # path is the last field, so it is taken as the remainder, not as field three.
@@ -166,39 +158,12 @@ assert_contains "$out" "codex-hud-prj-2a51592d-20260812135511-57225  ?  [attache
   "an unknown directory is marked, not guessed"
 assert_contains "$out" "HUD: missing" "and an unknown HUD pane is reported as such"
 
-# An old process can run the current build. A very recent process can be
-# stale. An older renderer without a content ID cannot be classified.
-session_row="codex-hud-prj-2a51592d-20260812135511-57225|%1|%2|attached"
-panes_live="%1|live|4100|$TEST_HOME/Desktop/prj
-%2|live|4200|$TEST_HOME/Desktop/prj"
-ps_table="4200 1 05-00:00:00 node node $ROOT_DIR/dist/index.js"
-diagnostic() {
-  node --input-type=module -e '
-    import { pathToFileURL } from "node:url";
-    const [root, pid, state] = process.argv.slice(1);
-    const { currentBuildId } = await import(pathToFileURL(root + "/scripts/build-identity.mjs"));
-    const id = state === "current" ? currentBuildId(root) : state === "legacy" ? undefined : "0".repeat(64);
-    console.log(Buffer.from(JSON.stringify({ pid: Number(pid), build: { root, id, mtimeMs: 123 } })).toString("base64"));
-  ' "$ROOT_DIR" "$1" "$2"
-}
-out="$(STUB_DIAGNOSTICS="$(diagnostic 4200 outdated)" STUB_PS_TABLE="${ps_table/05-00:00:00/0:01}" run_list "$session_row" "$panes_live")"
-assert_contains "$out" "HUD: outdated (codex-hud --reload)" "a fresh process with different code is stale"
-for state in current legacy; do
-  out="$(STUB_DIAGNOSTICS="$(diagnostic 4200 "$state")" STUB_PS_TABLE="$ps_table" run_list "$session_row" "$panes_live")"
-  assert_missing "$out" "HUD: outdated" "$state builds are never marked by age"
-done
-
-# A probe that cannot resolve the HUD process stays silent: unmarked means
-# "not known stale", never "verified fresh".
-out="$(STUB_DIAGNOSTICS="$(diagnostic 4200 outdated)" run_list "$session_row" "$panes_live")"
-assert_missing "$out" "HUD: outdated" "an unresolvable probe never marks"
-
-# Every row shares one tmux pane snapshot and one process snapshot.
+# One sessions query and one shared pane inventory. No process-table
+# scan is needed. Observer builds are checked live in test-reload-all-dirs.
 query_log="$TEST_HOME/queries"
 STUB_QUERY_LOG="$query_log" run_list "$sessions" "$panes" >/dev/null
-[[ "$(grep -c '^tmux list-panes$' "$query_log")" == 1 ]]
+[[ "$(grep -c '^tmux -u$' "$query_log")" == 1 ]]
 [[ "$(grep -c '^tmux list-sessions$' "$query_log")" == 1 ]]
-[[ "$(grep -c '^ps ' "$query_log")" == 1 ]]
 
 # Modern sessions carry scope and recency in the inventory, including cwd's
 # literal separator. The most recently created row can sort first by name.
@@ -215,10 +180,4 @@ codex-hud-other|%5|%6|attached|103|\$7|0000000000000000|$PWD" "")
   [[ "$(grep -c '^tmux ' "$query_log")" == 2 ]]
 )
 
-# A shell parent is supported, and unrelated Node/lookalike script names are excluded.
-out="$(STUB_DIAGNOSTICS="$(diagnostic 4202 outdated)" STUB_PS_TABLE="4200 1 05-00:00:00 zsh /bin/zsh
-4201 4200 05-00:00:00 node node $ROOT_DIR/dist/index.js.bak
-4202 4200 05-00:00:00 node node $ROOT_DIR/dist/index.js
-4300 1 00:01 node node $ROOT_DIR/dist/index.js" run_list "$session_row" "$panes_live")"
-assert_contains "$out" "HUD: outdated" "a descendant HUD under a shell remains detectable"
 echo "test-list-sessions: PASS"

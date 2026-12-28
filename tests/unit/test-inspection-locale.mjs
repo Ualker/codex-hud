@@ -90,7 +90,9 @@ assert.doesNotMatch(peer, /local title|local-id|exit 7|turn-3|daemon-connection|
 assert.doesNotMatch(inspect({ ...diagnostics, paneFreshSession: true }), /local title|exit 7|exit 22|审批 2.5s|wait 2.5s/);
 const help = stripAnsi(renderHelp(data, 140, 16).join('\n'));
 assert.match(help, zh ? /b: 返回/ : /b: back/);
-assert.match(help, zh ? /v: 收起/ : /v: fold/);
+const panelHelp = stripAnsi(renderHelp(data, 140, 16, true).join('\n'));
+assert.match(panelHelp, zh ? /Tab \/ Shift\+Tab: 切页签/ : /Tab \/ Shift\+Tab: switch tabs/);
+assert.doesNotMatch(panelHelp, /v: fold|v: 收起|f: all issues/);
 for (const width of [16, 25, 32, 60, 120]) {
   for (const render of [renderInspection, renderHelp]) {
     const lines = render(data, width, 4);

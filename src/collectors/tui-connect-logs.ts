@@ -4,11 +4,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { getCodexHome } from '../utils/codex-path.js';
-import { START_SLACK_MS, STARTUP_WINDOW_MS, type DaemonClient } from './codex-daemon.js';
+import { CONNECT_TOLERANCE_MS, START_SLACK_MS, STARTUP_WINDOW_MS, type DaemonClient } from './codex-daemon.js';
 
 const execute = promisify(execFile);
 const logName = /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.[1-9]\d*\.log$/;
 const connectLine = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{3,9})Z +DEBUG connected app-server platform has_platform_family=(?:true|false) has_platform_os=(?:true|false)(?:\s.*)?\r?$/m;
+const firstFrameLine = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{3,9})Z +INFO tui startup initial frame scheduled duration_ms=(\d+) bootstrap_ms=(\d+) thread_and_widget_ms=\d+ initial_session_ms=\d+ event_stream_ms=\d+\r?$/m;
 const HEADER_BYTES = 64 * 1024;
 
 interface Writer { file: string; dev: bigint; ino: bigint }
@@ -61,7 +62,11 @@ async function writers(dir: string, pids: string[]): Promise<Map<string, Writer 
   return found;
 }
 
-function startupTime(writer: Writer, startMs: number): number | undefined {
+type ResumeFrame = NonNullable<DaemonClient['resumeFrame']>;
+type Stamp = { at: number; frame?: ResumeFrame };
+const utcMs = (match: RegExpExecArray) => Date.parse(match[1] + 'Z') + Number('0.' + match[2]) * 1000;
+
+function startupTime(writer: Writer, startMs: number): Stamp | undefined {
   const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
   const current = openInputSync(writer.file, flags);
   try {
@@ -77,10 +82,22 @@ function startupTime(writer: Writer, startMs: number): number | undefined {
       const bytes = Buffer.allocUnsafe(Math.min(HEADER_BYTES, Number(header.size)));
       const n = readInputSync(fd, bytes, 0);
       const text = bytes.toString('utf8', 0, n);
-      const match = connectLine.exec(text.slice(0, text.lastIndexOf('\n') + 1));
+      const lines = text.slice(0, text.lastIndexOf('\n') + 1);
+      const match = connectLine.exec(lines);
       if (!match) return;
-      const at = Date.parse(match[1] + 'Z') + Number('0.' + match[2]) * 1000;
-      if (at >= startMs && at <= startMs + STARTUP_WINDOW_MS) return at;
+      const at = utcMs(match);
+      if (!(at >= startMs && at <= startMs + STARTUP_WINDOW_MS)) return;
+      const frame = firstFrameLine.exec(lines);
+      if (frame && frame.index > match.index) {
+        const frameAt = utcMs(frame);
+        const startedAt = frameAt - Number(frame[3]);
+        if (frameAt >= at && frameAt <= startMs + STARTUP_WINDOW_MS &&
+            startedAt >= startMs - START_SLACK_MS && startedAt <= at &&
+            Math.abs(startedAt + Number(frame[4]) - at) <= CONNECT_TOLERANCE_MS) {
+          return { at, frame: { startedAt, connectedAt: at, frameAt } };
+        }
+      }
+      return { at };
     } finally {
       if (fd !== current) fs.closeSync(fd);
     }
@@ -91,35 +108,45 @@ function startupTime(writer: Writer, startMs: number): number | undefined {
 
 // A startup stamp belongs to one process generation. Retain it across
 // rotation and daemon replacement. Retry missing or partial headers.
-const cache = new Map<string, { startMs: number; at?: number; retryAt: number }>();
+const cache = new Map<string, { startMs: number; stamp?: Stamp; retryAt: number }>();
 
-export async function readTuiConnectTimes(clients: readonly DaemonClient[]): Promise<Map<string, number>> {
+export async function readTuiConnectTimes(
+  clients: readonly DaemonClient[], frames?: Map<string, ResumeFrame>
+): Promise<Map<string, number>> {
   const result = new Map<string, number>();
   let dir: string;
   try { dir = fs.realpathSync(path.join(getCodexHome(), 'log', 'tui')); }
   catch { return result; }
   const now = Date.now();
-  const missing = clients.filter(({ pid, startMs }) => {
+  const accept = (pid: string, stamp: Stamp) => {
+    result.set(pid, stamp.at);
+    if (stamp.frame) frames?.set(pid, stamp.frame);
+  };
+  const missing = clients.filter(({ pid, startMs, resumeId }) => {
     if (!/^\d+$/.test(pid) || !Number.isFinite(startMs)) return false;
     const saved = cache.get(path.join(dir, pid));
     if (saved?.startMs !== startMs) return true;
-    if (saved.at !== undefined) result.set(pid, saved.at);
-    return saved.at === undefined && now >= saved.retryAt;
+    if (saved.stamp) accept(pid, saved.stamp);
+    // The first frame can be logged seconds after the connect line.
+    const pendingFrame = frames && resumeId === null && !saved.stamp?.frame && now <= startMs + STARTUP_WINDOW_MS;
+    return (!saved.stamp || !!pendingFrame) && now >= saved.retryAt;
   });
   if (!missing.length) return result;
   const open = await writers(dir, missing.map(c => c.pid)).catch(() => null);
   if (open === null) return result;
   for (const { pid, startMs } of missing) {
     const writer = open.get(pid);
-    let at: number | undefined;
+    let stamp: Stamp | undefined;
     if (writer) {
-      try { at = startupTime(writer, startMs); }
+      try { stamp = startupTime(writer, startMs); }
       catch { /* File disappeared or rotated during the probe. */ }
     }
-    if (at !== undefined) result.set(pid, at);
     const key = path.join(dir, pid);
+    const saved = cache.get(key);
+    if (saved?.startMs === startMs && saved.stamp && stamp?.at !== saved.stamp.at) stamp = saved.stamp;
+    if (stamp) accept(pid, stamp);
     if (!cache.has(key) && cache.size >= 256) cache.delete(cache.keys().next().value!);
-    cache.set(key, { startMs, at, retryAt: now + 3000 });
+    cache.set(key, { startMs, stamp, retryAt: now + 3000 });
   }
   return result;
 }

@@ -1,84 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export HUD_TEST_REAL_NODE="$(command -v node)"
+source "$(dirname "${BASH_SOURCE[0]}")/fake-tmux/fixture.sh"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FAKE_TMUX_DIR="$SCRIPT_DIR/fake-tmux"
-FAKE_BIN_DIR="$(mktemp -d)"
+# No assumption about the server's base-index, pane number or terminal size.
+# Legacy split preferences may still be exported by a user's login shell.
+export TMUX_MAIN_PANE_ID="%37"
 
-cleanup() {
-  rm -rf "$FAKE_BIN_DIR"
+run_case() {
+  local cols="$1" rows="$2" provider="$3" log
+  shift 3
+  log="$(mktemp "$TEST_ROOT/launch.XXXXXXXX")"
+  TEST_TERM_COLS="$cols" TEST_TERM_ROWS="$rows" TMUX_LOG_FILE="$log" \
+    "$ROOT_DIR/bin/codex-hud" --new-session "$@" >/dev/null
+
+  if ! grep -Eq "^new-session .* -x $cols -y $rows " "$log" ||
+     ! grep -Fxq '@codex_hud_layout=native' "$log" ||
+     ! grep -Fxq '@codex_hud_main_pane=%37' "$log" ||
+     ! grep -Fxq "@codex_hud_provider=$provider" "$log" ||
+     ! grep -Eq '^source-file-stdin: if-shell -F -t %37 .*#\{pane_pid\},100' "$log" ||
+     ! grep -Eq '^source-file-stdin: set-option -t %37 @codex_hud_settings "[a-zA-Z0-9+/]+=*"$' "$log" ||
+     ! grep -Eq '^attach-session .*; respawn-pane -k -t %37 env .* bash -c bash .*codex-hud-observer.* & cd .*native-codex.sh.*' "$log" ||
+     [[ "$(grep -c 'respawn-pane' "$log")" != 1 ]]; then
+    echo "expected one managed native launch in the full ${cols}x${rows} terminal ($provider)" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  if grep -Eq '(^| )(split-window|set-hook|resize-pane|select-pane|send-keys|history-limit)( |$)|^@codex_hud_(pane|auto|.*height.*)=' "$log"; then
+    echo "new sessions must leave pane geometry, history and input untouched" >&2
+    cat "$log" >&2
+    exit 1
+  fi
 }
-trap cleanup EXIT
 
-cat > "$FAKE_BIN_DIR/codex" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/node" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == */dist/namespace.js ]]; then exec "$HUD_TEST_REAL_NODE" "$@"; fi
-if [[ "${1:-}" == "--version" ]]; then
-  echo "v20.19.0"
-  exit 0
-fi
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/npm" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/tput" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "lines" ]]; then
-  echo "24"
-  exit 0
-fi
-if [[ "${1:-}" == "cols" ]]; then
-  echo "80"
-  exit 0
-fi
-echo "0"
-FAKE
-
-chmod +x "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_BIN_DIR/tput"
-
-export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
-export CODEX_HUD_HEIGHT="5"
-export CODEX_HUD_HEIGHT_AUTO="0"
-
-log_file="$(mktemp "$FAKE_BIN_DIR/tmux.XXXXXXXX")"
-export TMUX_LOG_FILE="$log_file"
-export TMUX_MAIN_PANE_ID="%1"
-export TMUX_PANE_ID="%2"
-export TMUX_PANES=$'%1\n%2'
-export TMUX_SPLIT_PANE_ID="%2"
-export TMUX_BASE_HEIGHT="5"
-export TMUX_HEIGHT="5"
-export TMUX_HEIGHT_MIN="5"
-export TMUX_HEIGHT_MAX="12"
-export TMUX_AUTO="0"
-export TMUX_PANE_WIDTH="120"
-export TMUX_PANE_HEIGHT="5"
-export TMUX_MAIN_PANE_IN_MODE="0"
-export TMUX_REJECT_TARGET_0="1"
-
-"$ROOT_DIR/bin/codex-hud" >"$FAKE_BIN_DIR/wrapper.log" 2>&1
-
-if ! grep -q '^split-window ' "$log_file"; then
-  echo "expected split-window command in fake tmux log" >&2
-  cat "$log_file" >&2
-  exit 1
-fi
-
-if ! grep -q "CODEX_HUD_MAIN_PANE=%1" "$log_file"; then
-  echo "expected HUD command to include CODEX_HUD_MAIN_PANE for pane-bound session resolution" >&2
-  cat "$log_file" >&2
-  exit 1
-fi
+run_case 120 24 shared
+run_case 120 60 embedded --profile local
+run_case 120 120 no-daemon --no-daemon
+run_case 70 60 external --remote unix://
+run_case 50 8 shared
+run_case 50 5 shared
+CODEX_HUD_HEIGHT=7 CODEX_HUD_HEIGHT_AUTO=0 CODEX_HUD_HISTORY_LIMIT=10000 run_case 50 60 shared
+CODEX_HUD_HEIGHT=9 CODEX_HUD_HEIGHT_AUTO=1 CODEX_HUD_HISTORY_LIMIT=99 run_case 120 10 shared
 
 echo "test-wrapper-main-pane-env: PASS"

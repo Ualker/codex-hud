@@ -7,13 +7,12 @@ import WebSocket from 'ws';
 import { getCodexHome } from '../utils/codex-path.js';
 
 const home = getCodexHome();
-const providerKey = 'tui.status_line_provider';
 const serverKey = 'mcp_servers.codex-hud';
-const selection = { server: 'codex-hud', tool: 'statusline' };
+const serverName = 'codex-hud';
 type Layer = {
   name: { type: string; file: string; profile?: string };
   version: string;
-  config: { tui?: { status_line_provider?: unknown }; mcp_servers?: Record<string, unknown> };
+  config: { mcp_servers?: Record<string, unknown> };
 };
 
 // Only one outstanding RPC. Ignore unrelated notifications, never log raw
@@ -21,7 +20,6 @@ type Layer = {
 export class Daemon {
   private id = 0;
   private readonly ws: WebSocket;
-  private refreshed = false;
 
   constructor() {
     const socket = realpathSync(join(home, 'app-server-control/app-server-control.sock'));
@@ -79,20 +77,12 @@ export class Daemon {
     if (result.status !== 'ok') throw new Error('Unable to apply ' + keyPath);
   }
 
-  async checkThread(threadId: string) {
-    const { thread } = await this.request<{ thread: { id: string; status: { type: string; activeFlags?: string[] } } }>(
-      'thread/read', { threadId, includeTurns: false });
-    if (thread.id !== threadId || !['idle', 'active'].includes(thread.status.type) || thread.status.activeFlags?.length) {
-      throw new Error('Thread unavailable or waiting for input');
-    }
-  }
-
   async prepare(threads: string[], socket: string, popup: boolean, node: string,
-    action: 'switch' | 'reload' | 'preview') {
-    if (!threads.length) throw new Error('No verified HUD threads');
+    action: 'launch' | 'reload' | 'preview') {
+    if (!threads.length && action !== 'launch') throw new Error('No verified HUD threads');
     const layer = await this.user();
-    const existing = layer.config.mcp_servers?.[selection.server];
-    if (existing === undefined && action !== 'switch') throw new Error('No managed codex-hud MCP registration to reload');
+    const existing = layer.config.mcp_servers?.[serverName];
+    if (existing === undefined && action !== 'launch') throw new Error('No managed codex-hud MCP registration to reload');
     const server = managedRegistration(node, popup, socket, existing);
     const changed = !isDeepStrictEqual(existing, server);
     const result = { changed, build: providerBuild };
@@ -104,38 +94,16 @@ export class Daemon {
     const probe = async () => {
       for (const threadId of threads) {
         const reply = await this.request<{ contents: { text: string }[] }>('mcpServer/resource/read',
-          { server: selection.server, threadId, uri: 'ui://codex-hud/ready' });
+          { server: serverName, threadId, uri: 'ui://codex-hud/ready' });
         if (reply.contents[0]?.text !== providerBuild) throw new Error('HUD provider still runs a different build');
       }
     };
     if (!changed) {
       try { await probe(); return result; }
-      catch (error) { if (this.refreshed) throw error; }
+      catch { /* A stale stdio child may still be using this registration. */ }
     }
     await this.request('config/mcpServer/reload');
-    this.refreshed = true;
     await probe();
     return result;
-  }
-
-  // The picker persists a global preference even for a single pane. Restore
-  // only that field immediately, respecting concurrent edits and absent keys.
-  async preference() {
-    const value = (await this.user()).config.tui?.status_line_provider ?? null;
-    if (value !== null && value !== 'default' && !isDeepStrictEqual(value, selection)) {
-      throw new Error('Another status line provider is configured');
-    }
-    return value;
-  }
-
-  async restore(previous: unknown, native: boolean) {
-    const current = await this.user();
-    const actual = current.config.tui?.status_line_provider ?? null;
-    if (isDeepStrictEqual(actual, previous)) return;
-    if (!isDeepStrictEqual(actual, native ? selection : 'default')) {
-      throw new Error('Status line preference changed independently, left unchanged');
-    }
-    await this.write(providerKey, previous, current);
-    if (!isDeepStrictEqual(await this.preference(), previous)) throw new Error('Check the saved status line preference');
   }
 }

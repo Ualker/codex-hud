@@ -1,3 +1,5 @@
+import type { Terminal } from '../panel/host.js';
+import { panelChrome, panelKeyBar, type PanelTab } from './panel-chrome.js';
 /**
  * Main renderer module
  * Phase 3: Updated to use new LayoutConfig system
@@ -70,6 +72,7 @@ type OverviewTarget = Pick<SessionOverviewItem, 'id' | 'tmuxSession' | 'tmuxPane
 const paintedOverviewRows = new Map<number, OverviewTarget>();
 const paintedHistoryRows = new Map<number, { index: number; width: number }>();
 let selectedRow: number | undefined;
+let pageChrome: ReturnType<typeof panelChrome> | undefined;
 
 /** Mouse row numbers are one-based, like SGR mouse reports. */
 export function displayedOverviewRowAt(row: number): OverviewTarget | undefined {
@@ -81,6 +84,8 @@ export function displayedOverviewRow(): OverviewTarget | undefined {
 }
 
 export function headerControlAt(column: number, row: number): MouseControl | null {
+  const action = pageChrome?.hit(column, row);
+  if (action) return action;
   if (peerButton?.row === row && column >= peerButton.start && column < peerButton.start + peerButton.width) {
     return 'attention';
   }
@@ -127,6 +132,7 @@ function statusHintVisible(): boolean {
  */
 export function invalidateRenderedFrame(): void {
   lastStdoutFrame = null;
+  pageChrome = undefined;
   headerButtons = undefined;
   peerButton = undefined;
   paintedOverviewRows.clear();
@@ -142,11 +148,11 @@ export function invalidateRenderedFrame(): void {
  * the disk. A frozen HUD is indistinguishable from an idle session, so the one
  * thing the failure path must do is look broken.
  */
-export function renderFallbackFrame(summary: string): void {
+export function renderFallbackFrame(summary: string, terminal?: Terminal): void {
   invalidateRenderedFrame();
   try {
-    const width = getTerminalWidth();
-    const height = Math.max(1, getTerminalHeight());
+    const width = terminal?.columns ?? getTerminalWidth();
+    const height = terminal?.rows ?? Math.max(1, getTerminalHeight());
     const icon = process.env.CODEX_HUD_ASCII === '1' ? '!' : '⚠';
     const safeSummary = sanitizeTerminalText(summary);
     const message = truncateAnsi(
@@ -158,7 +164,7 @@ export function renderFallbackFrame(summary: string): void {
       frameOut += CLEAR_LINE + (i === 0 ? message : '') + (i < height - 1 ? '\n' : '');
     }
     frameOut += SYNC_END;
-    process.stdout.write(frameOut);
+    (terminal ?? process.stdout).write(frameOut);
     paintedRows += height;
   } catch {
     // The fallback itself must never throw; a stale frame beats a dead pane.
@@ -322,9 +328,9 @@ export function cleanupRenderer(): void {
 }
 
 /** Ask the terminal to report mouse clicks and wheel motion to stdin. */
-export function enableMouseReporting(): void {
-  if (process.stdout.isTTY) {
-    process.stdout.write(MOUSE_ON);
+export function enableMouseReporting(terminal?: Terminal): void {
+  if (terminal || process.stdout.isTTY) {
+    (terminal ?? process.stdout).write(MOUSE_ON);
   }
 }
 
@@ -336,19 +342,28 @@ export interface RenderedFrame {
 }
 
 /** Paint changed rows on a terminal and emit complete frames to pipes. */
-export function renderToStdout(data: HudData): RenderedFrame {
-  const width = getTerminalWidth();
-  const height = getTerminalHeight();
+export interface PanelView {
+  terminal: Terminal;
+  tab: PanelTab;
+  details?: string[];
+  page: number;
+}
+
+export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame {
+  const width = panel?.terminal.columns ?? getTerminalWidth();
+  const height = panel?.terminal.rows ?? getTerminalHeight();
+  pageChrome = panel && panelChrome(data, width, height, panel.tab);
+  const top = pageChrome?.top.length ?? 0;
   const layout = createDefaultLayout(width, height);
-  const clearScrollback = process.env.CODEX_HUD_CLEAR_SCROLLBACK === '1';
+  const clearScrollback = !panel && process.env.CODEX_HUD_CLEAR_SCROLLBACK === '1';
   
-  const maxLines = Math.max(1, height);
+  const maxLines = Math.max(1, height - top - (pageChrome?.bottom.length ?? 0));
   const overlayOpen = Boolean(data.helpVisible || data.inspectionVisible || data.sessionHistory ||
     data.agentPage !== undefined || data.planPage !== undefined);
   const hintVisible = statusHintVisible();
   const activeHint = overlayOpen ? compactHeaderControls(width)
     : data.displayMode === 'overview' ? OVERVIEW_HINT : STATUS_HINT;
-  let hint = data.labelDraft !== undefined || data.overviewSearching ? '' : hintVisible ? activeHint : compactHeaderControls(width);
+  let hint = panel || data.labelDraft !== undefined || data.overviewSearching ? '' : hintVisible ? activeHint : compactHeaderControls(width);
   // A selected task, pane address and compact action/quota cells need at
   // least 25 columns together. A two-line pane can put feedback on the quota row.
   if (hint && !overlayOpen && data.displayMode === 'overview' &&
@@ -385,7 +400,29 @@ export function renderToStdout(data: HudData): RenderedFrame {
     advanceSpinnerFrame();
     lastSpinnerAdvanceMs = nowMs;
   }
+  if (panel) options.panel = true;
+  const current = panel?.tab === 'current' && !overlayOpen && data.labelDraft === undefined;
+  const extra = current && !data.focusMode ? panel.details : undefined;
+  if (current) data = { ...data, panelIdentity: extra?.length ? 'native' : 'session' };
   const prepared = renderHud(data, options);
+  if (panel && extra?.length) {
+    const joined = [...prepared];
+    // Keep the section title with the first detail, including in a short popup.
+    if (maxLines > 1) {
+      const remaining = maxLines - joined.length % maxLines;
+      if (remaining >= 3 && remaining < maxLines) joined.push('');
+      if (remaining !== 1) joined.push(colors.bold(text('Codex details', 'Codex 详情')));
+    }
+    joined.push(...extra);
+    const pageCount = Math.ceil(joined.length / maxLines);
+    const page = ((panel.page % pageCount) + pageCount) % pageCount;
+    const first = page * maxLines;
+    if (pageCount > 1 && pageChrome?.bottom.length) {
+      pageChrome.bottom[0] = panelKeyBar(data, panel.tab, width, (page + 1) + '/' + pageCount);
+    }
+    prepared.splice(0, prepared.length, ...joined.slice(first, first + maxLines));
+    if (first) delete options.measure?.peerSummaryRow;
+  }
   const fitted = fitLinesToViewport(prepared, maxLines, width);
   if (hint === OVERVIEW_HINT && options.measure?.overviewRows?.some(row =>
     row.selected && row.session.id === data.overviewSelfSessionId && row.line < fitted.length)) {
@@ -393,16 +430,29 @@ export function renderToStdout(data: HudData): RenderedFrame {
   }
   const { peerSummaryRow: peerRow, peerSummaryColumn = 0, peerSummaryWidth: peerWidth } = options.measure!;
   peerButton = peerRow !== undefined && peerWidth && peerRow < fitted.length && fitted[peerRow] === prepared[peerRow]
-    ? { row: peerRow + 1, start: peerSummaryColumn + 1, width: peerWidth } : undefined;
+    ? { row: peerRow + top + 1, start: peerSummaryColumn + 1, width: peerWidth } : undefined;
   // The one/two-row overview composes notices with the target and quota itself.
   const notice = options.measure?.overviewNoticeHandled ? null : data.uiNotice ?? null;
-  const feedback = maxLines === 1 && notice && !overlayOpen && !data.overviewSearching && data.labelDraft === undefined
+  const feedback = !panel && maxLines === 1 && notice && !overlayOpen && !data.overviewSearching && data.labelDraft === undefined
     ? fitSingleNotice(data, options, fitted[0] ?? '', notice) : undefined;
   const lines = truncateLines(
     feedback ? applyStatusHint([feedback.line], width, maxLines, feedback.controls, null)
       : applyStatusHint(fitted, width, maxLines, hint, notice, options.measure?.overviewSummaryRow, data.uiNoticeShort),
     width
   );
+  if (pageChrome) {
+    headerButtons = undefined;
+    if (notice && !options.measure?.overviewNoticeHandled) {
+      const feedback = colors.dim(fitNotice(notice, width, data.uiNoticeShort));
+      if (lines.length < maxLines) lines.push(feedback);
+      else if (pageChrome.bottom.length) pageChrome.bottom[0] = feedback;
+    }
+    lines.unshift(...pageChrome.top);
+    if (pageChrome.bottom.length) {
+      while (lines.length < height - pageChrome.bottom.length) lines.push('');
+      lines.push(...pageChrome.bottom);
+    }
+  }
   // Only the layout knows which columns identify a row. A clipped project or
   // a blank group marker can still precede a fully visible title and target.
   paintedOverviewRows.clear();
@@ -410,22 +460,21 @@ export function renderToStdout(data: HudData): RenderedFrame {
   selectedRow = undefined;
   for (const { line, index } of options.measure?.historyRows ?? []) {
     if (line >= fitted.length || fitted[line] !== prepared[line]) continue;
-    paintedHistoryRows.set(line + 1, { index, width: visualLength(fitted[line]) });
+    paintedHistoryRows.set(top + line + 1, { index, width: visualLength(fitted[line]) });
   }
   for (const { session, line, selected } of options.measure?.overviewRows ?? []) {
     if (line >= fitted.length || fitted[line] !== prepared[line]) continue;
-    paintedOverviewRows.set(line + 1, { id: session.id, tmuxSession: session.tmuxSession,
+    paintedOverviewRows.set(top + line + 1, { id: session.id, tmuxSession: session.tmuxSession,
       ...(session.tmuxPane ? { tmuxPane: session.tmuxPane } : {}) });
-    if (selected) selectedRow = line + 1;
+    if (selected) selectedRow = top + line + 1;
   }
-  // The layout reports its uncompressed height using the cells already
-  // prepared for this frame; the height fitter needs no second render.
+  // Report the space required by this frame without a second render.
   const rendered: RenderedFrame = {
     wantedRows: options.measure?.wantedRows ?? lines.length,
     height,
   };
 
-  const tty = Boolean(process.stdout.isTTY);
+  const tty = Boolean(panel || process.stdout.isTTY);
   const previous = lastStdoutFrame;
   const clear = !previous || previous.width !== width || previous.height !== height || previous.tty !== tty;
   if (!clear && previous.lines.length === lines.length && lines.every((line, i) => line === previous.lines[i])) {
@@ -457,7 +506,7 @@ export function renderToStdout(data: HudData): RenderedFrame {
       frameOut += CLEAR_LINE + (lines[i] ?? '') + (i < maxLines - 1 ? '\n' : '');
     }
   }
-  process.stdout.write(frameOut + SYNC_END);
+  (panel?.terminal ?? process.stdout).write(frameOut + SYNC_END);
   paintedRows += updatedRows;
   hasEverRendered = true;
   lastStdoutFrame = { width, height, tty, lines };

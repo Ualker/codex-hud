@@ -54,7 +54,7 @@ function turnTiming(timing: NonNullable<NonNullable<ToolActivity['turn']>['timin
 }
 
 /** Keep the selected target separate from the local HUD's collector state. */
-export function renderInspection(data: HudData, width: number, maxLines = 5): string[] {
+export function renderInspection(data: HudData, width: number, maxLines = 5, panel = false): string[] {
   const inOverview = data.displayMode === 'overview';
   const selected = inOverview ? resolveOverviewSelection(data.overview?.sessions ?? [], data).selected : undefined;
   const lines: string[] = [];
@@ -280,5 +280,5 @@ export function renderInspection(data: HudData, width: number, maxLines = 5): st
   add(text('r: rename this HUD for an easier-to-recognize title', '按 r 重命名当前 HUD，方便在总览中识别'), theme.dim);
   add(text('Share a redacted report', '导出脱敏诊断') + ' · codex-hud --doctor --share', theme.dim);
   return renderPagedRows(text('HUD info', 'HUD 信息'), 'i', lines, data.inspectionPage ?? 0, width, maxLines,
-    { inlineNavigation: maxLines <= 4, shortTitle: text('Info', '信息') });
+    { panel, inlineNavigation: maxLines <= 4, shortTitle: text('Info', '信息') });
 }

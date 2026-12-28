@@ -1,20 +1,20 @@
+import { observer } from './observer/launch.js';
+import { tmux } from './observer/settings.js';
+import { PanelHost } from './panel/host.js';
+import { nativeDetails } from './panel/details.js';
+import { panelTabs, type PanelTab } from './render/panel-chrome.js';
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
 import { attentionFor, peerAttention, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
 import { terminalStyle } from './render/colors.js';
-import { COLLECTOR_TICK_MS, RefreshMetrics, type RefreshReason } from './utils/refresh-metrics.js';
+import { COLLECTOR_TICK_MS, collectorDue, RefreshMetrics, type RefreshReason } from './utils/refresh-metrics.js';
 import { syncInputStats } from './utils/regular-file.js';
 import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, type PreferenceSources,
   isWorkingPhase, isLiveOverviewTarget, focusSession, focusPreviousSession, recentSessions, cancelNavigation } from './ui/state.js';
 import type { HistoryEntry } from './ui/session-history.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
-import { setupHudInput } from './ui/input.js';
+import { connectHudInput, setupHudInput, type InputHandlers } from './ui/input.js';
 import { LineEditor, type LineEditorAction } from './ui/line-editor.js';
 import { installFatalHandlers } from './utils/fatal-error.js';
-/**
- * Codex HUD - Main entry point
- * Phase 3: Redesigned with claude-hud style rendering
- */
-
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -51,16 +51,11 @@ import { FreshPromptDetector } from './collectors/fresh-prompt-detector.js';
 import { withDetectorPhases } from './utils/detector-phases.js';
 import { createParseQueue } from './utils/parse-queue.js';
 import { AsyncSnapshotCache } from './utils/async-snapshot-cache.js';
-import { HeightFitPolicy } from './utils/height-fit.js';
 import { slowProbes, startProbe, getProbeDiagnostics } from './utils/probe-latency.js';
 import { getSqliteWorkerResources, setSqliteDeepIdle } from './collectors/sqlite.js';
 import { getSqliteDiagnostics, recentSqliteActivity } from './utils/sqlite-probe.js';
 import { sampleCpu } from './utils/runtime-samples.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
-import {
-  applyPaneHeightMeasured,
-  readPaneHeightSettings,
-} from './collectors/pane-height.js';
 import {
   GIT_SLOW_MS, PROJECT_DEEP_IDLE_MS, PROJECT_STALE_MS,
   planCadence,
@@ -70,7 +65,8 @@ import { HudFileWatcher } from './collectors/file-watcher.js';
 import {
   renderToStdout,
   getRenderStats,
-  getTerminalHeight,
+  enableMouseReporting,
+  type PanelView,
   cleanupRenderer,
   invalidateRenderedFrame,
   renderFallbackFrame,
@@ -157,6 +153,9 @@ const HUD_SESSION_START = (() => {
 
 // Track if we're running
 let isRunning = true;
+let panelHost: PanelHost | undefined;
+let panel: PanelView | undefined;
+let popupInput: ReturnType<typeof connectHudInput> | undefined;
 let isShuttingDown = false;
 let collectorTimer: NodeJS.Timeout | undefined;
 let lastOverviewRefreshMs = 0;
@@ -256,6 +255,7 @@ function showUiNotice(message: string, short?: string): void {
 }
 
 function toggleDisplayMode(): void {
+  if (panel) return selectTab(displayMode === 'overview' ? 'current' : 'overview');
   cancelFocus();
   historyList = undefined;
   pendingAttention = undefined;
@@ -791,6 +791,8 @@ function refreshAgents(): Promise<void> {
       recordCollectorSuccess('agents');
       if (activity.visibleAgentCount !== previousAgentCount || activity.rootTrackingError !== previousTrackingError) {
         void publishCurrentHudBinding();
+        // Expiry has no file event to wake the display.
+        requestRender();
       }
     } catch (error) {
       if (generation !== bindingGeneration) return;
@@ -1045,93 +1047,6 @@ function computeCadence(nowMs: number = Date.now()): CadencePlan {
   });
 }
 
-// Content-fitted pane height (utils/height-fit.ts). Null until the tmux
-// sizing policy has been read and says the wrapper's adaptive mode is on;
-// an explicit CODEX_HUD_HEIGHT or CODEX_HUD_HEIGHT_FIT=0 leaves it null.
-let heightFit: HeightFitPolicy | null = null;
-let heightFitInFlight = false;
-let collapsedFrom: number | undefined;
-const HUD_PANE_ID = process.env.TMUX_PANE || undefined;
-
-async function setupHeightFit(retryMs = 100): Promise<void> {
-  if (
-    isShuttingDown ||
-    !HUD_TMUX_SESSION ||
-    !HUD_PANE_ID
-  ) {
-    return;
-  }
-  const settings = await readPaneHeightSettings(HUD_TMUX_SESSION);
-  // The wrapper starts this process before registering the split. Its
-  // @codex_hud_height is written after the min/max and adaptive options.
-  if (!settings || (settings.adaptive && !settings.initialRows)) {
-    if (process.env.CODEX_HUD_HEIGHT_FIT !== '0' || retryMs < 1_600) {
-      setTimeout(setupHeightFit, retryMs, Math.min(retryMs * 2, 30_000)).unref();
-    }
-    return;
-  }
-  collapsedFrom = settings.collapsedFrom;
-  if (!settings.adaptive || process.env.CODEX_HUD_HEIGHT_FIT === '0') return;
-  heightFit = new HeightFitPolicy(settings);
-  requestRender();
-}
-
-/** v temporarily borrows the HUD's rows. Let a manual drag or a concurrent
- * layout change win, and never modify the user's saved sizing policy. */
-async function toggleCollapsed(): Promise<void> {
-  if (!HUD_TMUX_SESSION || !HUD_PANE_ID || heightFitInFlight) {
-    showUiNotice(text('Resize unavailable · try again', '暂时无法调整高度，请重试'));
-    return;
-  }
-  heightFitInFlight = true;
-  try {
-    // The tmux resize hook may have unfolded the HUD after a manual drag.
-    const settings = await readPaneHeightSettings(HUD_TMUX_SESSION);
-    if (!settings) {
-      showUiNotice(text('Resize unavailable · try again', '暂时无法调整高度，请重试'));
-      return;
-    }
-    collapsedFrom = settings.collapsedFrom;
-    const height = getTerminalHeight();
-    const target = collapsedFrom ?? 1;
-    const collapsing = collapsedFrom === undefined;
-    const result = await applyPaneHeightMeasured(HUD_TMUX_SESSION, HUD_PANE_ID, target, height, { collapsed: collapsing });
-    if (!result.applied) {
-      showUiNotice(text('Pane changed · try again', '窗格已变化，请重试'));
-      return;
-    }
-    collapsedFrom = collapsing ? height : undefined;
-    if (!collapsing) heightFit?.resizeCompleted(target, true, Date.now(), result.actualRows);
-    if (result.manualRestore) {
-      showUiNotice(text('Layout changed · drag the HUD border to resize', '布局已变化，请拖动 HUD 边框调整高度'));
-      return;
-    }
-    uiNoticeUntil = 0;
-    requestRender();
-  } finally {
-    heightFitInFlight = false;
-  }
-}
-
-function fitPaneHeight(wantedRows: number, height: number, data: HudData): void {
-  if (!heightFit || heightFitInFlight || !HUD_TMUX_SESSION || !HUD_PANE_ID) {
-    return;
-  }
-  const policy = heightFit;
-  const rows = policy.observe(wantedRows, height, Date.now(),
-    data.displayMode === 'overview' ? 'overview' : data.layoutPreset);
-  if (rows === null) {
-    return;
-  }
-  heightFitInFlight = true;
-  void applyPaneHeightMeasured(HUD_TMUX_SESSION, HUD_PANE_ID, rows, height)
-    .then(({ applied, actualRows }) => policy.resizeCompleted(rows, applied, Date.now(), actualRows))
-    .finally(() => {
-      heightFitInFlight = false;
-    });
-}
-
-/** Both scheduled frames and collector-driven frames share one notification baseline. */
 function observeNotifications(data: HudData): void {
   // Observed after the frame so a notification can never precede the pane
   // stating the same thing. Rising edges only; see notify.ts.
@@ -1173,6 +1088,8 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
     minutes: w.window_minutes, observedAtMs: windowObservedAtMs(w, data.rateLimitsObservedAt),
   }));
   return {
+    ...(observer ? { role: 'observer', mainPid: observer.mainPid, panelOpen: !!panel,
+      hideTitles: process.env.CODEX_HUD_HIDE_TITLES === '1' } : {}),
     build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
     probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
     processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
@@ -1197,6 +1114,12 @@ async function mainLoop(): Promise<void> {
     return;
   }
 
+  if (observer) {
+    try {
+      if (observer.supervisor !== process.ppid) return void shutdown();
+      process.kill(observer.mainPid, 0);
+    } catch { return void shutdown(); }
+  }
   try {
     const data = paintFrame('cadence');
     const plan = computeCadence();
@@ -1220,9 +1143,7 @@ async function mainLoop(): Promise<void> {
     // log file. That is not enough on its own: the screen keeps whatever was
     // painted last, which reads as a healthy idle session. Say so in the pane.
     recordCollectorError('renderer', error);
-    renderFallbackFrame(
-      collectorHealth.renderer?.errorSummary ?? 'unknown error'
-    );
+    if (!observer || panel) renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error', panel?.terminal);
     scheduleMainLoop(RENDER_ERROR_RETRY_INTERVAL);
   }
 }
@@ -1230,13 +1151,14 @@ async function mainLoop(): Promise<void> {
 /**
  * Handle graceful shutdown
  */
-async function shutdown(): Promise<void> {
+async function shutdown(reload = false): Promise<void> {
   if (isShuttingDown) {
     return;
   }
   isShuttingDown = true;
   cancelFocus();
   isRunning = false;
+  panelHost?.close();
   stopNotifications();
 
   if (renderTimer) clearTimeout(renderTimer);
@@ -1250,8 +1172,8 @@ async function shutdown(): Promise<void> {
   sessionFinder.stop();
   await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush(), preferenceSave]);
   await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
-  cleanupRenderer();
-  process.exit(0);
+  if (!observer) cleanupRenderer();
+  process.exit(reload ? 76 : 0);
 }
 
 async function refreshSlowProject(force: boolean = false): Promise<void> {
@@ -1289,39 +1211,38 @@ function startCollectorTimer(): void {
     refreshMetrics.tick();
     const now = Date.now();
     const plan = computeCadence(now);
-    const due = (last: number, interval: number) => now < last || now - last >= interval;
 
-    if (due(lastGit, plan.gitMs)) {
+    if (collectorDue(now, lastGit, plan.gitMs)) {
       lastGit = now;
       void gitCache.refresh().catch(() => { /* Health retains the last good snapshot. */ });
     }
-    if (due(lastProject, plan.deepIdle ? PROJECT_DEEP_IDLE_MS : 15_000)) {
+    if (collectorDue(now, lastProject, plan.deepIdle ? PROJECT_DEEP_IDLE_MS : 15_000)) {
       lastProject = now;
       void refreshSlowProject();
     }
-    if (due(lastBuildCheckMs, BUILD_CHECK_INTERVAL_MS)) {
+    if (collectorDue(now, lastBuildCheckMs, BUILD_CHECK_INTERVAL_MS)) {
       lastBuildCheckMs = now;
       checkBuildFreshness();
     }
-    if (due(lastQuota, plan.deepIdle ? ACCOUNT_LIMITS_DEEP_IDLE_INTERVAL_MS : ACCOUNT_LIMITS_INTERVAL_MS)) {
+    if (collectorDue(now, lastQuota, plan.deepIdle ? ACCOUNT_LIMITS_DEEP_IDLE_INTERVAL_MS : ACCOUNT_LIMITS_INTERVAL_MS)) {
       lastQuota = now;
       void accountQuota.refresh().catch(() => { /* Fall back to the bound session's snapshot. */ });
     }
-    if (displayMode === 'overview' && due(lastOverviewRefreshMs, plan.overviewMs)) {
+    if (displayMode === 'overview' && collectorDue(now, lastOverviewRefreshMs, plan.overviewMs)) {
       lastOverviewRefreshMs = now;
       // A second success-based TTL can reject this tick and double the interval.
       void overviewCache.refresh(true).then(requestRender).catch(() => { /* Keep the previous overview. */ });
     }
-    if (due(lastAgents, plan.agentsMs)) {
+    if (collectorDue(now, lastAgents, plan.agentsMs)) {
       lastAgents = now;
       void refreshAgents();
     }
-    if (due(lastSweep, plan.rolloutFallbackMs)) {
+    if (collectorDue(now, lastSweep, plan.rolloutFallbackMs)) {
       lastSweep = now;
       // Recover from watcher events lost to moves or network mounts.
       void refreshRolloutOnly();
     }
-    if (due(lastDetectors, plan.deepIdle ? 15_000 : 1_000)) {
+    if (collectorDue(now, lastDetectors, plan.deepIdle ? 15_000 : 1_000)) {
       lastDetectors = now;
       void refreshPaneDetectors(plan.deepIdle);
     }
@@ -1368,12 +1289,14 @@ function paintFrame(reason: RefreshReason): HudData {
       }
     }
   }
-  const { wantedRows, height } = renderToStdout(data);
+  if (panel) {
+    const binding = sessionFinder.getDiagnostics();
+    panel.details = panel.tab === 'current' && !overlay && binding.reliability === 'verified' && !data.codexExited
+      ? nativeDetails(binding.sessionId, binding.tuiPid, binding.tuiStartedAt, panel.terminal.columns) : undefined;
+  }
+  if (!observer || panel) renderToStdout(data, panel);
   finishRolloutPaint?.();
   finishRolloutPaint = undefined;
-  if (!overlay && !labelEditor && !overviewView.editor && !collapsedFrom) {
-    fitPaneHeight(wantedRows, height, data);
-  }
   delete collectorHealth.renderer;
   observeNotifications(data);
   return data;
@@ -1385,13 +1308,13 @@ function renderNow(reason: RefreshReason = 'interaction'): void {
     paintFrame(reason);
   } catch (error) {
     recordCollectorError('renderer', error);
-    renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error');
+    if (!observer || panel) renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error', panel?.terminal);
     scheduleMainLoop(RENDER_ERROR_RETRY_INTERVAL);
   }
 }
 
 function editLine(action: Exclude<LineEditorAction, 'switch'>): void {
-  if (action === 'shutdown') { void shutdown(); return; }
+  if (action === 'shutdown') { closeView(); return; }
   if (action && overviewView.editor) {
     if (!overviewView.finishSearch(action === 'save', currentFilter(), currentOverviewRowId())) {
       showUiNotice(text('Target changed · j/k to select', '目标已变化 · j/k 重新选择'));
@@ -1420,6 +1343,7 @@ function overviewKey(input: string, direction: number): boolean {
         return true;
       }
       overviewView.closePeers();
+      if (panel) panel.tab = 'overview';
       uiPreferences.filter = filter;
     } else {
       uiPreferences.filter = uiPreferences.filter === filter ? 'all' : filter;
@@ -1449,8 +1373,15 @@ function overviewKey(input: string, direction: number): boolean {
       return true;
     }
   } else if (['\r', '\n', 'p', 'm'].includes(input.toLowerCase())) {
-    const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
     const visible = displayedOverviewRow();
+    // The first frame can already show [me] from the confirmed binding
+    // while the peer scan is still pending. Enter, like a click on that
+    // exact visible row, is a local tab change and needs no peer lookup.
+    if ((input === '\r' || input === '\n') && visible && visible.id === currentOverviewRowId()) {
+      toggleDisplayMode();
+      return true;
+    }
+    const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
     const unavailable = () => {
       showUiNotice(text('Session unavailable · refreshing overview', '会话不可用，正在刷新总览'));
       void overviewCache.refresh(true).then(requestRender).catch(() => undefined);
@@ -1477,10 +1408,6 @@ function overviewKey(input: string, direction: number): boolean {
         persistUi();
         showUiNotice(selected.pinned ? text('Unpinned', '已取消置顶') : text('Pinned', '已置顶'));
       }
-    } else if (selected.id === currentOverviewRowId()) {
-      // Opening [me] is a local view change, including before the scan
-      // discovers our tmux address. Focusing Codex would leave the list up.
-      toggleDisplayMode();
     } else if (!isLiveOverviewTarget(selected)) {
       const inactive = selected.tmuxSession
         ? text('Codex exited · no live HUD', 'Codex 已退出，无在线 HUD')
@@ -1492,7 +1419,8 @@ function overviewKey(input: string, direction: number): boolean {
         if (generation !== navigationGeneration) return;
         if (!ok) return unavailable();
         overviewView.acknowledge(selected.id, selected.turnActivity?.turnId, false);
-        requestRender();
+        if (panel) panelHost?.dismiss();
+        else requestRender();
       });
     }
     return true;
@@ -1527,24 +1455,80 @@ function openHistory(): void {
 
 function returnToSession(entry?: HistoryEntry): void {
   const generation = navigationGeneration;
-  if (overlay === 'history') {
+  if (!panel && overlay === 'history') {
     overlay = undefined;
     historyList = undefined;
     renderNow();
   }
   void focusPreviousSession(currentOverviewRowId(), entry).then(ok => {
-    if (!ok && generation === navigationGeneration)
-      showUiNotice(text('Previous session unavailable', '上一个会话不可用'));
+    if (generation !== navigationGeneration) return;
+    if (ok && panel) panelHost?.dismiss();
+    if (!ok) showUiNotice(text('Previous session unavailable', '上一个会话不可用'));
   });
 }
 
-function setupKeyListener(): void {
+function closeView() {
+  if (observer) panelHost?.dismiss();
+  else void shutdown();
+}
+
+function clearPanel() {
+  cancelFocus();
+  popupInput?.close();
+  popupInput = undefined;
+  panel = undefined;
+  overlay = undefined;
+  historyList = undefined;
+  labelEditor = undefined;
+  focusMode = false;
+  pendingAttention = undefined;
+  overviewView.closePeers();
+  overviewView.clearSearch();
+  overviewView.selectedId = undefined;
+  uiNoticeUntil = 0;
+  displayMode = 'single';
+  overviewHiddenAt = Date.now();
+  hudFileWatcher.setOverviewRolloutPaths([]);
+  invalidateRenderedFrame();
+}
+
+function selectTab(tab: PanelTab) {
+  if (!panel) return;
+  cancelFocus();
+  overlay = undefined;
+  overlayPage = panel.page = 0;
+  historyList = undefined;
+  labelEditor = undefined;
+  focusMode = false;
+  uiNoticeUntil = 0;
+  pendingAttention = undefined;
+  overviewView.closePeers();
+  overviewView.editor = undefined;
+  panel.tab = tab;
+  displayMode = tab === 'overview' || tab === 'attention' ? 'overview' : 'single';
+  noteWakeSignal();
+  if (displayMode === 'overview') {
+    overviewHiddenAt = 0;
+    if (tab === 'attention') overviewView.openPeers(peerAttention(currentOverviewRowId()).keys());
+    void overviewCache.refresh(true).then(requestRender).catch(() =>
+      showUiNotice(text('Overview refresh failed', '总览刷新失败')));
+  } else {
+    overviewHiddenAt = Date.now();
+    hudFileWatcher.setOverviewRolloutPaths([]);
+  }
+  if (tab === 'history') return openHistory();
+  if (tab === 'agents') overlay = 'agents';
+  renderNow();
+}
+
+function inputHandlers(): InputHandlers {
   const handleKey = (input: string): void => {
     pendingAttention = undefined;
     // Raw mode suppresses the terminal's SIGINT; handle Ctrl+C explicitly so
     // the pane stays killable and the cursor is restored on the way out.
+    if (observer && !panel) return;
     if (input.includes('\u0003')) {
-      void shutdown();
+      closeView();
       return;
     }
     if (input === '\u001b[I') {
@@ -1553,6 +1537,26 @@ function setupKeyListener(): void {
     }
     if (input === '\u001b[O') return;
     cancelFocus();
+    if (panel) {
+      if (input === '\t' || input === '\x1b[Z') {
+        const step = input === '\t' ? 1 : -1;
+        return selectTab(panelTabs[(panelTabs.indexOf(panel.tab) + step + panelTabs.length) % panelTabs.length]);
+      }
+      const back = input === '\x1b' || input.toLowerCase() === 'q';
+      if (back) {
+        if (overlay === 'help' || overlay === 'inspection' || overlay === 'plan') return selectTab(panel.tab);
+        if (input === '\x1b' && displayMode === 'overview' && overviewView.search) {
+          overviewView.clearSearch();
+          renderNow();
+          return;
+        }
+        return closeView();
+      }
+      if (input === 'B') return selectTab(panel.tab === 'history' ? 'overview' : 'history');
+      if (input.toLowerCase() === 'a') return selectTab(panel.tab === 'agents' ? 'current' : 'agents');
+      if (input.toLowerCase() === 'f') return selectTab(panel.tab === 'attention' ? 'overview' : 'attention');
+      if (TOGGLE_KEYS.includes(input)) return toggleDisplayMode();
+    }
     if (input === 'B' && (!overlay || overlay === 'history')) {
       if (!overlay) openHistory();
       else { overlay = undefined; historyList = undefined; renderNow(); }
@@ -1564,8 +1568,10 @@ function setupKeyListener(): void {
       return;
     }
     if (input === 'r' || input === 'R') {
-      overlay = undefined;
-      historyList = undefined;
+      if (!panel) {
+        overlay = undefined;
+        historyList = undefined;
+      }
       uiNoticeUntil = 0;
       labelEditor = new LineEditor(uiPreferences.label);
       renderNow();
@@ -1578,6 +1584,7 @@ function setupKeyListener(): void {
       : undefined;
     if (page) {
       historyList = undefined;
+      if (panel && overlay === page) return selectTab(panel.tab);
       overlay = overlay === page ? undefined : page;
       if (overlay === 'inspection' && displayMode === 'overview') {
         const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
@@ -1638,14 +1645,16 @@ function setupKeyListener(): void {
       return;
     }
     if (input === 'z' || input === 'Z') {
-      focusMode = displayMode === 'overview' || !focusMode;
+      const enable = displayMode === 'overview' || !focusMode;
       if (displayMode === 'overview') toggleDisplayMode();
+      focusMode = enable;
       showUiNotice(focusMode ? text('Focus on · z restore', '专注模式 · z 恢复') : text('Focus off', '已退出专注模式'),
         focusMode ? text('z focus', 'z 专注') : text('z off', 'z 关闭'));
       return;
     }
-    if (input === 'v' || input === 'V') {
-      void toggleCollapsed();
+    if (panel?.tab === 'current' && (navigation || pageNav)) {
+      panel.page += direction;
+      renderNow();
       return;
     }
     if (input === 'c' || input === 'C') {
@@ -1671,7 +1680,7 @@ function setupKeyListener(): void {
     }
   };
   let lastRowClick: { id: string; tmuxSession?: string; tmuxPane?: string; at: number } | undefined;
-  setupHudInput({
+  return {
     wake: noteWakeSignal,
     editor: () => labelEditor ?? overviewView.editor,
     edited: editLine,
@@ -1680,13 +1689,16 @@ function setupKeyListener(): void {
       handleKey(key);
     },
     mouse: ({ click, wheel }) => {
+      if (observer && !panel) return;
       cancelFocus();
       const previousClick = lastRowClick;
       lastRowClick = undefined;
       pendingAttention = undefined;
       if (click === 'view') toggleDisplayMode();
       else if (click === 'help') handleKey('?');
-      else if (click === 'attention') handleKey('f');
+      else if (click === 'close') closeView();
+      else if (click === 'attention' && !panel) handleKey('f');
+      else if (typeof click === 'string') selectTab(click);
       else if (click && 'historyIndex' in click) {
         const entry = historyList?.entries[click.historyIndex];
         if (overlay !== 'history' || !historyList || !entry) return;
@@ -1721,9 +1733,42 @@ function setupKeyListener(): void {
           return;
         }
         renderNow();
-      } else if (wheel && (overlay || displayMode === 'overview')) handleKey(wheel > 0 ? 'j' : 'k');
+      } else if (wheel && (panel || overlay || displayMode === 'overview')) handleKey(wheel > 0 ? 'j' : 'k');
     },
+  };
+}
+
+function resizeView() {
+  noteWakeSignal();
+  invalidateRenderedFrame();
+  renderNow('resize');
+}
+
+async function setupTerminal() {
+  if (!observer) {
+    process.stdin.on('close', () => void shutdown());
+    process.stdin.resume();
+    setupHudInput(inputHandlers());
+    process.stdout.on('resize', resizeView);
+    process.on('SIGUSR1', toggleDisplayMode);
+    process.on('SIGUSR2', cycleToolText);
+    return;
+  }
+  panelHost = new PanelHost(observer.main, {
+    open(view, terminal) {
+      invalidateRenderedFrame();
+      panel = { terminal, tab: view, page: 0 };
+      enableMouseReporting(terminal);
+      popupInput = connectHudInput(inputHandlers());
+      selectTab(view);
+    },
+    input: chunk => popupInput?.write(chunk),
+    resize: resizeView,
+    close: clearPanel,
+    stop: reload => void shutdown(reload),
   });
+  await panelHost.listen();
+  tmux('set-option', '-p', '-t', observer.main, '@codex_hud_channel', panelHost.channel);
 }
 
 /**
@@ -1735,7 +1780,7 @@ async function main(): Promise<void> {
   lastPreferences = { ...preferences };
   uiPreferences = preferences;
   overviewView.restore(HUD_TMUX_SESSION, receipts);
-  displayMode = uiPreferences.mode;
+  displayMode = observer ? 'single' : uiPreferences.mode;
   setHudDetails(uiPreferences.details === 'full');
   setToolDetailsMode(uiPreferences.tools);
   persistUi();
@@ -1746,34 +1791,12 @@ async function main(): Promise<void> {
   await publishCurrentHudBinding();
 
   // Set up signal handlers
-  process.on('SIGINT', () => void shutdown());
+  // In single-pane mode only the foreground application owns Ctrl+C.
+  process.on('SIGINT', () => { if (!observer) void shutdown(); });
   process.on('SIGTERM', () => void shutdown());
   process.on('SIGHUP', () => void shutdown());
-  // Repaint immediately: the signal is the only toggle that does not go
-  // through the key handler, and without this the view flipped but the pane
-  // kept the old frame until the next tick — up to three seconds when idle.
-  process.on('SIGUSR1', toggleDisplayMode);
-  // `codex-hud --cycle-details`: the `t` key without focusing the pane.
-  process.on('SIGUSR2', cycleToolText);
-
   installFatalHandlers();
-
-  // Handle stdin close (tmux pane closed)
-  process.stdin.on('close', () => void shutdown());
-  process.stdin.resume();
-  setupKeyListener();
-
-  // Repaint immediately on pane resize instead of waiting out the current
-  // refresh interval; the invalidation forces a full-screen clear so no
-  // artifacts of the old geometry survive.
-  process.stdout.on('resize', () => {
-    // A manual drag may open the folded pane before the hook clears its
-    // saved height. The guarded resize still consults the live tmux policy.
-    if (collapsedFrom && !heightFitInFlight && getTerminalHeight() > 1) collapsedFrom = undefined;
-    noteWakeSignal();
-    invalidateRenderedFrame();
-    renderNow('resize');
-  });
+  await setupTerminal();
 
   // Set up file watchers
   hudFileWatcher.onConfigChange(() => {
@@ -1854,7 +1877,6 @@ async function main(): Promise<void> {
     refreshSlowProject(true),
     ...(displayMode === 'overview' ? [overviewCache.refresh(true)] : []),
   ]).then(requestRender);
-  void setupHeightFit();
   // Spread background polling across panes launched together. The first
   // frame, initial collection, input and file events do not wait for it.
   const offsetMs = (process.pid * 37) % 250;
@@ -1868,6 +1890,7 @@ async function main(): Promise<void> {
 
 // Run main
 main().catch((error) => {
-  console.error('Fatal error:', error);
+  logHudError('startup', error);
+  if (!observer) console.error('Fatal error:', error);
   process.exit(1);
 });

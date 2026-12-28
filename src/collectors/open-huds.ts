@@ -17,7 +17,7 @@ import { execFile } from 'child_process';
 
 import { startProbe } from '../utils/probe-latency.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { exactSession } from '../utils/tmux-server.js';
+import { exactSession, publisherPane } from '../utils/tmux-server.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { isProcessAlive } from './codex-liveness.js';
 
@@ -334,7 +334,7 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
   // A retained session option is not evidence that the owning HUD still
   // runs. Query identity and pane liveness in the same tmux snapshot.
   // Use tab delimiters so tmux session names containing spaces survive parsing.
-  const stdout = await tmux(['list-panes', '-a', '-F', `#{session_name}\t#{pane_id}\t#{pane_dead}\t#{@codex_hud_pane}\t#{${BOUND_OPTION}}`]);
+  const stdout = await tmux(['list-panes', '-a', '-F', `#{session_name}\t#{pane_id}\t#{pane_dead}\t${publisherPane}\t#{${BOUND_OPTION}}`]);
   if (stdout === null) {
     if (options.strict) throw new Error('Unable to refresh open HUD panes');
     return [];

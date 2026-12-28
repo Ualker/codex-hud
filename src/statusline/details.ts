@@ -58,6 +58,8 @@ function publication(file: string): string | undefined {
   if (stat?.isFile()) return [stat.dev, stat.ino, stat.ctimeNs].join('/');
 }
 
+export const detailsDirectory = '/tmp/codex-statusline-' + process.getuid?.();
+
 // Wire format consumed by the existing tmux codex-statusline --watch popup.
 // Only publish on a launcher-confirmed binding. No prompts, tool args or raw JSON.
 export class Popup {
@@ -70,7 +72,7 @@ export class Popup {
   private last?: string;
   private writtenAt = 0;
 
-  constructor(private readonly dir = '/tmp/codex-statusline-' + process.getuid?.(), owner = process.ppid) {
+  constructor(private readonly dir = detailsDirectory, owner = process.ppid) {
     // A managed daemon parents many unrelated MCP children. Use the verified
     // foreground TUI for that pane, never the shared daemon PID.
     this.suffix = '.' + owner + '.json';

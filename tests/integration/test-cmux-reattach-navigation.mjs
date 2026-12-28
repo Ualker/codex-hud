@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getProcessStartTimesMs } from '../../dist/collectors/process-start-times.js';
 import { focusSession } from '../../dist/ui/state.js';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -16,7 +17,6 @@ for (const key of Object.keys(process.env)) {
 Object.assign(process.env, {
   HOME: path.join(root, 'home'), TMUX_TMPDIR: path.join(root, 'tmux'), PATH: bin + path.delimiter + process.env.PATH,
   TERM: 'xterm-256color', SHELL: '/bin/sh', LC_ALL: 'C', LANG: 'C', CODEX_HUD_BIND_TOGGLE: '0',
-  CODEX_HUD_HEIGHT_AUTO: '0', CODEX_HUD_HEIGHT: '5',
   TERMINALS_FILE: path.join(root, 'terminals.json'), FOCUS_LOG: path.join(root, 'focus.log'),
   CMUX_ENV_LOG: path.join(root, 'cmux-env.log'),
 });
@@ -61,7 +61,7 @@ function attach(command, cwd, identity = {}) {
 }
 async function launch(name, surface) {
   const cwd = path.join(root, name);
-  attach([path.join(repo, 'bin/codex-hud'), '--new-session'], cwd, { CMUX_SURFACE_ID: surface, CMUX_WORKSPACE_ID: 'workspace' });
+  attach([path.join(repo, 'bin/codex-hud'), '--new-session', '--no-daemon'], cwd, { CMUX_SURFACE_ID: surface, CMUX_WORKSPACE_ID: 'workspace' });
   const session = await until(() => tmux('list-sessions', '-F', '#{session_name}').split('\n')
     .find(s => s.startsWith('codex-hud-' + name + '-') && format(s + ':', '#{session_attached}') === '1'), name + ' attach');
   await until(() => fs.existsSync(path.join(cwd, 'started')), name + ' Codex launch');
@@ -84,12 +84,25 @@ try {
   const source = await launch('source', 'source-surface');
   const target = await launch('target', 'old-surface');
   const main = option(target, '@codex_hud_main_pane');
-  const hud = option(target, '@codex_hud_pane');
-  const sourceHud = option(source, '@codex_hud_pane');
+  assert.equal(option(target, '@codex_hud_pane'), '');
+  assert.equal(option(target, '@codex_hud_layout'), 'native');
+  // The auxiliary pane belongs to the user. It must keep focus whenever
+  // a target changes during a navigation attempt.
+  const hud = tmux('split-window', '-d', '-t', main, '-P', '-F', '#{pane_id}', 'exec sleep 120');
+  const sourceHud = option(source, '@codex_hud_main_pane');
   const originalPid = format(main, '#{pane_pid}');
   const namespace = option(target, '@codex_hud_namespace');
+  const ownerStartedAt = (await getProcessStartTimesMs([String(process.pid)])).get(String(process.pid));
+  assert.ok(ownerStartedAt);
+  function diagnostics(overrides = {}) {
+    const value = { pid: process.pid, role: 'observer', mainPane: main, mainPid: Number(originalPid),
+      parentPid: Number(format(main, '#{@codex_hud_supervisor}')), updatedAt: new Date(), namespace,
+      binding: { sessionId: 'target-thread', paneId: main, lastCheckAt: Date.now(), ...overrides } };
+    tmux('set-option', '-t', target, '@codex_hud_diagnostics', Buffer.from(JSON.stringify(value)).toString('base64'));
+  }
   function bind(fields = {}) {
-    const value = { sessionId: 'target-thread', tmuxSession: target, namespace, ...fields };
+    diagnostics();
+    const value = { sessionId: 'target-thread', tmuxSession: target, namespace, ownerPid: process.pid, ownerStartedAt, ...fields };
     tmux('set-option', '-t', target, '@codex_hud_bound', Buffer.from(JSON.stringify(value)).toString('base64'));
   }
   bind();
@@ -145,19 +158,19 @@ try {
   assert.equal(await focusSession(target, 'old-thread'), false);
   bind({ ownerPid: process.pid });
   for (const overrides of [{ lastCheckAt: Date.now() - 60_000 }, { publicationPending: true }, { error: 'busy' }]) {
-    const value = { pid: process.pid, mainPane: main, updatedAt: new Date(), namespace,
-      binding: { sessionId: 'target-thread', lastCheckAt: Date.now(), ...overrides } };
-    tmux('set-option', '-t', target, '@codex_hud_diagnostics', Buffer.from(JSON.stringify(value)).toString('base64'));
+    diagnostics(overrides);
     assert.equal(await focusSession(target, 'target-thread'), false, 'a fresh heartbeat cannot prove a stale binding');
   }
   tmux('set-option', '-qu', '-t', target, '@codex_hud_diagnostics');
+  assert.equal(await focusSession(target, 'target-thread'), false, 'the main pane by itself cannot prove observer liveness');
+  bind();
   assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), action);
   assert.deepEqual(clients(), originalClients);
 
   // /resume, a new owner of the same thread, or a replaced main pane can
   // all land while debug.terminals is finding the outer tab.
   process.env.HUD_TEST_TARGET = target;
-  const encoded = fields => Buffer.from(JSON.stringify({ sessionId: 'target-thread', tmuxSession: target, namespace, ...fields })).toString('base64');
+  const encoded = fields => Buffer.from(JSON.stringify({ sessionId: 'target-thread', tmuxSession: target, namespace, ownerPid: process.pid, ownerStartedAt, ...fields })).toString('base64');
   tmux('select-pane', '-t', hud);
   for (const [key, value] of [
     ['@codex_hud_bound', encoded({ sessionId: 'other-thread' })],

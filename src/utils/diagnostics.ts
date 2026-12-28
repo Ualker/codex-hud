@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { attentionKind } from './detector-phases.js';
-import { exactSession } from './tmux-server.js';
+import { exactSession, publisherPane } from './tmux-server.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './diagnostics-contract.js';
 import type { HudData, PeerSummary } from '../types.js';
 
@@ -15,7 +15,7 @@ type Attention = keyof PeerSummary;
 type DiagnosticData = {
   startedAt: Date;
   binding: { lastCheckAt: number | null; sessionId: string | null; lastChange?: { at: Date; reason: string };
-    publicationPending?: boolean; reliability?: string; waitingReason?: string };
+    source?: string; awaitingSessionId?: boolean; publicationPending?: boolean; reliability?: string; waitingReason?: string };
   namespace: string;
   attention?: Attention;
   sample: () => object;
@@ -35,7 +35,7 @@ interface Peer {
   at: number;
 }
 
-const peerFormat = '#{pane_id} #{@codex_hud_pane} #{pane_dead} #{pane_pid} #{@codex_hud_attention}';
+const peerFormat = `#{pane_id} ${publisherPane} #{pane_dead} #{?#{==:#{@codex_hud_layout},native},#{@codex_hud_supervisor},#{pane_pid}} #{@codex_hud_attention}`;
 
 /** A live renderer can be the pane process itself or the child of the wrapper. */
 export function readPeerSignals(output: string, namespace: string, now: number): Peer[] {
@@ -112,7 +112,7 @@ export function publishDiagnostics(
   const kind = data.attention;
   const signal = kind && id ? kind + ':' + id : '';
   const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending,
-    data.binding.reliability, data.binding.waitingReason]);
+    data.binding.reliability, data.binding.waitingReason, data.binding.source, data.binding.awaitingSessionId]);
   const period = deepIdle ? DEEP_IDLE_PERIOD_MS : PERIOD_MS;
   if (!firstCheck && bindingKey === previousBinding && single === previousSingle && signal === previousSignal &&
       now >= lastWrite && now - lastWrite < period) return;

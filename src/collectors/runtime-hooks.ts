@@ -233,7 +233,7 @@ export function isCodexProcessCommand(command: string): boolean {
 
 /** Parse option positions before looking for a subcommand. ps also contains prompt text. */
 export function readCodexInvocation(command: string): {
-  subcommand: string | null; managedDaemon: boolean; resumeId?: string
+  subcommand: string | null; managedDaemon: boolean; resumeId?: string | null
 } | null {
   const start = codexArgumentsStart(command);
   if (start === null) return null;
@@ -251,10 +251,16 @@ export function readCodexInvocation(command: string): {
       if (subcommand !== null) break;
       subcommand = arg.value;
       if (subcommand === 'resume') {
-        const id = readProcessArgument(command, position)?.value;
+        let next = readProcessArgument(command, position);
+        const id = next?.value;
         if (id && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id)) {
           return { subcommand, managedDaemon, resumeId: id };
         }
+        // Only an unambiguous picker invocation can omit the target UUID.
+        while (next && ['--last', '--all', '--include-non-interactive'].includes(next.value)) {
+          next = readProcessArgument(command, next.end);
+        }
+        if (!next) return { subcommand, managedDaemon, resumeId: null };
       }
       if (subcommand !== 'app-server') break;
     } else if (globalValueOptions.has(arg.value) || (subcommand === 'app-server' && appServerValueOptions.has(arg.value))) {

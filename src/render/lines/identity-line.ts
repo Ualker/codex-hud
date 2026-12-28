@@ -86,7 +86,7 @@ export function renderIdentityLine(
     partialRuntime && runtimeModel !== undefined && runtimeReasoningEffort === undefined;
   const reasoningEffort =
     runtimeReasoningEffort ??
-    (partialRuntime ? undefined : data.config.model_reasoning_effort);
+    (partialRuntime || data.panelIdentity ? undefined : data.config.model_reasoning_effort);
   const showReasoningEffort = Boolean(
     !modelUnknown &&
     (runtimeModel ?? data.config.model) &&
@@ -126,6 +126,11 @@ export function renderIdentityLine(
   }
 
   const maxWidth = options.maxWidth;
+  // A profile or a per-launch override may differ from config.toml. Never
+  // repeat a prior rollout's model alongside the native thread snapshot.
+  if (data.panelIdentity === 'native' || (data.panelIdentity === 'session' && !runtimeModel)) {
+    return maxWidth ? truncateAnsi(contextDisplay, maxWidth) : contextDisplay;
+  }
   const framed = options.framed !== false;
   const modelOverhead = framed ? 2 : 0;
   const formatModel = (name: string): string => framed

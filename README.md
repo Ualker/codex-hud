@@ -7,13 +7,13 @@
 
 # Codex HUD
 
-Codex HUD shows what Codex is doing in a companion tmux pane. Follow a command, check context and quota, or switch to the session that needs your approval.
+See the model, reasoning level, context and remaining quotas below the Codex prompt. The footer uses up to three lines while working and two at rest with no active agents. Open the session panel when you need more, then close it to continue your draft.
 
-![Single session](./doc/fig/single.svg)
+![Native footer on wide and narrow terminals using sample data](./doc/fig/native.svg)
 
 ## Install and start
 
-Install the Codex CLI, tmux and Node.js 20.19.0 or later. Install the `sqlite3` CLI when native SQLite is unavailable. This fork supports macOS and Linux. For containers that need polling, use `74server`. Windows and WSL are unverified in this fork.
+Use `main` on macOS and Linux, including containers. You need Codex CLI with custom status line support, tmux, Node.js 20.19.0 or later, and the `sqlite3` CLI if built-in SQLite is unavailable. Tested with Codex CLI 0.180.0 and tmux 3.2a and 3.7c.
 
 ```bash
 git clone --branch main https://github.com/Ualker/codex-hud.git
@@ -21,93 +21,75 @@ cd codex-hud
 ./bin/codex-hud-install
 ```
 
-Open a new shell in your project and run `codex`. The installer registers shell aliases. For a separate session, a smaller layout or a Chinese interface, try one of these commands.
+The installer writes shell aliases. Open a fresh terminal, change to a project and run `codex`. Use `codex help` for the CLI or `codex-hud --help` for the launcher. Commands such as `codex exec` and `codex --version` run directly.
 
 ```bash
 codex-hud --new-session --label "Regression tests"
-codex-hud --layout coexist --new-session
-CODEX_HUD_LANG=zh codex-hud --new-session
+codex-hud resume
+codex-hud --attach
 ```
 
-The HUD defaults to English. Interactive launches open a tmux split. Commands such as `codex exec` and `codex --version` keep their stdout and exit status. Use `codex help` for the CLI and `codex-hud --help` for wrapper options.
+On the **first managed launch**, Codex HUD tries to register `mcp_servers.codex-hud` in the active `CODEX_HOME/config.toml` for the local shared daemon. Footer selection and full-screen settings apply only to the launched CLI. A conflicting custom registration is left intact and the launcher uses an embedded provider instead. Use `codex-hud --no-daemon` for an embedded provider with the panel, or `codex-hud --native` for the footer alone without tmux. See [configuration](./docs/CONFIGURATION.md) for data scope and launch options.
 
-## Use the native Codex footer
+Set `CHOKIDAR_USEPOLLING=1` in the launch environment if your container needs file polling. Use `CODEX_HUD_LANG=zh` for Chinese, `CODEX_HUD_THEME=blue-purple-light` on a light terminal or `CODEX_HUD_ASCII=1` if glyphs are missing. The footer reports used context as `CTX` and remaining quota as `5h` and `7d`. Missing permissions and quota data are omitted or marked `?`.
 
-Run `codex-hud --native` or `codex-hud --native resume`. With this repository's shell aliases, `codex --native` works too. Put `--native` first. The launcher selects the MCP footer for this invocation in the current terminal. It leaves `config.toml` and existing tmux panes alone. An ordinary `codex` launch keeps its usual behavior.
+## Open the session panel
 
-In an existing managed tmux session, press the prefix (normally `Ctrl+b`), release it, then press `Shift+N`. Alternatively use `codex-hud --switch native` or `codex-hud --switch classic`. The first switch registers a local MCP server and preserves the default provider. Start with an empty prompt and avoid typing during the switch. If Codex shows `enter copy & follow · esc clear`, press `Esc` to clear the selection first. Preview all matching sessions with `codex-hud --switch native --all --dry-run`. See [scope and rollback](./docs/CONFIGURATION.md#hot-switch).
+Press your tmux prefix (default `Ctrl+b`), release it, then press **`Shift+H` for Overview** or **`Shift+S` for Current**. Personal bindings take precedence. If `S` opens a separately installed `codex-statusline --watch` viewer, that binding remains in place.
 
-After upgrading, use `codex-hud --reload-native --dry-run` to preview the registered provider update and `codex-hud --reload-native` to apply it to the shared daemon. This keeps drafts and the current layout in place.
+![Overview with the local session selected](./doc/fig/overview.svg)
 
-![Native footer with wide, split and idle layouts using sample data](./doc/fig/native.svg)
+Click the `[me]` row or select it and press `Enter` to see the current session. Press `Enter` or double-click another live row to open its pane. If the target has changed, select it again. Press `i` to inspect log-only entries.
 
-The footer uses up to three rows during work and two when the thread and its agents are idle. Narrow splits prioritize the model version, reasoning level and state. `CTX` shows context used. `5h` and `7d` show the remaining allowance. Set `CODEX_HUD_THEME=blue-purple-light` for [light terminals](./doc/fig/native-light.svg). Use a Nerd Font for the icons or run `CODEX_HUD_ASCII=1 codex-hud --native`. When the Details hint appears, press your tmux prefix followed by `Shift+S`. See [data sources and shortcut requirements](./docs/CONFIGURATION.md).
-
-## Find a task and act on it
-
-Single view shows the task, model, directory, Git, context usage, tools and quota. Short panes keep exits, approvals, questions, failures and exhausted limits visible. Press `i` for the last five recorded tool failures, turn timing, recent binding changes, setting sources and collector health. Tool time counts overlapping calls once. Approval time covers waits observed by this HUD and can overlap tool time.
-
-Press `a` to see the agent tree, each agent’s elapsed time, last action and active tool. A quiet agent may still be working.
-
-![Multi-session overview](./doc/fig/overview.svg)
-
-Click the HUD to focus it. In the main pane, the tmux prefix followed by `H` switches views when the key was free at setup. You can also run `codex-hud --toggle-mode`.
+![Current session and page controls](./doc/fig/single.svg)
 
 | Key | Action |
 | --- | --- |
-| `?` / `i` | Open help or inspect the selected target. Page with `j/k`, arrows, wheel, space or page keys |
-| `Ctrl+T` / `[view]` | Toggle single view and overview |
-| `a` / `P` | Browse agents or the plan. Long steps wrap and the plan opens at the current step |
-| `j/k`, arrows, wheel | Select an overview row. Clicking the `[me]` row opens single view immediately. Clicking another row selects it |
-| `/` | Search titles, labels, projects, session IDs and tmux targets. Preview with arrows, confirm with `Enter`, then press `Enter` again to open |
-| `Enter` / double-click | With the HUD focused, press `Enter` on `[me]` for single view. Open other live sessions in their panes. Inspect log-only rows with `i`. Reselect a missing or changed target |
-| `b` / `B` | Return to the last session or pick from up to eight recent live destinations for this client. Use `j/k` and `Enter` or double-click |
-| `z` | Focus on the current task and urgent alerts. Press again, enter overview or reload to leave focus mode |
-| `f` / `n` / `N` | Show attention items for other live sessions or filter the overview. Approvals come first, then questions and problems. Move to the next or previous item |
-| `1` / `2` / `3` / `4` / `5` / `0` | Running, waiting, completed, live, active or all |
-| `g` / `p` | Group by project or status, pin or unpin a row (`*`) |
-| `u` / `m` | Show unread rows (`+`) or toggle read status |
-| `r` | Rename this HUD. `Ctrl+U` clears the input and `Enter` saves |
-| `t` / `d` / `c` | Cycle tool text, toggle history and detail density or switch between `standard` and `coexist` |
-| `v` | Fold to one row or restore. If a split prevents safe resizing, the HUD releases the fold so you can drag the border |
-| `Esc` / `q` | Back out one layer or close an overlay. `Esc` also returns focus to Codex |
+| `Tab` / `Shift+Tab` | Cycle Overview, Current, Agents, Attention and History. You can also click a tab |
+| `j/k`, arrows, wheel | Select a row or page through long content |
+| `/` | Search titles, labels, projects, session IDs and tmux targets. Preview with arrows, confirm with `Enter`, press again to open |
+| `?` / `i` | Help or inspect a target, recent failures, settings sources and collector health |
+| `a` / `P` | Browse agents or the current task plan |
+| `f` / `n` / `N` | Show other sessions needing attention, go to the next or previous item |
+| `b` / `B` | Return to the previous destination or browse this client's recent live targets |
+| `1` to `5` / `0` | Running, waiting, completed, live, active or all |
+| `g` / `p` / `u` / `m` | Group rows, pin, filter unread or toggle read status |
+| `r` | Rename this session. `Ctrl+U` clears the field and `Enter` saves |
+| `z` / `t` / `d` / `c` | Focus mode, tool text, detail density or compact layout |
+| `Esc` / `q` | Go back one layer or close the panel. Use `Esc` to cancel editing |
 
-[Attention](./doc/fig/attention.svg) · [History](./doc/fig/history.svg) · [Agents](./doc/fig/agents.svg) · [Focus](./doc/fig/focus.svg) · [Light](./doc/fig/single-light.svg) · [60 columns](./doc/fig/single-narrow.svg) · [Coexist](./doc/fig/coexist.svg) · [Alerts](./doc/fig/overview-compact.svg) · [Inspection](./doc/fig/inspection.svg) · [Help](./doc/fig/help.svg)
+From another shell, use `codex-hud --panel --target %15` or `codex-hud --details --target %15` with the actual pane ID or exact session name. If multiple clients are attached, use the shortcut in the intended terminal. Only one client can interact with a session panel at a time.
+
+[Light footer](./doc/fig/native-light.svg) · [Narrow panel](./doc/fig/overview-narrow.svg) · [Agents](./doc/fig/agents.svg) · [Attention](./doc/fig/attention.svg) · [History](./doc/fig/history.svg) · [Focus](./doc/fig/focus.svg)
 
 ## Privacy and diagnostics
 
-To hide automatic titles and tool targets when sharing a terminal, start a session with the settings below. Manual labels, project names and the main pane remain visible. Redaction covers common credential formats and can miss custom ones.
+Hide generated titles and tool targets before sharing. Manual labels, project names, paths and Codex output can still be visible. Redaction cannot recognize all custom formats.
 
 ```bash
 CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session
 codex-hud --doctor --share
 ```
 
-Explicit `CODEX_HUD_TOOL_DETAILS=off` takes priority over a saved display preference on startup or targeted reload. When a live pane cannot confirm this setting, reattachment asks you to reload the target first.
-
-`--share` writes aggregate version, binding, collector and performance data to stdout. Nothing is uploaded. Keep `--doctor --json` local because it includes paths and per-pane identifiers. Use `--doctor --strict` for deployment checks or `--doctor --watch 30` to observe changes.
+`--share` prints a summary locally without uploading it. `--doctor --json` includes per-pane details and may contain paths and session identifiers. Check ownership and builds with `--doctor --strict` or observe changes with `--doctor --watch 30`.
 
 ## Update or recover
 
-| Command | Purpose |
-| --- | --- |
-| `codex-hud --list` / `--hud-version` | List sessions or check the installed revision |
-| `codex-hud --attach` / `--new-session` | Reuse the oldest detached session in this directory or force a new one |
-| `codex-hud-sync` | Rebuild this checkout and refresh aliases |
-| `codex-hud-upgrade` | Stage and verify the tracking branch update before fast-forwarding |
-| `codex-hud --reload --target SESSION` | Reload one HUD or restore a closed HUD split |
-| `codex-hud --reload --all` | Reload HUD panes in the current directory |
-| `codex-hud-uninstall` | Remove this installation’s aliases, HUD panes and registrations. Keep the main panes |
-| `codex-hud --kill --target SESSION` | End the entire session, including the main process |
-
-Cross-directory reload restores each pane’s saved `PATH`, launch options, directory, notification hook and layout. Preview reports whether Node and `PATH` differ. A legacy pane with no saved `PATH` is skipped. Reload it once from the original project environment with `codex-hud --reload --target SESSION`. It covers the same tmux server, checkout and Codex data scope. The preview checks the installed build. Rebuild pending source changes before selecting outdated renderers.
+`codex-hud-sync` rebuilds this checkout and refreshes aliases. `codex-hud-upgrade` verifies a staged copy of the tracking branch before fast-forwarding. `codex-hud --list` shows sessions and observer health.
 
 ```bash
 codex-hud --reload --all-dirs --outdated --dry-run
 codex-hud --reload --all-dirs --outdated
+codex-hud --reload-native --dry-run
+codex-hud --reload-native
 codex-hud --doctor --strict
 ```
 
+- `--reload --target SESSION` replaces the observer while keeping Codex and its pane alive. `--all` is directory-scoped. `--all-dirs` uses each session's saved environment and directory within this installation, tmux server and Codex data home. `--outdated` selects only proven stale builds.
+- `--reload-native` refreshes the shared provider. An embedded provider loads the new version on the next CLI launch.
+- **Coming from the split layout?** Let active work finish and save unsent drafts. Start `codex-hud resume` and select the original conversation for the new layout. `--attach` preserves the existing layout. Prefix `N` and `--switch` are retired.
+- `codex-hud-uninstall` removes managed aliases and stops verified observers while keeping the main panes. `codex-hud --kill --target SESSION` closes the whole session including Codex.
+
 [Configuration](./docs/CONFIGURATION.md) · [Troubleshooting](./docs/TROUBLESHOOTING.md) · [Runtime](./docs/RUNTIME.md) · [Development](./docs/DEVELOPMENT.md) · [Changelog](./CHANGELOG.md)
 
-[MIT](./LICENSE) · Inspired by [claude-hud](https://github.com/jarrodwatts/claude-hud) by Jarrod Watts. Built for [OpenAI Codex CLI](https://github.com/openai/codex).
+[MIT](./LICENSE) · Inspired by Jarrod Watts' [claude-hud](https://github.com/jarrodwatts/claude-hud) for [OpenAI Codex CLI](https://github.com/openai/codex).

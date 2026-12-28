@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Installed split-session hooks still call this path. The single-pane launcher
+# never creates these hooks. Stop immediately for an unregistered companion.
 set -e
 
 session_name="$1"
@@ -151,8 +153,8 @@ if [[ "$auto" != "0" ]]; then
     target=$((base_height + extra_lines))
 fi
 
-# The HUD publishes the rows its content needs (src/utils/height-fit.ts);
-# in adaptive mode that is the target, clamped like every other, and the
+# An attached split renderer can publish its measured row count.
+# In adaptive mode that is the target, clamped like every other, and the
 # width extras above no longer apply because the rows were measured.
 if [[ "$adaptive" == "1" ]] && is_positive_int "$fit_height"; then
     target="$fit_height"

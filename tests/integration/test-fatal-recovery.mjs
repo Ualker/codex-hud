@@ -10,9 +10,17 @@ try {
  const count=path.join(dir,'count');
  fs.writeFileSync(path.join(dir,'node'),`#!/bin/sh\nn=0; test ! -f "$HUD_TEST_COUNT" || n=$(cat "$HUD_TEST_COUNT")\nn=$((n+1)); echo "$n" > "$HUD_TEST_COUNT"\nif test "$HUD_TEST_MODE" = normal; then exit 0; fi\nif test "$HUD_TEST_MODE" = once && test "$n" -gt 1; then exit 0; fi\nexit 75\n`,{mode:0o755});
  fs.writeFileSync(path.join(dir,'sleep'),'#!/bin/sh\nexit 0\n',{mode:0o755});
+ fs.writeFileSync(path.join(dir,'tmux'),`#!/bin/sh
+case "$*" in
+  *"display-message -p claimed"*) echo claimed ;;
+  *"@codex_hud_node") echo "$HUD_TEST_DIR/node" ;;
+  *"@codex_hud_path") echo "$PATH" ;;
+  *"@codex_hud_cwd") echo "$HUD_TEST_DIR" ;;
+esac
+`,{mode:0o755});
  for(const [mode,wantRuns,wantStatus] of [['normal',1,0],['once',2,0],['always',4,75]]){
   fs.rmSync(count,{force:true});
-  const run=spawnSync('bash',['bin/codex-hud-renderer'],{env:{...process.env,PATH:dir+path.delimiter+process.env.PATH,HUD_TEST_COUNT:count,HUD_TEST_MODE:mode},encoding:'utf8',timeout:3000});
+  const run=spawnSync('bash',['bin/codex-hud-observer'],{env:{...process.env,PATH:dir+path.delimiter+process.env.PATH,TMUX_PANE:"%42",HUD_TEST_DIR:dir,HUD_TEST_COUNT:count,HUD_TEST_MODE:mode},encoding:'utf8',timeout:3000});
   assert.equal(run.status,wantStatus,run.stderr);assert.equal(Number(fs.readFileSync(count,'utf8')),wantRuns);
  }
  console.log('test-fatal-recovery: PASS (fatal exits; bounded retries; ordinary exit stays stopped)');

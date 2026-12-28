@@ -99,6 +99,7 @@ export class FileWatcher extends FileChanges {
     private paths: string[],
     private options: {
       usePolling?: boolean;
+      onWatchLimit?: (paths: readonly string[]) => void;
       depth?: number;
       /** Only notify callbacks for paths accepted by this predicate. */
       filter?: (filePath: string) => boolean;
@@ -154,10 +155,16 @@ export class FileWatcher extends FileChanges {
 
     this.watcher = watcher;
     watcher.on('error', (error) => {
+      if (watcher !== this.watcher) return;
       reportWatcherError('File watcher error', error);
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOSPC' || code === 'EMFILE' || code === 'ENFILE' || code === 'ENOSYS' || code === 'ENOTSUP') {
+        this.options.onWatchLimit?.(this.paths);
+      }
     });
     for (const event of ['add', 'change', 'unlink'] as const) {
       watcher.on(event, file => {
+        if (watcher !== this.watcher) return;
         // Avoid replaying initial 'add' events for already-existing sibling
         // files when ignoreInitial was relaxed only for a missing parent.
         if (event === 'add' && initiallyPresent.delete(file)) return;
@@ -411,20 +418,43 @@ interface WatchedFile {
 
 /** Exact log paths only. Keep the same observation across cadence changes
  * so an append or atomic rename during an idle transition cannot disappear. */
-class RolloutPolling extends FileChanges {
+class RolloutWatcher extends FileChanges {
+  private native?: FileWatcher;
   private readonly files = new Map<string, WatchedFile>();
   private timer?: NodeJS.Timeout;
   private readonly configured = Number.parseInt(process.env.CHOKIDAR_INTERVAL ?? '', 10);
-  interval = this.configured > 0 ? this.configured : 500;
-  get targetCount(): number { return this.files.size; }
+  private interval = this.configured > 0 ? this.configured : 500;
 
-  setPaths(paths: ReadonlySet<string>): void {
+  constructor() {
+    super();
+    if (usePolling()) return;
+    const native = new FileWatcher([], {
+      onWatchLimit: paths => {
+        if (this.native !== native) return;
+        this.native = undefined;
+        void native.stop().catch(error => reportWatcherError('File watcher close', error));
+        // A write can race the failed subscription. Reconcile once on the
+        // first stat instead of silently treating that write as our baseline.
+        this.setPaths(new Set(paths), true);
+      },
+    });
+    native.onChange((file, event) => {
+      if (this.native === native) this.notify(file, event);
+    });
+    this.native = native;
+  }
+
+  get targetCount(): number { return this.native?.targetCount ?? this.files.size; }
+  get pollMs(): number | undefined { return this.native ? undefined : this.interval; }
+
+  setPaths(paths: ReadonlySet<string>, reconcile = false): void {
+    if (this.native) return this.native.setPaths(paths);
     for (const file of this.files.keys()) if (!paths.has(file)) this.files.delete(file);
     for (const file of paths) {
       if (this.files.has(file)) continue;
       const entry: WatchedFile = {};
       this.files.set(file, entry);
-      void this.check(file, entry);
+      void this.check(file, entry, reconcile);
     }
     if (Boolean(this.timer) !== Boolean(paths.size)) this.schedule();
   }
@@ -432,7 +462,7 @@ class RolloutPolling extends FileChanges {
   setIntervalMs(ms: number): void {
     if (this.configured > 0 || this.interval === ms) return;
     this.interval = ms;
-    this.schedule();
+    if (!this.native) this.schedule();
   }
 
   private schedule(): void {
@@ -446,7 +476,7 @@ class RolloutPolling extends FileChanges {
     }
   }
 
-  private async check(file: string, entry: WatchedFile): Promise<void> {
+  private async check(file: string, entry: WatchedFile, reconcile = false): Promise<void> {
     if (entry.busy) return;
     entry.busy = true;
     let signature: string | null;
@@ -468,19 +498,16 @@ class RolloutPolling extends FileChanges {
     entry.signature = signature;
     const recovered = entry.failed;
     entry.failed = false;
-    if ((previous !== undefined && signature !== previous) || (recovered && signature !== null)) {
+    if (reconcile || (previous !== undefined && signature !== previous) || (recovered && signature !== null)) {
       this.notify(file, signature === null ? 'unlink' : previous === null ? 'add' : 'change');
     }
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    if (this.native) return this.native.stop();
     this.files.clear();
     this.schedule();
   }
-}
-
-function exactRolloutWatcher(): FileWatcher | RolloutPolling {
-  return usePolling() ? new RolloutPolling() : new FileWatcher([]);
 }
 
 /**
@@ -490,9 +517,9 @@ export class HudFileWatcher {
   private configWatcher: FileWatcher;
   private sessionWatcher: SessionDirectoryWatcher | null = null;
   private shellSnapshotWatcher: FileWatcher | null = null;
-  private rolloutWatcher = exactRolloutWatcher();
+  private rolloutWatcher = new RolloutWatcher();
   private currentRolloutPath: string | null = null;
-  private overviewWatcher = exactRolloutWatcher();
+  private overviewWatcher = new RolloutWatcher();
   private agentRolloutPaths = new Set<string>();
 
   private onConfigChangeCallbacks: (() => void | Promise<void>)[] = [];
@@ -573,14 +600,14 @@ export class HudFileWatcher {
   }
 
   setRolloutPollMs(interval: number): void {
-    if (this.rolloutWatcher instanceof RolloutPolling) this.rolloutWatcher.setIntervalMs(interval);
+    this.rolloutWatcher.setIntervalMs(interval);
     // The overview coalesces all peer activity into at most one scan per second.
-    if (this.overviewWatcher instanceof RolloutPolling) this.overviewWatcher.setIntervalMs(Math.max(1000, interval));
+    this.overviewWatcher.setIntervalMs(Math.max(1000, interval));
   }
 
   getDiagnostics() {
     return {
-      ...(this.rolloutWatcher instanceof RolloutPolling ? { pollMs: this.rolloutWatcher.interval } : {}),
+      pollMs: this.rolloutWatcher.pollMs, overviewPollMs: this.overviewWatcher.pollMs,
       directories: this.sessionWatcher?.directoryCount ?? 0,
       trackedRollouts: this.rolloutWatcher.targetCount,
       overviewRollouts: this.overviewWatcher.targetCount,

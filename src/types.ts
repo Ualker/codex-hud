@@ -798,6 +798,9 @@ export interface HudData {
    * Previous task data is hidden while awaiting the new binding.
    */
   paneFreshSession?: boolean;
+  /** Current panel only. Native details own the model and tier when available.
+   * Otherwise show only observed session values, never global defaults. */
+  panelIdentity?: 'native' | 'session';
   /**
    * Approval/sandbox flags read off the pane's live Codex invocation
    * (collectors/runtime-hooks.ts extractCodexCliPolicy over the liveness
@@ -857,6 +860,8 @@ export interface HudData {
 // ============================================================================
 
 export interface RenderOptions {
+  /** A popup supplies its own navigation and shortcuts. */
+  panel?: boolean;
   /** Filled from the same prepared layout, without formatting a second frame. */
   measure?: {
     wantedRows: number;

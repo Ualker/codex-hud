@@ -64,9 +64,10 @@ export function outputFiles(root) {
 // --watch can change it without updating the manifest or the entry mtime.
 function runtimeId(root, dependencies, files = filesUnder(root, 'dist', executable)) {
   if (!files.includes('dist/index.js')) return null;
-  const launcher = 'bin/codex-hud-renderer';
   const runtime = ['scripts/build-identity.mjs', ...files];
-  if (fs.existsSync(path.join(root, launcher))) runtime.push(launcher);
+  for (const launcher of ['bin/codex-hud-observer', 'bin/lib/native-codex.sh']) {
+    if (fs.existsSync(path.join(root, launcher))) runtime.push(launcher);
+  }
   return fingerprint(root, runtime, dependencies);
 }
 

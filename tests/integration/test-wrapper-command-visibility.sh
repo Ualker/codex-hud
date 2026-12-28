@@ -1,24 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export HUD_TEST_REAL_NODE="$(command -v node)"
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FAKE_TMUX_DIR="$SCRIPT_DIR/fake-tmux"
-TEST_TMP_DIR="$(mktemp -d)"
-FAKE_BIN_DIR="$TEST_TMP_DIR/codex dir;\$(marker)"
-FAKE_SHELL_DIR="$TEST_TMP_DIR/shell dir;\$(marker)"
+source "$(dirname "${BASH_SOURCE[0]}")/fake-tmux/fixture.sh"
+TEST_TMP_DIR="$TEST_ROOT"
+FAKE_BIN_DIR="$TEST_TMP_DIR/codex's dir;\$(marker)"
+FAKE_SHELL_DIR="$TEST_TMP_DIR/shell's dir;\$(marker)"
 FAKE_SHELL_PATH="$FAKE_SHELL_DIR/user shell"
 LOG_FILE="$TEST_TMP_DIR/tmux.log"
 OUTPUT_FILE="$TEST_TMP_DIR/wrapper.log"
 CODEX_MARKER_FILE="$TEST_TMP_DIR/codex-ran"
 SHELL_MARKER_FILE="$TEST_TMP_DIR/shell-resumed"
 INJECTION_MARKER_FILE="$TEST_TMP_DIR/command-substitution-ran"
-
-cleanup() {
-  rm -rf "$TEST_TMP_DIR"
-}
-trap cleanup EXIT
 
 fail() {
   echo "test-wrapper-command-visibility: FAIL - $1" >&2
@@ -31,7 +22,7 @@ mkdir -p "$FAKE_BIN_DIR" "$FAKE_SHELL_DIR"
 
 cat > "$FAKE_BIN_DIR/codex" <<'FAKE'
 #!/usr/bin/env bash
-printf 'codex\n' > "${CODEX_MARKER_FILE:?}"
+printf '%s\0' "$@" > "${CODEX_MARKER_FILE:?}"
 exit 7
 FAKE
 
@@ -46,105 +37,47 @@ cat > "$FAKE_BIN_DIR/marker" <<'FAKE'
 printf 'injected\n' > "${INJECTION_MARKER_FILE:?}"
 FAKE
 
-cat > "$FAKE_BIN_DIR/node" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == */dist/namespace.js ]]; then exec "$HUD_TEST_REAL_NODE" "$@"; fi
-if [[ "${1:-}" == "--version" ]]; then
-  echo "v20.11.0"
-fi
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/npm" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
-
-cat > "$FAKE_BIN_DIR/tput" <<'FAKE'
-#!/usr/bin/env bash
-case "${1:-}" in
-  lines) echo 24 ;;
-  cols) echo 80 ;;
-  *) echo 0 ;;
-esac
-FAKE
-
-chmod +x \
-  "$FAKE_BIN_DIR/codex" \
-  "$FAKE_BIN_DIR/marker" \
-  "$FAKE_BIN_DIR/node" \
-  "$FAKE_BIN_DIR/npm" \
-  "$FAKE_BIN_DIR/tput" \
-  "$FAKE_SHELL_PATH"
-
-# Keep the fixture independent from a real cmux session running the tests.
-while IFS= read -r name; do
-  unset "$name"
-done < <(env | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort -u)
-
-export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
-export SHELL="$FAKE_SHELL_PATH"
-export CODEX_MARKER_FILE
-export SHELL_MARKER_FILE
-export INJECTION_MARKER_FILE
-export CODEX_HUD_HEIGHT="5"
-export CODEX_HUD_HEIGHT_AUTO="0"
-export TMUX_LOG_FILE="$LOG_FILE"
-export TMUX_MAIN_PANE_ID="%1"
-export TMUX_PANE_ID="%2"
-export TMUX_PANES=$'%1\n%2'
-export TMUX_SPLIT_PANE_ID="%2"
-export TMUX_BASE_HEIGHT="5"
-export TMUX_HEIGHT="5"
-export TMUX_HEIGHT_MIN="5"
-export TMUX_HEIGHT_MAX="12"
-export TMUX_AUTO="0"
-export TMUX_PANE_WIDTH="120"
-export TMUX_PANE_HEIGHT="5"
-
-"$ROOT_DIR/bin/codex-hud" --new-session >"$OUTPUT_FILE" 2>&1
+chmod +x "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/marker" "$FAKE_SHELL_PATH"
+export PATH="$FAKE_BIN_DIR:$PATH" SHELL="$FAKE_SHELL_PATH"
+export CODEX_MARKER_FILE SHELL_MARKER_FILE INJECTION_MARKER_FILE
+export TMUX_PANE_SCRIPT="$TEST_TMP_DIR/pane-command"
+prompt=$'don\'t run $(marker); "quoted"\nnext line'
+"$ROOT_DIR/bin/codex-hud" --new-session --no-daemon "$prompt" >"$OUTPUT_FILE" 2>&1
 
 if grep -q '^send-keys ' "$LOG_FILE"; then
   fail "Codex launch is still injected into the interactive shell with send-keys"
 fi
 
-launch_line="$(grep -m1 '^attach-session .*; respawn-pane -k -t %1 bash -c ' "$LOG_FILE" || true)"
+launch_line="$(grep -m1 '^attach-session .*; respawn-pane -k -t %1 env .* bash -c ' "$LOG_FILE" || true)"
 if [[ -z "$launch_line" ]]; then
   fail "expected a direct respawn-pane launch command"
 fi
 
-for required in 'attach-session' 'cd ' 'codex' 'exec '; do
-  if [[ "$launch_line" != *"$required"* ]]; then
+[[ -s "$TMUX_PANE_SCRIPT" ]] || fail "missing bash -c argument"
+runtime_cmd="$(cat "$TMUX_PANE_SCRIPT")"
+for required in 'codex-hud-observer' 'cd ' 'native-codex.sh' 'exec '; do
+  if [[ "$runtime_cmd" != *"$required"* ]]; then
     fail "respawn-pane launch is missing required component: $required"
   fi
 done
-
-if [[ "$launch_line" == *"tmux kill-session"* ]]; then
+if [[ "$runtime_cmd" == *"tmux kill-session"* ]]; then
   fail "Codex launch must return to a shell instead of killing the tmux session"
 fi
-
-escaped_codex_path="$(printf '%q' "$FAKE_BIN_DIR/codex")"
-escaped_shell_path="$(printf '%q' "$FAKE_SHELL_PATH")"
-if [[ "$launch_line" != *"$escaped_codex_path"* ]]; then
-  fail "Codex executable path is not shell-quoted in the respawn command"
-fi
-if [[ "$launch_line" != *"$escaped_shell_path"* ]]; then
-  fail "resume shell path is not shell-quoted in the respawn command"
-fi
-if [[ "$launch_line" == *"$FAKE_BIN_DIR/codex"* || "$launch_line" == *"$FAKE_SHELL_PATH"* ]]; then
-  fail "raw metacharacter path leaked into the respawn command"
+if [[ "$runtime_cmd" == *"$FAKE_BIN_DIR/codex"* || "$runtime_cmd" == *"$FAKE_SHELL_PATH"* ]]; then
+  fail "unescaped quote in an executable path"
 fi
 
-# Execute the emitted pane command with the gate already open. The fake Codex
-# exits non-zero; the command must still replace its dispatcher with the user's
-# shell, and shell metacharacters in either executable path must remain inert.
-runtime_cmd="${launch_line#*; respawn-pane -k -t %1 bash -c }"
-runtime_cmd="${runtime_cmd% ; if-shell *}"
-TMUX_SHOW_OPTION_DEFAULT="1" bash -c "$runtime_cmd"
-
-if [[ "$(cat "$CODEX_MARKER_FILE" 2>/dev/null || true)" != "codex" ]]; then
-  fail "emitted pane command did not run Codex"
-fi
+# Replay tmux's exact bash argument. The fake CLI exits 7, which must still
+# return to the selected shell. Its input must remain one literal argument.
+TMUX_PANE=%1 bash -c "$runtime_cmd"
+node --input-type=module - "$prompt" <<'JS'
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+const args = fs.readFileSync(process.env.CODEX_MARKER_FILE, 'utf8').split('\0');
+assert.deepEqual(args.slice(-3), ['--no-daemon', process.argv[2], '']);
+assert.equal(args.filter(v => v === '--no-daemon').length, 1);
+assert.ok(args.includes('tui.status_line_provider={server="codex-hud",tool="statusline"}'));
+JS
 if [[ "$(cat "$SHELL_MARKER_FILE" 2>/dev/null || true)" != "shell" ]]; then
   fail "emitted pane command did not resume the user shell after Codex exited"
 fi

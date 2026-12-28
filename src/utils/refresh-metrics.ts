@@ -3,6 +3,12 @@ export const REFRESH_REASONS = ['cadence', 'collector', 'interaction', 'resize',
 export type RefreshReason = typeof REFRESH_REASONS[number];
 export const COLLECTOR_TICK_MS = 1000;
 
+// A one-tick job runs on every tick. Measuring it against Date.now() again
+// would skip a whole second when the timer fires just before the boundary.
+export function collectorDue(now: number, last: number, interval: number): boolean {
+  return interval <= COLLECTOR_TICK_MS || now < last || now - last >= interval;
+}
+
 export class RefreshMetrics {
   private readonly reasons = { cadence: 0, collector: 0, interaction: 0, resize: 0, binding: 0, detector: 0 };
   private coalesced = 0;

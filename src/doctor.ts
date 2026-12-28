@@ -9,7 +9,7 @@ import { getCodexDataNamespace, getCodexHome, getSessionsDir } from './utils/cod
 import { buildState, formatRuntime, summarizeRuntime } from './utils/runtime-summary.js';
 import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
-import { checkDeployment, decodeOption, type Registration } from './utils/strict-doctor.js';
+import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type Registration } from './utils/strict-doctor.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './utils/diagnostics-contract.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -112,7 +112,7 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     return;
   }
-  const result = await checkDeployment(root, namespace, report.hud.buildPending, live.sessions, live.panes, errors);
+  const result = await checkDeployment(root, namespace, report.hud.buildPending, live.sessions, live.panes, live.inventory, errors);
   process.exitCode = result.ok ? 0 : 1;
   if (json) {
     process.stdout.write(JSON.stringify({ ...report, strict: result }, null, 2) + '\n');
@@ -152,54 +152,35 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
     const noStart = await exec('tmux', ['-N', '-V'], { timeout: 3000 }).then(() => ['-N'], () => []);
     // Request ownership and binding from the same server snapshot as the
     // diagnostic. Keep these extra fields out of the public pane payload.
-    const prefix = strict ? '#{session_id}\t#{@codex_hud_root}\t#{@codex_hud_namespace}\t#{@codex_hud_main_pane}\t#{@codex_hud_bound}\t' : '';
-    const format = `#{session_name} #{pane_id} #{pane_dead} #{@codex_hud_pane} #{pane_pid} #{${DIAGNOSTICS_OPTION}}`;
+    const keys = ['session_id', 'session_name', '@codex_hud_layout', '@codex_hud_root', '@codex_hud_namespace',
+      '@codex_hud_main_pane', '@codex_hud_pane', 'pane_id', 'pane_dead', 'pane_pid', '@codex_hud_supervisor',
+      '@codex_hud_bound', DIAGNOSTICS_OPTION];
+    const format = keys.map(key => '#{' + key + '}').join('\t');
     const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F',
-      `#{?@codex_hud_unmanaged,,${prefix}${format}}`], {
-      timeout: 3000, maxBuffer: (strict ? 10 : 1) * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
+      `#{?@codex_hud_unmanaged,,${format}}`], {
+      timeout: 3000, maxBuffer: 10 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
     });
     for (const row of stdout.split('\n')) {
       if (!row) continue;
-      const fields = strict ? row.split('\t') : [];
-      const line = strict ? fields.pop()! : row;
-      // tmux 3.8 clears pane_pid on exit. Keep dead panes visible even
-      // when no diagnostic snapshot was published before the failure.
-      const match = /^(.+) (%\d+) ([01]) (\S*) (\d*)(?: (\S+))? *$/.exec(line);
-      if (strict && (!match || fields.length !== 5)) throw new Error('Incomplete tmux pane inventory.');
-      if (!match || (!strict && match[2] !== match[4])) continue;
-      const runtime = decodeOption(match[6] ?? '');
-      if (strict) {
-        const [id, checkout, marker, main, bound] = fields;
-        const session = sessions.get(id) ?? { session: match[1], checkout, namespace: marker, hud: match[4],
-          main, bound, runtime, panes: new Map() };
-        session.panes.set(match[2], { pid: Number(match[5]), dead: match[3] === '1' });
+      const fields = row.split('\t');
+      const [id, name, layout, checkout, marker, main, companion, pane, dead, pid, supervisor, bound, diagnostic] = fields;
+      // A dead pane can have an empty pane_pid on tmux 3.8.
+      if (fields.length !== keys.length || !/^%\d+$/.test(pane) || !/^[01]$/.test(dead) || !/^\d*$/.test(pid)) {
+        if (strict) throw new Error('Incomplete tmux pane inventory.');
+        continue;
+      }
+      const native = layout === 'native';
+      const publisher = native ? main : companion;
+      // A user split may come first and may shadow session options. The
+      // publisher's own row is authoritative for its binding and diagnostics.
+      let session = sessions.get(id);
+      if (!session || pane === publisher) {
+        session = { session: name, checkout, namespace: marker, native, main, companion, publisher,
+          bound: decodeOption(bound), runtime: decodeOption(diagnostic), panes: session?.panes ?? new Map() };
         sessions.set(id, session);
       }
-      if (match[2] !== match[4]) continue;
-      if (runtime?.namespace && runtime.namespace !== namespace) continue;
-      const scopeVerified = runtime?.namespace === namespace;
-      let alive = false;
-      if (typeof runtime?.pid === 'number' && Number.isSafeInteger(runtime.pid) && runtime.pid > 0)
-        try {
-          process.kill(runtime.pid, 0);
-          alive = true;
-        }
-        catch { /* Exited owner. */ }
-      const age = typeof runtime?.updatedAt === 'string' ? Date.now() - Date.parse(runtime.updatedAt) : NaN;
-      // A respawn preserves session options. A current timestamp from a
-      // surviving old renderer must not certify the replacement pane.
-      const panePid = Number(match[5]);
-      const replaced = runtime?.parentPid !== undefined && runtime.pid !== panePid && runtime.parentPid !== panePid;
-      const diagnosticsStatus = match[3] === '1' ? 'dead-pane'
-        : !runtime ? 'missing' : !scopeVerified ? 'unverified-scope'
-        : replaced ? 'pane-changed' : !alive ? 'renderer-exited'
-        : age >= 0 && age < DIAGNOSTICS_TTL_MS ? 'fresh' : 'stale';
-      const pssBytes = diagnosticsStatus === 'fresh' && typeof runtime?.pid === 'number' ? readPss(runtime.pid) : undefined;
-      panes.push({ pssBytes, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
-        tmuxSession: match[1], pane: match[2], dead: match[3] === '1', scopeVerified,
-        diagnosticsFresh: diagnosticsStatus === 'fresh', diagnosticsStatus,
-        diagnosticsAgeMs: scopeVerified && Number.isFinite(age) ? age : null,
-        runtime: scopeVerified ? runtime : null });
+      session.panes.set(pane, { pid: Number(pid), dead: dead === '1',
+        supervisor: /^\d+$/.test(supervisor) ? Number(supervisor) : 0 });
     }
   }
   catch (error) {
@@ -207,8 +188,37 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
     const noServer = /(?:no server running|(?:error connecting to|connect failed).*\((?:No such file or directory|Connection refused)\))/.test(stderr ?? '');
     if (!noServer) errorMessage = `tmux: ${error instanceof Error ? error.message : String(error)}`;
   }
+  const registrations = [...sessions.values()];
+  const inventory = await inspectProcesses(registrations, strict);
+  for (const session of registrations) {
+    const { publisher, runtime } = session;
+    const pane = session.panes.get(publisher);
+    if (!pane) continue;
+    if (runtime?.namespace && runtime.namespace !== namespace) continue;
+    const scopeVerified = runtime?.namespace === namespace;
+    let alive = false;
+    if (typeof runtime?.pid === 'number' && Number.isSafeInteger(runtime.pid) && runtime.pid > 0)
+      try {
+        process.kill(runtime.pid, 0);
+        alive = true;
+      }
+      catch { /* Exited owner. */ }
+    const age = typeof runtime?.updatedAt === 'string' ? Date.now() - Date.parse(runtime.updatedAt) : NaN;
+    // A respawn preserves session options. A current timestamp from a
+    // surviving old renderer must not certify the replacement pane.
+    const diagnosticsStatus = pane.dead ? 'dead-pane'
+      : !runtime ? 'missing' : !scopeVerified ? 'unverified-scope'
+      : !alive ? 'renderer-exited' : publisherIssue(session, pane, inventory) ??
+        (age >= 0 && age < DIAGNOSTICS_TTL_MS ? 'fresh' : 'stale');
+    const pssBytes = diagnosticsStatus === 'fresh' && typeof runtime?.pid === 'number' ? readPss(runtime.pid) : undefined;
+    panes.push({ pssBytes, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
+      tmuxSession: session.session, pane: publisher, dead: pane.dead, scopeVerified,
+      diagnosticsFresh: diagnosticsStatus === 'fresh', diagnosticsStatus,
+      diagnosticsAgeMs: scopeVerified && Number.isFinite(age) ? age : null,
+      runtime: scopeVerified ? runtime : null });
+  }
   if (children) await sampleChildren(panes);
-  return { mtime, buildId, panes, sessions: [...sessions.values()], summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
+  return { mtime, buildId, panes, sessions: registrations, inventory, summary: summarizeRuntime(panes, root, buildId), error: errorMessage };
 }
 
 async function watchRuntime(seconds: number) {

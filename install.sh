@@ -510,8 +510,8 @@ setup_wrapper() {
     step "Setting up wrapper script..."
     chmod +x "$WRAPPER_PATH"
     chmod +x "$INSTALL_CMD_PATH" "$SYNC_CMD_PATH" "$UPGRADE_CMD_PATH" "$UNINSTALL_CMD_PATH"
-    if [[ -f "$SCRIPT_DIR/bin/codex-hud-resize" ]]; then
-        chmod +x "$SCRIPT_DIR/bin/codex-hud-resize"
+    if [[ -f "$SCRIPT_DIR/bin/codex-hud-observer" ]]; then
+        chmod +x "$SCRIPT_DIR/bin/codex-hud-observer"
     fi
     info "Wrapper is executable"
 }

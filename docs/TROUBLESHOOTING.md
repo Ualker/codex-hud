@@ -25,12 +25,14 @@ To save a report, use `codex-hud --doctor --share > hud-summary.json`. The repor
 | Agent tracking error | Check `--doctor` for a missing file or invalid JSONL byte offset. | 检查缺失日志、权限和报错字节位置。跟踪异常时暂停显示旧计时，修复后自动重试 |
 | Missing quota | Inspect source, update age, reset and forecast baseline in `i`. | 过期的窗口会隐藏，额度可能来自同一账号的其他会话。数据不足时不会显示预测 |
 | Target changed | Select the row again with arrows. Only a live, verified destination can open. | 重新选择在线目标。只有日志、窗口已复用或线程已变化时，查看详情后再操作 |
-| HUD height unchanged | Check explicit height, an earlier drag, adjacent pane geometry and the remaining Codex rows. | 手动调整和固定高度会影响自动布局。只有确认不会挤压其他窗格时才能收起和恢复 |
+| H or S opens something else | Use the default tmux prefix followed by uppercase H or S, or run `--panel --target %ID` or `--details --target %ID` in a shell. Personal bindings are preserved. | 确认 tmux 前缀和大写 H、S。已有个人绑定不会被覆盖，可从另一个 shell 指定窗格 ID 打开面板。 |
+| Another terminal has the panel | Close it there with `q` first. With multiple clients open the panel from the intended terminal. | 在原终端用 `q` 关闭。多个终端连接时从目标终端按快捷键打开。 |
+| Delayed file updates in containers | Try `CHOKIDAR_USEPOLLING=1 codex-hud --reload --target SESSION`. Check the live polling interval. | 定向重载时打开轮询，用 `--doctor --json` 核对当前间隔。 |
 | Missing alias or dependency | Run `./bin/codex-hud-sync` from the intended checkout. Reopen your shell. | 先确认安装目录。同步后重新打开终端。只有注释标记不代表别名可用 |
 | Wrong session after switching accounts | Compare the main process’s original data root with your current `CODEX_HOME` and `CODEX_SESSIONS_PATH`. | 检查符号链接是否改指其他账号。保留原主进程，需要切换账号时单独新建会话 |
 | `B` is empty | It lists this client’s live destinations from the last 24 hours. A detached or replaced client starts a new history. | 只列出这个客户端最近 24 小时内访问且仍在线的目标。断开重连后历史分开保存。 |
 | Approval time seems short | Timing starts on the first confirmed pane prompt. A cold read cannot recover earlier waits. | 从实际观察到提示时开始计时，重开 HUD 无法补回此前的等待。 |
-| Folded after a split | Press `v` once to release or restore. Drag the border if the HUD cannot identify a safe resize. | 再按 `v` 恢复或解除锁定。提示无法安全恢复时可直接拖动边界。 |
+| Two HUDs in a previous session | Check `--list` for `legacy split`. The existing session retains its layout. Save the draft and resume after the old CLI exits. | `legacy split` 表示旧布局。保存草稿并等旧 CLI 结束后，用 `codex-hud resume` 恢复会话。 |
 
 ## A reload failed / 重载失败
 
@@ -38,14 +40,14 @@ For a native footer that still shows an older layout, run `codex-hud --reload-na
 
 原生底栏仍显示旧布局时，先运行 `codex-hud --reload-native --dry-run`，再运行 `codex-hud --reload-native`。发现不同注册、安装目录或套接字时会停止。请核对启动环境，保留已有自定义配置。
 
-1. Run `codex-hud --list`. Identify the exact session and use `codex-hud --reload --target SESSION --dry-run`. Check its directory, privacy setting, Node version, `PATH` comparison and build IDs. A preview leaves the running process unchanged.
-2. If a preflight or ownership check failed, keep the main pane open. Correct the reported dependency, checkout or data directory. A failed check after replacement may mean the new renderer started but has yet to establish ownership. Check its PID, build and binding with `--doctor --json` before trying again.
-3. For a closed HUD split, use `codex-hud --reload --target SESSION` from the verified directory. This also works when the original launch command is too old for cross-directory replay. Check `--doctor --strict` and repeat the outdated preview.
+1. Find the exact session in `codex-hud --list` and run `codex-hud --reload --target SESSION --dry-run`. Check the directory, watcher mode, running build, privacy settings and Node path.
+2. Wait for binding verification after launch. If the observer is missing or the pane has been reused, inspect `codex-hud --doctor --strict --json` before taking action. Leave the foreground process and draft alone.
+3. A cross-directory batch skips old split layouts. A stale native observer, a different thread or invalid settings are errors. Explicit targets fail closed on an ownership mismatch. If a supervisor has stopped, save unsent input and resume the original conversation in a fresh session after closing the previous CLI.
 
-先执行 `codex-hud --list` 确认目标，再执行 `codex-hud --reload --target SESSION --dry-run` 核对目录和构建。预检失败会保留原 HUD。若已替换后验收超时，请先用 `--doctor --json` 查看实际运行的 PID、版本和归属。仅 HUD 窗格关闭时，可在确认过的目录运行定向重载来恢复。`--kill` 会关闭整个会话，包括 Codex 主进程。
+先用 `--list` 找到完整会话名，运行 `--reload --target SESSION --dry-run` 核对目录、轮询方式、构建、隐私选项和 Node 路径。刚启动时等归属确认后再验收。没有观察进程、窗格已复用或线程变化时，用 `--doctor --strict --json` 核实原因。监督进程已停止时，请先保留未发送的输入，待旧 CLI 结束后用新会话恢复原对话。
 
-For `No saved renderer PATH`, open the original project environment and run `codex-hud --reload --target SESSION`. Confirm the next `--all-dirs --dry-run` shows the saved PATH comparison. If a privacy check blocks reconnection, run `CODEX_HUD_TOOL_DETAILS=off codex-hud --reload --target SESSION` there first.
+For `No saved observer PATH`, open the original project environment and run `codex-hud --reload --target SESSION`. Confirm the next `--all-dirs --dry-run` shows the saved PATH comparison. If a privacy check blocks reconnection, run `CODEX_HUD_TOOL_DETAILS=off codex-hud --reload --target SESSION` there first.
 
-遇到 `No saved renderer PATH` 时，在原项目的 shell 环境执行一次 `codex-hud --reload --target SESSION`，再用跨目录预览核对 PATH。若因显式隐藏工具详情被拦截，请先在原环境执行 `CODEX_HUD_TOOL_DETAILS=off codex-hud --reload --target SESSION`。
+遇到 `No saved observer PATH` 时，在原项目的 shell 环境执行一次 `codex-hud --reload --target SESSION`，再用跨目录预览核对 PATH。若因显式隐藏工具详情被拦截，请先在原环境执行 `CODEX_HUD_TOOL_DETAILS=off codex-hud --reload --target SESSION`。
 
 See [Runtime / 运行机制](RUNTIME.md) for recovery of older sessions, log rotation, attachment checks and private data roots.

@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
-const options = read('bin/codex-hud').match(/^HUD_PASSTHROUGH_ENV_VARS=\(\n([\s\S]*?)^\)/m);
+const options = read('src/observer/settings.ts').match(/^const keys = \[([\s\S]*?)\] as const;/m);
 assert.ok(options);
 const settings = read('docs/CONFIGURATION.md');
-for (const name of options[1].trim().split(/\s+/)) {
+const names = [...options[1].matchAll(/'([A-Z_]+)'/g)].map(match => match[1]);
+assert.ok(names.includes('CODEX_HOME') && names.includes('CHOKIDAR_USEPOLLING'));
+for (const name of names) {
   assert.ok(settings.includes('| `' + name + '` |'), 'Missing environment variable ' + name);
 }
 

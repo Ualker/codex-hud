@@ -12,8 +12,8 @@ EOF
     mkfifo "$input"
     exec 8<>"$input"
     env -u TMUX TMUX_TMPDIR="$TMUX_DIR" PATH="$FAKE_BIN_DIR:$PATH" \
-        HUD_TEST_TMUX="$real_tmux" CODEX_HUD_HEIGHT=5 CODEX_HUD_HEIGHT_AUTO=0 \
-        "$ROOT_DIR/bin/codex-hud" --new-session <&8 >"$log" 2>&1 &
+        HUD_TEST_TMUX="$real_tmux" \
+        "$ROOT_DIR/bin/codex-hud" --new-session --no-daemon <&8 >"$log" 2>&1 &
     local launcher=$!
     for _ in $(seq 1 200); do
         hud_session=$(env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux list-sessions \

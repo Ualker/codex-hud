@@ -18,7 +18,7 @@ export function registration(command: string, popup: boolean, socket?: string) {
     // it. Each renderer reports the display settings of its own window.
     env_vars: ['CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_HUD_LANG',
       'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS',
-      ...(socket ? [] : ['CODEX_HUD_ASCII', 'CODEX_HUD_THEME', 'CODEX_HUD_TMUX_STYLE',
+      ...(socket ? [] : ['CODEX_HUD_PANEL_KEYS', 'CODEX_HUD_ASCII', 'CODEX_HUD_THEME', 'CODEX_HUD_TMUX_STYLE',
         'CODEX_HUD_HIGH_CONTRAST', 'COLORFGBG', 'NO_COLOR', 'TERM'])],
   };
 }
@@ -31,7 +31,10 @@ export function managedRegistration(command: string, popup: boolean, socket: str
   const args = isRecord(existing) && Array.isArray(existing.args) ? existing.args : [];
   const tagged = args.at(-2) === '--build' && typeof args.at(-1) === 'string' && /^[a-f0-9]{64}$/.test(args.at(-1));
   const original = tagged && isRecord(existing) ? { ...existing, args: args.slice(0, -2) } : existing;
-  if (existing !== undefined && !isDeepStrictEqual(original, base)) {
+  // A pre-panel registration can lack --popup. Only migrate the exact
+  // command for the same checkout, runtime, environment and tmux server.
+  const beforePanel = popup && isDeepStrictEqual(original, registration(command, false, socket));
+  if (existing !== undefined && !beforePanel && !isDeepStrictEqual(original, base)) {
     throw new Error('Different codex-hud MCP registration, left unchanged');
   }
   return { ...base, args: [...base.args, '--build', providerBuild] };

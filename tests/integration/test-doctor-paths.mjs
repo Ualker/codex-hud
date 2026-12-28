@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const wrapper = path.join(repo, 'bin/codex-hud');
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-doctor-')));
+// A TMPDIR inside the checkout would let the intentionally broken copy
+// resolve dependencies from the parent node_modules and hide the failure.
+const root = fs.realpathSync(fs.mkdtempSync('/tmp/hud-doctor-'));
 const home = path.join(root, 'home');
 const env = {
   HOME: home, SHELL: '/bin/zsh', TERM: 'xterm-256color',
@@ -106,10 +107,11 @@ esac
 
   const exitedBin = path.join(root, 'exited-bin');
   fs.mkdirSync(exitedBin);
+  const deadPane = ['$1', 'codex-hud-quiet task', '', '', '', '%8', '%9', '%9', '1', '', '', '', ''].join('\t');
   fs.writeFileSync(path.join(exitedBin, 'tmux'), `#!/bin/sh
 case "$*" in
   *-V) echo 'tmux 3.8' ;;
-  *) echo 'codex-hud-quiet task %9 1 %9  ' ;;
+  *) echo '${deadPane}' ;;
 esac
 `, { mode: 0o755 });
   const exited = JSON.parse(doctor(['--json'], { PATH: exitedBin + path.delimiter + env.PATH }).stdout);

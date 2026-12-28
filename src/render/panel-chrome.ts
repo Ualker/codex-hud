@@ -1,0 +1,108 @@
+import type { HudData } from '../types.js';
+import { colors, HAS_SELECTION_BACKGROUND, padEnd, terminalStyle, theme, visualLength } from './colors.js';
+import { text } from './locale.js';
+
+export const panelTabs = ['overview', 'current', 'agents', 'attention', 'history'] as const;
+export type PanelTab = typeof panelTabs[number];
+type Action = PanelTab | 'close' | 'help';
+type Shortcut = [key: string, label: string];
+
+const ascii = terminalStyle.ascii || !terminalStyle.color;
+const labels = [text('Overview', '总览'), text('Current', '当前'), text('Agents', '子代理'),
+  text('Attention', '待办'), text('History', '历史')];
+const shortLabels = [text('List', '总览'), text('Me', '当前'), text('Agents', '代理'),
+  text('Todo', '待办'), text('Past', '历史')];
+
+function shortcuts(data: HudData, tab: PanelTab): { keys: Shortcut[]; exit: Shortcut } {
+  const cancel: Shortcut = ['Esc', text('cancel', '取消')];
+  const clear: Shortcut = ['Ctrl+U', text('clear', '清空')];
+  const page: Shortcut = ['j/k', text('page', '翻页')];
+  if (data.labelDraft !== undefined) return { keys: [['Enter', text('save', '保存')], clear], exit: cancel };
+  if (data.overviewSearching) return {
+    keys: [['Enter', text('confirm', '确认')], [ascii ? 'Up/Down' : '↑↓', text('preview', '预览')], clear],
+    exit: cancel,
+  };
+  if (data.helpVisible || data.inspectionVisible || data.planPage !== undefined) {
+    return { keys: [page], exit: ['Esc/q', text('back', '返回')] };
+  }
+
+  const keys: Shortcut[] = [];
+  const list = tab === 'overview' || tab === 'attention';
+  if (list || (tab === 'history' && data.sessionHistory?.entries.length)) {
+    keys.push(['j/k', text('select', '选择')], ['Enter', text('open', '打开')]);
+  }
+  if (tab === 'agents') keys.push(page);
+  if (tab === 'attention') keys.push(['n/N', text('next/prev', '下个/上个')]);
+  if (list) keys.push(['/', text('search', '搜索')]);
+  if (list || tab === 'current') keys.push(['i', text('inspect', '详情')]);
+  if (tab === 'current') keys.push(['a', text('agents', '子代理')], ['P', text('plan', '计划')], ['r', text('rename', '改名')]);
+  keys.push(['Tab', text('switch tab', '切页')]);
+  const exit: Shortcut = list && data.overviewSearch
+    ? ['Esc', text('clear search', '清除搜索')] : ['Esc/q', text('close', '关闭')];
+  return { keys, exit };
+}
+
+/** Keep the escape key and primary actions together, dropping descriptions first. */
+export function panelKeyBar(data: HudData, tab: PanelTab, width: number, page?: string): string {
+  const { keys, exit } = shortcuts(data, tab);
+  if (page) keys.unshift(['j/k', page]);
+  const key = (name: string) => theme.info(colors.bold(name));
+  const show = ([name, label]: Shortcut) => key(name) + ' ' + label;
+  const gap = width >= 72 ? '   ' : '  ';
+  const items = keys.map(show);
+  const primary = () => visualLength(items.slice(0, 2).join(gap)) + 2;
+  const action = show(exit);
+  const end = primary() + visualLength(action) <= width ? action : key(exit[0]);
+  const room = width - visualLength(end);
+  for (let i = 0; i < Math.min(2, keys.length) && primary() > room; i++) items[i] = key(keys[i][0]);
+  while (items.length && visualLength(items.join(gap)) + 2 > room) items.pop();
+  return padEnd(items.join(gap), room) + end;
+}
+
+/** Measure labels in cells. The selected tab borrows one cell of whitespace
+ * on each side, so switching tabs never moves a label under the mouse. */
+export function panelChrome(data: HudData, width: number, height: number, tab: PanelTab) {
+  const top: string[] = [];
+  const bottom: string[] = [];
+  const ranges: { start: number; end: number; action: Action }[] = [];
+  const editing = data.labelDraft !== undefined || data.overviewSearching;
+  const hit = (column: number, row: number) => row === 1 && !editing
+    ? ranges.find(range => column >= range.start && column <= range.end)?.action : undefined;
+  if (height < 3 || width < 7) return { top, bottom, hit };
+
+  let line = '';
+  function button(action: Action, label: string, start: number) {
+    line = padEnd(line, start - 1) + label;
+    ranges.push({ start, end: visualLength(line), action });
+  }
+  // Two cells for the selection and four for the compact actions (" ? x").
+  const names = [labels, shortLabels].find(set => visualLength(set.join(' ')) + 6 <= width);
+  const size = visualLength(names ? names.join(' ') : labels[panelTabs.indexOf(tab)]) + 2;
+  const icon = ascii ? 'x' : '×';
+  const [help, close, space] = width >= size + 17 ? ['[?]', '[' + icon + ']', 2] as const : ['?', icon, 1] as const;
+  const closeAt = width - visualLength(close) + 1;
+  const helpAt = closeAt - space - visualLength(help);
+  const room = helpAt - 2; // One empty cell between the last tab and help.
+  const brand = 'Codex HUD   ';
+  if (names && room >= size + brand.length + 12) line = theme.model(colors.bold(brand));
+  let column = visualLength(line) + 2;
+  const gap = names ? Math.min(5, 1 + Math.floor((room - size - visualLength(line)) / (names.length - 1))) : 0;
+  for (const [i, action] of panelTabs.entries()) {
+    if (!names && action !== tab) continue;
+    const label = (names ?? labels)[i];
+    if (action === tab) {
+      const active = HAS_SELECTION_BACKGROUND ? ' ' + label + ' ' : '[' + label + ']';
+      if (visualLength(active) <= room) button(action, theme.selection(theme.info(colors.bold(active))), column - 1);
+    } else button(action, label, column);
+    column += visualLength(label) + gap;
+  }
+  if (!editing) {
+    if (!names && line && visualLength(line) + 5 <= room) line += colors.dim('  Tab');
+    button('help', theme.info(help), helpAt);
+    button('close', close, closeAt);
+  }
+  top.push(line);
+  if (height >= 14) top.push(colors.dim((ascii ? '-' : '─').repeat(width)));
+  if (height >= 6) bottom.push(panelKeyBar(data, tab, width));
+  return { top, bottom, hit };
+}

@@ -28,5 +28,3 @@ if [ "$1" = attach-session ] || { [ "$1" = -S ] && [ "$3" = attach-session ]; };
 exec "${real}" "$@"
 `, { mode: 0o755 });
 }
-
-export const publishDiagnostics = `import ${JSON.stringify(new URL('./fixture-diagnostics.mjs', import.meta.url).href)};\n`;

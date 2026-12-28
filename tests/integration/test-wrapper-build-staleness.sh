@@ -1,20 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/fake-tmux/fixture.sh"
+
 export HUD_TEST_REAL_NODE="$(command -v node)"
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FAKE_TMUX_DIR="$SCRIPT_DIR/fake-tmux"
-TEMP_ROOT="$(mktemp -d)"
-FAKE_BIN_DIR="$(mktemp -d)"
-
-cleanup() {
-  rm -rf "$TEMP_ROOT" "$FAKE_BIN_DIR"
-}
-trap cleanup EXIT
-
+TEMP_ROOT="$TEST_ROOT/checkout"
 mkdir -p "$TEMP_ROOT/bin" "$TEMP_ROOT/src/collectors" "$TEMP_ROOT/dist" "$TEMP_ROOT/node_modules"
-cp "$ROOT_DIR/bin/codex-hud" "$ROOT_DIR/bin/codex-hud-renderer" "$TEMP_ROOT/bin/"
+cp "$ROOT_DIR/bin/codex-hud" "$ROOT_DIR/bin/codex-hud-observer" "$TEMP_ROOT/bin/"
 cp -R "$ROOT_DIR/bin/lib" "$TEMP_ROOT/bin/"
 mkdir -p "$TEMP_ROOT/scripts"
 cp "$ROOT_DIR/scripts/build-lock.sh" "$ROOT_DIR/scripts/build.mjs" "$ROOT_DIR/scripts/build-identity.mjs" "$ROOT_DIR/scripts/build-identity.d.mts" \
@@ -36,11 +27,6 @@ echo "export const getCodexDataNamespace = () => '0123456789abcdef'" > "$TEMP_RO
 : > "$TEMP_ROOT/src/collectors/session-finder.ts"
 (cd "$TEMP_ROOT" && "$HUD_TEST_REAL_NODE" scripts/build.mjs)
 touch "$TEMP_ROOT/src/collectors/session-finder.ts"
-
-cat > "$FAKE_BIN_DIR/codex" <<'FAKE'
-#!/usr/bin/env bash
-exit 0
-FAKE
 
 cat > "$FAKE_BIN_DIR/node" <<'FAKE'
 #!/usr/bin/env bash
@@ -66,39 +52,8 @@ if [[ "\$*" == "run build" ]]; then exec "$HUD_TEST_REAL_NODE" scripts/build.mjs
 exit 0
 FAKE
 
-cat > "$FAKE_BIN_DIR/tput" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "lines" ]]; then
-  echo "24"
-  exit 0
-fi
-if [[ "${1:-}" == "cols" ]]; then
-  echo "80"
-  exit 0
-fi
-echo "0"
-FAKE
-
-chmod +x "$FAKE_BIN_DIR/codex" "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_BIN_DIR/tput"
-
-export PATH="$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
+chmod +x "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm"
 export HUD_TEST_LAUNCH_LOG="$TEMP_ROOT/launch.log"
-export CODEX_HUD_HEIGHT="5"
-export CODEX_HUD_HEIGHT_AUTO="0"
-export TMUX_LOG_FILE="$TEMP_ROOT/tmux.log"
-export TMUX_MAIN_PANE_ID="%1"
-export TMUX_PANE_ID="%2"
-export TMUX_PANES=$'%1\n%2'
-export TMUX_SPLIT_PANE_ID="%2"
-export TMUX_BASE_HEIGHT="5"
-export TMUX_HEIGHT="5"
-export TMUX_HEIGHT_MIN="5"
-export TMUX_HEIGHT_MAX="12"
-export TMUX_AUTO="0"
-export TMUX_PANE_WIDTH="120"
-export TMUX_PANE_HEIGHT="5"
-export TMUX_MAIN_PANE_IN_MODE="0"
-export TMUX_REJECT_TARGET_0="1"
 
 "$TEMP_ROOT/bin/codex-hud" >"$TEMP_ROOT/wrapper.log" 2>&1
 [[ ! -s "$npm_log" ]] || { echo "unchanged source unexpectedly rebuilt" >&2; exit 1; }

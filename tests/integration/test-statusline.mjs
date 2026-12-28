@@ -26,7 +26,8 @@ try {
   const original = '[tui]\nstatus_line_provider="default"\n';
   writeFileSync(config, original);
   writeFileSync(join(home, 'codex'), '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))\n', { mode: 0o755 });
-  writeFileSync(join(home, 'tmux'), '#!/bin/sh\necho "bind-key -T prefix S run-shell codex-statusline --watch"\n', { mode: 0o755 });
+  const binding = String.raw`bind-key -T prefix S run-shell -C "display-popup -E -w 94% -h 90% -T \" Codex 完整状态 \" \"/home/test/.local/bin/codex-statusline --watch --pane #{pane_id}\""`;
+  writeFileSync(join(home, 'tmux'), "#!/bin/sh\nprintf '%s\\n' '" + binding + "'\n", { mode: 0o755 });
   const run = (args, flags = {}) => JSON.parse(invoke(join(root, 'bin/codex-hud'), ['--native', ...args], { env: { ...env, ...flags } }));
   for (const args of [['--version'], ['exec', 'hello'], ['--config', 'model="test"', 'mcp', 'list']]) {
     assert.deepEqual(run(args), args, 'commands must remain passthroughs');

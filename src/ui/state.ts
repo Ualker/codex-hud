@@ -5,13 +5,13 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { HudData, SessionOverviewItem, HudDisplayMode, OverviewFilter, TurnPhase } from '../types.js';
 import { sessionTitle } from '../utils/privacy.js';
-import { exactSession } from '../utils/tmux-server.js';
+import { exactSession, publisherPane } from '../utils/tmux-server.js';
 import { sanitizeTerminalText } from '../render/colors.js';
 import { compactSessionTitle } from '../render/session-title.js';
 import { editorGraphemes } from './line-editor.js';
 import { attentionKind } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { bindingIssues, DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
+import { bindingIssues, observerMatches, DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { hudBindingRowId, isHudBindingOwnerAlive, listOpenHudBindings } from '../collectors/open-huds.js';
 import { historyKey, historyOption, readHistory, recordVisit, type HistoryAddress, type HistoryEntry } from './session-history.js';
 const exec = promisify(execFile);
@@ -429,9 +429,9 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
   // One tmux observation ties the advertised owner, main pane and outer tab together.
   const format = ['#{session_name}', '#{session_id}', '#{@codex_hud_main_pane}', '#{pane_dead}', '#{window_active}',
     '#{CMUX_WORKSPACE_ID}', '#{CMUX_SURFACE_ID}', '#{@codex_hud_bound}', `#{${DIAGNOSTICS_OPTION}}`,
-    '#{@codex_hud_pane}', `#{${historyOption}}`, '#{CMUX_TUI_TERMINAL_ID}'].join('\t');
+    publisherPane, `#{${historyOption}}`, '#{CMUX_TUI_TERMINAL_ID}', '#{pane_pid}', '#{@codex_hud_supervisor}'].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'display-message', '-p', '-t', pane, format], { timeout: 1500 });
-  const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = '', hud = '', history = '', terminal] =
+  const [name, session, main, dead, active, workspace, surface, encoded = '', diagnostics = '', hud = '', history = '', terminal, panePid, supervisor] =
     stdout.trimEnd().split('\t');
   if (name !== tmuxSession || !/^\$\d+$/.test(session) || main !== pane || dead !== '0') return null;
   let ownerPid: number | undefined, ownerStartedAt: number | undefined;
@@ -446,9 +446,11 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
     // A failed publish can leave a live PID advertising its previous thread.
     // Legacy HUDs may not publish diagnostics. When present, both records
     // must agree and belong to the selected pane at the time of activation.
+    if (hud === pane && (!diagnostics || !ownerPid || !ownerStartedAt)) return null;
     if (diagnostics && ownerPid !== undefined) {
       if (!/^[A-Za-z0-9+/]+=*$/.test(diagnostics)) return null;
       const runtime = JSON.parse(Buffer.from(diagnostics, 'base64').toString('utf8'));
+      if (hud === pane && !observerMatches(runtime, panePid, supervisor)) return null;
       if (runtime.namespace !== value.namespace || !recentDiagnostic(Date.parse(runtime.updatedAt)) ||
           bindingIssues({ session: tmuxSession, main: pane, namespace: value.namespace }, runtime, value).length) return null;
     }
@@ -470,7 +472,7 @@ function every(checks: string[]): string {
 async function readSender() {
   const source = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
   const format = ['#{client_name}', '#{CMUX_SURFACE_ID}', '#{CMUX_WORKSPACE_ID}', '#{client_pid}',
-    '#{client_created}', '#{session_id}', '#{session_name}', '#{@codex_hud_main_pane}', '#{@codex_hud_pane}',
+    '#{client_created}', '#{session_id}', '#{session_name}', '#{@codex_hud_main_pane}', publisherPane,
     `#{${historyOption}}`, '#{session_attached_list}', '#{L:1}', '#{@codex_hud_bound}', '#{CMUX_TUI_TERMINAL_ID}'].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'list-clients', ...(source ? ['-t', source] : []), '-F', format], { timeout: 1500 });
   const clients = stdout.trimEnd().split('\n');
@@ -486,7 +488,7 @@ async function readSender() {
   // destination. A preflight alone leaves a race with a manual switch-client.
   const sessionChecks = [`#{==:#{session_id},${session}}`, '#{==:#{session_attached},1}'];
   if (attached) sessionChecks.push(`#{==:#{session_attached_list},${client}}`);
-  if (/^%\d+$/.test(hud)) sessionChecks.push(`#{==:#{@codex_hud_pane},${hud}}`);
+  if (/^%\d+$/.test(hud)) sessionChecks.push(`#{==:${publisherPane},${hud}}`);
   if (/^%\d+$/.test(main)) sessionChecks.push(`#{==:#{@codex_hud_main_pane},${main}}`);
   if (/^[A-Za-z0-9+/]+=*$/.test(bound)) sessionChecks.push(`#{==:#{@codex_hud_bound},${bound}}`);
   const checks = [`#{m:*1*,#{S:${every(sessionChecks)}}}`];
@@ -613,7 +615,7 @@ export async function focusSession(
         commands.push(next ? `set-option -t ${pane} ${historyOption} ${next}` : `set-option -qu -t ${pane} ${historyOption}`);
       }
     }
-    if (/^%\d+$/.test(target.hud)) checks.push(`#{==:#{@codex_hud_pane},${target.hud}}`);
+    if (/^%\d+$/.test(target.hud)) checks.push(`#{==:${publisherPane},${target.hud}}`);
     if (target.encoded) checks.push(`#{==:#{@codex_hud_bound},${target.encoded}}`);
     if (target.diagnostics) checks.push(`#{==:#{${DIAGNOSTICS_OPTION}},${target.diagnostics}}`);
     const result = await exec('tmux', ['if-shell', '-F', '-t', pane, every(checks), commands.join(' ; '),

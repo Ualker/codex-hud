@@ -2,9 +2,9 @@
 
 [English](../README.md) · [中文](../README.zh.md) · [Runtime / 运行机制](RUNTIME.md)
 
-Set display variables in the shell that starts the HUD. An ordinary `--reload --target SESSION` picks up the caller's display options. A cross-directory `--reload --all-dirs` replays the original command of each pane. Changing the shell environment alone does not update a running renderer. Saved display preferences take priority over defaults. Explicit `CODEX_HUD_TOOL_DETAILS=off` overrides the saved tool mode. The `i` panel lists the source of each preference without revealing label text or pin IDs.
+Set display options in the launching shell. A targeted `--reload` applies the caller's options to the observer. A cross-directory reload reuses each session's saved settings. Session preferences can supersede initial display options. Press `i` in the panel to inspect their sources.
 
-在启动 HUD 的 shell 中设置显示变量。对指定会话运行普通重载可应用新显示选项，跨目录重载沿用每个窗格原有的启动命令。会话保存过的视图、布局等偏好优先于初始值。显式 `CODEX_HUD_TOOL_DETAILS=off` 优先于已保存的工具模式。按 `i` 查看偏好来源，来源列表隐藏标签正文和置顶 ID。不要手动设置 `CODEX_HUD_MAIN_PANE`、`CODEX_HUD_TMUX_SESSION`、`CODEX_HUD_TOGGLE_KEY` 或 `CODEX_HUD_SESSION_START`。
+在启动 HUD 的 shell 中设置显示选项。定向 `--reload` 使用调用方的设置，跨目录重载沿用各会话保存的环境。已保存的偏好可能覆盖初始值，按 `i` 可查看来源。
 
 ```bash
 CODEX_HUD_LANG=zh codex-hud --new-session
@@ -14,9 +14,16 @@ CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session
 
 ## Native Codex footer / 原生底栏
 
-`codex-hud --native [resume]` uses the local Codex CLI status line provider (tested with 0.180.0 on macOS). Pass `--native` first. The launcher registers and selects the local stdio tool `codex-hud/statusline` through per-run `-c` arguments. It starts an embedded server with `--no-daemon` so the provider can read the current terminal width. Full-screen mode allows three rows. Explicit `--no-alt-screen` can cut the footer down to one. This mode needs no companion pane and does not support pane controls such as overview, reload or the visibility toggle.
+A normal launch starts one managed tmux pane. The launcher uses the local shared daemon and registers `mcp_servers.codex-hud` in the current user's `CODEX_HOME/config.toml` if missing. Only an exact registration for the same Node, checkout, environment list and tmux socket can be updated. The daemon checks the config version before writing. The footer provider and alternate-screen preference are passed to this CLI invocation. Existing global `tui` preferences stay intact.
 
-在本机用 `codex-hud --native` 启动，恢复会话用 `codex-hud --native resume`。在 macOS 的 Codex CLI 0.180.0 上验证过。启动器通过本次进程的 `-c` 参数指定 MCP 服务和底栏，不会启用已有的其他状态栏服务。内嵌模式 `--no-daemon` 可以读取当前窗格宽度。默认启用全屏，显式加 `--no-alt-screen` 可能只剩一行。此模式没有独立窗格，总览、隐藏和重载命令只用于原来的 tmux HUD。
+普通启动创建一个托管 tmux 窗格，使用本机共享 daemon。首次需要时会在当前用户的 `CODEX_HOME/config.toml` 添加 `mcp_servers.codex-hud`。覆盖前会核对配置版本，只有 Node、安装目录、环境变量清单和 tmux 套接字都匹配时才更新托管参数。底栏选择和全屏偏好仅对本次 CLI 生效，保留全局 `tui` 设置。
+
+| Launch / 启动 | Behavior | 行为 |
+| --- | --- | --- |
+| `codex`, `codex-hud resume` | Shared provider with a panel. Falls back to an embedded provider if daemon setup fails or a personal registration conflicts. | 共享底栏服务及面板。共享服务不可用或同名注册冲突时，用内嵌服务。 |
+| `codex-hud --no-daemon` | Embedded provider plus the panel. A profile or custom CLI config can also select this path. | 面板和内嵌底栏。指定配置档或临时配置也可能使用此路径。 |
+| `codex-hud --native`, `codex-hud --native resume` | Local footer only, no managed panel or persistent registration. Put `--native` first. | 仅在本次启动内启用底栏，无托管面板，不写注册。把 `--native` 放在最前面。 |
+| `--remote`, `--cloud` | Preserve the requested endpoint and authentication. The launcher does not install a provider on an external server. | 原样传递指定的远端和认证参数，不在外部服务上安装底栏。 |
 
 | Field | Meaning | 口径 |
 | --- | --- | --- |
@@ -30,9 +37,19 @@ The footer consumes the displayed thread's snapshot. Local Git and matching sess
 
 原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。共享 Daemon 时，每个窗格分别使用自己的语言、主题、对比度、颜色及 ASCII 设置。窄屏会先隐藏目录或分支，尽量保留完整推理档位。额度剩余不超过 25% 时用橙色提醒，不超过 10% 时改用红色。
 
-The optional Details shortcut requires an existing tmux `prefix S` binding to `codex-statusline --watch`. The launcher leaves the Details binding to the user. Only then does it publish formatted lines to `/tmp/codex-statusline-<uid>/<thread-id>.<pid>.json` (directory `0700`, file `0600`). A new thread in the same terminal replaces the previous file. On normal exit the provider removes only its own publications. These lines include the working directory and may include a session title. Set `CODEX_HUD_HIDE_TITLES=1` to omit titles.
+## Panel and keys / 面板和按键
 
-在已绑定 `codex-statusline --watch` 的 tmux 中，按前缀键（默认 `Ctrl+B`），松开后按 `Shift+S`，按 `q` 返回。启动器不会安装详情快捷键。检测到绑定时才写入上面的临时文件，内容为详情文本，含工作目录和可选会话名，不保存原始快照或工具参数。切换会话或正常退出时仅删除自己发布的版本。设置 `CODEX_HUD_HIDE_TITLES=1` 隐藏会话名。
+Press the tmux prefix, then `Shift+H` for Overview or `Shift+S` for Current. The installer leaves personal bindings intact, including an existing `codex-statusline --watch` details viewer. Key hints require the default `Ctrl+b` prefix and enough width. `codex-hud --panel` and `--details` take an optional `--target SESSION` or `--target %PANE`. The command waits for the popup to close. Use the shortcut on the intended terminal if more than one client is attached. One panel at a time can control a session.
+
+按前缀键后用 `Shift+H` 打开总览，`Shift+S` 打开当前页。已有的个人绑定会保留，包括独立的 `codex-statusline --watch`。前缀为默认 `Ctrl+b` 且宽度足够时，底栏会提示可用键位。`codex-hud --panel` 和 `--details` 可用 `--target` 指定完整会话名或窗格 ID，命令等到弹窗关闭才返回。多个客户端连接时请直接在目标终端按键，同一会话一次只接受一个面板的操作。
+
+In Current, the native snapshot supplies the model, reasoning level and service tier. Until it arrives, only values observed for the active session can appear. Global defaults can differ from this invocation. Explicit access warnings remain visible.
+
+当前页的模型、推理档位和服务档位取自原生快照。快照还没到时，只展示当前会话已确认的值，避免把全局默认值误当成本次启动参数。已确认的完全访问警示仍会保留。
+
+The local panel uses a private Unix socket under `/tmp/codex-hud-panels-UID`. Details are formatted text in `/tmp/codex-statusline-UID/THREAD.TUI_PID.json`. That file can contain the working directory, thread ID and title. It excludes raw snapshots, prompts and tool arguments. The panel rejects stale, mismatched and world-readable publications. The external viewer can consume the same data.
+
+面板经 `/tmp/codex-hud-panels-UID` 下的私有套接字连接本机观察进程。详情以格式化文字写入 `/tmp/codex-statusline-UID/线程ID.TUI进程号.json`，可能含工作目录、线程标识和标题，不写入原始快照、提示词或工具参数。过期、身份不符或权限过宽的文件不会显示。独立详情查看器可读取同一份数据。
 
 With [MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning), the Codex daemon can reuse one provider process for compatible sessions in the same directory. No extra setting is needed. Usage and quotas come from each request. Each thread has separate history, output speed and Details. A provider retains up to 64 views and releases a view after two minutes without reads. Legacy clients can still use `initialize`.
 
@@ -42,37 +59,26 @@ Managed providers share a 750 ms pane map for the same checkout, Codex data root
 
 同一安装目录、Codex 数据目录和 tmux 服务下的原生底栏共享 750 毫秒内的窗格信息。刷新较慢时，同一进程排队的请求合计最多等 30 毫秒。同一实际目录可复用 3.5 秒内的 Git 状态，缺失时由一个进程查询 HEAD，无需扫描工作区。独立启动的内嵌底栏单独查询分支。
 
-<a id="hot-switch"></a>
-## Switch a running HUD / 运行中切换
+## Updates and migration / 更新与迁移
 
 ```bash
-codex-hud --switch native --all --dry-run
-codex-hud --switch native --target SESSION
-codex-hud --switch toggle
-codex-hud --switch classic --all
+codex-hud --list
+codex-hud --reload --all-dirs --outdated --dry-run
+codex-hud --reload --all-dirs --outdated
 codex-hud --reload-native --dry-run
 codex-hud --reload-native
+codex-hud --doctor --strict
 ```
 
-In a managed two-pane tmux window with a shared Codex CLI 0.180 daemon, press the prefix then `Shift+N` from the main pane. The companion stays alive behind tmux zoom. Automatic height changes pause while the window is zoomed. Switching back restores the split. An unbound `N` is installed on launch or first switch unless key installation is disabled. `--target` accepts a session name or pane ID. `--all` covers matching sessions on this tmux server, checkout and Codex data root. A blocked target yields a nonzero exit status.
+`--reload` replaces an observer after verifying ownership, environment, runtime and original thread. It leaves Codex running. `--reload-native` checks shared provider registrations and probes each verified thread for the expected build. An embedded provider updates with the next launch. A cross-directory sweep reports old split sessions as skipped. To move a conversation to a new single-pane session, save the draft and use `codex-hud resume` once the old CLI has finished. Reattaching keeps the layout.
 
-在使用共享 Daemon 的双窗格会话中，从主窗格按 `Ctrl+b` 再按 `Shift+N`。首次切换或启动时在按键空闲且允许绑定时注册。旧 HUD 在后台保留，窗格放大期间暂停自动调高或调低，切回时恢复分屏。`--target` 可指定会话名或窗格编号。`--all` 按 tmux 服务、安装目录和 Codex 数据目录筛选，跨工作目录生效。有窗口受阻时返回非零退出码。
+`--reload` 核验归属、环境、运行依赖和原线程后仅替换观察进程。`--reload-native` 核对共享底栏注册，逐线程检查正在执行的构建。内嵌底栏随下次启动更新。跨目录批量重载会列出并跳过旧分屏。旧会话先保存草稿，等原 CLI 结束后用 `codex-hud resume` 恢复原对话即可启用新布局。复连保留原布局。
 
-The first switch registers `[mcp_servers.codex-hud]` for this user and refreshes loaded threads. The switch uses the verified TUI's `/statusline` menu and restores the previous preference through version-checked configuration writes. A new client opened during selection may inherit the temporary setting. A later settings reload may restore the saved default. Repeat the switch if necessary. Keep the server registered while clients use it. Before uninstalling, return all clients to the default and remove the registration with `codex mcp remove codex-hud`.
+## Uninstall / 卸载
 
-首次启用会在用户配置中注册 `[mcp_servers.codex-hud]` 并刷新已加载的线程。命令通过 `/statusline` 选择服务，随即检查配置版本并恢复原来的偏好。切换瞬间新开的客户端可能读到临时选择。原窗口以后重新读取配置时可能恢复为默认底栏，可再次切换。回退后保留服务注册。彻底卸载前先让所有使用它的客户端切回默认，再用官方 CLI 执行 `codex mcp remove codex-hud`。
+`codex-hud-uninstall` stops verified HUD processes and removes managed aliases. It keeps the Codex panes and MCP settings. After those sessions exit, use `codex mcp get codex-hud` to verify the entry still points to this checkout. Only remove a matching entry with `codex mcp remove codex-hud` before deleting the checkout.
 
-After an upgrade, use `--reload` for companion panes and `--reload-native` for the shared MCP provider. The latter requires an existing managed registration and verified panes. It checks the command, arguments, environment list and tmux socket against this installation. A version-checked write updates only `mcp_servers.codex-hud.args` with the build fingerprint. The daemon can then replace the provider across loaded threads. The command queries each verified thread for the build loaded at startup. It preserves drafts, zoom and the default provider. A preview checks registration and binding without writing settings or sending keys. Embedded `--native` launches use their own provider for the life of the process.
-
-升级后用 `--reload` 重载分屏，用 `--reload-native` 重载共享的 MCP 底栏。后者要求已有托管注册和已确认归属的窗格，会校验启动命令、参数、环境变量列表及 tmux 套接字。仅在配置版本匹配时更新 `mcp_servers.codex-hud.args` 中的构建标识，让 Daemon 为已加载的线程替换服务。随后逐个核对已验证线程实际加载的版本。此操作保留草稿、缩放和默认底栏，不支持单线程重载。`--dry-run` 仅预检注册与归属，不写配置、不发按键。独立 `--native` 启动的内嵌服务随进程更新。
-
-Prefix+N reports common blockers in the initiating tmux client. When Codex shows `enter copy & follow · esc clear`, Enter copies the selection. Press `Esc` to clear it before switching. The shortcut preserves the selection and drafts. Reload upgrades the exact old binding and leaves custom or removed keys alone.
-
-快捷键会在触发切换的终端提示受阻原因。看到 `enter copy & follow · esc clear` 时，回车会复制所选文本。按 `Esc` 取消选择后再切换。快捷键会保留选区和草稿。重载时只升级完整匹配的旧绑定，保留用户自定义或已移除的快捷键。
-
-Use an empty, focused composer and pause typing. Both directions wait for provider discovery to finish before moving the selection or confirming it. Drafts, approvals, ambiguous ownership, manual zoom and unsupported UI text can block switching. Codex 0.180 needs at least 60 columns to show the server and tool identifiers when selecting the native provider. Returning to the default works from 32 columns. Once selected, the footer adapts to smaller widths. With the managed native footer visible, Prefix+H points to Prefix+N and leaves the hidden overview alone. If interrupted in a menu, check the screen and close the menu before retrying. A forced inline transcript (`--no-alt-screen`) needs a full-screen client for a multi-row footer. Details use both TUI PID and thread ID.
-
-请保持主窗格输入框为空并暂停键入。两个方向都会等 Codex 加载完服务列表再移动选项和确认。草稿、审批、归属不明、手动缩放或界面文案不匹配都可能阻止切换。Codex 0.180 选择原生底栏时需要至少 60 列才能核对服务和工具名，切回默认底栏支持 32 列起的窗口。切换成功后可以继续缩窄。原生底栏下按前缀再按 `Shift+H` 会提示切换方法，保留隐藏窗格的视图。若中途停在菜单，请确认界面后退出菜单再试。`--no-alt-screen` 启动的客户端需要重新以全屏模式打开才能显示多行。详情缓存按客户端 PID 和线程 ID 隔离。
+`codex-hud-uninstall` 停止已核验归属的 HUD 进程，移除托管别名，保留 Codex 主窗格和 MCP 设置。等相关会话退出后，先用 `codex mcp get codex-hud` 核对路径。仅当登记仍指向本目录时，才用 `codex mcp remove codex-hud` 移除它，再删除安装目录。
 
 ## Data and privacy / 数据与隐私
 
@@ -80,40 +86,31 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 
 新建会话时会保存实际数据目录，重载时会检查它与主进程使用的范围是否一致。要换账号，请在新目录配置下新开会话。自动标题、工具详情可分别隐藏，手动标签、项目名、路径与终端内的其他输出仍可能包含私人内容。请勿把凭据直接写入 `CODEX_HUD_NOTIFY_CMD`，建议调用独立脚本。
 
-Automatic titles, tool summaries, provider errors and failure notifications share credential masking. Use `CODEX_HUD_HIDE_TITLES=1` together with `CODEX_HUD_TOOL_DETAILS=off` to hide automatic titles and tool targets. Manual labels, paths, project names and unrecognized free text can still identify a task. Existing private snapshots created by older versions expire through normal cache cleanup.
+`CODEX_HUD_TOOL_DETAILS=off` overrides saved tool text on launch and targeted reload. A private attach checks live observer preferences. Set `CODEX_HUD_HIDE_TITLES=1` before launching an embedded provider. Its inherited privacy settings cannot be tightened in place. Keep credentials out of `CODEX_HUD_NOTIFY_CMD`. Session settings are visible to the owner of the tmux server.
 
-启动和定向重载时，`off` 会压过之前保存的 `full`，当前会话仍可按 `t` 切换。显式要求 `off` 复连时，若当前渲染器和偏好记录不能同时确认已隐藏，启动器会提示定向重载。错误摘要与失败通知共用凭据遮蔽规则。新总览缓存使用独立版本，旧文件按原有过期策略清理。
+启动和定向重载时 `CODEX_HUD_TOOL_DETAILS=off` 优先于已保存的工具偏好。带隐私要求复连时会核验实际观察进程。内嵌底栏继承启动环境，需要隐藏标题时请在新建会话前设置 `CODEX_HUD_HIDE_TITLES=1`。tmux 服务的拥有者可以读取会话设置。
 
 ## Environment / 环境变量
 
 | Variable | Default | English | 中文 |
 | --- | --- | --- | --- |
 | `CODEX_HUD_LANG` | `en` | Use `zh` for Chinese HUD text. Tool names, models and diagnostic keys stay unchanged. | 设为 `zh` 后使用中文界面，工具、模型和诊断字段保留原名。 |
-| `CODEX_HUD_LAYOUT` | `standard` | Use `coexist` for a smaller companion pane. Press `c` to switch. | 用 `coexist` 减少占用，按 `c` 切换。 |
+| `CODEX_HUD_LAYOUT` | `standard` | Use `coexist` for more compact details. Press `c` to switch. | 选择 `coexist` 使用紧凑详情，按 `c` 切换。 |
 | `CODEX_HUD_LABEL` | unset | Manual title, also set with `--label` or `r`. | 手动标签，也可用 `--label` 或 `r` 设置。 |
 | `CODEX_HUD_TMUX_STYLE` | `default` | Per-session tmux style, also set with `--tmux-style`. | 该会话的 tmux 风格，也可用 `--tmux-style` 指定。 |
-| `CHOKIDAR_USEPOLLING` | `1` on `74server` | The container wrapper defaults to polling. Use `0` there for native events. | 容器分支默认轮询，设为 `0` 使用原生监听。 |
+| `CHOKIDAR_USEPOLLING` | `0` | Set `1` for polling. An explicit `0` restores native file events. Saved across reloads. | 设为 `1` 开启轮询。重载保留原选择，显式 `0` 恢复系统监听。 |
 | `CHOKIDAR_INTERVAL` | adaptive | A positive millisecond interval overrides the adaptive polling schedule. | 在轮询模式下，正整数毫秒值覆盖自动间隔。 |
 | `CODEX_SYSTEM_SKILLS_DIR` | system | System skill directory override. | 覆盖系统技能目录。 |
 | `CODEX_ADMIN_SKILLS_DIR` | system | Admin skill directory override. | 覆盖管理员技能目录。 |
 | `CODEX_SYSTEM_HOOKS_FILE` | system | System hooks file override. | 覆盖系统钩子文件。 |
 | `CODEX_ADMIN_HOOKS_FILE` | system | Admin hooks file override. | 覆盖管理员钩子文件。 |
-| `CODEX_HUD_POSITION` | `bottom` | HUD pane position (`top` / `bottom`) | HUD 面板位置（`top` / `bottom`） |
-| `CODEX_HUD_HEIGHT` | initial `5–12` | One sixth of terminal height, or an explicit fixed row count | 默认取终端高度的六分之一，也可显式指定固定行数 |
-| `CODEX_HUD_MOUSE` | `1` | Enable tmux mouse mode for the session. click `[view]` to switch views or `[?]` for help. The wheel selects overview rows or pages through help, diagnostics and agents without changing modes | 为会话启用 tmux 鼠标模式。点击 `[view]` 切换视图，点击 `[?]` 打开帮助。滚轮选择概览会话，或翻阅帮助、诊断和子代理列表，不改变显示模式 |
+| `CODEX_HUD_MOUSE` | `1` | Enable mouse mode in this tmux session. | 允许此 tmux 会话接收鼠标事件。 |
 | `CODEX_HUD_DETAILS` | `compact` | HUD density: `compact` or `full`. press `d` with the HUD focused | HUD 信息量：`compact` / `full`，聚焦后按 `d` 切换 |
-| `CODEX_HUD_HEIGHT_AUTO` | adaptive: `1`; explicit height: `0` | Add up to three rows on narrow panes | 窄 pane 最多额外增加 3 行 |
-| `CODEX_HUD_HEIGHT_MIN` | `auto` | Follow the current layout minimum or set a row count | 自适应下限随布局变化，也可指定行数 |
-| `CODEX_HUD_HEIGHT_MAX` | `12` | Max height in auto mode | 自动模式最大高度 |
-| `CODEX_HUD_HEIGHT_FIT` | `1` | In adaptive height mode, let the HUD grow the pane to the rows its content needs and shrink it back after two quiet minutes. an explicit `CODEX_HUD_HEIGHT` disables it | 自适应高度模式下，让 HUD 把 pane 增长到内容需要的行数，并在安静两分钟后收缩。显式 `CODEX_HUD_HEIGHT` 会关闭它 |
-| `CODEX_HUD_AUTO_ATTACH` | `0` | Auto-attach even when Codex CLI args are provided | 即使传入 Codex CLI 参数也自动复用会话 |
-| `CODEX_HUD_ALTERNATE_SCREEN` | `0` | tmux alternate-screen for codex pane | codex pane 的 tmux alternate-screen |
-| `CODEX_HUD_BIND_TOGGLE` | `auto` | Check the full tmux prefix table and preserve existing user bindings for `Prefix+H`. `1` allows replacement and `0` skips installation | 检查整个 tmux prefix 按键表，默认保留用户的 `Prefix+H` 绑定。`1` 允许覆盖，`0` 跳过安装 |
-| `CODEX_HUD_CLEAR_SCROLLBACK` | `0` | Clear scrollback on first render | 首次渲染时清理 scrollback |
-| `CODEX_HUD_HISTORY_LIMIT` | `10000` | Scrollback lines for the HUD pane only. the main pane keeps its inherited value | 仅 HUD pane 使用的 scrollback 行数。主 pane 保留继承值 |
-| `CODEX_HUD_TOOL_DETAILS` | `targets` | `targets` shows command heads, `full` shows sanitized summaries and `off` hides targets while retaining counts and outcomes. Press `t` or run `codex-hud --cycle-details` to cycle. Explicit `off` wins over saved preferences at launch. | `targets` 显示命令头，`full` 显示脱敏摘要，`off` 只保留计数与结果。按 `t` 或执行 `codex-hud --cycle-details` 切换。启动时显式 `off` 优先于保存的偏好。 |
+| `CODEX_HUD_AUTO_ATTACH` | `0` | By default only bare interactive launches reattach automatically. `1` also permits reattachment with arguments. | 默认仅无参数时自动复连。设为 `1` 后带参数也可复连。 |
+| `CODEX_HUD_ALTERNATE_SCREEN` | `1` | Allow the tmux alternate screen in the managed window. | 托管窗口的 tmux 备用屏幕。 |
+| `CODEX_HUD_BIND_TOGGLE` | `auto` | Install free H and S bindings. `0` skips installation. `1` can replace H only. | 默认仅使用空闲的 H 和 S。`0` 跳过安装，`1` 仅允许覆盖 H。 |
+| `CODEX_HUD_TOOL_DETAILS` | `targets` | Show command heads, `full` for sanitized summaries, `off` to hide targets. Press `t` to cycle. | 默认只显示命令头，`full` 显示脱敏摘要，`off` 隐藏目标。按 `t` 切换。 |
 | `CODEX_HUD_ANIMATION` | `1` | Set `0` for static activity glyphs. text status still updates | 设为 `0` 固定活动图标，保留文字状态变化 |
-| `CODEX_HUD_MODE` | `single` | Initial display mode: `single` or `overview` | 初始显示模式：`single` 或 `overview` |
 | `CODEX_HUD_THEME` | follows `CODEX_HUD_TMUX_STYLE` | `default`, `blue-purple` for dark terminals, or `blue-purple-light` for light terminals. Honors `NO_COLOR` | HUD 强调色可选 `default`、深色终端用的 `blue-purple` 和浅色终端用的 `blue-purple-light`，支持 `NO_COLOR` |
 | `COLORFGBG` | terminal setting | The last color index hints at the terminal background. Explicit dark or light themes take precedence. | 默认按终端报告的背景色序号选择明暗，显式选择的深浅主题优先 |
 | `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` uses the terminal foreground for activity, model and auxiliary text. selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` | `1` 用终端前景色显示活动、模型和辅助文字，取消淡化。概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
@@ -126,26 +123,24 @@ Automatic titles, tool summaries, provider errors and failure notifications shar
 | `CODEX_HUD_HYPERLINKS` | `1` | Set `0` at launch or reload to disable OSC 8 links. Basic terminals and `TERM=dumb` disable links automatically | 启动或重载时设为 `0` 可禁用 OSC 8 终端超链接。基础终端与 `TERM=dumb` 下自动禁用 |
 | `NO_COLOR` | (unset) | Disable ANSI colors when nonempty | 设置非空值后禁用 ANSI 颜色 |
 | `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | Running-agent presentation timeout. positive safe integer milliseconds only | running agent 的界面 timeout。只接受正 safe integer 毫秒值 |
-| `CODEX_HUD_CWD` | (unset) | Override working directory | 覆盖工作目录 |
 | `CODEX_HOME` | `~/.codex` | Codex home directory | Codex home 目录 |
 | `CODEX_SESSIONS_PATH` | (unset) | Override sessions directory | 覆盖 sessions 目录 |
 
 ## Polling / 轮询
 
+Use the same `main` code on macOS and Linux. If the filesystem drops events or inotify runs out of watches, set `CHOKIDAR_USEPOLLING=1` in the shell or service that launches the HUD. Include it in a non-interactive launch if that shell does not read your rc file. Check `watcher polling` in a reload preview and `runtime.resources.subscriptions.pollMs` in `--doctor --json`.
+
+macOS 和 Linux 共用 `main`。挂载目录漏事件或 inotify 资源不足时，在启动 HUD 的 shell 或服务中设置 `CHOKIDAR_USEPOLLING=1`。非交互入口可能不读 shell 配置，需要显式传入。重载预览中可看 `watcher polling`，运行中可用 `--doctor --json` 查看 `runtime.resources.subscriptions.pollMs`。
+
+```bash
+CHOKIDAR_USEPOLLING=1 codex-hud --new-session
+CHOKIDAR_USEPOLLING=0 codex-hud --reload --target SESSION --dry-run
+```
+
+If the OS reports a watch limit or unsupported file notifications, the affected log subscriptions automatically switch to polling and recheck their files. The bound session and overview fall back independently. Inspect `pollMs` and `overviewPollMs` under `runtime.resources.subscriptions`. A reload retries native notifications unless polling was requested. Mounts that silently lose events still need an explicit `CHOKIDAR_USEPOLLING=1`.
+
+当系统报告监听资源不足或不支持文件通知时，受影响的日志会自动改用轮询并立即补查一次。当前会话和总览独立处理，实际间隔分别看 `runtime.resources.subscriptions` 下的 `pollMs` 和 `overviewPollMs`。未指定轮询时，重载会重试系统监听。挂载目录静默丢事件时仍需主动设置 `CHOKIDAR_USEPOLLING=1`。
+
 For tracked rollout files, the interval is 250 ms while working, 500 ms for the first 30 seconds of quiet, 1.5 s thereafter and 4 s after ten idle minutes. Peer files use at least 1 s unless explicitly configured. A change of cadence preserves the last file identity. Discovery of new paths uses separate directory watches.
 
 正在工作的日志每 250 毫秒检查一次，安静后的前 30 秒为 500 毫秒，随后为 1.5 秒。空闲 10 分钟后为 4 秒。总览中其他会话的轮询默认至少间隔 1 秒。自动间隔切换时保留上次文件状态。目录发现使用独立监听。
-
-## Codex configuration / Codex 配置
-
-The HUD reads Codex settings from `CODEX_HOME/config.toml`. It does not edit this file. / HUD 从此文件读取 Codex 设置，无需为 HUD 改写它。
-
-```toml
-model = "gpt-5.2-codex"
-approval_policy = "on-request"
-sandbox_mode = "workspace-write"
-
-[mcp_servers.my-server]
-command = ["node", "server.js"]
-enabled = true
-```

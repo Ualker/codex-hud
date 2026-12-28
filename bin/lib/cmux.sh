@@ -3,6 +3,12 @@
 CMUX_SECRET_VARS=(CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD)
 CMUX_ISOLATED_VARS=(CMUX_SOCKET_CAPABILITY CMUX_SOCKET_PASSWORD CMUX_LAUNCH_CREDENTIAL CMUX_TUI_SHELL_STATE CMUX_SESSION_OUTER_ZSH CMUX_SESSION_PLAN)
 
+CMUX_CLEAN_ENV=(env)
+for _cmux_name in "${CMUX_ISOLATED_VARS[@]}"; do
+    CMUX_CLEAN_ENV+=(-u "$_cmux_name")
+done
+unset _cmux_name
+
 prepare_cmux_codex_hook_router() {
     [[ -n "${CMUX_SURFACE_ID:-}" && "${CMUX_CODEX_HOOKS_DISABLED:-}" != "1" ]] || return 0
 
@@ -114,9 +120,5 @@ apply_cmux_tmux_environment_to_session() {
 # invoking `tmux new-session`, so a newly started tmux server cannot absorb
 # raw credentials into its global environment table.
 tmux_new_session_isolated() {
-    local unset_args=() name
-    for name in "${CMUX_ISOLATED_VARS[@]}"; do
-        unset_args+=("-u" "$name")
-    done
-    env "${unset_args[@]}" tmux "$@"
+    "${CMUX_CLEAN_ENV[@]}" tmux "$@"
 }

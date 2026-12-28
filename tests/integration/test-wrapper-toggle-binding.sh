@@ -1,158 +1,125 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export HUD_TEST_REAL_NODE="$(command -v node)"
+source "$(dirname "${BASH_SOURCE[0]}")/fake-tmux/fixture.sh"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FAKE_TMUX_DIR="$SCRIPT_DIR/fake-tmux"
-TEST_ROOT="$(mktemp -d /tmp/codex-hud-toggle-binding-XXXXXX)"
-FAKE_BIN_DIR="$TEST_ROOT/bin"
-
-cleanup() {
-  rm -rf "$TEST_ROOT"
+fail() {
+  echo "$1" >&2
+  cat "$TMUX_LOG_FILE" "$TEST_ROOT/wrapper.log" >&2
+  exit 1
 }
-trap cleanup EXIT
-
-mkdir -p "$FAKE_BIN_DIR"
-
-for command_name in codex node npm; do
-  cat > "$FAKE_BIN_DIR/$command_name" <<'FAKE'
-#!/usr/bin/env bash
-if [[ "${1:-}" == */dist/namespace.js ]]; then exec "$HUD_TEST_REAL_NODE" "$@"; fi
-if [[ "${1:-}" == "--version" ]]; then
-  echo "v20.19.0"
-fi
-exit 0
-FAKE
-  chmod +x "$FAKE_BIN_DIR/$command_name"
-done
-
-cat > "$FAKE_BIN_DIR/tput" <<'FAKE'
-#!/usr/bin/env bash
-case "${1:-}" in
-  lines) echo "24" ;;
-  cols) echo "120" ;;
-  *) echo "0" ;;
-esac
-FAKE
-chmod +x "$FAKE_BIN_DIR/tput"
 
 run_case() {
-  local label="$1"
-  local toggle_value="$2"
-  local expected_status="${3:-success}"
-  local existing_binding="${4:-}"
-  local log_file="$TEST_ROOT/$label.log"
-  local output_file="$TEST_ROOT/$label.out"
-  local -a env_args=(
-    "PATH=$FAKE_BIN_DIR:$FAKE_TMUX_DIR:$PATH"
-    "HOME=$TEST_ROOT/home"
-    "CODEX_HOME=$TEST_ROOT/codex-home"
-    "CODEX_HUD_HEIGHT=5"
-    "TMUX_LOG_FILE=$log_file"
-    "TMUX_MAIN_PANE_ID=%1"
-    "TMUX_PANE_ID=%2"
-    $'TMUX_PANES=%1\n%2'
-    "TMUX_SPLIT_PANE_ID=%2"
-    "TMUX_BASE_HEIGHT=5"
-    "TMUX_HEIGHT=5"
-    "TMUX_HEIGHT_MIN=5"
-    "TMUX_HEIGHT_MAX=12"
-    "TMUX_AUTO=0"
-    "TMUX_PANE_WIDTH=120"
-    "TMUX_PANE_HEIGHT=5"
-    "TMUX_MAIN_PANE_IN_MODE=0"
-  )
-  if [[ -n "$toggle_value" ]]; then
-    env_args+=("CODEX_HUD_BIND_TOGGLE=$toggle_value")
+  local label="$1" hint="$2" existing="${3:-}" policy="${4:-}"
+  export TMUX_LOG_FILE="$TEST_ROOT/$label.log"
+  TMUX_LIST_KEYS_OUTPUT="$existing" CODEX_HUD_BIND_TOGGLE="$policy" \
+    "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_ROOT/wrapper.log" 2>&1 ||
+    fail "$label failed"
+  grep -Fxq "@codex_hud_keys=$hint" "$TMUX_LOG_FILE" || fail "$label advertised incorrect shortcuts"
+  if grep -Eq 'send-keys|--switch|split-window' "$TMUX_LOG_FILE"; then
+    fail "$label must never switch layouts or send keys to Codex"
   fi
-  if [[ -n "$existing_binding" ]]; then
-    env_args+=("TMUX_LIST_KEYS_OUTPUT=$existing_binding")
-  fi
-
-  set +e
-  env -u CODEX_HUD_BIND_TOGGLE "${env_args[@]}" \
-    bash "$ROOT_DIR/bin/codex-hud" --new-session >"$output_file" 2>&1
-  local command_status=$?
-  set -e
-  if [[ "$expected_status" == "success" && "$command_status" -ne 0 ]]; then
-    echo "$label unexpectedly failed" >&2
-    cat "$output_file" >&2
-    exit 1
-  fi
-  if [[ "$expected_status" == "failure" && "$command_status" -eq 0 ]]; then
-    echo "$label unexpectedly succeeded" >&2
-    exit 1
-  fi
-  echo "$log_file"
 }
 
-# Unset means "install while the key is free": tmux binds nothing to H by
-# default, and this is the one path that toggles the view without leaving
-# the Codex pane. The HUD is told so its hint advertises the key.
-default_log="$(run_case default "")"
-if ! grep -q '^bind-key -T prefix H ' "$default_log"; then
-  echo "Prefix+H must be installed by default while the key is unbound" >&2
-  cat "$default_log" >&2
-  exit 1
-fi
-if ! grep -q "CODEX_HUD_TOGGLE_KEY=Prefix+H" "$default_log"; then
-  echo "the HUD must learn the installed key" >&2
-  cat "$default_log" >&2
-  exit 1
-fi
+expect_panel() {
+  local key="$1" view="$2" binding
+  binding=$(grep "^bind-key -T prefix $key " "$TMUX_LOG_FILE") || fail "expected Prefix+$key"
+  for component in 'if-shell -F' '#{==:#{@codex_hud_layout},native}' \
+    '#{==:#{pane_id},#{@codex_hud_main_pane}}' '#{?@codex_hud_channel,1,0}' \
+    'run-shell -C' 'display-popup -E' '#{q:@codex_hud_node}' \
+    "#{q:@codex_hud_root}/dist/panel/client.js $view #{pane_id} #{q:@codex_hud_channel}"; do
+    [[ "$binding" == *"$component"* ]] || fail "Prefix+$key missing $component"
+  done
+}
 
-# A key the user has taken is left alone.
-taken_log="$(run_case taken "" success "bind-key -T prefix H select-window -t 0")"
-if grep -q '^bind-key ' "$taken_log"; then
-  echo "Prefix+H must not replace a user binding" >&2
-  cat "$taken_log" >&2
-  exit 1
-fi
-
-# A binding of our own (an earlier session) is re-installed, not treated as
-# taken.
-ours_log="$(run_case ours "" success "bind-key -T prefix H run-shell \"tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''\"")"
-if ! grep -q '^bind-key -T prefix H ' "$ours_log"; then
-  echo "our own earlier binding counts as free" >&2
-  cat "$ours_log" >&2
-  exit 1
-fi
-
-for log in "$(run_case custom "" success 'bind-key -r -T prefix H display-message "#{@codex_hud_pane}"')" \
-           "$(TMUX_FAIL_LIST_KEYS=1 run_case unavailable "")" \
-           "$(TMUX_FAIL_BIND_KEY=1 run_case failed "")"; do
-  if grep -Fq 'CODEX_HUD_TOGGLE_KEY=Prefix+H' "$log"; then
-    echo "A custom, unreadable or failed binding must not advertise Prefix+H" >&2
-    exit 1
+no_rebind() {
+  if grep -Eq "^(bind-key|unbind-key) -T prefix ($1)( |$)" "$TMUX_LOG_FILE"; then
+    fail "unexpected change to Prefix+($1)"
   fi
+}
+
+run_case default HS
+expect_panel H overview
+expect_panel S current
+no_rebind N
+run_case repeated HS "$(cat "$TMUX_LOG_FILE.keys")"
+no_rebind 'H|S|N'
+
+# Respect each key independently, including user commands that mention HUD
+# options or paths and repeatable bindings that resemble ours.
+custom_h='bind-key -T prefix H select-window -t 0'
+custom_s='bind-key -T prefix S display-message "#{@codex_hud_channel}"'
+custom_n='bind-key -T prefix N display-message "#{@codex_hud_root}"'
+run_case taken S "$custom_h"
+no_rebind H
+expect_panel S current
+run_case repeatable S 'bind-key -r -T prefix H display-message "#{@codex_hud_pane}"'
+no_rebind H
+run_case custom H "$custom_s"$'\n'"$custom_n"
+expect_panel H overview
+no_rebind 'S|N'
+run_case misleading H 'bind-key -T prefix S display-message "codex-statusline --watch"'
+no_rebind S
+viewer='bind-key -T prefix S run-shell -C "display-popup -E -w 94% -h 78% \"/tmp/example/bin/codex-statusline --watch --pane #{pane_id}\""'
+run_case viewer HS "$viewer"
+no_rebind S
+run_case force H "$custom_h"$'\n'"$custom_s"$'\n'"$custom_n" 1
+expect_panel H overview
+no_rebind 'S|N'
+run_case disabled - '' 0
+no_rebind 'H|S|N'
+TMUX_PREFIX=C-a run_case alternate-prefix -
+expect_panel H overview
+expect_panel S current
+
+# Upgrade exact earlier bindings only. N must no longer switch the HUD.
+legacy_h="bind-key -T prefix H run-shell \"tmux if-shell -F '#{@codex_hud_pane}' 'send-keys -t #{@codex_hud_pane} C-t' ''\""
+legacy_n="bind-key -T prefix N run-shell -b \"test #{?@codex_hud_root,1,0} = 0 || PATH=#{q:@codex_hud_path} #{q:@codex_hud_root}/bin/codex-hud --switch toggle --target #{pane_id} >/dev/null 2>&1 || tmux display-message -t #{pane_id} 'HUD switch blocked. Check the prompt and run codex-hud --switch toggle --dry-run.'\""
+run_case migrate HS "$legacy_h"$'\n'"$legacy_n"
+expect_panel H overview
+expect_panel S current
+grep -Fxq 'unbind-key -T prefix N' "$TMUX_LOG_FILE" || fail "old Prefix+N survived"
+run_case similar S "$legacy_h extra"$'\n'"$legacy_n extra"
+no_rebind 'H|N'
+
+TMUX_FAIL_LIST_KEYS=1 run_case unreadable -
+no_rebind 'H|S|N'
+TMUX_FAIL_BIND_KEY=1 run_case failed -
+grep -Fq 'Could not install HUD panel shortcuts' "$TEST_ROOT/wrapper.log" || fail 'missing binding warning'
+
+export TMUX_LOG_FILE="$TEST_ROOT/invalid.log"
+: > "$TMUX_LOG_FILE"
+if CODEX_HUD_BIND_TOGGLE=sometimes "$ROOT_DIR/bin/codex-hud" --new-session >"$TEST_ROOT/wrapper.log" 2>&1 ||
+   ! grep -Fq 'CODEX_HUD_BIND_TOGGLE must be one of' "$TEST_ROOT/wrapper.log" ||
+   grep -q '^new-session ' "$TMUX_LOG_FILE"; then
+  fail "invalid shortcut policy must fail before creating a session"
+fi
+
+# CLI access is available when the two prefix keys are already in use.
+export TMUX_SESSION_LIST=codex-hud-fixture TMUX_SESSION_NAME=codex-hud-fixture
+export TMUX_PANEL_READY=1 TMUX_CLIENTS=/dev/ttys123
+for command in --panel --details; do
+  : > "$TMUX_LOG_FILE"
+  "$ROOT_DIR/bin/codex-hud" "$command" --target %1
+  view=overview
+  [[ "$command" != --details ]] || view=current
+  grep -Eq "^run-shell -C -t %1 display-popup -c /dev/ttys123 -t %1 .*client.js $view " "$TMUX_LOG_FILE" ||
+    fail "$command must open $view on the selected client"
 done
 
-disabled_log="$(run_case disabled 0)"
-if grep -q '^bind-key ' "$disabled_log"; then
-  echo "Prefix+H must not be installed when CODEX_HUD_BIND_TOGGLE=0" >&2
-  cat "$disabled_log" >&2
-  exit 1
-fi
+reject_panel() {
+  : > "$TMUX_LOG_FILE"
+  if "$ROOT_DIR/bin/codex-hud" "$1" --target %1 >"$TEST_ROOT/wrapper.log" 2>&1 ||
+     grep -Eq 'display-popup|send-keys|new-session|respawn-pane' "$TMUX_LOG_FILE"; then
+    fail "unsafe panel dispatch for $1"
+  fi
+}
+TMUX_PANEL_READY=0 reject_panel --details
+TMUX_CLIENTS='' reject_panel --panel
+TMUX_CLIENTS=$'/dev/ttys123\n/dev/ttys456' reject_panel --details
+TMUX_CLIENTS='client; kill-server' reject_panel --panel
+for command in --toggle-mode --cycle-details --switch; do
+  reject_panel "$command"
+  grep -Fq 'Use --panel or --details' "$TEST_ROOT/wrapper.log" || fail "missing migration hint for $command"
+done
 
-# An explicit 1 installs even over a taken key.
-enabled_log="$(run_case enabled 1 success "bind-key -T prefix H select-window -t 0")"
-if ! grep -q '^bind-key -T prefix H ' "$enabled_log"; then
-  echo "Prefix+H must be installed when CODEX_HUD_BIND_TOGGLE=1" >&2
-  cat "$enabled_log" >&2
-  exit 1
-fi
-
-invalid_log="$(run_case invalid sometimes failure)"
-if [[ -f "$invalid_log" ]] && grep -q '^new-session ' "$invalid_log"; then
-  echo "an invalid toggle value must fail before creating a tmux session" >&2
-  cat "$invalid_log" >&2
-  exit 1
-fi
-if ! grep -Fq "CODEX_HUD_BIND_TOGGLE must be one of" "$TEST_ROOT/invalid.out"; then
-  echo "an invalid toggle value must report the accepted values" >&2
-  cat "$TEST_ROOT/invalid.out" >&2
-  exit 1
-fi
-
-echo "test-wrapper-toggle-binding: PASS (auto=free-only explicit=on/off invalid_preflight=1)"
+echo "test-wrapper-toggle-binding: PASS"

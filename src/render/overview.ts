@@ -58,7 +58,7 @@ function overviewViewport(
 
 /** The summary owns the overflow count. It never consumes a target's cells. */
 function overviewHeading(
-  data: HudData, sessions: readonly SessionOverviewItem[], hidden: number, width: number, compact: boolean
+  data: HudData, sessions: readonly SessionOverviewItem[], hidden: number, width: number, compact: boolean, panel: boolean
 ): { line: string; sharedProject: boolean } {
   const filter = data.overviewFilter ?? 'all';
   const all = data.overview?.sessions ?? [];
@@ -124,12 +124,14 @@ function overviewHeading(
       if (kind) queue[kind]++;
     }
     for (const label of attentionLabels(queue)) append(label);
-    append(text('n/N next/prev', 'n/N 下个/上个'));
+    if (!panel) append(text('n/N next/prev', 'n/N 下个/上个'));
   }
   if (unread && filter !== 'unread') append(text(`${unread} unread`, `${unread} 条未读`));
   const attention = filter === 'all' && all.filter(needsAttention).length;
   if (attention) append(text(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`, `${attention} 项待处理`));
-  append(data.overviewPeersOnly ? text('Esc return', 'Esc 返回') : filter === 'all' ? text('f filter', 'f 筛选') :
+  if (panel) {
+    if (!data.overviewPeersOnly && filter !== 'all') append(text('0 show all', '0 显示全部'));
+  } else append(data.overviewPeersOnly ? text('Esc return', 'Esc 返回') : filter === 'all' ? text('f filter', 'f 筛选') :
     filter === 'attention' ? text('f show all', 'f 显示全部') : filter === 'unread' ? text('u show all', 'u 显示全部') : text('0 show all', '0 显示全部'));
   return { line: colors.dim(truncateAnsi(heading, width)), sharedProject: Boolean(project) };
 }
@@ -236,7 +238,7 @@ export function renderOverviewLayout(
   width: number,
   maxLines: number,
   headingWidth: number = width,
-  measure?: RenderOptions['measure']
+  measure?: RenderOptions['measure'], panel = false
 ): string[] {
   const finish = (rows: string[], wanted = rows.length): string[] => {
     if (measure) measure.wantedRows = wanted;
@@ -269,11 +271,12 @@ export function renderOverviewLayout(
   }, width) ?? (data.bindingInfo?.waitingReason && !data.codexExited
     ? theme.warning(truncate(text('? This HUD · confirming session ownership · i info', '? 当前 HUD · 核对会话归属中 · i 详情'), width)) : null);
   if (!allSessions.length) {
-    const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns).line : null;
+    const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns, panel).line : null;
     const message = !scanned ? text('Looking for sessions…', '正在查找会话…')
-      : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : text('No live peers need attention · Esc return', '暂无待处理的在线会话 · Esc 返回'))
+      : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : panel ? text('No other sessions need attention', '其他会话暂无待办') : text('No live peers need attention · Esc return', '暂无待处理的在线会话 · Esc 返回'))
       : !sessions.length ? (healthLine ? null : text('No active sessions', '暂无活跃会话'))
       : data.overviewSearch ? text('No matching sessions · Esc clear', '无匹配会话 · Esc 清除')
+      : filter === 'attention' && panel ? text('No sessions need attention · 0 show all', '暂无待处理会话 · 0 显示全部')
       : filter === 'attention' ? text('No sessions need attention · f show all', '暂无待处理会话 · f 显示全部')
       : filter === 'live' ? text('No live targets · 0 show all', '暂无在线会话 · 0 显示全部')
       : filter === 'active' ? text('All quiet · 0 show all', '暂无活动 · 0 显示全部')
@@ -330,7 +333,7 @@ export function renderOverviewLayout(
   const viewportScope = `${filter}|${data.overviewGroup ?? 'status'}|${data.overviewSearch ?? ''}|${Boolean(data.overviewPeersOnly)}`;
   const visible = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity, viewportScope);
   const hidden = allSessions.length - visible.length;
-  const heading = wantsSummary ? overviewHeading(data, allSessions, hidden, summaryWidth, compactColumns) : null;
+  const heading = wantsSummary ? overviewHeading(data, allSessions, hidden, summaryWidth, compactColumns, panel) : null;
   const wanted = allSessions.length + warnings + Number(wantsSummary) + Number(scanning) + Number(Boolean(buildNotice)) +
     Number(Boolean(combined && !joinAlerts));
 

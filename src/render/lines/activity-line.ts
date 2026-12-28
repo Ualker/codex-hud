@@ -1224,7 +1224,7 @@ export function renderTodosLine(
 }
 
 /** Page by physical rows so long steps remain readable in a fixed-height pane. */
-export function renderPlanPage(plan: PlanProgress | undefined, page: number, width: number, height: number): string[] {
+export function renderPlanPage(plan: PlanProgress | undefined, page: number, width: number, height: number, panel = false): string[] {
   const rows: string[] = [];
   let focusRow: number | undefined;
   for (const [index, step] of (plan?.steps ?? []).entries()) {
@@ -1249,7 +1249,7 @@ export function renderPlanPage(plan: PlanProgress | undefined, page: number, wid
     ? text(`${plan.completedSteps}/${plan.totalSteps} done`, `已完成 ${plan.completedSteps}/${plan.totalSteps}`) : undefined;
   if (!rows.length) rows.push(text('No active plan', '暂无计划'));
   return renderPagedRows(text('Plan steps', '计划步骤'), 'P', rows, page, width, height, {
-    focusRow, context, shortTitle: text('Plan', '计划'),
+    panel, focusRow, context, shortTitle: text('Plan', '计划'),
   });
 }
 

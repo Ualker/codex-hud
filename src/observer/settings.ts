@@ -1,0 +1,86 @@
+import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { getCodexDataNamespace } from '../utils/codex-path.js';
+
+// Keep the observer's environment separate from both the interactive CLI
+// and the tmux server (which may belong to a different project).
+const keys = [
+  'CODEX_HOME', 'CODEX_SESSIONS_PATH', 'CODEX_SYSTEM_SKILLS_DIR', 'CODEX_ADMIN_SKILLS_DIR',
+  'CODEX_SYSTEM_HOOKS_FILE', 'CODEX_ADMIN_HOOKS_FILE', 'CODEX_HUD_LANG', 'CODEX_HUD_LAYOUT',
+  'CODEX_HUD_LABEL', 'CODEX_HUD_THEME', 'CODEX_HUD_HIGH_CONTRAST', 'CODEX_HUD_TMUX_STYLE',
+  'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_TOOL_DETAILS', 'CODEX_HUD_DETAILS', 'CODEX_HUD_ASCII',
+  'CODEX_HUD_HYPERLINKS', 'CODEX_HUD_ANIMATION', 'CODEX_HUD_LOG_FILE', 'CODEX_HUD_NOTIFY_CMD',
+  'CODEX_HUD_SHOW_OTHER_AGENT_SKILLS', 'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS',
+  'CHOKIDAR_INTERVAL', 'CHOKIDAR_USEPOLLING', 'COLORFGBG', 'NO_COLOR',
+] as const;
+
+export function settings(env = process.env, previous?: string): string {
+  const saved = previous && decodeSettings(previous);
+  const entries = Object.fromEntries(keys.flatMap(key => {
+    let value = env[key];
+    if (saved && (key === 'CODEX_HOME' || key === 'CODEX_SESSIONS_PATH')) value = saved[key];
+    // A reload from a login script or another shell may lack the original
+    // machine's polling override. Only an explicit false should turn it off.
+    if (saved && !value && (key === 'CODEX_HUD_HIDE_TITLES' || key === 'CODEX_HUD_TMUX_STYLE' ||
+        key === 'CHOKIDAR_USEPOLLING')) value = saved[key];
+    if (key === 'CHOKIDAR_USEPOLLING' && value) {
+      if (/^(1|true|on|yes)$/i.test(value)) value = '1';
+      else if (/^(0|false|off|no)$/i.test(value)) value = '0';
+      else throw new Error('CHOKIDAR_USEPOLLING must be a boolean (1 or 0)');
+    }
+    return value ? [[key, value]] : [];
+  }));
+  const value = Buffer.from(JSON.stringify(entries)).toString('base64');
+  if (value.length > 48 * 1024) throw new Error('HUD environment is too large');
+  return value;
+}
+
+export function decodeSettings(value: string): NodeJS.ProcessEnv {
+  if (!value || value.length > 48 * 1024) throw new Error('Missing or invalid HUD environment');
+  const decoded = Buffer.from(value, 'base64');
+  if (decoded.toString('base64') !== value) throw new Error('Invalid HUD environment encoding');
+  let saved;
+  try { saved = JSON.parse(decoded.toString('utf8')); }
+  catch { throw new Error('Invalid HUD environment'); }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved) ||
+      Object.keys(saved).some(k => !keys.includes(k as typeof keys[number]) || typeof saved[k] !== 'string' || saved[k].includes('\0'))) {
+    throw new Error('Invalid HUD environment');
+  }
+  return saved;
+}
+
+export const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
+
+export function tmux(...args: string[]) {
+  return execFileSync('tmux', ['-u', ...args], {
+    encoding: 'utf8', timeout: 3500, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 4 * 1024 * 1024,
+  }).replace(/\n$/, '');
+}
+
+export function startObserver() {
+  const main = process.env.TMUX_PANE;
+  if (!main || !/^%\d+$/.test(main)) throw new Error('Missing observer pane');
+  const fields = ['pane_id', 'pane_pid', 'session_name', '@codex_hud_layout', '@codex_hud_main_pane',
+    '@codex_hud_pane', '@codex_hud_supervisor', '@codex_hud_session_start', '@codex_hud_namespace',
+    '@codex_hud_settings', '@codex_hud_root'];
+  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir] =
+    tmux('display-message', '-p', '-t', main, fields.map(k => '#{' + k + '}').join('\t')).split('\t');
+  if (pane !== main || marker !== main || layout !== 'native' || companion || !session ||
+      !pid || pid !== process.env.CODEX_HUD_MAIN_PID || supervisor !== String(process.ppid) || realpathSync(dir) !== root) {
+    throw new Error('Observer does not own this pane');
+  }
+  const env = decodeSettings(saved);
+  for (const key of keys) {
+    if (env[key] !== undefined) process.env[key] = env[key];
+    else delete process.env[key];
+  }
+  if (getCodexDataNamespace() !== namespace) throw new Error('Codex data directory changed');
+  process.env.CODEX_HUD_MAIN_PANE = main;
+  process.env.CODEX_HUD_TMUX_SESSION = session;
+  process.env.CODEX_HUD_SESSION_START = start;
+  process.env.CODEX_HUD_CWD = process.cwd();
+  delete process.env.CODEX_HUD_MODE;
+  delete process.env.CODEX_HUD_TOGGLE_KEY;
+  return { main, mainPid: Number(pid), supervisor: process.ppid };
+}

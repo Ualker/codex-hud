@@ -14,7 +14,7 @@ npm run docs:previews
 
 `npm test` type-checks, rebuilds `dist`, and runs the unit and integration suites. The agent end-to-end test runs separately. Use `npm run test:unit` or `npm run test:integration` for a single suite. The preview generator uses synthetic data and the same renderer as a session.
 
-如果此工作树是正在使用的安装，测试会改动它的 `dist`。建议在单独副本中验证，分别设置 `HOME`、`TMPDIR`、`TMUX_TMPDIR` 和 XDG 目录，并清除继承的 `TMUX`、`TMUX_PANE`、`CODEX_HOME`、`CODEX_SESSIONS_PATH`。并行验证两个分支时使用独立的依赖目录和 tmux 服务。macOS 的 Unix socket 路径有长度限制，临时目录名应简短。
+如果此工作树是正在使用的安装，测试会改动它的 `dist`。建议在单独副本中验证，分别设置 `HOME`、`TMPDIR`、`TMUX_TMPDIR` 和 XDG 目录，并清除继承的 `TMUX`、`TMUX_PANE`、`CODEX_HOME`、`CODEX_SESSIONS_PATH`。并行对比两个版本时用独立的依赖目录和 tmux 服务。macOS 的 Unix socket 路径有长度限制，临时目录名应简短。
 
 The CI job summary records test filenames, elapsed seconds, exit status and a separate group for timing-sensitive cases. Reload preflight failures add pane dimensions, liveness and identity comparisons. The matrix report distinguishes jobs with no recorded steps from setup and test failures. The Linux Node 24 job compares the current build with the first parent when their dependency locks match. Timing deltas are informational.
 
@@ -26,7 +26,8 @@ CI 按文件记录耗时、退出码和时序敏感分组。重载预检失败�
 - Exercise both pipe snapshots and live tmux output. Include narrow CJK panes, presentation selectors, one-row controls, split escape sequences, stale search results, removed targets and changed session owners.
 - Compare session, pane, PID, process birth time, data namespace and binding before and after reload. The main and unrelated processes must survive. A changed owner must abort replacement. Use synthetic secrets and assert that both rendered text and shared snapshots exclude them.
 - 验证 20、21、32 和 64 个会话同时追加日志。检查更新顺序、积压是否最终清零、解析器数和每轮工作量。确认根日志损坏时旧的活跃计数撤下，修复后恢复。
-- 涉及包装脚本或运行时改动时，检查两个分支的差异。`74server` 默认轮询并保留容器使用的启动流程。`main` 支持本机 cmux 集成。两者共用 HUD 源码。
+- macOS 和 Linux 共用 `main`。在不继承个人配置的 tmux 服务里分别验证文件原生事件和 `CHOKIDAR_USEPOLLING=1`，再从没读取 shell 配置的入口重载，核对 `runtime.resources.subscriptions.pollMs`。
+- Test real PTY input with `tests/integration/test-native-panel.mjs`, migration and key conflicts with `test-panel-bindings.sh`, and process replacement with `test-hud-control-commands.mjs` and `test-reload-all-dirs.mjs`. Keep the original Codex PID, pane ID and draft before and after the test.
 
 ## Benchmarks / 性能测量
 
@@ -48,7 +49,8 @@ Use the same fixture, Node version and host load for both builds. Report wall ti
 | Area | Files |
 | --- | --- |
 | Boot, management, installation | `bin/codex-hud`, `bin/lib/`, `install.sh`, `uninstall.sh` |
-| Native MCP footer, measurements, activity and popup | `src/statusline/`, `tests/fixtures/statusline.mjs`, `tests/unit/test-statusline*.mjs`, `tests/integration/test-statusline.mjs` |
+| Observer lifecycle and popup | `bin/codex-hud-observer`, `src/observer/`, `src/panel/`, `src/render/panel-chrome.ts` |
+| Native MCP footer, measurements, activity and details | `src/statusline/`, `tests/fixtures/statusline.mjs`, `tests/unit/test-statusline*.mjs`, `tests/integration/test-statusline.mjs` |
 | Ownership and history | `src/collectors/session-finder.ts`, `codex-daemon.ts`, `database-ledger.ts` |
 | Log records and agents | `src/protocol/`, `src/collectors/rollout.ts`, `agent-activity.ts`, `agent-jsonl-worker.ts` |
 | Scheduling and file changes | `src/index.ts`, `src/utils/idle-policy.ts`, `src/collectors/file-watcher.ts` |

@@ -20,6 +20,7 @@ trap cleanup EXIT
 
 cat > "$FAKE_BIN_DIR/codex" <<'SH'
 #!/bin/sh
+if [ "$1" = app-server ]; then exit 1; fi
 printf '%s\n' "$*" >> "$HOME/launched"
 exec sleep 90
 SH
@@ -46,7 +47,8 @@ assert_cancelled() {
   [[ "$(tmux list-sessions -F '#{session_name}')" == bootstrap ]]
   [[ "$(tmux display-message -pt bootstrap '#{pane_pid}')" == "$initial_pid" ]]
 }
-assert_cancelled 2 'no space for (a )?new pane|pane too small|size|too small'
+# Even two rows now reach the attach gate. No split needs to fit first.
+assert_cancelled 2 'not a terminal'
 assert_cancelled 24 'not a terminal'
 
 source "$ROOT_DIR/tests/helpers/attached-wrapper.sh"

@@ -95,7 +95,9 @@ function renderCompactLayout(data: HudData, layout: LayoutConfig, width: number)
   const parts: string[] = [];
   
   // Identity (model + context bar)
-  parts.push(renderIdentityLine(data, layout, { maxWidth: width }));
+  const identityLine = renderIdentityLine(data, layout, { maxWidth: width });
+  if (!identityLine) return [truncateAnsi(title ? colors.bold(title) : renderProjectLine(data), width)];
+  parts.push(identityLine);
   
   // Project + git
   parts.push(renderProjectLine(data));
@@ -217,7 +219,9 @@ function taskTitle(data: HudData): string {
 
 /** Keep an exact sandbox name ahead of static project metadata. Never
  * abbreviate a permission value just to fit it into the heading. */
-function permissionBadge(sandbox: string | undefined, width: number): string | null {
+function permissionBadge(data: HudData, width: number): string | null {
+  const sandbox = runtimePermissions(data).sandboxMode;
+  if (sandbox === undefined && data.panelIdentity === 'native') return null;
   if (sandbox === 'danger-full-access') return fullAccessBadge();
   if (sandbox === undefined) return colors.dim(text('[ACCESS ?]', '[权限未知]'));
   const badge = `[${sanitizeTerminalText(sandbox)}]`;
@@ -405,7 +409,7 @@ function renderExpandedLayout(
   // medium widths and more of the distinguishing title on large terminals.
   const sandbox = runtimePermissions(data).sandboxMode;
   const fullAccess = sandbox === 'danger-full-access';
-  const badge = permissionBadge(sandbox, headingWidth - Math.min(8, visualLength(task)) - visualLength(separator));
+  const badge = permissionBadge(data, headingWidth - Math.min(8, visualLength(task)) - visualLength(separator));
   const envFull = renderEnvironmentLine(data, Infinity, { compact: true });
   const row1Plain = buildRow1(null);
   const minTitle = Math.min(visualLength(task || data.project.projectName), wide ? 36 : narrow ? 16 : 24);
@@ -665,7 +669,7 @@ function renderCoexistLayout(data: HudData, width: number, maxLines: number, res
   const focus = Boolean(data.focusMode);
   const fullDetails = !focus && hudDetailsExpanded();
   const labelBudget = Math.min(visualLength(title), Math.floor(width * .5));
-  const badge = permissionBadge(runtimePermissions(data).sandboxMode, headingWidth - Math.min(8, labelBudget) - 2);
+  const badge = permissionBadge(data, headingWidth - Math.min(8, labelBudget) - 2);
   const compact = renderEnvironmentLine(data, Infinity, { compact: true });
   let environment = compact && visualLength(compact) + 2 + labelBudget <= headingWidth ? compact : badge;
   const heading = (): string => {
@@ -790,23 +794,23 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
   if (data.labelDraft !== undefined) {
     rows = renderLabelEditor(data.labelDraft, width, height, data.labelCursor);
   } else if (data.helpVisible) {
-    rows = renderHelp(data, pageWidth, options.maxLines);
+    rows = renderHelp(data, pageWidth, options.maxLines, options.panel);
   } else if (data.inspectionVisible) {
-    rows = renderInspection(data, pageWidth, options.maxLines);
+    rows = renderInspection(data, pageWidth, options.maxLines, options.panel);
   } else if (data.sessionHistory) {
     if (options.measure) options.measure.historyRows = [];
-    rows = renderSessionHistory(data.sessionHistory, width, height, headingWidth, options.measure);
+    rows = renderSessionHistory(data.sessionHistory, width, height, headingWidth, options.measure, options.panel);
   } else if (data.agentPage !== undefined) {
     const agents = renderAgentLines(data.agentActivity, pageWidth, Date.now(), true);
     if (!agents.length) agents.push(text('No active agents', '暂无活跃子代理'));
     const title = data.agentActivity?.tree?.length ? text('Agent tree', '子代理树') : text('Active agents', '活跃子代理');
     rows = renderPagedRows(title, 'a', agents, data.agentPage, pageWidth, height, {
-      shortTitle: text('Agents', '子代理'),
+      shortTitle: text('Agents', '子代理'), panel: options.panel,
     });
   } else if (data.planPage !== undefined) {
-    rows = renderPlanPage(data.planProgress, data.planPage, pageWidth, height);
+    rows = renderPlanPage(data.planProgress, data.planPage, pageWidth, height, options.panel);
   } else if (data.displayMode === 'overview') {
-    rows = renderOverviewLayout(data, layout, width, height, headingWidth, options.measure);
+    rows = renderOverviewLayout(data, layout, width, height, headingWidth, options.measure, options.panel);
     if (rows.length && headingWidth < width) rows[0] = truncateAnsi(rows[0], headingWidth);
     return rows;
   } else if (data.focusMode || data.layoutPreset === 'coexist') {

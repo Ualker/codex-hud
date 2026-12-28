@@ -50,7 +50,7 @@ class ThreadView {
     void this.git.refresh().catch(() => report('Git branch'));
     const current = health.status === 'fresh' ? this.activity.get() : {};
     const data: Reading = {
-      ...current, now, tps: this.rate.update(snapshot.thread, now),
+      ...current, now, keys: routes ? route?.keys : process.env.CODEX_HUD_PANEL_KEYS, tps: this.rate.update(snapshot.thread, now),
       branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
     };
     if (popup) {

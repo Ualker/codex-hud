@@ -4,7 +4,7 @@ import { enableMouseReporting, headerControlAt, isHeaderHintAt, revealStatusHint
 import type { LineEditor, LineEditorAction } from './line-editor.js';
 import { createTerminalReader } from './terminal-input.js';
 
-interface InputHandlers {
+export interface InputHandlers {
   wake(): void;
   editor(): LineEditor | undefined;
   edited(action: Exclude<LineEditorAction, 'switch'>): void;
@@ -51,7 +51,7 @@ export function createHudInput(handlers: InputHandlers) {
     const editor = handlers.editor();
     if (editor) return edit(editor, token);
     if (token.startsWith('\x1b')) {
-      if (token === '\x1b' || /^\x1b\[(?:[ABCDIO]|[56]~)$/.test(token)) handlers.key(token);
+      if (token === '\x1b' || /^\x1b\[(?:[ABCDIOZ]|[56]~)$/.test(token)) handlers.key(token);
       else if (/^\x1bO[ABCD]$/.test(token)) handlers.key('\x1b[' + token[2]);
       return;
     }
@@ -60,7 +60,7 @@ export function createHudInput(handlers: InputHandlers) {
     // command prefix. Once an editor opens it owns the remaining text.
     const opener = token.search(/[rR/]/);
     const commands = opener < 0 ? token : token.slice(0, opener + 1);
-    if (!/^[?abcdfgijkmnpqrtuvz/0-5 \r\n\u0003\u0014]+$/i.test(commands)) return;
+    if (!/^[?abcdfgijkmnpqrtuvz/0-5 \r\n\t\u0003\u0014]+$/i.test(commands)) return;
     for (const key of commands) {
       handlers.key(key);
       guardEnter = key === '\u0014';
@@ -79,9 +79,27 @@ export function createHudInput(handlers: InputHandlers) {
       wheel = 0;
       reader.write(chunk);
     },
+    dispose: reader.dispose,
     flush() {
       reader.flush();
       guardEnter = false;
+    },
+  };
+}
+
+export function connectHudInput(handlers: InputHandlers) {
+  const input = createHudInput(handlers);
+  let escapeTimer: NodeJS.Timeout | undefined;
+  return {
+    write(data: string) {
+      handlers.wake();
+      if (escapeTimer) clearTimeout(escapeTimer);
+      input.write(data);
+      escapeTimer = setTimeout(input.flush, 80);
+    },
+    close() {
+      clearTimeout(escapeTimer);
+      input.dispose();
     },
   };
 }
@@ -91,12 +109,6 @@ export function setupHudInput(handlers: InputHandlers): void {
   process.stdin.setRawMode(true);
   enableMouseReporting();
   const decoder = new StringDecoder('utf8');
-  const input = createHudInput(handlers);
-  let escapeTimer: NodeJS.Timeout | undefined;
-  process.stdin.on('data', (data: Buffer) => {
-    handlers.wake();
-    if (escapeTimer) clearTimeout(escapeTimer);
-    input.write(decoder.write(data));
-    escapeTimer = setTimeout(input.flush, 80);
-  });
+  const input = connectHudInput(handlers);
+  process.stdin.on('data', (data: Buffer) => input.write(decoder.write(data)));
 }

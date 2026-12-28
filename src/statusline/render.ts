@@ -221,11 +221,12 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
     }
   } else if (permission && (available >= 60 || metrics.percent == null)) second.append([cell(permission, muted)]);
   const last = busy ? third : second;
-  if (data.details) {
-    const hint = (ascii ? 'C-b S ' : '⌃B ⇧S ') + (zh ? '详情' : 'Details');
-    const pad = last.room - visualLength(hint);
-    if (pad >= 3) last.cells.push(cell(' '.repeat(pad) + hint, muted));
-  }
+  const keys = data.keys ?? 'S';
+  const overview = keys.includes('H') ? (ascii ? 'C-b H ' : '⌃B ⇧H ') + (zh ? '总览' : 'Overview') : '';
+  const details = data.details && keys.includes('S') ? (ascii ? 'C-b S ' : '⌃B ⇧S ') + (zh ? '详情' : 'Details') : '';
+  const shortcuts = [overview, details].filter(Boolean).join('  ');
+  const hint = [shortcuts, overview, details].find(s => s && last.room - visualLength(s) >= 3);
+  if (hint) last.cells.push(cell(' '.repeat(last.room - visualLength(hint)) + hint, muted));
   const lines = busy ? [first.cells, second.cells, third.cells] : [first.cells, second.cells];
   return style.color ? lines : lines.map(line => line.map(({ value }) => ({ value })));
 }

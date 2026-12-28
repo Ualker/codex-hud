@@ -51,18 +51,18 @@ function helpRows(groups: KeyGroup[], width: number): string[] {
   return tagged.flatMap(entry => wrapOverlayText(entry, width)).map(keyText);
 }
 
-export function renderHelp(data: HudData, width: number, maxLines = 5): string[] {
+export function renderHelp(data: HudData, width: number, maxLines = 5, panel = false): string[] {
   const toggle = sanitizeTerminalText(process.env.CODEX_HUD_TOGGLE_KEY ?? '') || 'Ctrl+T';
   const details = settingWord(hudDetailsExpanded() ? 'full' : 'compact');
   const toolMode = settingWord(toolDetailsMode());
   const layout = settingWord(data.layoutPreset ?? 'standard');
   const overview = data.displayMode === 'overview';
-  const issues = data.overviewPeersOnly ? text('f: return to single view', 'f: 返回单会话')
+  const issues = panel ? text('f: peer attention', 'f: 其他会话待办') : data.overviewPeersOnly ? text('f: return to single view', 'f: 返回单会话')
     : overview ? text('f: all issues / show all', 'f: 待处理 / 全部') : text('f: issues in live peers', 'f: 其他会话待处理');
   const jump = text('n/N: next/previous issue', 'n/N: 下个/上个待处理');
   const hud: KeyGroup = [
     'HUD',
-    text(`${toggle}: switch view`, `${toggle}: 切换视图`),
+    panel ? text('Tab / Shift+Tab: switch tabs', 'Tab / Shift+Tab: 切页签') : text(`${toggle}: switch view`, `${toggle}: 切换视图`),
     overview ? jump : issues,
     overview ? text('i: inspect', 'i: 信息') : text('i: inspect · a: agents · P: plan', 'i: 信息 · a: 子代理 · P: 计划'),
   ];
@@ -92,13 +92,13 @@ export function renderHelp(data: HudData, width: number, maxLines = 5): string[]
   ];
   const edit: KeyGroup = [
     text('Keys', '其他'),
-    text('r: rename this HUD · v: fold', 'r: 改名 · v: 收起/恢复'),
+    text('r: rename this HUD', 'r: 修改 HUD 标签'),
     text('Enter: save · Ctrl+U: clear', 'Enter: 保存 · Ctrl+U: 清空'),
-    text('Esc: close (q) · z: focus', 'Esc: 关闭 (q) · z: 专注'),
+    panel ? text('Esc/q: close · z: focus', 'Esc/q: 关闭 · z: 专注') : text('Esc: close · z: focus', 'Esc: 关闭 · z: 专注'),
   ];
   const groups = overview ? [browse, sessions, filters, hud, display, edit] : [hud, display, browse, sessions, filters, edit];
   return renderPagedRows(text('HUD help', 'HUD 帮助'), '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
-    inlineNavigation: true, shortTitle: text('Help', '帮助'),
+    panel, inlineNavigation: true, shortTitle: text('Help', '帮助'),
     context: data.overviewPeersOnly ? text('Live peers', '其他在线会话') : overview ? text('Overview', '总览')
       : data.focusMode ? text('Focus', '专注') : text('Single view', '单会话'),
   });
