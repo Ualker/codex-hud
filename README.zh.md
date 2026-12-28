@@ -89,7 +89,7 @@ codex-hud --doctor --strict
 
 - `--reload --target SESSION` 仅重载该会话的观察进程，保留 Codex 和主窗格。`--all` 限当前目录，`--all-dirs` 沿用各会话保存的环境和目录，限当前安装、tmux 服务及 Codex 数据范围。`--outdated` 只更新确认过期的构建。
 - `--reload-native` 更新共享的底栏服务。内嵌服务跟随启动它的 CLI，下一次启动时加载新版本。
-- **从旧分屏升级**时，让正在工作的旧会话继续运行。需要新布局时，先保存草稿，待任务结束后用 `codex-hud resume` 恢复原对话。`--attach` 只重连现有布局。前缀加 `N` 和 `--switch` 已退役。
+- **从旧分屏原地升级**时，在另一终端运行 `codex-hud --migrate --target SESSION --dry-run`，核对主窗格和 Codex 进程，再去掉 `--dry-run` 执行。迁移期间请保持输入框为空。刷新底栏时可能会短暂打开 Command Center，验证底栏和面板后才关闭旧 HUD 窗格。详见[适用范围](./docs/CONFIGURATION.md#one-way-migration--单向迁移)。前缀加 `N` 和 `--switch` 已退役。
 - `codex-hud-uninstall` 移除本安装管理的别名和可核验的观察进程，保留 Codex 主窗格。`codex-hud --kill --target SESSION` 会结束整个目标会话，包括 Codex。
 
 [配置](./docs/CONFIGURATION.md) · [排障](./docs/TROUBLESHOOTING.md) · [运行机制](./docs/RUNTIME.md) · [开发和验证](./docs/DEVELOPMENT.md) · [更新记录](./CHANGELOG.md)

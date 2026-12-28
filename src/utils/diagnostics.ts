@@ -18,6 +18,7 @@ type DiagnosticData = {
     source?: string; awaitingSessionId?: boolean; publicationPending?: boolean; reliability?: string; waitingReason?: string };
   namespace: string;
   attention?: Attention;
+  panelOpen?: boolean;
   sample: () => object;
 };
 
@@ -112,7 +113,8 @@ export function publishDiagnostics(
   const kind = data.attention;
   const signal = kind && id ? kind + ':' + id : '';
   const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending,
-    data.binding.reliability, data.binding.waitingReason, data.binding.source, data.binding.awaitingSessionId]);
+    data.binding.reliability, data.binding.waitingReason, data.binding.source, data.binding.awaitingSessionId,
+    data.panelOpen]);
   const period = deepIdle ? DEEP_IDLE_PERIOD_MS : PERIOD_MS;
   if (!firstCheck && bindingKey === previousBinding && single === previousSingle && signal === previousSignal &&
       now >= lastWrite && now - lastWrite < period) return;

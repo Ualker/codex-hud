@@ -70,9 +70,30 @@ codex-hud --reload-native
 codex-hud --doctor --strict
 ```
 
-`--reload` replaces an observer after verifying ownership, environment, runtime and original thread. It leaves Codex running. `--reload-native` checks shared provider registrations and probes each verified thread for the expected build. An embedded provider updates with the next launch. A cross-directory sweep reports old split sessions as skipped. To move a conversation to a new single-pane session, save the draft and use `codex-hud resume` once the old CLI has finished. Reattaching keeps the layout.
+`--reload` verifies the environment, observer and thread, then replaces the observer while Codex continues. `--reload-native` probes the shared provider on each verified thread. If a worker still reports an old build, it refreshes the managed registration and checks again. Embedded providers update on the next launch. Reattaching preserves the layout. Cross-directory reloads skip old splits.
 
-`--reload` 核验归属、环境、运行依赖和原线程后仅替换观察进程。`--reload-native` 核对共享底栏注册，逐线程检查正在执行的构建。内嵌底栏随下次启动更新。跨目录批量重载会列出并跳过旧分屏。旧会话先保存草稿，等原 CLI 结束后用 `codex-hud resume` 恢复原对话即可启用新布局。复连保留原布局。
+`--reload` 核验归属、环境、运行依赖和原线程后仅替换观察进程。`--reload-native` 逐线程检查共享底栏正在执行的构建。若仍有进程报告旧版，会刷新托管的注册并再次核验。内嵌底栏随下次启动更新。复连保留原布局，跨目录重载跳过旧分屏。
+
+### One-way migration / 单向迁移
+
+```bash
+codex-hud --list
+codex-hud --migrate --target SESSION --dry-run
+codex-hud --migrate --target SESSION
+codex-hud --doctor --strict
+```
+
+Replace `SESSION` with the exact session name or its main pane ID. Run from another terminal on the same tmux server. The target needs a verified two-pane layout, shared Codex daemon and managed HUD registration. Keep the Codex prompt empty and focused. Avoid typing until the command finishes. A preview checks ownership and reads the current screen without sending input. With the default Codex 0.180 footer, allow 100 columns and 25 rows for Command Center. The migration checks its shortcuts, opens the session list and exits without selecting a session or sending Enter. This refreshes the live footer even when provider discovery times out. It sets `tui.status_line_provider` only for that refresh and restores the original value with a version check. An already visible HUD footer needs no input.
+
+将 `SESSION` 换成完整会话名或主窗格编号，在同一 tmux 服务的另一个终端执行。目标须是能核实归属的旧双窗格，使用共享 Codex 服务和本项目托管的底栏注册。请聚焦主窗格，保持输入框为空，等命令结束再打字。预检只核对归属和界面。若显示 Codex 0.180 默认底栏，请留出至少 100 列和 25 行。迁移会核对 Command Center 快捷键，打开会话列表再退出，不按回车、不选择会话。即使服务列表查询超时，也能用这个方式刷新底栏。仅在刷新期间临时设置 `tui.status_line_provider`，随后核对版本并恢复原值。已有新版底栏时无需操作界面。
+
+Drafts, selections, pending approvals, manual zoom and ambiguous ownership block migration. The old HUD stays in place until the new observer independently identifies the original connection, its panel responds and the native footer is visible. If the old client cannot meet these conditions, save your draft and use `codex-hud resume` after it exits.
+
+有未发送的草稿、文本选区、待确认操作、手动缩放或归属不明确时会停止。新观察进程须独立确认原连接，面板须应答，底栏须已显示，随后才移除旧 HUD 窗格。若旧客户端不支持，先保存草稿，待它结束后用 `codex-hud resume` 恢复原对话。
+
+Only migrated clients lack the provider override that new launches receive. If opening the Codex session list later restores the default footer, repeat the same targeted migration. It checks the existing observer and refreshes just the footer. A visible native footer is left alone. Ordinary reloads never send keys.
+
+旧进程启动时没有新版提供的底栏参数。若以后打开 Codex 会话列表导致底栏恢复成默认样式，再执行一次同一条定向迁移命令即可。它会验证原观察进程，只刷新底栏。底栏正常时不会重复迁移。平时的重载命令不会发送按键。
 
 ## Uninstall / 卸载
 

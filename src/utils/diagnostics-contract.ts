@@ -8,10 +8,24 @@ export function recentDiagnostic(at: unknown, now = Date.now()): boolean {
 
 type Data = Record<string, unknown>;
 
+// Keep server and job identity in the same tmux observation as the PID.
+// Plain launches keep the original single integer representation.
+export const supervisorFormat = '#{@codex_hud_supervisor}#{?@codex_hud_job,:#{pid}:#{@codex_hud_job},}';
+
+export function parseSupervisor(value: string) {
+  const match = /^([1-9]\d*)(?::([1-9]\d*):([a-f0-9]{32}))?$/.exec(value);
+  return { supervisor: Number(match?.[1] ?? 0),
+    job: match?.[3] ? { server: Number(match[2]), token: match[3] } : undefined };
+}
+
 /** A live observer is a child of the pane's registered supervisor. */
 export function observerMatches(runtime: Data, pid: string, supervisor: string): boolean {
-  return runtime.role === 'observer' && /^[1-9]\d*$/.test(pid) && runtime.mainPid === Number(pid) &&
-    /^[1-9]\d*$/.test(supervisor) && runtime.parentPid === Number(supervisor);
+  const owner = parseSupervisor(supervisor);
+  if (!owner.supervisor || runtime.parentPid !== owner.supervisor || runtime.role !== 'observer' ||
+      !/^[1-9]\d*$/.test(pid) || runtime.mainPid !== Number(pid)) return false;
+  const job = runtime.job as Data | undefined;
+  return owner.job ? owner.job.server > 1 && job?.server === owner.job.server && job.token === owner.job.token :
+    job === undefined;
 }
 
 /** Both a deployment and a just-restarted HUD must own a verified publication. */

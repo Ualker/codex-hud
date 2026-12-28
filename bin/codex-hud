@@ -625,7 +625,7 @@ parse_control_args() {
                 CONTROL_ALL="1"
                 ;;
             --all-dirs|--dry-run|--outdated)
-                [[ "$command" == --reload ]] || error "$command does not support $1"
+                [[ "$command" == --reload || ( "$command" == --migrate && "$1" == --dry-run ) ]] || error "$command does not support $1"
                 case "$1" in
                     --all-dirs) CONTROL_ALL_DIRS=1 ;;
                     --dry-run) RELOAD_DRY_RUN=1 ;;
@@ -785,13 +785,7 @@ create_session() {
     tmux set-option -q -t "$SESSION_NAME" @codex_hud_session_start "$(date +%s)"
     "$HUD_NODE" "$HUD_DIR/dist/observer/control.js" init "$SESSION_NAME"
     install_panel_bindings "$bind_toggle" || warn "Could not install HUD panel shortcuts."
-    # Show a shortcut only if this tmux server actually routes the key.
-    local keys=""
-    if [[ "$(tmux display-message -p -t "$SESSION_NAME" '#{prefix}')" == C-b ]]; then
-        if [[ "$(hud_binding H)" == hud ]]; then keys+=H; fi
-        if [[ "$(hud_binding S)" == hud ]] || has_statusline_viewer; then keys+=S; fi
-    fi
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_keys "${keys:--}"
+    save_panel_keys "$SESSION_NAME"
 
     if [[ -n "$REMOTE_AUTH_ENV" ]]; then
         # Transfer through stdin, never argv. A hidden value cannot enter the
@@ -1028,6 +1022,8 @@ Usage: codex-hud [HUD options] [Codex arguments]
   --reload [--target TARGET | --all | --all-dirs] [--outdated] [--dry-run]
                                   Refresh observers without restarting Codex
   --reload-native [--dry-run]     Check or refresh the shared footer provider
+  --migrate --target TARGET [--dry-run]
+                                   Convert an old split or restore its footer at an empty prompt (no Enter)
   --doctor [--strict [--json] | --json | --share | --watch [SECONDS]]
   --kill [--target TARGET | --all] Close the selected session, including Codex
   --hud-version                   Show this wrapper's version
@@ -1206,6 +1202,32 @@ open_panel() {
     [[ "$client" =~ ^[a-zA-Z0-9_/.:-]+$ ]] || error "Use the shortcut in the attached terminal."
     command=$(panel_command "$key")
     tmux run-shell -C -t "$main" "display-popup -c $client -t $main ${command#display-popup }"
+}
+
+# A one-way migration may open Command Center. Never infer a destination
+# from recency or enable it through a reload, alias or shortcut.
+migrate_hud() {
+    local session pane layout
+    [[ -n "$CONTROL_TARGET" ]] || error "Usage: codex-hud --migrate --target TARGET [--dry-run]"
+    session=$(resolve_control_session) || return 1
+    pane=$(get_main_pane_id_for_session "$session") || return 1
+    [[ -n "$pane" && ( "$CONTROL_TARGET" == "$pane" || "$CONTROL_TARGET" == "$session" ) ]] ||
+        error "Use the exact main Codex pane or session name."
+    check_observer || return 1
+    if [[ "$RELOAD_DRY_RUN" == 1 ]]; then
+        runtime_update_pending && error "Build pending. Run ./install.sh --ensure-runtime first."
+        "$HUD_NODE" "$HUD_DIR/dist/migration/migrate.js" "$pane" 1
+        return
+    fi
+    build_hud
+    verify_renderer_imports "$HUD_DIR" || return 1
+    source "$HUD_DIR/scripts/build-lock.sh"
+    layout=$(tmux display-message -pt "$pane" '#{@codex_hud_layout}') || return 1
+    with_file_lock "$HUD_DIR/.cache/statusline.lock" "$HUD_NODE" "$HUD_DIR/dist/migration/migrate.js" "$pane" 0 || return 1
+    [[ "$layout" == native ]] && return 0
+    remove_resize_hooks "$session" "$HUD_DIR" || warn "Could not remove old HUD resize hooks."
+    install_panel_bindings auto || warn "Could not upgrade the HUD bindings."
+    save_panel_keys "$pane"
 }
 
 reload_hud() {
@@ -1409,6 +1431,11 @@ case "${1:-}" in
             error "tmux not installed"
         fi
         exit 0
+        ;;
+    --migrate)
+        parse_control_args "$@"
+        migrate_hud
+        exit $?
         ;;
     --reload)
         parse_control_args "$@"

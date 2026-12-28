@@ -147,6 +147,12 @@ if (process.argv[2] === '--observe') {
   const result = spawnSync(wrapper, ['--reload', '--target', legacy], options);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /No registered single-pane observer/);
+  assert.match(result.stderr, /--migrate --target codex-hud-legacy --dry-run/);
+  for (const args of [['--target', oldHud], ['--target', oldMain], ['--target', legacy, '--dry-run']]) {
+    const attempt = spawnSync(wrapper, ['--migrate', ...args], options);
+    assert.equal(attempt.status, 1, 'an unverified split is never migratable');
+    assert.equal(oldPanes(), before);
+  }
   const sweep = execFileSync(wrapper, ['--reload', '--all-dirs', '--outdated'], options);
   assert.match(sweep, /Skipped codex-hud-legacy .legacy split/);
   assert.match(sweep, /0 succeeded, 0 failed, 2 skipped/);

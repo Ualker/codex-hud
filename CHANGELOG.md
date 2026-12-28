@@ -2,6 +2,11 @@
 
 ## 2026-12-28
 
+- Migrate a verified split in place with `--migrate --target SESSION`. The same command restores the native footer if the migrated client later reloads its preferences. Recheck stale shared footer workers even when their version tag is current.
+- Release the panel when its terminal disconnects on macOS. Report panel opening and closing on the next diagnostic tick.
+- 用 `--migrate --target SESSION` 原地升级指定旧分屏，保留前台 Codex 和原线程。若旧进程重读设置后恢复默认底栏，可用同一条命令修复。即使底栏服务登记的版本号正确，重载时也会检查实际运行版本。
+- 修复 macOS 终端意外断开后面板仍被占用的问题。面板打开和关闭会在下一次状态采样时上报。
+
 - Use one native footer and an on-demand panel for managed sessions. Prefix H opens Overview. Prefix S opens Current if available. A click or Enter on the first visible `[me]` row works while other sessions are still loading. The new launcher retires the previous split toggle described below.
 - Reload the observer without restarting Codex. Retain the original thread and draft, preserve an explicit polling choice and skip older split sessions in cross-directory sweeps.
 - 默认使用一个原生底栏，按需打开总览或当前会话。首帧即可点击 `[me]` 或按回车进入当前页。单独重载观察进程时保留主窗格、原线程和轮询选择。下列旧分屏切换方式已退役。

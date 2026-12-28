@@ -9,7 +9,7 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 ### What the HUD verifies
 
 - `binding.evidence` distinguishes a direct TUI connect line (`connect-line`), a unique resume after restart (`reconnect`), a process-time match (`startup-timing`) and an unavailable start time (`unverified-start`). A later conflicting resume can revoke a match. Reconnect history advances up to five pages of 2,000 records per refresh. The cursor survives refreshes and the HUD reports catch-up until it reaches the watermark.
-- One tmux pane contains the foreground Codex CLI and a background supervisor with one observer. The wrapper pins the physical Codex and session roots. Reload checks the session, main process, supervisor, channel, binding, build and data namespace before replacing the observer. The new observer must verify the same thread or a ready prompt.
+- The foreground CLI keeps its tmux pane. A new session starts the supervisor from the pane shell. For an existing split, `--migrate` starts a background job on that exact tmux server. The supervisor and main shell must both be children of that server. The pane registration and the observer must agree on the job token. Both launches run the same observer, which must confirm the original thread or ready prompt after reload.
 - A large agent scan (at least 8 MiB unread) validates every committed JSONL line in a worker. Only tracking evidence crosses back into the renderer. A damaged root withdraws active rows and counts while the collector retries. A reopened long history restores recorded command failures even when a later outer call reports completion.
 - Overview scheduling preserves in-progress cursors, rotates changed logs and limits parser residency. A TTY receives a full repaint after resize and changed rows between resizes. Pipe consumers receive whole frames. Project health allows for the five-minute deep-idle interval. Quota freshness starts at the beginning of a scheduled scan.
 - `--doctor --share` includes only aggregate counters, fixed probe names and version fields. No raw diagnostics are copied. Keep detailed JSON reports local. See [Troubleshooting](TROUBLESHOOTING.md) and [Configuration](CONFIGURATION.md).
@@ -149,7 +149,7 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 ### 归属、重载与状态恢复
 
 - `binding.evidence` 分为终端直接连接记录（`connect-line`）、重启后的唯一恢复记录（`reconnect`）、启动时间推测（`startup-timing`）和启动时间不可用（`unverified-start`）。后续出现矛盾时会撤销推导的匹配。每轮最多读取 5 页重连历史，每页 2,000 条，保留游标，追赶期间显示等待状态。
-- 同一个 tmux 窗格里，Codex 在前台运行，后台监督进程管理一个观察进程。启动时保存 Codex 和会话日志的实际目录。重载前核验会话、主进程、监督进程、通道、绑定、构建和数据范围。重载后要重新确认原线程或就绪状态。
+- Codex 保留原主窗格。新会话由窗格 shell 启动监督进程。对已运行的旧分屏，`--migrate` 让同一 tmux 服务在后台启动监督进程。此时主窗格 shell 和监督进程都须由该服务直接启动，窗格登记的任务标识须与观察进程报告的一致。两种启动方式共用同一观察进程实现。重载后须重新确认原线程或就绪状态。
 - 未读部分达到 8 MiB 时，子代理扫描在后台线程逐行验证完整 JSONL 记录，只把跟踪所需的证据交给渲染进程。根日志损坏时撤下活跃行和计数，修复后自动重试。重开长日志会恢复已有的命令失败记录，外层脚本结束也不会覆盖退出码。
 - 总览保留仍在追赶的解析进度，轮换处理发生变化的文件。终端在尺寸变化后完整绘制，平时仅更新变化的行。管道输出保持完整画面。项目扫描告警考虑 5 分钟的深度空闲间隔，额度刷新从采集开始时计时。
 - `--doctor --share` 只导出汇总计数、固定探针数据和版本字段，逐窗格详情保留在本地。参见[排障](TROUBLESHOOTING.md)和[配置](CONFIGURATION.md)。

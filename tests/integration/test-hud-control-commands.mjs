@@ -28,6 +28,12 @@ await withNativeWrapper(async ({ root, dir, env, tmux, option, snapshot, pane, s
   for (const command of ['--switch', '--toggle-mode', '--cycle-details']) {
     assert.match(control([command], env, 1), /--panel or --details/);
   }
+  assert.match(control(['--migrate'], env, 1), /--target/);
+  for (const flag of ['--all', '--all-dirs', '--outdated']) {
+    assert.match(control(['--migrate', flag], env, 1), /does not support/);
+  }
+  assert.match(control(['--migrate', '--target', a.main], env, 1), /Already migrated/);
+  assert.match(control(['--migrate', '--target', b.session, '--dry-run'], env, 1), /Already migrated/);
   for (const flags of [['--all', '--all-dirs'], ['--all-dirs', '--target', a.main], ['--all', '--target', b.main]]) {
     assert.match(control(['--reload', ...flags], env, 1), /cannot be combined/);
   }

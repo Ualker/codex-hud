@@ -10,7 +10,7 @@ import { buildState, formatRuntime, summarizeRuntime } from './utils/runtime-sum
 import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
 import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type Registration } from './utils/strict-doctor.js';
-import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './utils/diagnostics-contract.js';
+import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS, parseSupervisor, supervisorFormat } from './utils/diagnostics-contract.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors: string[] = [];
@@ -155,7 +155,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
     const keys = ['session_id', 'session_name', '@codex_hud_layout', '@codex_hud_root', '@codex_hud_namespace',
       '@codex_hud_main_pane', '@codex_hud_pane', 'pane_id', 'pane_dead', 'pane_pid', '@codex_hud_supervisor',
       '@codex_hud_bound', DIAGNOSTICS_OPTION];
-    const format = keys.map(key => '#{' + key + '}').join('\t');
+    const format = keys.map(key => key === '@codex_hud_supervisor' ? supervisorFormat : '#{' + key + '}').join('\t');
     const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F',
       `#{?@codex_hud_unmanaged,,${format}}`], {
       timeout: 3000, maxBuffer: 10 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' },
@@ -179,8 +179,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
           bound: decodeOption(bound), runtime: decodeOption(diagnostic), panes: session?.panes ?? new Map() };
         sessions.set(id, session);
       }
-      session.panes.set(pane, { pid: Number(pid), dead: dead === '1',
-        supervisor: /^\d+$/.test(supervisor) ? Number(supervisor) : 0 });
+      session.panes.set(pane, { pid: Number(pid), dead: dead === '1', ...parseSupervisor(supervisor) });
     }
   }
   catch (error) {

@@ -23,7 +23,7 @@ import {
   sharedGitStatus,
   emptyGitStatus,
 } from './collectors/git.js';
-import { SessionFinder } from './collectors/session-finder.js';
+import { SessionFinder, type SessionFile } from './collectors/session-finder.js';
 import { getInProcessTuiDiagnostics } from './collectors/in-process-tuis.js';
 import { getLedgerTailDiagnostics } from './collectors/ledger-tail.js';
 import {
@@ -344,7 +344,12 @@ let finishRolloutPaint: (() => void) | undefined;
 let lastBindingChange: { at: Date; reason: string } | undefined;
 let notificationBaselineReady = false;
 let initialDetectorsSettled = false;
-const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
+let staging = observer?.staging;
+const sessionFinder = new SessionFinder(HUD_CWD_REAL, session => {
+  if (!staging) onSessionChange(session);
+}, HUD_SESSION_START);
+
+function onSessionChange(session: SessionFile | null) {
   if (isShuttingDown) return;
   bindingGeneration++;
   finishRolloutPaint = undefined;
@@ -404,7 +409,7 @@ const sessionFinder = new SessionFinder(HUD_CWD_REAL, (session) => {
   rolloutParser.setRolloutPath(null);
   hudFileWatcher.setRolloutPath(null);
   renderNow('binding');
-}, HUD_SESSION_START);
+}
 
 const rolloutParser = new RolloutParser(10);
 const hudFileWatcher = new HudFileWatcher();
@@ -1088,7 +1093,7 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
     minutes: w.window_minutes, observedAtMs: windowObservedAtMs(w, data.rateLimitsObservedAt),
   }));
   return {
-    ...(observer ? { role: 'observer', mainPid: observer.mainPid, panelOpen: !!panel,
+    ...(observer ? { role: 'observer', mainPid: observer.mainPid, job: observer.job,
       hideTitles: process.env.CODEX_HUD_HIDE_TITLES === '1' } : {}),
     build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
     probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
@@ -1131,6 +1136,7 @@ async function mainLoop(): Promise<void> {
     const binding = sessionFinder.getDiagnostics();
     publishDiagnostics(HUD_TMUX_SESSION, {
       namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START,
+      panelOpen: observer ? !!panel : undefined,
       binding: { ...binding, lastChange: lastBindingChange, publicationPending: collectorHealth.publication?.status === 'error' },
       attention: binding.sessionId && !binding.error && !sessionFinder.isAwaitingSessionId() &&
         !freshPromptDetector.isPaneOnFreshSession() ? attentionFor(data) : undefined,
@@ -1171,7 +1177,7 @@ async function shutdown(reload = false): Promise<void> {
   if (overviewWakeTimer) clearTimeout(overviewWakeTimer);
   sessionFinder.stop();
   await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush(), preferenceSave]);
-  await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
+  if (!staging) await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
   if (!observer) cleanupRenderer();
   process.exit(reload ? 76 : 0);
 }
@@ -1474,6 +1480,7 @@ function closeView() {
 
 function clearPanel() {
   cancelFocus();
+  if (!isShuttingDown) noteWakeSignal();
   popupInput?.close();
   popupInput = undefined;
   panel = undefined;
@@ -1768,13 +1775,24 @@ async function setupTerminal() {
     stop: reload => void shutdown(reload),
   });
   await panelHost.listen();
-  tmux('set-option', '-p', '-t', observer.main, '@codex_hud_channel', panelHost.channel);
+  if (staging) {
+    const { awaitHandoff } = await import('./observer/handoff.js');
+    if (!await awaitHandoff(observer, panelHost.channel, sessionFinder, initialBuildId)) {
+      panelHost.close();
+      process.exit(0);
+    }
+    staging = false;
+  } else {
+    tmux('set-option', '-p', '-t', observer.main, '@codex_hud_channel', panelHost.channel);
+  }
 }
 
 /**
  * Main entry point
  */
 async function main(): Promise<void> {
+  const adopting = staging;
+  if (adopting) await setupTerminal();
   const { preferences, receipts, sources } = await loadUiState(HUD_TMUX_SESSION);
   preferenceSources = sources;
   lastPreferences = { ...preferences };
@@ -1788,7 +1806,8 @@ async function main(): Promise<void> {
     process.env[AGENT_INACTIVITY_TIMEOUT_ENV]
   );
   agentActivityCollector = new AgentActivityCollector({ inactivityTimeoutMs, idleCheckIntervalMs: 5000 });
-  await publishCurrentHudBinding();
+  if (adopting) onSessionChange(sessionFinder.getCurrentSession());
+  else await publishCurrentHudBinding();
 
   // Set up signal handlers
   // In single-pane mode only the foreground application owns Ctrl+C.
@@ -1796,7 +1815,7 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown());
   process.on('SIGHUP', () => void shutdown());
   installFatalHandlers();
-  await setupTerminal();
+  if (!adopting) await setupTerminal();
 
   // Set up file watchers
   hudFileWatcher.onConfigChange(() => {

@@ -63,14 +63,16 @@ export function startObserver() {
   if (!main || !/^%\d+$/.test(main)) throw new Error('Missing observer pane');
   const fields = ['pane_id', 'pane_pid', 'session_name', '@codex_hud_layout', '@codex_hud_main_pane',
     '@codex_hud_pane', '@codex_hud_supervisor', '@codex_hud_session_start', '@codex_hud_namespace',
-    '@codex_hud_settings', '@codex_hud_root'];
-  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir] =
+    '@codex_hud_settings', '@codex_hud_root', '@codex_hud_job', 'pid', '@codex_hud_stage'];
+  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir, job, server, stage] =
     tmux('display-message', '-p', '-t', main, fields.map(k => '#{' + k + '}').join('\t')).split('\t');
-  if (pane !== main || marker !== main || layout !== 'native' || companion || !session ||
+  const staging = !!job && !layout && /^%\d+$/.test(companion) && companion !== main;
+  if (pane !== main || marker !== main || (!staging && (layout !== 'native' || companion)) || !session ||
+      job !== (process.env.CODEX_HUD_JOB ?? '') || (job && !/^[a-f0-9]{32}$/.test(job)) ||
       !pid || pid !== process.env.CODEX_HUD_MAIN_PID || supervisor !== String(process.ppid) || realpathSync(dir) !== root) {
     throw new Error('Observer does not own this pane');
   }
-  const env = decodeSettings(saved);
+  const env = decodeSettings(staging ? stage : saved);
   for (const key of keys) {
     if (env[key] !== undefined) process.env[key] = env[key];
     else delete process.env[key];
@@ -82,5 +84,6 @@ export function startObserver() {
   process.env.CODEX_HUD_CWD = process.cwd();
   delete process.env.CODEX_HUD_MODE;
   delete process.env.CODEX_HUD_TOGGLE_KEY;
-  return { main, mainPid: Number(pid), supervisor: process.ppid };
+  return { main, mainPid: Number(pid), supervisor: process.ppid, staging,
+    job: job ? { token: job, server: Number(server) } : undefined };
 }

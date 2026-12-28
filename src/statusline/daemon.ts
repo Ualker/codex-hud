@@ -9,10 +9,13 @@ import { getCodexHome } from '../utils/codex-path.js';
 const home = getCodexHome();
 const serverKey = 'mcp_servers.codex-hud';
 const serverName = 'codex-hud';
+const providerKey = 'tui.status_line_provider';
+const selection = { server: serverName, tool: 'statusline' };
+class StaleProvider extends Error {}
 type Layer = {
   name: { type: string; file: string; profile?: string };
   version: string;
-  config: { mcp_servers?: Record<string, unknown> };
+  config: { tui?: { status_line_provider?: unknown }; mcp_servers?: Record<string, unknown> };
 };
 
 // Only one outstanding RPC. Ignore unrelated notifications, never log raw
@@ -77,6 +80,14 @@ export class Daemon {
     if (result.status !== 'ok') throw new Error('Unable to apply ' + keyPath);
   }
 
+  async checkThread(threadId: string) {
+    const { thread } = await this.request<{ thread: { id: string; status: { type: string; activeFlags?: string[] } } }>(
+      'thread/read', { threadId, includeTurns: false });
+    if (thread.id !== threadId || !['idle', 'active'].includes(thread.status.type) || thread.status.activeFlags?.length) {
+      throw new Error('Thread unavailable or waiting for input');
+    }
+  }
+
   async prepare(threads: string[], socket: string, popup: boolean, node: string,
     action: 'launch' | 'reload' | 'preview') {
     if (!threads.length && action !== 'launch') throw new Error('No verified HUD threads');
@@ -95,7 +106,9 @@ export class Daemon {
       for (const threadId of threads) {
         const reply = await this.request<{ contents: { text: string }[] }>('mcpServer/resource/read',
           { server: serverName, threadId, uri: 'ui://codex-hud/ready' });
-        if (reply.contents[0]?.text !== providerBuild) throw new Error('HUD provider still runs a different build');
+        const loaded = reply.contents[0]?.text;
+        if (!loaded || !/^[a-f0-9]{64}$/.test(loaded)) throw new Error('Cannot verify HUD provider build');
+        if (loaded !== providerBuild) throw new StaleProvider('HUD provider still runs a different build');
       }
     };
     if (!changed) {
@@ -103,7 +116,64 @@ export class Daemon {
       catch { /* A stale stdio child may still be using this registration. */ }
     }
     await this.request('config/mcpServer/reload');
-    await probe();
+    try { await probe(); }
+    catch (error) {
+      if (!(error instanceof StaleProvider)) throw error;
+      // Codex can reuse a stdio worker when a previous installation wrote
+      // the right tag but loaded the old file. Refresh only this exact
+      // registration, then restore its tag, even if the first refresh fails.
+      const setArgs = async (expected: typeof server, next: typeof server) => {
+        const active = await this.user();
+        if (!isDeepStrictEqual(active.config.mcp_servers?.[serverName], expected)) {
+          throw new Error('HUD registration changed independently, left unchanged');
+        }
+        await this.write(serverKey + '.args', next.args, active);
+      };
+      const untagged = { ...server, args: server.args.slice(0, -2) };
+      await setArgs(server, untagged);
+      try { await this.request('config/mcpServer/reload'); }
+      finally {
+        await setArgs(untagged, server);
+        await this.request('config/mcpServer/reload');
+      }
+      await probe();
+    }
     return result;
+  }
+
+  private provider(layer: Layer) {
+    const value = layer.config.tui?.status_line_provider ?? null;
+    if (value !== null && value !== 'default' && !isDeepStrictEqual(value, selection)) {
+      throw new Error('Another status line provider is configured');
+    }
+    return value;
+  }
+
+  async checkPreference() {
+    this.provider(await this.user());
+  }
+
+  // On picker dismissal Codex reads the user layer, without rediscovering
+  // every MCP. Scope this override to the read and preserve concurrent edits.
+  async withProvider(native: boolean, refresh: () => Promise<void>) {
+    const layer = await this.user();
+    const previous = this.provider(layer);
+    const target = native ? selection : 'default';
+    if (isDeepStrictEqual(previous ?? 'default', target)) return refresh();
+    await this.write(providerKey, target, layer);
+    try {
+      await refresh();
+    } finally {
+      const current = await this.user();
+      const actual = current.config.tui?.status_line_provider ?? null;
+      if (isDeepStrictEqual(actual, target)) {
+        await this.write(providerKey, previous, current);
+        if (!isDeepStrictEqual(this.provider(await this.user()), previous)) {
+          throw new Error('Check the saved status line preference');
+        }
+      } else if (!isDeepStrictEqual(actual, previous)) {
+        throw new Error('Status line preference changed independently, left unchanged');
+      }
+    }
   }
 }

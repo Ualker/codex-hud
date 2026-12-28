@@ -23,6 +23,7 @@ const env = {
   npm_config_offline: 'true',
 };
 const socket = path.join(root, 'outer');
+const detached = path.join(root, 'detached');
 const innerSocket = path.join(root, 'tmux-' + process.getuid(), 'default');
 const hud = path.join(repo, 'bin/codex-hud');
 const options = { encoding: 'utf8', env, timeout: 8000, cwd: root };
@@ -145,6 +146,8 @@ setTimeout(() => process.exit(1), 90000).unref();
   await see('[Overview]', '> [me]', 'PanelFixture');
   keys('Enter');
   await see('[Current]', 'PanelFixture');
+  const panelOpen = () => JSON.parse(Buffer.from(option('diagnostics'), 'base64').toString()).panelOpen;
+  await waitFor(() => panelOpen() === true, 'current panel not reported');
   checkDraft();
   keys('Tab');
   await see('[Agents]', 'No active agents');
@@ -152,6 +155,7 @@ setTimeout(() => process.exit(1), 90000).unref();
   await see('[Current]', 'PanelFixture');
   keys('q');
   await expectDismissed();
+  await waitFor(() => panelOpen() === false, 'closed panel still reported as open');
 
   keys('C-b', 'H');
   await see('[Overview]', '> [me]', 'PanelFixture');
@@ -237,12 +241,25 @@ setTimeout(() => process.exit(1), 90000).unref();
   keys('C-c');
   await expectDismissed();
 
+  // Abruptly lose a different terminal. Some PTYs survive their server,
+  // so the foreground client must give the live observer back explicitly.
+  await waitFor(() => !panelOpen(), 'last panel did not close');
+  tmux(detached, 'new-session', '-ds', 'popup', '-x', '120', '-y', '38', '-c', root,
+    process.execPath, path.join(repo, 'dist/panel/client.js'), 'overview', option('main_pane'), option('channel'));
+  await waitFor(panelOpen, 'test terminal did not open the panel');
+  tmux(detached, 'kill-server');
+  await waitFor(() => !panelOpen(), 'orphaned client kept the panel');
+  keys('C-b', 'H');
+  await see('[Overview]', '[me]');
+  keys('q');
+  await expectDismissed();
+
   keys('-l', ' after');
   await see('MOCK draft queued after');
   assert.equal(fs.readFileSync(input, 'utf8'), 'queued after');
   console.log('test-native-panel: PASS');
 } finally {
-  for (const sock of [socket, innerSocket]) {
+  for (const sock of [detached, socket, innerSocket]) {
     if (fs.existsSync(sock)) {
       try { tmux(sock, 'kill-server'); } catch { /* The client may have already closed. */ }
     }

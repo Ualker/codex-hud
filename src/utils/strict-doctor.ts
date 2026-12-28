@@ -8,7 +8,7 @@ import { bindingIssues } from './diagnostics-contract.js';
 const exec = promisify(execFile);
 type Data = Record<string, unknown>;
 type Issue = { code: string; message: string; tmuxSession?: string; pane?: string };
-type Pane = { pid: number; dead: boolean; supervisor: number };
+type Pane = { pid: number; dead: boolean; supervisor: number; job?: { server: number; token: string } };
 type Observation = { tmuxSession: string; pane: string; diagnosticsStatus: string; buildStatus: string };
 export interface Registration {
   session: string;
@@ -75,6 +75,18 @@ function publisherTree(table: string, sessions: Registration[]) {
     const entry = /^((?:\/.+\/)?node(?:js)?)\s+(\/.+)\/dist\/index\.js( --observe)?$/.exec(argv);
     if (entry) commands.set(pid, entry);
   }
+  // An adopted supervisor is a direct child of this pane's tmux server.
+  // A common ancestor alone is never enough to assign a job to a pane.
+  for (const session of sessions) {
+    const pane = session.panes.get(session.main);
+    if (!session.native || !pane?.job || pane.dead || panes.has(pane.supervisor)) continue;
+    const job = object(session.runtime?.job);
+    if (job.token === pane.job.token && job.server === pane.job.server && pane.job.server > 1 &&
+        parents.get(pane.pid) === pane.job.server && parents.get(pane.supervisor) === pane.job.server &&
+        session.runtime?.parentPid === pane.supervisor && session.runtime.mainPid === pane.pid) {
+      panes.set(pane.supervisor, session.main);
+    }
+  }
   function paneFor(pid: number, exclude?: number) {
     const seen = new Set<number>();
     while (pid && pid !== exclude && !seen.has(pid)) {
@@ -124,7 +136,7 @@ export async function inspectProcesses(sessions: Registration[], strict: boolean
 type Inventory = Awaited<ReturnType<typeof inspectProcesses>>;
 
 // The observer shares the Codex pane, never its input stream. Verify the
-// whole main -> supervisor -> observer chain, including the process birth,
+// whole supervisor -> observer chain and main pane, including process birth,
 // before attributing memory or CPU to a live native HUD.
 export function publisherIssue(session: Registration, pane: Pane, inventory: Inventory) {
   const { runtime, main, bound } = session;
@@ -142,7 +154,8 @@ export function publisherIssue(session: Registration, pane: Pane, inventory: Inv
   if (!publisher?.observer || publisher.checkout !== canonical(session.checkout)) {
     return 'renderer-unverified';
   }
-  if (inventory.parents.get(pid) !== pane.supervisor || inventory.parents.get(pane.supervisor) !== pane.pid ||
+  if (!!runtime.job !== !!pane.job || inventory.parents.get(pid) !== pane.supervisor ||
+      inventory.parents.get(pane.supervisor) !== (pane.job?.server ?? pane.pid) ||
       inventory.paneFor(pid) !== main) return 'renderer-owner';
   const binding = object(runtime.binding);
   if (binding.sessionId && !bound) return 'binding-owner';

@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { buildState, currentBuildId } from '../../scripts/build-identity.mjs';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { isHudBindingOwnerAlive } from '../collectors/open-huds.js';
-import { bindingIssues, observerMatches, recentDiagnostic } from '../utils/diagnostics-contract.js';
+import { bindingIssues, observerMatches, recentDiagnostic, supervisorFormat } from '../utils/diagnostics-contract.js';
 import { exactSession } from '../utils/tmux-server.js';
 import { decodeOption } from '../utils/strict-doctor.js';
 import { control } from '../panel/endpoint.js';
@@ -14,19 +14,21 @@ const [action, name, preview, outdated, allDirs] = process.argv.slice(2);
 const format = ['session_name', 'session_id', 'pane_id', 'pane_pid', 'pane_dead', '@codex_hud_main_pane',
   '@codex_hud_layout', '@codex_hud_pane', '@codex_hud_root', '@codex_hud_namespace', '@codex_hud_supervisor',
   '@codex_hud_channel', '@codex_hud_diagnostics', '@codex_hud_bound', '@codex_hud_unmanaged',
-  '@codex_hud_provider', '@codex_hud_session_start'].map(k => '#{' + k + '}').join('\t');
+  '@codex_hud_provider', '@codex_hud_session_start'].map(k =>
+    k === '@codex_hud_supervisor' ? supervisorFormat : '#{' + k + '}').join('\t');
 
 function parse(row: string) {
-  const [session, sid, main, pid, dead, marker, layout, split, dir, namespace, supervisor, channel, diag, value, retired, provider, start] = row.split('\t');
+  const [session, sid, main, pid, dead, marker, layout, split, dir, namespace, registration, channel, diag, value, retired, provider, start] = row.split('\t');
   if (!session || !/^\$\d+$/.test(sid) || !/^%\d+$/.test(main) || main !== marker || dead !== '0' ||
       !/^[1-9]\d*$/.test(pid) || retired || layout !== 'native' || split) return;
   const runtime = decodeOption(diag);
   const bound = decodeOption(value);
   const owner = Number(runtime?.pid);
-  const live = !!runtime && observerMatches(runtime, pid, supervisor) && runtime.mainPane === main &&
+  const [supervisor, , job = ''] = registration.split(':');
+  const live = !!runtime && observerMatches(runtime, pid, registration) && runtime.mainPane === main &&
     runtime.namespace === namespace && Number.isSafeInteger(owner) && owner > 0 &&
     recentDiagnostic(Date.parse(String(runtime.updatedAt))) && /^[a-f0-9]{32}$/.test(channel);
-  return { session, sid, main, pid, dir, namespace, channel, supervisor, owner, live, runtime, bound, provider, start, encodedBinding: value };
+  return { session, sid, main, pid, dir, namespace, channel, supervisor, job, owner, live, runtime, bound, provider, start, encodedBinding: value };
 }
 
 type Target = NonNullable<ReturnType<typeof parse>>;
@@ -85,7 +87,7 @@ function write(host: Target, encoded: string, env: NodeJS.ProcessEnv,
     ['@codex_hud_namespace', host.namespace],
   ];
   if (update) {
-    checks.push(['@codex_hud_channel', channel], ['@codex_hud_supervisor', host.supervisor],
+    checks.push(['@codex_hud_channel', channel], ['@codex_hud_supervisor', host.supervisor], ['@codex_hud_job', host.job],
       ['@codex_hud_settings', update.previous], ['@codex_hud_bound', host.encodedBinding]);
   }
   const guard = checks.map(([field, value]) => {
@@ -174,7 +176,7 @@ async function reload(host: Target, id: string | null) {
   if (before.channel !== host.channel || before.sid !== host.sid || before.pid !== host.pid ||
       before.owner !== host.owner || before.bound?.sessionId !== host.bound.sessionId ||
       before.bound?.ownerStartedAt !== host.bound.ownerStartedAt ||
-      before.supervisor !== host.supervisor || before.provider !== host.provider || saved('cwd') !== cwd ||
+      before.supervisor !== host.supervisor || before.job !== host.job || before.provider !== host.provider || saved('cwd') !== cwd ||
       saved('node') !== savedNode || saved('path') !== savedPath) throw new Error('HUD changed before reload');
   if (bindingIssues(before, requireOwner(before), before.bound).length) throw new Error('Binding changed before reload');
   write(before, next, env, { previous, node, path });
@@ -184,7 +186,7 @@ async function reload(host: Target, id: string | null) {
     await delay(Math.min(100 * n, 500));
     const after = inspect();
     if (after.sid !== host.sid || after.main !== host.main || after.pid !== host.pid ||
-        after.supervisor !== host.supervisor) throw new Error('Main pane or supervisor changed');
+        after.supervisor !== host.supervisor || after.job !== host.job) throw new Error('Main pane or supervisor changed');
     if (!after.live || after.owner === host.owner || after.channel === host.channel || !after.runtime ||
         bindingIssues(after, after.runtime, after.bound).length) continue;
     if (host.bound?.sessionId && host.bound.sessionId !== after.bound?.sessionId) throw new Error('HUD resolved a different thread');
@@ -224,13 +226,15 @@ async function run() {
     return;
   }
   const rows = targetRows();
-  // A directory sweep can span old sessions whose foreground Codex has no
-  // native provider. Never replace a split renderer with an observer in situ.
-  // A malformed or missing native registration is still a real failure.
-  if (action === 'reload' && allDirs === '1' && rows.some(row => {
+  // Migration is explicit. Reload never types into the Codex prompt.
+  if (action === 'reload' && rows.some(row => {
     const [session, , pane, , , main, layout, split] = row.split('\t');
     return session === name && !layout && pane === main && /^%\d+$/.test(split) && main !== split;
-  })) return skip('legacy split, use codex-hud resume for the new layout');
+  })) {
+    const message = 'legacy split, use codex-hud --migrate --target ' + name + ' --dry-run';
+    if (allDirs === '1') return skip(message);
+    throw new Error('No registered single-pane observer: ' + message);
+  }
   const host = inspect(rows);
   if (action === 'init') {
     const encoded = settings();

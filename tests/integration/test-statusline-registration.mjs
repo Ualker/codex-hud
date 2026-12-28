@@ -25,6 +25,10 @@ ws.on('connection', client => client.on('message', data => {
   const send = (result, error) => client.send(JSON.stringify({ id, result, error }));
   switch (method) {
     case 'initialize': return send({});
+    case 'thread/read':
+      assert.equal(params.includeTurns, false);
+      return send({ thread: { id: params.threadId, status: { type: 'active',
+        activeFlags: params.threadId === 'approval' ? ['waitingOnApproval'] : [] } } });
     case 'config/read':
       return send({ layers: [{ name: { type: 'user', file: join(home, 'config.toml') }, version: String(version), config }] });
     case 'config/value/write': {
@@ -101,7 +105,10 @@ try {
   assert.equal((await prepare('reload', targets)).changed, false);
   assert.equal(reloads, 2, 'up-to-date providers stay running');
   runningBuild = '0'.repeat(64);
+  const beforeStale = writes.length;
   await assert.rejects(prepare('reload'), /different build/);
+  assert.deepEqual(writes.slice(beforeStale), ['mcp_servers.codex-hud.args', 'mcp_servers.codex-hud.args']);
+  assert.deepEqual(config.mcp_servers[key], tagged, 'restore the managed tag even if refresh failed');
   runningBuild = providerBuild;
   assert.deepEqual(config.tui, existingPreferences, 'reload never changes the default provider');
   for (const status_line_provider of [selection, 'default', { server: 'other', tool: 'statusline' }]) {
@@ -112,7 +119,37 @@ try {
     await prepare('reload', targets);
     assert.deepEqual(config.tui, current);
   }
-  assert.deepEqual(writes, ['mcp_servers.codex-hud', 'mcp_servers.codex-hud.args']);
+  assert.deepEqual(writes, ['mcp_servers.codex-hud', ...Array(3).fill('mcp_servers.codex-hud.args')]);
+  await daemon.checkThread('active');
+  await assert.rejects(daemon.checkThread('approval'), /waiting for input/);
+  for (const previous of [null, 'default', selection]) {
+    config.tui = previous === null ? {} : { status_line_provider: previous };
+    await daemon.checkPreference();
+    const prevCount = writes.length;
+    await daemon.withProvider(true, async () => {
+      assert.deepEqual(config.tui.status_line_provider, selection);
+      config.tui.other = 'preserved';
+      version++;
+    });
+    assert.deepEqual(config.tui.status_line_provider ?? null, previous);
+    assert.equal(config.tui.other, 'preserved');
+    assert.equal(writes.length, prevCount + (previous === selection ? 0 : 2));
+    await assert.rejects(daemon.withProvider(false, async () => {
+      assert.equal(config.tui.status_line_provider ?? 'default', 'default');
+      throw new Error('menu changed');
+    }), /menu changed/);
+    assert.deepEqual(config.tui.status_line_provider ?? null, previous);
+    await assert.rejects(daemon.withProvider(true, async () => { throw new Error('menu gone'); }), /menu gone/);
+    assert.deepEqual(config.tui.status_line_provider ?? null, previous);
+  }
+  config.tui = {};
+  await assert.rejects(daemon.withProvider(true, async () => {
+    config.tui = { status_line_provider: { server: 'custom', tool: 'own' } };
+    version++;
+  }), /independently/);
+  await assert.rejects(daemon.checkPreference(), /Another status/);
+  await assert.rejects(daemon.withProvider(true, async () => assert.fail()), /Another status/);
+  assert.equal(config.tui.status_line_provider.server, 'custom');
 } finally {
   daemon?.close();
   ws.close();

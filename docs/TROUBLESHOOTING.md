@@ -32,7 +32,8 @@ To save a report, use `codex-hud --doctor --share > hud-summary.json`. The repor
 | Wrong session after switching accounts | Compare the main process’s original data root with your current `CODEX_HOME` and `CODEX_SESSIONS_PATH`. | 检查符号链接是否改指其他账号。保留原主进程，需要切换账号时单独新建会话 |
 | `B` is empty | It lists this client’s live destinations from the last 24 hours. A detached or replaced client starts a new history. | 只列出这个客户端最近 24 小时内访问且仍在线的目标。断开重连后历史分开保存。 |
 | Approval time seems short | Timing starts on the first confirmed pane prompt. A cold read cannot recover earlier waits. | 从实际观察到提示时开始计时，重开 HUD 无法补回此前的等待。 |
-| Two HUDs in a previous session | Check `--list` for `legacy split`. The existing session retains its layout. Save the draft and resume after the old CLI exits. | `legacy split` 表示旧布局。保存草稿并等旧 CLI 结束后，用 `codex-hud resume` 恢复会话。 |
+| Two HUDs in a previous session | Check `--list` for `legacy split`. Preview `--migrate --target SESSION --dry-run` from another terminal. Keep the prompt empty and run again without `--dry-run`. | `legacy split` 表示旧布局。另开终端用 `--migrate --target SESSION --dry-run` 预检，确认输入框为空后去掉 `--dry-run` 执行。 |
+| A migrated client lost its HUD after opening the session list | With an empty prompt, repeat `--migrate --target SESSION` to restore its native footer in place. | 原地迁移的进程在浏览会话后若恢复默认底栏，保持输入框为空，再用 `--migrate --target SESSION` 刷新底栏。 |
 
 ## A reload failed / 重载失败
 

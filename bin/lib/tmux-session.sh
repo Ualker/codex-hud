@@ -54,6 +54,16 @@ has_statusline_viewer() {
     tmux -u list-keys -T prefix 2>/dev/null | grep -Eq "$prefix$suffix"
 }
 
+# Show a shortcut only if this tmux server actually routes the key.
+save_panel_keys() {
+    local keys=""
+    if [[ "$(tmux display-message -p -t "$1" '#{prefix}')" == C-b ]]; then
+        if [[ "$(hud_binding H)" == hud ]]; then keys+=H; fi
+        if [[ "$(hud_binding S)" == hud ]] || has_statusline_viewer; then keys+=S; fi
+    fi
+    tmux set-option -q -t "$1" @codex_hud_keys "${keys:--}"
+}
+
 install_panel_bindings() {
     local policy="$1" key state
     [[ "$policy" != 0 ]] || return 0

@@ -44,7 +44,9 @@ function run() {
   });
   output.on('drain', () => socket.resume());
   socket.on('close', () => finish(!received));
-  for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM'] as const) process.on(signal, () => finish());
+  // Keep the OS hangup action. A lost PTY can block macOS terminal I/O
+  // before JavaScript handles SIGHUP, leaving the panel socket occupied.
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => finish());
 }
 
 function unavailable() {
