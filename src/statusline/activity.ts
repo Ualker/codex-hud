@@ -41,7 +41,7 @@ export function summarizeActivity(data: RolloutParseResult, active?: AgentActivi
 }
 
 /** One cursor per view. Late reads can only advance this thread's parser. */
-export function createActivityReader(threadId: string): () => Promise<Activity> {
+export function createActivityReader(threadId: string, signal?: AbortSignal): () => Promise<Activity> {
   if (!validThreadId(threadId)) return async () => ({});
   const parser = new RolloutParser(1, true);
   const agents = new AgentActivityCollector({
@@ -51,8 +51,10 @@ export function createActivityReader(threadId: string): () => Promise<Activity> 
   let file: SessionFile | null = null;
 
   return createParseQueue(async (): Promise<Activity> => {
+    signal?.throwIfAborted();
     if (!file || scopedRolloutPath(file.path, getSessionsDir()) !== file.path) {
       file = await findDisplayedRollout(threadId);
+      signal?.throwIfAborted();
       if (!file) return {};
       parser.setRolloutPath(file.path, threadId);
       agents.setRootSession(file);
@@ -62,10 +64,12 @@ export function createActivityReader(threadId: string): () => Promise<Activity> 
       while (data?.hasMore) {
         const offset = parser.getDiagnostics().offset;
         await new Promise<void>(resolve => setImmediate(resolve));
+        signal?.throwIfAborted();
         data = await parser.parse();
         if (parser.getDiagnostics().offset <= offset) return {};
       }
       if (data?.session?.id !== threadId) return {};
+      signal?.throwIfAborted();
       return summarizeActivity(data, await agents.collect());
     } catch (error) {
       if (!(error instanceof RolloutIdentityError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

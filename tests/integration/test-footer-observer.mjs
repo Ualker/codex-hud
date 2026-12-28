@@ -75,6 +75,7 @@ try {
   assert.equal(panel, false);
   await wait(100);
   assert.deepEqual(warnings, ['observer activity'], 'a rejected request must degrade without breaking the footer');
+  assert.match(await frame(), /Unlinked/, 'a rejected live feed must be visible after the first frame');
 
   const row = statuslinePane(main, {}, { channel: target.channel }).split('\t');
   const diagnostic = JSON.parse(Buffer.from(row[12], 'base64'));

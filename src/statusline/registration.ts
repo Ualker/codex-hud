@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { currentBuildId } from '../../scripts/build-identity.mjs';
 import { isRecord } from '../protocol/tool-call.js';
-import { parseIconMode } from '../utils/icons.js';
+import { effectiveIcons, metricOrder, stableHeight } from '../utils/terminal-style.js';
 import { styleKeys } from '../observer/settings.js';
 
 // Pin the executing files at process startup. A later install must not let
@@ -55,7 +55,9 @@ export function managedRegistration(command: string, popup: boolean, socket: str
 
 // Embedded launches pass a single override and never edit the user file.
 if (process.argv[1]?.endsWith('/registration.js') && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  parseIconMode(process.env.CODEX_HUD_ICONS);
+  effectiveIcons(process.env);
+  stableHeight(process.env.CODEX_HUD_FOOTER_HEIGHT);
+  metricOrder(process.env.CODEX_HUD_METRICS);
   const server = registration(process.execPath, process.argv[2] === '--popup');
   const entries = Object.entries(server).map(([key, value]) => key + '=' + JSON.stringify(value));
   process.stdout.write('mcp_servers.codex-hud={' + entries.join(',') + '}');

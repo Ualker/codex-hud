@@ -4,7 +4,7 @@ import { liveWindows } from '../collectors/rate-limit-windows.js';
 import { daemonCaughtUp, type SessionFinder } from '../collectors/session-finder.js';
 import { quotaRemaining } from '../render/colors.js';
 import { formatRateWindow } from '../render/lines/quota-line.js';
-import { compactFormat, compactLayout, compactSelected, inspectFooter } from '../statusline/health.js';
+import { compactFormat, compactLayout, compactSelected, fullWidth, inspectFooter, shortWidth } from '../statusline/health.js';
 import type { HudData } from '../types.js';
 import { recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { logHudError } from '../utils/hud-log.js';
@@ -18,15 +18,21 @@ type Owner = ReturnType<typeof startObserver>;
 // Only numbers and known units enter tmux's command and format parsers.
 // Even the worst case ("100%" in every field) fits status-right's 40 cells.
 export function compactUsage(data: Pick<HudData, 'rateLimits' | 'contextUsage' | 'session' | 'paneFreshSession' | 'pendingBytes'>,
-  thread: string | null | undefined, now = Date.now()) {
+  thread: string | null | undefined, now = Date.now(), room = fullWidth) {
   const percent = thread && data.session?.id === thread && !data.paneFreshSession ? data.contextUsage?.percent : undefined;
-  const ctx = percent != null && Number.isInteger(percent) && percent >= 0 && percent <= 100 ? percent + '% used' : '-';
+  const ctx = percent != null && Number.isInteger(percent) && percent >= 0 && percent <= 100 ? percent + '%' : '-';
   const live = liveWindows(data.rateLimits, now);
   const windows = [300, 10080].flatMap(minutes => {
     const w = live.find(q => q.window_minutes === minutes);
     return w && Number.isFinite(w.used_percent) ? [formatRateWindow(minutes) + ' ' + quotaRemaining(w.used_percent!) + '%'] : [];
   });
-  const heading = thread === undefined || data.pendingBytes ? 'HUD Binding' : 'HUD CTX ' + ctx;
+  const pending = thread === undefined || data.pendingBytes;
+  if (room < shortWidth) {
+    const heading = pending ? 'Bind' : 'C' + ctx;
+    return heading + (windows.length ? ' ' + windows.map(w => w.replace(' ', '')).join(' ') + ' left' : '');
+  }
+  const heading = room < fullWidth ? (pending ? 'Binding' : 'CTX ' + ctx) :
+    pending ? 'HUD Binding' : 'HUD CTX ' + ctx + (ctx === '-' ? '' : ' used');
   return heading + (windows.length ? ' ' + windows.join(' ') + ' left' : '');
 }
 
@@ -73,10 +79,10 @@ export class CompactFooter {
     const screen = await inspectFooter(main, mainPid, this.height, this.channel);
     if (!screen.height) return;
     this.height = screen.height;
-    this.active = screen.compact;
+    this.active = !!screen.owned;
     // Never open a fallback for a menu, selection or unsent draft. Once
     // active, continue updating it until we see a restored native footer.
-    if (!binding || screen.visible === 'native' || !screen.fits) {
+    if (!binding || screen.visible === 'native' || !screen.room) {
       if (this.active) {
         await exec('tmux', ['if-shell', '-F', '-t', main, '#{&&:' + this.owner + ',' + compactSelected + '}',
           'set-option -u -t ' + main + ' status-right ; set-option -puq -t ' + main + ' @codex_hud_compact', ''],
@@ -98,9 +104,9 @@ export class CompactFooter {
     // old view. Start the check only once the composer returns.
     if (screen.visible === 'classic') this.detectedAt ||= Date.now();
     if (this.detectedAt && !this.confirmed && await daemonCaughtUp(binding, this.detectedAt)) this.confirmed = stream;
-    const value = compactUsage(data, this.confirmed === stream ? binding.sessionId : undefined);
-    if (this.active && this.last === value) return;
-    const safe = '#{&&:' + this.owner + ',' + compactLayout + '}';
+    const value = compactUsage(data, this.confirmed === stream ? binding.sessionId : undefined, Date.now(), screen.room);
+    if (screen.compact && this.last === value) return;
+    const safe = '#{&&:' + this.owner + ',' + compactLayout(value.length) + '}';
     // -o cannot replace a session-local option, including a deliberately
     // empty one. Remove only the exact format we installed on recovery.
     const { stdout } = await exec('tmux', ['-u', 'if-shell', '-F', '-t', main, safe,
@@ -108,7 +114,7 @@ export class CompactFooter {
       ';', 'if-shell', '-F', '-t', main, '#{&&:' + safe + ',' + compactSelected + '}',
       "set-option -p -t " + main + " @codex_hud_compact '" + value + "' ; display-message -p active", '',
       ...(!this.announced ? [';', 'if-shell', '-F', '-t', main, this.owner, "display-message -d 3500 -t " + main +
-        " 'Restore HUD from another terminal with codex-hud --migrate --target " + main + " --dry-run'", ''] : [])],
+        " 'Restore HUD from another terminal with codex-hud --migrate --target #{pane_id} --dry-run'", ''] : [])],
     { timeout: 1500 });
     this.active = stdout.trim() === 'active';
     this.last = value;

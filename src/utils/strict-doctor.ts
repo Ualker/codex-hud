@@ -10,7 +10,7 @@ const exec = promisify(execFile);
 type Data = Record<string, unknown>;
 type Issue = { code: string; message: string; tmuxSession?: string; pane?: string };
 type Pane = { pid: number; dead: boolean; supervisor: number; job?: { server: number; token: string } };
-type Observation = { tmuxSession: string; pane: string; diagnosticsStatus: string; buildStatus: string; footer?: FooterHealth };
+type Observation = { tmuxSession: string; pane: string; diagnosticsStatus: string; buildStatus: string; settingsStatus?: string; footer?: FooterHealth };
 export interface Registration {
   session: string;
   checkout: string;
@@ -25,6 +25,8 @@ export interface Registration {
   provider?: string;
   channel?: string;
   height?: number;
+  settingsId?: string;
+  hidden?: boolean;
 }
 
 function object(value: unknown): Data {
@@ -282,6 +284,9 @@ export async function checkDeployment(
     if (live.footer) {
       const failure = footerIssue(live.footer, main);
       if (failure) issue(failure.code, failure.message);
+    }
+    if (live.settingsStatus === 'drift') {
+      issue('settings-drift', 'Saved HUD settings differ from the running observer. Review --reload --dry-run.');
     }
     const pid = Number(runtime.pid);
     if (processScan && inventory.publishers.get(pid)?.observer !== session.native) {

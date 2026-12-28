@@ -16,6 +16,7 @@ const guard = setTimeout(() => { throw new Error('Panel protocol test timed out'
 let terminal, stopped;
 const events = [];
 const host = new PanelHost(pane, {
+  prepare: () => delay(15),
   open: (view, output) => { events.push(view); terminal = output; output.write('ready'); },
   input: input => { events.push(input); terminal.write('input'); },
   resize: () => { events.push([terminal.columns, terminal.rows]); terminal.write('resize'); },
@@ -89,13 +90,13 @@ try {
 
   const other = await connect();
   const ready = once(other, 'data');
-  other.write(frame('current', pane, 40, 10));
+  other.write(frame('current', pane, 40, 10) + frame('input', 'i') + frame('resize', 52, 30));
   await ready;
   const end = once(other, 'close');
   host.dismiss();
   host.dismiss();
   await end;
-  assert.deepEqual(events.slice(-2), ['current', 'dismiss']);
+  assert.deepEqual(events.slice(-4), ['current', 'i', [52, 30], 'dismiss']);
   await control(host.channel, 'reload', pane, process.pid);
   assert.equal(stopped, true);
   await reject(frame('current', pane, 30, 10));
@@ -114,7 +115,12 @@ assert.deepEqual(canonical, { CODEX_HOME: '/tmp/a quoted home', CODEX_HUD_LABEL:
 const reload = decodeSettings(settings({ CODEX_HOME: '/tmp/b', CHOKIDAR_USEPOLLING: 'false' }, original));
 assert.deepEqual(reload, { ...canonical, CHOKIDAR_USEPOLLING: '0' });
 assert.deepEqual(decodeSettings(settings({ CODEX_HUD_HIDE_TITLES: '', CHOKIDAR_USEPOLLING: '' }, original)), canonical);
-const display = { CODEX_HUD_LAYOUT: 'coexist', CODEX_HUD_LABEL: 'window', CODEX_HUD_ICONS: 'nerd',
+const defaults = { CODEX_HUD_DEFAULT_ICONS: 'nerd' };
+assert.deepEqual(decodeSettings(settings(defaults)), { CODEX_HUD_ICONS: 'nerd' });
+assert.deepEqual(decodeSettings(settings(defaults, settings({}))), {});
+assert.deepEqual(decodeSettings(settings({ ...defaults, CODEX_HUD_ICONS: 'standard' })), { CODEX_HUD_ICONS: 'standard' });
+assert.deepEqual(decodeSettings(settings(defaults, settings({ CODEX_HUD_ICONS: 'ascii' }))), { CODEX_HUD_ICONS: 'ascii' });
+const display = { CODEX_HUD_LAYOUT: 'coexist', CODEX_HUD_LABEL: 'window', CODEX_HUD_ICONS: 'nerd', CODEX_HUD_FOOTER_HEIGHT: 'stable',
   CODEX_HUD_ASCII: '1', CODEX_HUD_LANG: 'zh', CODEX_HUD_THEME: 'blue-purple-light', CODEX_HUD_TMUX_STYLE: 'blue-purple',
   CODEX_HUD_HIGH_CONTRAST: '1', CODEX_HUD_HYPERLINKS: '0', CODEX_HUD_ANIMATION: '0', NO_COLOR: '1',
   COLORFGBG: '0;15', CODEX_HUD_TOOL_DETAILS: 'off', CODEX_HUD_DETAILS: 'full', CHOKIDAR_INTERVAL: '500',

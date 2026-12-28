@@ -21,7 +21,7 @@ if (!process.argv[2]) {
   const { renderToStdout, renderFallbackFrame, invalidateRenderedFrame } = await import('../../dist/render/index.js');
   const zh = process.env.CODEX_HUD_LANG === 'zh';
   const names = zh ? ['总览', '当前', '子代理', '待办', '历史'] : ['Overview', 'Current', 'Agents', 'Attention', 'History'];
-  const compact = zh ? ['总览', '当前', '代理', '待办', '历史'] : ['List', 'Me', 'Agents', 'Todo', 'Past'];
+  const compact = zh ? ['总览', '当前', '代理', '待办', '历史'] : ['Over', 'Curr', 'Agts', 'Attn', 'Hist'];
   const mono = Boolean(process.env.NO_COLOR);
   const ascii = process.env.CODEX_HUD_ASCII === '1' || process.env.CODEX_HUD_ICONS === 'ascii' || mono;
   assert.deepEqual(panelTabs, ['overview', 'current', 'agents', 'attention', 'history']);

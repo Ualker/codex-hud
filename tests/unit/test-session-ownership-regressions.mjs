@@ -388,7 +388,7 @@ try {
     const file = rollout(main);
     const owner = finder();
     assert.equal((await owner.check(true))?.path, file);
-    owner.setDeepIdle(true);
+    owner.setIdleFor(600_000);
     assert.equal((await owner.check())?.path, file);
     fs.unlinkSync(writer);
     assert.equal(await owner.check(), null, 'native unload takes effect before the idle backoff expires');
@@ -449,7 +449,7 @@ try {
     request(2, 'thread/start', child);
     assert.equal((await warm.check(true))?.sessionId, main);
     assert.equal(warm.threadFactsCache.get(child).isSubagent, true, 'an edge-only schema still protects the parent');
-    warm.setDeepIdle(true);
+    warm.setIdleFor(600_000);
     warm.lastFullResolveAt = 0;
     assert.equal((await warm.check())?.path, moved, 'looking up a child cannot renew the parent state revision');
     assert.equal(getSqliteDiagnostics().access.failures, before, 'missing optional state fields are not failed reads');

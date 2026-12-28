@@ -29,7 +29,9 @@ try {
   const now = Date.now(), stamp = new Date(now).toISOString();
   const folder = dateDirectory(join(home, 'sessions'), new Date(now));
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(home, 'git'), '#!/bin/sh\necho "branch-${PWD##*/}"\n', { mode: 0o755 });
+  writeFileSync(join(home, 'git'), '#!/bin/sh\n' +
+    'if [ "${PWD##*/}" = blocking ]; then echo $$ >"$HOME/probe"; exec sleep 8; fi\n' +
+    'echo "branch-${PWD##*/}"\n', { mode: 0o755 });
   const make = (index, label, hideTitles) => {
     const { state } = statuslineFixture(now);
     const { thread } = state;
@@ -87,6 +89,19 @@ try {
   await routes.refresh(true);
   await shared.render(a);
   assert(!existsSync(file(a, 101)) && existsSync(file(a, 201)));
+  const solo = panes[0];
+  panes[0] = { thread: solo.thread, width: 90, hideTitles: true, keys: '-', ambiguous: true,
+    style: { color: false, ascii: true, chinese: true } };
+  await routes.refresh(true);
+  const multiple = JSON.stringify(await shared.render(a));
+  assert.match(multiple, /多窗口/);
+  assert.match(multiple, /model-alpha/);
+  assert.doesNotMatch(multiple, /title-|详情|总览/);
+  assert(!existsSync(file(a, 201)), 'withdraw an existing private popup on ambiguity');
+  panes[0] = solo;
+  await routes.refresh(true);
+  await shared.render(a);
+  assert(existsSync(file(a, 201)), 'resume private details once the owner is verified again');
   panes.shift();
   await routes.refresh(true);
   await shared.render(a);
@@ -98,7 +113,21 @@ try {
   await embedded.render(a);
   await embedded.render(b);
   assert.deepEqual(readdirSync(dir), [b.thread.id + '.' + process.ppid + '.json']);
+  const marker = join(home, 'probe');
+  b.thread.workspace.cwd = join(home, 'blocking');
+  mkdirSync(b.thread.workspace.cwd);
+  await embedded.render(b);
+  for (let i = 0; i < 100 && !existsSync(marker); i++) await delay(10);
+  const pid = Number(readFileSync(marker, 'utf8'));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  const alive = () => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  };
+  assert.ok(alive());
   embedded.close();
+  for (let i = 0; i < 60 && alive(); i++) await delay(10);
+  assert(!alive(), 'retiring a view must cancel a blocked branch probe before the command timeout');
   assert.deepEqual(readdirSync(dir), []);
   assert.deepEqual(warnings, []);
   console.log('test-statusline-views: PASS (isolation, privacy, owner change and embedded switch)');

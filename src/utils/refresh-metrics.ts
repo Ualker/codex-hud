@@ -2,6 +2,9 @@
 export const REFRESH_REASONS = ['cadence', 'collector', 'interaction', 'resize', 'binding', 'detector'] as const;
 export type RefreshReason = typeof REFRESH_REASONS[number];
 export const COLLECTOR_TICK_MS = 1000;
+// Reading idle counters must not import the full terminal renderer.
+export const frameStats = { skippedFrames: 0, paintedRows: 0 };
+export function getRenderStats() { return { ...frameStats }; }
 
 // A one-tick job runs on every tick. Measuring it against Date.now() again
 // would skip a whole second when the timer fires just before the boundary.

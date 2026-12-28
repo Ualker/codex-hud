@@ -1,3 +1,4 @@
+import { frameStats } from '../utils/refresh-metrics.js';
 import type { Terminal } from '../panel/host.js';
 import { panelChrome, panelKeyBar, type PanelTab } from './panel-chrome.js';
 /**
@@ -49,13 +50,6 @@ interface Screen {
 }
 let lastStdoutFrame: Screen | null = null;
 let hasEverRendered = false;
-let skippedFrames = 0;
-let paintedRows = 0;
-
-/** Process totals count only successful writes and frames skipped as identical. */
-export function getRenderStats(): { skippedFrames: number; paintedRows: number } {
-  return { skippedFrames, paintedRows };
-}
 // The hint is the only on-screen record of the hotkeys, so it must describe
 // the binding this session actually has. It used to teach only the clunky
 // path (focus the pane first) even when the wrapper had installed a global
@@ -166,7 +160,7 @@ export function renderFallbackFrame(summary: string, terminal?: Terminal): void 
     }
     frameOut += SYNC_END;
     (terminal ?? process.stdout).write(frameOut);
-    paintedRows += height;
+    frameStats.paintedRows += height;
   } catch {
     // The fallback itself must never throw; a stale frame beats a dead pane.
   }
@@ -354,7 +348,7 @@ export interface PanelView {
 export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame {
   const width = panel?.terminal.columns ?? getTerminalWidth();
   const height = panel?.terminal.rows ?? getTerminalHeight();
-  pageChrome = panel && panelChrome(data, width, height, panel.tab, !!panel.preview);
+  pageChrome = panel && panelChrome(data, width, height, panel.tab, panel.preview);
   const top = pageChrome?.top.length ?? 0;
   const layout = createDefaultLayout(width, height);
   const clearScrollback = !panel && process.env.CODEX_HUD_CLEAR_SCROLLBACK === '1';
@@ -484,7 +478,7 @@ export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame 
   const previous = lastStdoutFrame;
   const clear = !previous || previous.width !== width || previous.height !== height || previous.tty !== tty;
   if (!clear && previous.lines.length === lines.length && lines.every((line, i) => line === previous.lines[i])) {
-    skippedFrames++;
+    frameStats.skippedFrames++;
     return rendered;
   }
 
@@ -513,7 +507,7 @@ export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame 
     }
   }
   (panel?.terminal ?? process.stdout).write(frameOut + SYNC_END);
-  paintedRows += updatedRows;
+  frameStats.paintedRows += updatedRows;
   hasEverRendered = true;
   lastStdoutFrame = { width, height, tty, lines };
   return rendered;

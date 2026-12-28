@@ -14,6 +14,7 @@ export interface Terminal {
 }
 
 interface Events {
+  prepare?(): Promise<void>;
   footer?(request: unknown): Activity | null | undefined;
   open(view: StartView, terminal: Terminal): void;
   input(chunk: string): void;
@@ -70,6 +71,7 @@ export class PanelHost {
     socket.setEncoding('utf8');
     let pending = '';
     let first = true;
+    let loading = false;
     const terminal: Terminal = {
       columns: 0, rows: 0,
       write: output => {
@@ -110,7 +112,23 @@ export class PanelHost {
         this.current = socket;
         terminal.columns = b;
         terminal.rows = c;
-        this.events.open(op, terminal);
+        if (!this.events.prepare) return this.events.open(op, terminal);
+        // The first lease loads the renderer. Keep already buffered input
+        // in order and never open a view for a client that has gone away.
+        socket.pause();
+        loading = true;
+        void this.events.prepare().then(() => {
+          if (this.current !== socket || socket.destroyed) return;
+          this.events.open(op, terminal);
+          loading = false;
+          drain();
+          socket.resume();
+        }).catch(() => {
+          if (this.current !== socket || socket.destroyed) return;
+          socket.end(text('Cannot load HUD panel. Check codex-hud --doctor.', '面板加载失败，请运行 codex-hud --doctor。') + '\r\n');
+          this.dismiss();
+          socket.resume();
+        });
       } else if (this.current === socket) {
         if (op === 'input' && msg.length === 2 && typeof a === 'string') this.events.input(a);
         else if (op === 'resize' && msg.length === 3 && validSize(a, b)) {
@@ -120,8 +138,7 @@ export class PanelHost {
         } else socket.destroy();
       }
     };
-    socket.on('data', chunk => {
-      pending += chunk;
+    const drain = () => {
       let newline;
       while ((newline = pending.indexOf('\n')) !== -1) {
         if (newline > 64 * 1024) return socket.destroy();
@@ -130,9 +147,13 @@ export class PanelHost {
         catch { return socket.destroy(); }
         pending = pending.slice(newline + 1);
         receive(value);
-        if (socket.destroyed || socket.writableEnded) return;
+        if (socket.destroyed || socket.writableEnded || loading) return;
       }
       if (pending.length > 64 * 1024) socket.destroy();
+    };
+    socket.on('data', chunk => {
+      pending += chunk;
+      if (!loading) drain();
     });
   }
 }

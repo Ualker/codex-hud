@@ -5,6 +5,8 @@ import { proof } from '../../dist/observer/handoff.js';
 import { guard } from '../../dist/utils/tmux-server.js';
 import { FooterRefresh } from '../../dist/migration/provider.js';
 import { canOpenCenter, center, composer, help, promptProblem, resumeKey, sessionList } from '../../dist/migration/screen.js';
+import { renderStatusline } from '../../dist/statusline/render.js';
+import { statuslineFixture } from '../fixtures/statusline.mjs';
 const prompt = '› Ask Codex to do anything';
 const screen = { cursor: true, x: 2, y: 2, lines: ['history', '───', prompt, '───', '  Ready · Fast', '  ← for agents · ? for shortcuts'] };
 assert.equal(composer(screen), 'classic');
@@ -21,6 +23,18 @@ assert.equal(composer(footer(['  Status line unavailable · /statusline'])), 'fa
 assert.equal(composer(footer(['  GPT-6.3 Astra default · /work/a/', '  long-checkout/directory'])), 'classic');
 assert.equal(composer(footer(['  unrelated', '  second line'])), undefined);
 assert.equal(composer(footer(['  Some footer', '  CTX not a measurement'])), undefined);
+assert.equal(composer(footer(['  Some footer', '  CTX 123%'])), undefined);
+assert.match(promptProblem({ ...screen, cursor: false }).message, /Unrecognized Codex screen/);
+const fixture = statuslineFixture();
+for (const columns of [48, 72, 100, 135]) {
+  for (const icons of [{ ascii: true }, { ascii: false }, { ascii: false, nerd: true }]) {
+    for (const chinese of [false, true]) {
+      const rows = renderStatusline(fixture.state, fixture.data, columns, { color: true, ...icons, chinese })
+        .map(line => '  ' + line.map(cell => cell.value).join(''));
+      assert.equal(composer(footer(rows)), 'native', rows.join('\n'));
+    }
+  }
+}
 assert.equal(composer(footer(['  GPT-6.3 Astra persistent | Ready', '  CTX —  Workspace'])), 'native');
 assert.equal(composer(footer(['  GPT-6.3 Astra persistent | Ready', '  CTX 已用 ▮▮▮▮ 28%'])), 'native');
 assert.equal(composer({ ...screen, lines: [...screen.lines.slice(0, -1), '  New activity · enter copy & follow · esc clear'] }), undefined);

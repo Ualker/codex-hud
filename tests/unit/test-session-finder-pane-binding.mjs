@@ -272,7 +272,7 @@ try {
       const initial = reads;
       assert.ok(initial >= 2 && [...flagsSeen].every(flags => flags & fs.constants.O_NONBLOCK),
         'a FIFO replacing a snapshot after stat cannot block the HUD at open');
-      finder.setDeepIdle(true);
+      finder.setIdleFor(600_000);
       await finder.check(true);
       assert.equal(reads, initial, 'unchanged files are not reread on a full deep-idle check');
       fs.writeFileSync(second, "declare -x TMUX='/tmp/server,a,1000,2'\nexport TMUX_PANE='%0'\n");

@@ -42,11 +42,12 @@ function report(source: string) {
   process.stderr.write('Codex HUD: ' + source + ' unavailable. Omitting optional data.\n');
 }
 
-const details = process.argv.includes('--popup');
+const popup = process.argv.find(arg => arg === '--popup' || arg.startsWith('--popup=/'));
+const directory = popup?.startsWith('--popup=') ? popup.slice('--popup='.length) : undefined;
 
 const views = new FooterViews({
   routes, width: footerWidth, report,
-  popup: details ? owner => new Popup(undefined, owner) : undefined,
+  popup: popup ? owner => new Popup(directory, owner, report) : undefined,
 });
 const render = views.render.bind(views);
 
@@ -55,7 +56,7 @@ process.stdout.on('error', error => {
   if ((error as NodeJS.ErrnoException).code === 'EPIPE') process.exit(0);
   throw error;
 });
-if (details) {
+if (popup) {
   process.on('exit', () => views.close());
   process.on('SIGTERM', () => process.exit(0));
   process.on('SIGINT', () => process.exit(0));
@@ -63,9 +64,11 @@ if (details) {
 
 // readline can deliver an entire buffered chunk after pause(). Consume the
 // next message only after stdout drains, even during a burst of requests.
-for await (const line of input) {
-  const response = await respond(line, !!socket, render);
-  if (response && !process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...response }) + '\n')) {
-    await once(process.stdout, 'drain');
+try {
+  for await (const line of input) {
+    const response = await respond(line, !!socket, render);
+    if (response && !process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...response }) + '\n')) {
+      await once(process.stdout, 'drain');
+    }
   }
-}
+} finally { views.close(); }

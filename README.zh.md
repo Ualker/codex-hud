@@ -39,7 +39,7 @@ codex-hud --attach
 
 ![总览，选中当前会话](./doc/fig/overview-zh.svg)
 
-单击 `[me]` 或选中后按 `Enter` 即可进入当前页。其他在线会话可以双击或按 `Enter` 前往。目标已经退出或换绑时请重新选择。只剩日志的任务可按 `i` 查看记录。
+单击 `[当前]`（英文界面为 `[me]`） 或选中后按 `Enter` 即可进入当前页。其他在线会话可以双击或按 `Enter` 前往。目标已经退出或换绑时请重新选择。只剩日志的任务可按 `i` 查看记录。
 
 ![当前页和翻页提示](./doc/fig/single-zh.svg)
 
@@ -48,8 +48,8 @@ codex-hud --attach
 | `Tab` / `Shift+Tab` | 切换总览、当前、子代理、待办、历史，也可以直接点击页签 |
 | `j/k`、方向键、滚轮 | 选择会话或给长内容翻页 |
 | `/` | 搜索标题、标签、项目、会话 ID 或 tmux 目标。用方向键预览，`Enter` 确认，再按一次打开 |
-| `?` / `i` | 查看帮助或检查选中目标。当前页还可查看日志大小、上次采集耗时、内存和采集频率 |
-| `v` | 预览示例底栏。`t` 切换深浅色，`i` 切换图标，`c` 模拟 48 列，`Esc` 退出且不保存 |
+| `?` / `i` | 帮助或检查选中目标。在本窗口的检查页按 `r` 刷新底栏、会话归属、构建、CPU 和内存，`R` 查看恢复步骤，不会向 Codex 发送按键。 |
+| `v` | 预览底栏。`i` 切换图标，`g` 检查字形，`t` 切主题，`h` 切高度，`c` 模拟 48 列。出现应用提示时，按 `Enter` 只保存到当前窗口，`Esc` 取消。 |
 | `a` / `P` | 查看子代理或当前任务的完整计划 |
 | `f` / `n` / `N` | `f` 查看其他在线会话的待办。`n`、`N` 在当前列表中向后、向前查找待处理项，普通总览也能查到只有日志的会话 |
 | `b` / `B` | 返回上次访问的会话，或查看本客户端最近访问的在线目标 |
@@ -61,7 +61,10 @@ codex-hud --attach
 
 也可以从另一个 shell 执行 `codex-hud --panel --target %15` 或 `codex-hud --details --target %15`，把 `%15` 换成实际窗格编号或完整会话名。多个终端连接同一会话时，请在目标终端里使用快捷键。每个会话同时只接收一个面板的操作。
 
-底栏的 `CTX` 表示已用上下文，`5h` 和 `7d` 表示剩余额度。额度或权限缺少可靠来源时会省略或显示 `?`。浅色终端可以设置 `CODEX_HUD_THEME=blue-purple-light`。默认图标使用标准 Unicode，保留配色和进度条。SSH 连接也由本地终端绘制字符，若仍有缺字可用 `CODEX_HUD_ICONS=ascii`。终端配置了 Nerd Font 时可选 `CODEX_HUD_ICONS=nerd`。
+底栏的 `CTX` 表示已用上下文，`5h` 和 `7d` 表示剩余额度。额度或权限缺少可靠来源时会省略或显示 `?`。
+
+- **图标**　默认使用标准 Unicode。SSH 连接也由本地终端绘制字符。若有缺字，先在 `v` 预览页按 `g` 检查字形，或设置 `CODEX_HUD_ICONS=ascii`。使用 Nerd Font 时可选 `CODEX_HUD_ICONS=nerd`。只想让新窗口默认用完整图标、保留旧窗口的选择时，请设置 `CODEX_HUD_DEFAULT_ICONS=nerd`。
+- **主题与布局**　浅色终端可以设置 `CODEX_HUD_THEME=blue-purple-light`。`CODEX_HUD_FOOTER_HEIGHT=stable` 固定三行，`CODEX_HUD_METRICS=cache,speed` 指定可选指标及其顺序。
 
 [浅色底栏](./doc/fig/native-light.svg) · [窄窗](./doc/fig/overview-narrow.svg) · [子代理](./doc/fig/agents-zh.svg) · [待办](./doc/fig/attention-zh.svg) · [历史](./doc/fig/history-zh.svg) · [专注](./doc/fig/focus-zh.svg)
 
@@ -90,6 +93,7 @@ codex-hud --doctor --strict
 
 - `--reload --target SESSION` 仅重载该会话的观察进程，保留 Codex、主窗格和未指定的显示偏好。`--all` 限当前目录，`--all-dirs` 沿用各会话保存的环境和目录，限当前安装、tmux 服务及 Codex 数据范围。`--outdated` 只更新确认过期的构建。
 - `--reload-native` 更新共享的底栏服务。内嵌服务跟随启动它的 CLI，下一次启动时加载新版本。
+- 如果迁移中断后提示底栏偏好尚未恢复，先运行 `codex-hud --recover-preference --dry-run`，核对预检结果再去掉 `--dry-run`。
 - **从旧分屏原地升级**时，在另一终端运行 `codex-hud --migrate --target SESSION --dry-run`，核对主窗格和 Codex 进程，再去掉 `--dry-run` 执行。迁移期间请保持输入框为空。刷新底栏时可能会短暂打开 Command Center，验证底栏和面板后才关闭旧 HUD 窗格。详见[适用范围](./docs/CONFIGURATION.md#one-way-migration--单向迁移)。前缀加 `N` 和 `--switch` 已退役。
 - **旧窗口在 `/resume` 后只剩默认底栏**时，先让输入框回到空闲状态。可用的 tmux 底栏会临时显示 CTX 和剩余额度。要恢复完整底栏，请在另一终端按上面的步骤预检并执行。新启动的 `codex-hud` 已带底栏参数，普通 `codex` 的默认设置不变。
 - `codex-hud-uninstall` 移除本安装管理的别名和可核验的观察进程，保留 Codex 主窗格。`codex-hud --kill --target SESSION` 会结束整个目标会话，包括 Codex。

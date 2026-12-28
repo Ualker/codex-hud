@@ -19,6 +19,7 @@ type DiagnosticData = {
   namespace: string;
   attention?: Attention;
   panelOpen?: boolean;
+  settingsId?: string;
   sample: () => object;
 };
 
@@ -78,6 +79,7 @@ export function peerSummary(self?: string, signals = peers, now = Date.now()): P
 }
 
 let inFlight = false;
+let pending: (() => void) | undefined;
 let lastWrite = 0;
 let publishedFirstCheck = false;
 let previousSession: string | undefined;
@@ -93,7 +95,13 @@ export function publishDiagnostics(
   session: string | undefined, data: DiagnosticData, single: boolean, onChange: () => void,
   deepIdle: boolean = false
 ): void {
-  if (!session || inFlight) return;
+  if (!session) return;
+  if (inFlight) {
+    // Keep only the newest frame. Recheck the write interval and backoff
+    // after the in-flight update settles, including during rapid /resume.
+    pending = () => publishDiagnostics(session, data, single, onChange, deepIdle);
+    return;
+  }
   if (previousSession !== session) {
     previousSession = session;
     lastWrite = 0;
@@ -114,7 +122,7 @@ export function publishDiagnostics(
   const signal = kind && id ? kind + ':' + id : '';
   const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending,
     data.binding.reliability, data.binding.waitingReason, data.binding.source, data.binding.awaitingSessionId,
-    data.panelOpen]);
+    data.panelOpen, data.settingsId]);
   const period = deepIdle ? DEEP_IDLE_PERIOD_MS : PERIOD_MS;
   if (!firstCheck && bindingKey === previousBinding && single === previousSingle && signal === previousSignal &&
       now >= lastWrite && now - lastWrite < period) return;
@@ -152,5 +160,10 @@ export function publishDiagnostics(
       failureBackoffMs = failureBackoffMs ? Math.min(MAX_FAILURE_BACKOFF_MS, failureBackoffMs * 2) : 2_000;
       retryAfterMs = Date.now() + failureBackoffMs;
     })
-    .finally(() => { inFlight = false; });
+    .finally(() => {
+      inFlight = false;
+      const next = pending;
+      pending = undefined;
+      next?.();
+    });
 }

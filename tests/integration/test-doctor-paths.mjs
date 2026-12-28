@@ -107,7 +107,7 @@ esac
 
   const exitedBin = path.join(root, 'exited-bin');
   fs.mkdirSync(exitedBin);
-  const deadPane = ['$1', 'codex-hud-quiet task', '', '', '', '%8', '%9', '%9', '1', '', '', '', '', '', '', '24'].join('\t');
+  const deadPane = ['$1', 'codex-hud-quiet task', '', '', '', '%8', '%9', '%9', '1', '', '', '', '', '', '', '24', '', ''].join('\t');
   fs.writeFileSync(path.join(exitedBin, 'tmux'), `#!/bin/sh
 case "$*" in
   *-V) echo 'tmux 3.8' ;;

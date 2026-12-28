@@ -11,6 +11,7 @@ import TOML from '@iarna/toml';
 import { managedRegistration } from '../../dist/statusline/registration.js';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
 import { executeSql } from '../helpers/sqlite.mjs';
+import { currentPanel } from '../helpers/panel-lease.mjs';
 
 const root = fs.realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
 const hud = path.join(root, 'bin/codex-hud');
@@ -192,6 +193,17 @@ async function exercise(migrated, preference) {
             assert.ok(report.strict.issues.some(issue => issue.code === 'footer-default'));
             assert.equal(report.summary.footers.compact, 1);
             assert.equal(report.summary.footers.classic, 1);
+            const panel = await currentPanel(field('@codex_hud_channel'), pane, until);
+            try {
+              await panel.see(/Current/);
+              panel.key('i');
+              await panel.see(/Footer Codex default.*tmux usage visible/s);
+              panel.key('R');
+              await panel.see(new RegExp('codex-hud --migrate --target ' + pane + ' --dry-run'));
+              assert.equal(field('T:status-right'), expected, 'recovery help must leave the live fallback alone');
+              assert.equal(diagnostics().binding.sessionId, before);
+              assert.equal(field('pane_pid'), pid);
+            } finally { panel.close(); }
           }
           keys('preserve-this-draft');
           await see('preserve-this-draft');

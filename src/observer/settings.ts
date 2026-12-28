@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
@@ -7,7 +8,7 @@ import { getCodexDataNamespace } from '../utils/codex-path.js';
 export const styleKeys = [
   'CODEX_HUD_LANG', 'CODEX_HUD_THEME', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES',
   'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS', 'CODEX_HUD_ASCII', 'CODEX_HUD_ICONS',
-  'CODEX_HUD_HIGH_CONTRAST', 'COLORFGBG', 'NO_COLOR',
+  'CODEX_HUD_HIGH_CONTRAST', 'CODEX_HUD_FOOTER_HEIGHT', 'CODEX_HUD_METRICS', 'COLORFGBG', 'NO_COLOR',
 ];
 const inherited = new Set([
   ...styleKeys, 'CODEX_HUD_LAYOUT', 'CODEX_HUD_LABEL', 'CODEX_HUD_TOOL_DETAILS', 'CODEX_HUD_DETAILS',
@@ -24,6 +25,9 @@ export function settings(env = process.env, previous?: string): string {
   const entries: NodeJS.ProcessEnv = {};
   for (const key of settingKeys) {
     let value = env[key];
+    // A shell-wide default is a launch preference. A targeted reload
+    // retains the window's actual setting, including the standard default.
+    if (!saved && key === 'CODEX_HUD_ICONS' && value === undefined) value = env.CODEX_HUD_DEFAULT_ICONS;
     if (saved) {
       // A different shell may omit display preferences. An explicit empty
       // value clears them, but privacy and polling require an explicit off.
@@ -61,6 +65,16 @@ export function decodeSettings(value: string): NodeJS.ProcessEnv {
 
 export const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
 
+// Diagnose a changed serialized environment without copying it to reports.
+export function settingsId(encoded: string) {
+  return createHash('sha256').update(encoded).digest('hex');
+}
+
+export function settingsStatus(active: unknown, hidden: unknown, savedId?: string, savedHidden?: boolean) {
+  if (!active) return 'unknown';
+  return active === savedId && hidden === savedHidden ? 'current' : 'drift';
+}
+
 export function tmux(...args: string[]) {
   return execFileSync('tmux', ['-u', ...args], {
     encoding: 'utf8', timeout: 3500, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 4 * 1024 * 1024,
@@ -72,8 +86,9 @@ export function startObserver() {
   if (!main || !/^%\d+$/.test(main)) throw new Error('Missing observer pane');
   const fields = ['pane_id', 'pane_pid', 'session_name', '@codex_hud_layout', '@codex_hud_main_pane',
     '@codex_hud_pane', '@codex_hud_supervisor', '@codex_hud_session_start', '@codex_hud_namespace',
-    '@codex_hud_settings', '@codex_hud_root', '@codex_hud_job', 'pid', '@codex_hud_stage', 'pane_height'];
-  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir, job, server, stage, height] =
+    '@codex_hud_settings', '@codex_hud_root', '@codex_hud_job', 'pid', '@codex_hud_stage', 'pane_height',
+    '@codex_hud_reload', '@codex_hud_next_settings'];
+  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir, job, server, stage, height, token, proposed] =
     tmux('display-message', '-p', '-t', main, fields.map(k => '#{' + k + '}').join('\t')).split('\t');
   const staging = !!job && !layout && /^%\d+$/.test(companion) && companion !== main;
   if (pane !== main || marker !== main || (!staging && (layout !== 'native' || companion)) || !session ||
@@ -81,7 +96,13 @@ export function startObserver() {
       !pid || pid !== process.env.CODEX_HUD_MAIN_PID || supervisor !== String(process.ppid) || realpathSync(dir) !== root) {
     throw new Error('Observer does not own this pane');
   }
-  const env = decodeSettings(staging ? stage : saved);
+  const reload = process.env.CODEX_HUD_RELOAD_TOKEN;
+  delete process.env.CODEX_HUD_RELOAD_TOKEN;
+  if (reload && (staging || reload !== token || !/^\d+-[a-f0-9]{32}$/.test(token))) {
+    throw new Error('Reload reservation expired');
+  }
+  const encoded = reload ? proposed : staging ? stage : saved;
+  const env = decodeSettings(encoded);
   for (const key of settingKeys) {
     if (env[key] !== undefined) process.env[key] = env[key];
     else delete process.env[key];
@@ -93,6 +114,7 @@ export function startObserver() {
   process.env.CODEX_HUD_CWD = process.cwd();
   delete process.env.CODEX_HUD_MODE;
   delete process.env.CODEX_HUD_TOGGLE_KEY;
-  return { main, mainPid: Number(pid), supervisor: process.ppid, staging, height: Number(height),
+  return { main, mainPid: Number(pid), supervisor: process.ppid, settingsId: settingsId(encoded),
+    reload, staging: staging || !!reload, height: Number(height),
     job: job ? { token: job, server: Number(server) } : undefined };
 }

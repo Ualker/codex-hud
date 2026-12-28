@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { isRecord } from '../protocol/tool-call.js';
 import { bindingIssues, observerMatches, recentDiagnostic, supervisorFormat } from '../utils/diagnostics-contract.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { isMetricOrder, metrics } from '../utils/terminal-style.js';
 import { collectSharedSnapshot } from '../utils/shared-snapshot.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { validThreadId } from './snapshot.js';
@@ -48,7 +49,8 @@ export function parsePanes(rows: string): Pane[] {
       const style = d.terminalStyle;
       if (typeof style?.color === 'boolean' && typeof style.ascii === 'boolean') {
         pane.style = { color: style.color, ascii: style.ascii };
-        for (const key of ['light', 'highContrast', 'chinese', 'nerd'] as const) {
+        if (isMetricOrder(style.metrics)) pane.style.metrics = style.metrics;
+        for (const key of ['light', 'highContrast', 'chinese', 'nerd', 'stableHeight'] as const) {
           if (typeof style[key] === 'boolean') pane.style[key] = style[key];
         }
       }
@@ -91,24 +93,62 @@ export async function listPanes(socket: string): Promise<Pane[]> {
 
 // One asynchronous tmux inventory per socket and TTL, shared by MCP workers.
 // Cache only routing information. No screen contents, paths or conversation text.
-export type Route = Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style' | 'keys' | 'observer'>;
+export type Route = (Pick<Pane, 'thread' | 'width' | 'tui' | 'hideTitles' | 'style' | 'keys' | 'observer'> & { ambiguous?: false })
+  | { thread: string; width: number; style: TerminalStyle; hideTitles: true; keys: '-'; ambiguous: true;
+    tui?: never; observer?: never };
+
+export function routesForPanes(panes: Pane[]): Route[] {
+  const routes: Route[] = [];
+  const shared = new Map<string, Pane[]>();
+  for (const pane of panes) {
+    if (pane.embedded) continue;
+    const { thread, width, tui, hideTitles, style, keys, observer, problem } = pane;
+    if (!problem) routes.push({ thread, width, tui, hideTitles, style, keys, observer });
+    if (problem !== 'ambiguous thread') continue;
+    const group = shared.get(thread) ?? [];
+    group.push(pane);
+    shared.set(thread, group);
+  }
+  // Codex identifies only the thread. Share the smallest usable layout,
+  // never a window's activity endpoint, private title or Details file.
+  for (const [thread, group] of shared) {
+    const all = (flag: keyof TerminalStyle) => group.every(p => p.style?.[flag] === true);
+    const light = all('light');
+    const color = all('color') && (light || group.every(p => !p.style?.light));
+    const ascii = !color || group.some(p => p.style?.ascii !== false);
+    const orders = group.map(p => p.style?.metrics ?? metrics);
+    const common = orders.every(order => order.join() === orders[0].join())
+      ? orders[0] : metrics.filter(metric => orders.every(order => order.includes(metric)));
+    routes.push({ thread, width: Math.min(...group.map(p => p.width)), hideTitles: true,
+      keys: '-', ambiguous: true, style: {
+        color, ascii, light, nerd: !ascii && all('nerd'), chinese: all('chinese'), stableHeight: all('stableHeight'),
+        highContrast: group.some(p => p.style?.highContrast),
+        ...(common !== metrics && { metrics: common }),
+      } });
+  }
+  return routes;
+}
+
 const routeTtlMs = 750;
+const settlingTtlMs = 225;
 export function paneRoutes(socket: string) {
-  const key = 'footer-' + createHash('sha256').update(JSON.stringify([2, namespace, root, socket])).digest('hex').slice(0, 16);
+  const key = 'footer-' + createHash('sha256').update(JSON.stringify([4, namespace, root, socket])).digest('hex').slice(0, 16);
   const revive = (value: unknown): Route[] | null =>
     Array.isArray(value) && value.every(r =>
       isRecord(r) && typeof r.thread === 'string' && validThreadId(r.thread) &&
-      Number.isSafeInteger(r.width) && Number(r.width) > 0 && Number.isSafeInteger(r.tui) && Number(r.tui) > 0 &&
+      Number.isSafeInteger(r.width) && Number(r.width) > 0 &&
+      (r.style === undefined || (isRecord(r.style) && typeof r.style.color === 'boolean' &&
+        typeof r.style.ascii === 'boolean' && (r.style.metrics === undefined || isMetricOrder(r.style.metrics)))) &&
+      (r.ambiguous === true ? r.observer === undefined && r.tui === undefined && r.hideTitles === true && r.keys === '-'
+        : r.ambiguous === undefined && Number.isSafeInteger(r.tui) && Number(r.tui) > 0) &&
       (r.observer === undefined || (isRecord(r.observer) &&
         typeof r.observer.channel === 'string' && /^[0-9a-f]{32}$/.test(r.observer.channel) &&
         typeof r.observer.main === 'string' && /^%\d+$/.test(r.observer.main) &&
         [r.observer.pid, r.observer.birth].every(n => Number.isSafeInteger(n) && Number(n) > 0))) &&
       typeof r.hideTitles === 'boolean' && (r.keys === undefined || typeof r.keys === 'string')) ? value : null;
   return new AsyncSnapshotCache<Route[]>([], () =>
-    collectSharedSnapshot(key, routeTtlMs, revive, async () => (await listPanes(socket)).filter(p => !p.problem && !p.embedded)
-      .map(({ thread, width, tui, hideTitles, style, keys, observer }) =>
-        ({ thread, width, tui, hideTitles, style, keys, observer }))),
-  { ttlMs: routeTtlMs, staleAfterMs: 3500, errorRetryMs: 250 });
+    collectSharedSnapshot(key, settlingTtlMs, revive, async () => routesForPanes(await listPanes(socket))),
+  { ttlMs: settlingTtlMs, staleAfterMs: 3500, errorRetryMs: 250 });
 }
 
 // All frames on this connection share one grace period per in-flight lookup.
@@ -123,10 +163,12 @@ async function waitForResize(refresh: Promise<Route[]>) {
 
 // An idle Codex can wait a whole redraw interval before asking again. Use
 // a just-finished resize on this frame, but never wait out a stuck tmux call.
-export async function routeForFrame(routes: AsyncSnapshotCache<Route[]>, thread: string): Promise<Route | undefined> {
-  const last = routes.getHealth().lastSuccessAt?.getTime();
+export async function routeForFrame(routes: AsyncSnapshotCache<Route[]>, thread: string, settling = false): Promise<Route | undefined> {
+  const health = routes.getHealth();
+  const last = health.lastSuccessAt?.getTime();
   const age = last ? Date.now() - last : Infinity;
-  if (age < 0 || age >= routeTtlMs) {
+  const missing = settling && !routes.get().some(p => p.thread === thread);
+  if (age < 0 || age >= (missing ? settlingTtlMs : routeTtlMs) || health.status === 'error') {
     const refresh = routes.refresh();
     let grace = gracePeriods.get(refresh);
     if (!grace) {

@@ -1,14 +1,15 @@
 /** Overview rows, column budgets and selection visibility. */
 import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
-import { needsAttention, resolveOverviewSelection } from '../ui/state.js';
+import { matchesFilter, needsAttention, resolveOverviewSelection } from '../ui/state.js';
 import { isChinese, settingWord, text } from './locale.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
-import { colors, theme, contextBar, padEnd, HAS_SELECTION_BACKGROUND,
-  sanitizeTerminalText, segmentGraphemes, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
+import { colors, theme, terminalStyle, contextBar, padEnd, HAS_SELECTION_BACKGROUND,
+  sanitizeTerminalText, truncate, truncateAnsi, truncateStart, visualLength } from './colors.js';
+import { editorText } from './label-editor.js';
 import { renderHealthLine, renderRateLimitLine } from './lines/index.js';
 import { renderContextUsed } from './lines/identity-line.js';
 import { hudDetailsExpanded } from './detail-level.js';
-import { compactSessionTitle, fitOverviewTitles, fitSessionTitle } from './session-title.js';
+import { compactSessionTitle, fitOverviewTitles, fitSessionTitle, projectLabels } from './session-title.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { attentionKind } from '../utils/detector-phases.js';
@@ -77,21 +78,10 @@ function overviewHeading(
       .find(tail => visualLength(tail) + Math.min(8, visualLength(query)) + 2 <= width) ?? '';
     const queryBudget = Math.max(0, width - visualLength(suffix) - 1 - (data.overviewSearching ? 1 : 0));
     if (data.overviewSearching) {
-      let queryText: string;
-      if (data.overviewSearchCursor === undefined) {
-        queryText = truncateStart(query, queryBudget) + '|';
-      } else {
-        const parts = segmentGraphemes(query);
-        const pos = Math.max(0, Math.min(data.overviewSearchCursor, parts.length));
-        const before = parts.slice(0, pos).join('');
-        const after = parts.slice(pos).join('');
-        const leftBudget = after ? Math.min(visualLength(before), Math.max(1, Math.floor(queryBudget * 0.7))) : queryBudget;
-        const shownBefore = truncateStart(before, leftBudget);
-        const rightBudget = Math.max(0, queryBudget - visualLength(shownBefore));
-        queryText = shownBefore + '|' + (rightBudget > 0 ? truncate(after, rightBudget) : '');
-      }
+      const limit = data.editorLimited ? (queryBudget >= 14 ? text('Limit! ', '已达上限 ') : '!') : '';
+      const queryText = editorText(query, Math.max(0, queryBudget - visualLength(limit)), data.overviewSearchCursor, '|');
       return {
-        line: truncateAnsi(theme.info('/' + queryText) + colors.dim(suffix), width),
+        line: truncateAnsi((limit ? theme.warning(limit) : '') + theme.info('/' + queryText) + colors.dim(suffix), width),
         sharedProject: false,
       };
     }
@@ -130,6 +120,19 @@ function overviewHeading(
   const attention = filter === 'all' && all.filter(needsAttention).length;
   if (attention) append(text(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`, `${attention} 项待处理`));
   if (panel) {
+    if (filter === 'all' && sessions.length > 1) {
+      let done = 0, failed = 0, stopped = 0;
+      for (const row of sessions) {
+        if (row.unavailable || row.freshPrompt || row.neverStarted) continue;
+        const phase = row.turnActivity?.phase;
+        if (phase === 'failed') failed++;
+        else if (phase === 'interrupted' || phase === 'aborted') stopped++;
+        else if (matchesFilter(row, 'completed')) done++;
+      }
+      if (failed) append(text(`${failed} failed`, `${failed} 项失败`));
+      if (stopped) append(text(`${stopped} stopped`, `${stopped} 项中止`));
+      if (done) append(text(`${done} completed`, `${done} 项完成`));
+    }
     if (!data.overviewPeersOnly && filter !== 'all') append(text('0 show all', '0 显示全部'));
   } else append(data.overviewPeersOnly ? text('Esc return', 'Esc 返回') : filter === 'all' ? text('f filter', 'f 筛选') :
     filter === 'attention' ? text('f show all', 'f 显示全部') : filter === 'unread' ? text('u show all', 'u 显示全部') : text('0 show all', '0 显示全部'));
@@ -442,7 +445,7 @@ export function renderOverviewLayout(
       if (position && (urgent || !includeQuota)) details.push(position);
       if (!separateBanner) details.push(...alerts.filter(item => item !== notice && !(includeQuota && item === shortQuota)));
       if (!urgent || (selected.pendingQuestionCount && selected.turnActivity?.phase !== 'awaiting-approval')) details.push(phase);
-      if (selected.id === data.overviewSelfSessionId) details.push('[me]');
+      if (selected.id === data.overviewSelfSessionId) details.push(text('[me]', '[当前]'));
       if (!selected.tmuxSession && !scanning && !data.uiNotice) details.push(text('log only', '仅日志'));
     }
     const row = selected ? compactSelectedRow(selected, rowWidth, details, true, Boolean(includeQuota || feedback))
@@ -465,17 +468,20 @@ export function renderOverviewLayout(
   const logIds = logAddresses(sessions);
   const address = (row: SessionOverviewItem, room?: number) => overviewAddress(row, room, logIds.get(row.id));
   const prefixes = visible.map(session => [
-    indicators(session), session.id === data.overviewSelfSessionId ? '[me]' : '',
+    indicators(session), session.id === data.overviewSelfSessionId ? text('[me]', '[当前]') : '',
   ].filter(Boolean).join(' '));
   const prefixWidth = Math.max(...prefixes.map(visualLength));
+  const projects = projectLabels(sessions);
   const projectNames = visible.map((session, index) => {
-    const project = sanitizeTerminalText(session.projectName || session.cwd || session.id.slice(0, 8));
+    const project = (session.cwd && projects.get(session.cwd)) ||
+      sanitizeTerminalText(session.projectName || session.cwd || session.id.slice(0, 8));
     if (showSummary && heading?.sharedProject) return prefixes[index];
     return [prefixes[index], project].filter(Boolean).join(' ');
   });
   const desiredProjectWidth = Math.min(24, Math.max(...projectNames.map(visualLength)));
   const phaseLabels = visible.map(session => {
-    const phase = phaseLabel(session);
+    const phase = (terminalStyle.highContrast && !session.freshPrompt && needsAttention(session) ? '! ' : '') +
+      phaseLabel(session);
     const count = session.pendingQuestionCount ?? 0;
     const agents = !session.freshPrompt && (session.activeAgentCount ?? 0) > 0
       ? colors.dim(compactColumns ? ` · ${session.activeAgentCount}a` : text(` · ${session.activeAgentCount} ${session.activeAgentCount === 1 ? 'agent' : 'agents'}`, ` · ${session.activeAgentCount} 个子代理`))

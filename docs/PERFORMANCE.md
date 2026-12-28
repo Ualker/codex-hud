@@ -13,21 +13,21 @@ npm run bench:runtime -- --instances 1 --seconds 5 --history-mib 1 --idle-second
 npm run bench:runtime -- --instances 5,20 --active 1 --reconnect --background-logs --child-cpu
 # 长对话切换。原生模式会额外建立一份同目录的旧会话
 npm run bench:runtime -- --instances 1 --history-mib 500 --seconds 8
-# 真实的十分钟深度空闲及唤醒
-npm run bench:runtime -- --instances 5 --active 1 --idle-seconds 650 --wake-seconds 8
+# 越过十分钟空闲门槛，单列最后一分钟并验证唤醒
+npm run bench:runtime -- --instances 5 --active 1 --idle-seconds 675 --wake-seconds 8
 ```
 
-运行时基准 v6 的默认模式是 `--mode native`。先让模拟客户端发送真实的 `resources/read` 请求，再在同一条连接上写入指向旧会话的 `thread/resume` 事件，不修改目标 JSONL。任一响应缺少当前模型或 CTX、串用其他线程的首字延迟、绑定到错误进程或日志、SQLite 查询失败，都会使基准失败。每个客户端的面板仅在专门的测量阶段打开一次。
+运行时基准 v7 的默认模式是 `--mode native`。先让模拟客户端发送真实的 `resources/read` 请求，再在同一条连接上写入指向旧会话的 `thread/resume` 事件，不修改目标 JSONL。任一响应缺少当前模型或 CTX、串用其他线程的首字延迟、绑定到错误进程或日志、SQLite 查询失败，都会使基准失败。每个客户端的面板仅在专门的测量阶段打开一次。v7 通过 `--popup` 启用实际详情文件发布，旧版数据的文件写入负载不同。
 
 | JSON 字段 | 如何解读 |
 |---|---|
 | `runs[].footer.startup`、`switch`、`wake` | `firstResponseMs` 表示收到第一帧的耗时，`routedMs` 表示所有目标都出现了对应项目和总览快捷键，`completeMs` 还需各自日志的 TTFT，唤醒时需新回合的计划进度。每隔约 50 ms 重试未完成目标，`unroutedFrames` 计缺少路由的帧，`incompleteFrames` 也包含仍在等历史的帧。 |
 | `runs[].footer.active` | 活跃期一批请求共用一条 stdio 连接，报告每帧从发出该批到收到该帧的中位数及 P95。队列等待计入响应时间。 |
 | `runs[].metrics[].panelOpenMs` | 从连接观察器的面板 socket 到收到对应标签页及项目信息的时间。忽略提前到达的鼠标模式控制序列。 |
-| `runs[].phases` | 各阶段的观察器 CPU、RSS、子进程、SQLite、面板输出字节和重绘行数。每个阶段的 `provider` 单独计算 MCP 的开销。默认要求面板关闭期间重绘和重复帧均为零。 |
+| `runs[].phases` | 各阶段的观察器 CPU、RSS、子进程、SQLite、面板输出字节和重绘行数。每个阶段的 `provider` 单独计算 MCP 的开销。默认要求面板关闭期间重绘和重复帧均为零。`provider.popupWrites` 统计实际详情写入次数。使用 `--idle-seconds 675` 或更长时间时，`deepMinute` 单独报告深度空闲的最后一分钟。 |
 | `runs[].cpuMs`、`rssSumMiB`、`provider` | 观察器进程合计与共享 MCP 进程分开报告。RSS 含共享页，CPU 含进程内线程。追加 `--child-cpu` 可在 macOS 和 Linux 上用 Python 3 采样已回收子进程的 CPU。 |
 
-首帧从启动观察器及 MCP、写入切换事件或追加唤醒记录时开始计时。数据含测量脚本预加载和 IPC 开销，未覆盖 Codex 的会话选择器、终端绘制、网络及详情文件发布。正常的空闲阶段不再追加会话记录或发出底栏请求，`--background-logs` 仍会写无关事件。原生模式默认活跃 12 秒、空闲 5 秒、唤醒超时 8 秒。每份历史默认 8 MiB，可选 1 至 512 MiB，大文件优先用单实例。
+首帧从启动观察器及 MCP、写入切换事件或追加唤醒记录时开始计时。数据含测量脚本预加载和 IPC 开销，包含独立临时目录中的详情文件发布，未覆盖 Codex 的会话选择器、终端绘制和网络。正常的空闲阶段不再追加会话记录或发出底栏请求，`--background-logs` 仍会写无关事件。原生模式默认活跃 12 秒、空闲 5 秒、唤醒超时 8 秒。每份历史默认 8 MiB，可选 1 至 512 MiB，大文件优先用单实例。
 
 专测面板时，`--mode single` 保持所有当前会话页打开，`--mode overview` 保持所有总览页打开，`--mode mixed` 只把最后一个面板切到总览。这组测试直接接收面板 socket 的增量输出，不运行 MCP，默认仅测活跃阶段。其他参数见[并发与重连](#并发与重连)。
 
@@ -410,3 +410,29 @@ wait "$runner"
 npm run bench:runtime -- --instances 5 --seconds 8 --history-mib 1 --mode mixed --active 1 \
   --reconnect --background-logs --history-rows 40001 --idle-seconds 4 --wake-seconds 8
 ```
+
+## 2026-12-28 原生底栏切换和面板首次打开
+
+在 macOS arm64、Node v26.15.0、tmux 3.7c 上比较 `ebf0ae0` 与本轮构建 `4ab0ac3cc580`。全量测试结束后，两版按新旧、旧新、新旧的次序交错运行，各取 3 轮中位数。两版都用 v7 基准，旧版仅适配了详情文件的隔离目录和原有的渲染计数器入口。另有一组独立的深度空闲基准在后台运行。
+
+```bash
+node scripts/benchmark-runtime.mjs --mode native --instances 6 --active 1 \
+  --seconds 9 --idle-seconds 12 --wake-seconds 9 --history-mib 8 \
+  --history-rows 100000 --background-logs --child-cpu
+```
+
+| 指标 | `ebf0ae0` | `4ab0ac3cc580` |
+|---|---:|---:|
+| 六个窗口启动后全部补齐 | 3383.70 ms | 738.72 ms |
+| 切换到旧会话后的第一帧 | 0.65 ms | 5.89 ms |
+| 切换后补齐目标线程信息 | 3138.49 ms | 578.38 ms |
+| 唤醒后全部补齐 | 61.10 ms | 60.27 ms |
+| 活跃期单帧响应中位数 | 1.12 ms | 0.65 ms |
+| 活跃期单帧响应 P95 | 13.93 ms | 14.17 ms |
+| 面板首次打开 | 5.06 ms | 17.47 ms |
+| 活跃期 CPU | 15.62 % | 9.76 % |
+| 活跃期结束时的 RSS 总和 | 423.37 MiB | 414.11 MiB |
+| 短时空闲 CPU | 5.01 % | 5.58 % |
+| 短时空闲结束时的 RSS 总和 | 401.46 MiB | 393.26 MiB |
+
+切换时只更换一个线程。第一帧使用 Codex 快照，补齐还要等到相应项目、快捷键和该会话的首字延迟都出现。两版在活跃期都没有缺失帧。首开面板按每轮六个窗口的中位数计算，包含新版按需加载渲染和输入模块的时间。CPU 按一个核心为 100% 计算，计入六个观察进程、共享服务和已回收子进程。RSS 包含共享页。12 秒空闲采样包括关面板后的整理工作，不能代表十分钟后的常驻开销。

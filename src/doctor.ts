@@ -12,6 +12,8 @@ import { readHudLogTail } from './utils/hud-log.js';
 import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type Registration } from './utils/strict-doctor.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS, parseSupervisor, supervisorFormat } from './utils/diagnostics-contract.js';
 import { describeFooter, footerIssue, footerLine, inspectFooter, summarizeFooters, type FooterHealth } from './statusline/health.js';
+import { journalPath, recoveryHint } from './statusline/preference.js';
+import { settingsId, settingsStatus as compareSettings } from './observer/settings.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors: string[] = [];
@@ -25,6 +27,7 @@ function attempt<T>(fn: () => T): T | null {
   }
 }
 const codexHome = attempt(getCodexHome);
+if (codexHome && fs.existsSync(journalPath(codexHome))) errors.push('Pending HUD preference change. ' + recoveryHint);
 const sessionsDir = attempt(getSessionsDir);
 
 async function checkRuntimeImports() {
@@ -60,7 +63,12 @@ async function printPathChecks(): Promise<void> {
     if (!errors.includes(live.error)) errors.push(live.error);
   } else {
     for (const line of formatRuntime(live.summary)) console.log(line);
-    for (const { pane, footer } of live.panes) {
+    for (const { pane, footer, settingsStatus } of live.panes) {
+      if (settingsStatus === 'drift') {
+        const message = pane + ' · saved HUD settings differ from the running observer. Review --reload --dry-run.';
+        console.error(message);
+        errors.push(message);
+      }
       if (!footer) continue;
       console.log(footerLine(pane, footer));
       const issue = footerIssue(footer, pane);
@@ -166,7 +174,8 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
     // diagnostic. Keep these extra fields out of the public pane payload.
     const keys = ['session_id', 'session_name', '@codex_hud_layout', '@codex_hud_root', '@codex_hud_namespace',
       '@codex_hud_main_pane', '@codex_hud_pane', 'pane_id', 'pane_dead', 'pane_pid', '@codex_hud_supervisor',
-      '@codex_hud_bound', DIAGNOSTICS_OPTION, '@codex_hud_provider', '@codex_hud_channel', 'pane_height'];
+      '@codex_hud_bound', DIAGNOSTICS_OPTION, '@codex_hud_provider', '@codex_hud_channel', 'pane_height',
+      '@codex_hud_settings', '@codex_hud_hide_titles'];
     const format = keys.map(key => key === '@codex_hud_supervisor' ? supervisorFormat : '#{' + key + '}').join('\t');
     const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F',
       `#{?@codex_hud_unmanaged,,${format}}`], {
@@ -176,7 +185,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       if (!row) continue;
       const fields = row.split('\t');
       const [id, name, layout, checkout, marker, main, companion, pane, dead, pid, supervisor, bound, diagnostic,
-        provider, channel, height] = fields;
+        provider, channel, height, saved, privacy] = fields;
       // A dead pane can have an empty pane_pid on tmux 3.8.
       if (fields.length !== keys.length || !/^%\d+$/.test(pane) || !/^[01]$/.test(dead) || !/^\d*$/.test(pid)) {
         if (strict) throw new Error('Incomplete tmux pane inventory.');
@@ -189,6 +198,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       let session = sessions.get(id);
       if (!session || pane === publisher) {
         session = { session: name, checkout, namespace: marker, native, main, companion, publisher, provider, channel, height: Number(height),
+          settingsId: saved ? settingsId(saved) : undefined, hidden: privacy !== '0',
           bound: decodeOption(bound), runtime: decodeOption(diagnostic), panes: session?.panes ?? new Map() };
         sessions.set(id, session);
       }
@@ -229,14 +239,24 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       const binding = runtime?.binding as { tuiPid?: number } | undefined;
       const overridden = !!binding?.tuiPid && inventory.overrides.has(binding.tuiPid);
       const launch = overridden ? 'override' : pane.job ? 'migrated' : 'unknown';
-      const { visible, compact } = await inspectFooter(publisher, pane.pid, session.height ?? 0, session.channel ?? '');
-      footer = describeFooter(session.provider, launch, visible, runtime?.lastFooterRequest, buildId, compact);
+      const screen = await inspectFooter(publisher, pane.pid, session.height ?? 0, session.channel ?? '');
+      footer = describeFooter(session.provider, launch, screen, runtime?.lastFooterRequest, buildId);
     }
-    panes.push({ pssBytes, footer, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
+    const settingsStatus = diagnosticsStatus !== 'fresh' || !session.native ? 'unknown'
+      : compareSettings(runtime?.settingsId, runtime?.hideTitles, session.settingsId, session.hidden);
+    panes.push({ pssBytes, footer, settingsStatus, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
       tmuxSession: session.session, pane: publisher, dead: pane.dead, scopeVerified,
       diagnosticsFresh: diagnosticsStatus === 'fresh', diagnosticsStatus,
       diagnosticsAgeMs: scopeVerified && Number.isFinite(age) ? age : null,
       runtime: scopeVerified ? runtime : null });
+  }
+  const owners = new Map<string, FooterHealth>();
+  for (const { footer, runtime } of panes) {
+    const binding = runtime?.binding as { sessionId?: string; reliability?: string; publicationPending?: boolean } | undefined;
+    if (footer?.provider !== 'shared' || binding?.reliability !== 'verified' || !binding.sessionId || binding.publicationPending) continue;
+    const previous = owners.get(binding.sessionId);
+    if (previous) previous.ambiguous = footer.ambiguous = true;
+    else owners.set(binding.sessionId, footer);
   }
   if (children) await sampleChildren(panes);
   const summary = { ...summarizeRuntime(panes, root, buildId), ...summarizeFooters(panes) };

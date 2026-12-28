@@ -882,6 +882,9 @@ resolve_launch_roots() {
 native_statusline() {
     local node_bin override popup="" arg skip=0
     local mode=(--no-daemon)
+    if [[ -z "${CODEX_HUD_ICONS+x}" && -n "${CODEX_HUD_DEFAULT_ICONS:-}" ]]; then
+        export CODEX_HUD_ICONS="$CODEX_HUD_DEFAULT_ICONS"
+    fi
     resolve_launch_roots
     node_bin=$(type -P node) || error "Node.js 20.19+ is required for the native status line."
     node_version_supported || error "Node.js 20.19+ is required for the native status line."
@@ -1015,6 +1018,8 @@ Usage: codex-hud [HUD options] [Codex arguments]
   Start Codex with its native footer in one managed tmux pane.
   Prefix H opens the session panel. Prefix S opens current details.
   Tab / Shift+Tab change pages. Esc or q closes the popup.
+  In Current, i inspects this window. Press r to refresh or R for recovery steps.
+  Press v to preview the footer, then g to check glyphs or Enter to apply when offered.
 
   --new-session                   Always create a session
   --attach                        Reattach to a detached session in this directory
@@ -1028,6 +1033,7 @@ Usage: codex-hud [HUD options] [Codex arguments]
   --reload [--target TARGET | --all | --all-dirs] [--outdated] [--dry-run]
                                   Refresh observers without restarting Codex
   --reload-native [--dry-run]     Check or refresh the shared footer provider
+  --recover-preference [--dry-run]  Check or undo an interrupted temporary Codex footer change
   --migrate --target TARGET [--dry-run]
                                    Convert an old split or restore its footer at an empty prompt (no Enter)
   --doctor [--strict [--json] | --json | --share | --watch [SECONDS]]
@@ -1373,18 +1379,20 @@ fi
 
 # Check for special flags first
 case "${1:-}" in
-    --reload-native)
-        case "$#:$2" in
+    --reload-native|--recover-preference)
+        case "$#:${2-}" in
             1:) build_hud; action=reload ;;
             2:--dry-run) action=preview ;;
-            *) error "Usage: codex-hud --reload-native [--dry-run]" ;;
+            *) error "Usage: codex-hud $1 [--dry-run]" ;;
         esac
+        operation=()
+        if [[ "$1" == --recover-preference ]]; then operation=(recover); fi
         source "$HUD_DIR/scripts/build-lock.sh"
         if [[ "$action" == preview ]]; then
             runtime_update_pending && error "Build pending. Run ./install.sh --ensure-runtime first."
-            exec "$(type -P node)" "$HUD_DIR/dist/statusline/manage.js" preview
+            exec "$(type -P node)" "$HUD_DIR/dist/statusline/manage.js" preview "${operation[@]}"
         fi
-        with_checkout_lock "$HUD_DIR" statusline "$(type -P node)" "$HUD_DIR/dist/statusline/manage.js" reload
+        with_checkout_lock "$HUD_DIR" statusline "$(type -P node)" "$HUD_DIR/dist/statusline/manage.js" reload "${operation[@]}"
         exit 0
         ;;
     --switch|--toggle-mode|--cycle-details)

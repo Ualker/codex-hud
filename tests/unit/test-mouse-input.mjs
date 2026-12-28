@@ -27,7 +27,10 @@ assert.ok(view && help && row && row > 1);
 const events = [];
 const input = createHudInput({
   editor: () => undefined,
-  key: key => events.push(key),
+  key: key => {
+    events.push(key);
+    return ['\t', '\x1b[Z', 'B', 'a', 'f'].includes(key);
+  },
   mouse: ({ click, wheel }) => events.push(click || wheel),
 });
 const consume = (...chunks) => {
@@ -40,6 +43,13 @@ assert.deepEqual(consume('\x14', '\r'), ['\x14'], 'adjacent Enter cannot open th
 assert.deepEqual(consume('\x14\x14', '4', '5', '0', press(65), '\r'), ['\x14', '\x14', '4', '5', '0', 1, '\r'],
   'fast filtering and scrolling after a view switch must not consume the next deliberate Enter');
 assert.deepEqual(consume('\x14', 'j', '\r'), ['\x14', 'j', '\r']);
+for (const key of ['\t', '\x1b[Z', 'B', 'a', 'f']) {
+  assert.deepEqual(consume(key + '\r\n'), [key]);
+  assert.deepEqual(consume(key, '\x1b[I', '\r', '\r'), [key, '\x1b[I', '\r']);
+  assert.deepEqual(consume(key, 'j', '\r'), [key, 'j', '\r']);
+  assert.deepEqual(consume(key), [key]);
+  assert.deepEqual(consume('\r'), ['\r'], 'after the input burst, Enter is intentional');
+}
 assert.deepEqual(consume(press(0, view, 1)), ['view']);
 assert.deepEqual(consume(release(0, view, 1)), []);
 assert.deepEqual(consume(press(2, view, 1)), [], 'right button is ignored');

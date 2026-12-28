@@ -1,16 +1,20 @@
+import { randomBytes } from 'node:crypto';
+import { proof } from './handoff.js';
+import { apply, preferences, quote } from './options.js';
+import { discard } from './reload.js';
 import { execFileSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildState, currentBuildId } from '../../scripts/build-identity.mjs';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { parseIconMode } from '../utils/icons.js';
+import { effectiveIcons, metricOrder, stableHeight } from '../utils/terminal-style.js';
 import { isHudBindingOwnerAlive } from '../collectors/open-huds.js';
 import { bindingIssues, observerMatches, recentDiagnostic, supervisorFormat } from '../utils/diagnostics-contract.js';
 import { exactSession, guard } from '../utils/tmux-server.js';
 import { decodeOption } from '../utils/strict-doctor.js';
 import { control } from '../panel/endpoint.js';
 import { inspectFooter } from '../statusline/health.js';
-import { decodeSettings, root, settings, styleKeys, tmux } from './settings.js';
+import { decodeSettings, root, settings, settingsId, tmux } from './settings.js';
 
 const [action, name, preview, outdated, allDirs] = process.argv.slice(2);
 const format = ['session_name', 'session_id', 'pane_id', 'pane_pid', 'pane_dead', '@codex_hud_main_pane',
@@ -65,7 +69,9 @@ async function validate(encoded: string, namespace: string) {
   if (getCodexDataNamespace({ ...env, HOME: process.env.HOME }, { strict: true }) !== namespace) {
     throw new Error('Saved Codex data roots changed');
   }
-  parseIconMode(env.CODEX_HUD_ICONS);
+  effectiveIcons(env);
+  stableHeight(env.CODEX_HUD_FOOTER_HEIGHT);
+  metricOrder(env.CODEX_HUD_METRICS);
   if (env.CODEX_HUD_LANG && !['en', 'zh'].includes(env.CODEX_HUD_LANG)) throw new Error('CODEX_HUD_LANG must be en or zh');
   if (env.CODEX_HUD_HIDE_TITLES && !['0', '1'].includes(env.CODEX_HUD_HIDE_TITLES)) {
     throw new Error('CODEX_HUD_HIDE_TITLES must be 0 or 1');
@@ -77,44 +83,62 @@ async function validate(encoded: string, namespace: string) {
   return env;
 }
 
-// A tmux command block is parsed only once. Do not send user-provided data
-// through a shell, a format expansion, the process list or the preview.
-function quote(value: string) {
-  if (/[\r\n\0]/.test(value)) throw new Error('Expected a single-line environment value');
-  return '"' + value.replace(/[\\"$]/g, '\\$&') + '"';
+function identity(host: Target) {
+  return { session_id: host.sid, pane_pid: host.pid, pane_dead: '0', '@codex_hud_main_pane': host.main,
+    '@codex_hud_layout': 'native', '@codex_hud_pane': '', '@codex_hud_unmanaged': '',
+    '@codex_hud_namespace': host.namespace, '@codex_hud_supervisor': host.supervisor,
+    '@codex_hud_job': host.job };
 }
 
-function write(host: Target, encoded: string, env: NodeJS.ProcessEnv,
-  update?: { previous: string; node: string; path: string }) {
-  const { main, sid, pid, channel } = host;
-  const checks = [
-    ['session_id', sid], ['pane_pid', pid], ['pane_dead', '0'], ['@codex_hud_main_pane', main],
-    ['@codex_hud_layout', 'native'], ['@codex_hud_pane', ''], ['@codex_hud_unmanaged', ''],
-    ['@codex_hud_namespace', host.namespace],
-  ];
-  if (update) {
-    checks.push(['@codex_hud_channel', channel], ['@codex_hud_supervisor', host.supervisor], ['@codex_hud_job', host.job],
-      ['@codex_hud_settings', update.previous], ['@codex_hud_bound', host.encodedBinding]);
+type Proposal = { previous: string; next: string; node: string; path: string; env: NodeJS.ProcessEnv };
+
+async function replace(host: Target, id: string, proposal: Proposal) {
+  const { main, owner, channel, runtime } = host;
+  const { previous, next, env, node, path } = proposal;
+  const checks = { ...identity(host), '@codex_hud_settings': previous, '@codex_hud_provider': host.provider };
+  const token = (Math.floor(Date.now() / 1000) + 35) + '-' + randomBytes(16).toString('hex');
+  const pending = tmux('show-option', '-pqv', '-t', main, '@codex_hud_reload');
+  if (pending && (!/^\d+-[a-f0-9]{32}$/.test(pending) || Number(pending.split('-')[0]) * 1000 > Date.now())) {
+    throw new Error('HUD reload already in progress');
   }
-  const condition = guard(Object.fromEntries(checks));
-  const values: Record<string, string> = {
-    settings: encoded, hide_titles: env.CODEX_HUD_HIDE_TITLES === '1' ? '1' : '0',
-    ...(update && { node: update.node, path: update.path }),
-  };
-  const commands = Object.entries(values).map(([key, value]) =>
-    'set-option -t ' + main + ' @codex_hud_' + key + ' ' + quote(value));
-  // An embedded provider inherits the pane's environment. Mask stale values
-  // left in a long-running tmux server without exporting labels or commands.
-  for (const key of styleKeys) {
-    commands.push(env[key] ? 'set-environment -t ' + main + ' ' + key + ' ' + quote(env[key]) :
-      'set-environment -r -t ' + main + ' ' + key);
+  const expected = proof(runtime!.binding as Record<string, unknown>, id, settingsId(next));
+  let activated = false;
+  try {
+    apply(main, { ...checks, '@codex_hud_channel': channel, '@codex_hud_bound': host.encodedBinding,
+      '@codex_hud_reload': pending }, [
+      ...discard(main),
+      ...Object.entries({ next_settings: next, next_node: node, next_path: path, reload: token })
+        .map(([key, value]) => 'set-option -p -t ' + main + ' @codex_hud_' + key + ' ' + quote(value)),
+    ]);
+    await control(channel, 'reload', main, owner);
+    const end = Date.now() + 20_000;
+    while (Date.now() < end) {
+      await delay(100);
+      const [reservation, candidate] = tmux('display-message', '-pt', main,
+        '#{@codex_hud_reload}:#{@codex_hud_candidate}').split(':');
+      if (reservation !== token) throw new Error('Replacement did not start. Original settings retained.');
+      if (!candidate) continue;
+      const match = /^([1-9]\d*)-([a-f0-9]{32})-([a-f0-9]{64})$/.exec(candidate);
+      if (!match || match[3] !== expected || Number(match[1]) === owner || match[2] === channel ||
+          currentBuildId(root) !== id) throw new Error('Replacement build or Codex thread changed. Original settings retained.');
+      await control(match[2], 'check', main, Number(match[1]));
+      // Commit everything in the same tmux queue as the handoff. Never
+      // change the public privacy bit or PATH while the old owner is live.
+      apply(main, { ...checks, '@codex_hud_reload': token, '@codex_hud_candidate': candidate,
+        '@codex_hud_channel': '', '@codex_hud_next_settings': next }, [
+        ...preferences(main, next, env, proposal),
+        'set-option -p -t ' + main + ' @codex_hud_channel ' + match[2], ...discard(main),
+      ]);
+      activated = true;
+      return match[2];
+    }
+    throw new Error('Replacement did not confirm the original thread. Original settings retained.');
+  } finally {
+    if (!activated) {
+      tmux('if-shell', '-F', '-t', main, guard({ pane_pid: host.pid, '@codex_hud_supervisor': host.supervisor,
+        '@codex_hud_reload': token }), discard(main).join(' ; '), '');
+    }
   }
-  const input = "if-shell -F -t " + main + " '" + condition + "' {\n" + commands.join('\n') +
-    '\ndisplay-message -p applied\n}\n';
-  const result = execFileSync('tmux', ['-u', 'source-file', '-'], {
-    input, encoding: 'utf8', timeout: 3500, stdio: ['pipe','pipe','pipe'],
-  });
-  if (result.trim() !== 'applied') throw new Error('Pane changed while saving HUD settings');
 }
 
 function skip(reason: string) {
@@ -166,6 +190,10 @@ async function reload(host: Target, id: string | null) {
     const oldBuild = (runtime.build as { id: string }).id;
     console.log('Would reload ' + name + ' (build: ' + build + ') | main ' + host.main +
       ' | running ' + oldBuild.slice(0, 12) + ' -> disk ' + id.slice(0, 12) +
+      ' | icons ' + effectiveIcons(old) + ' -> ' + effectiveIcons(env) +
+      ' | height ' + (old.CODEX_HUD_FOOTER_HEIGHT || 'auto') + ' -> ' + (env.CODEX_HUD_FOOTER_HEIGHT || 'auto') +
+      ' | metrics ' + (metricOrder(old.CODEX_HUD_METRICS).join() || 'none') + ' -> ' +
+      (metricOrder(env.CODEX_HUD_METRICS).join() || 'none') +
       ' | titles ' + privacy(old) + ' -> ' + privacy(env) +
       ' | watcher ' + (env.CHOKIDAR_USEPOLLING === '1' ? 'polling' : 'native') +
       ' | notifications ' + (env.CODEX_HUD_NOTIFY_CMD ? 'on' : 'off') +
@@ -181,15 +209,14 @@ async function reload(host: Target, id: string | null) {
       before.supervisor !== host.supervisor || before.job !== host.job || before.provider !== host.provider || saved('cwd') !== cwd ||
       saved('node') !== savedNode || saved('path') !== savedPath) throw new Error('HUD changed before reload');
   if (bindingIssues(before, requireOwner(before), before.bound).length) throw new Error('Binding changed before reload');
-  write(before, next, env, { previous, node, path });
-  await control(host.channel, 'reload', host.main, host.owner);
+  const confirmed = await replace(before, id, { previous, next, node, path, env });
   const end = Date.now() + 20_000;
   for (let n = 1; Date.now() < end; n++) {
     await delay(Math.min(100 * n, 500));
     const after = inspect();
     if (after.sid !== host.sid || after.main !== host.main || after.pid !== host.pid ||
         after.supervisor !== host.supervisor || after.job !== host.job) throw new Error('Main pane or supervisor changed');
-    if (!after.live || after.owner === host.owner || after.channel === host.channel || !after.runtime ||
+    if (!after.live || after.owner === host.owner || after.channel !== confirmed || !after.runtime ||
         bindingIssues(after, after.runtime, after.bound).length) continue;
     if (host.bound?.sessionId && host.bound.sessionId !== after.bound?.sessionId) throw new Error('HUD resolved a different thread');
     if (buildState(requireOwner(after), root, id) !== 'current') throw new Error('New observer has the wrong build');
@@ -250,7 +277,7 @@ async function run() {
     if (realpathSync(host.dir) !== root || host.supervisor || host.channel) {
       throw new Error('Invalid observer reservation');
     }
-    write(host, encoded, env);
+    apply(host.main, identity(host), preferences(host.main, encoded, env));
     return;
   }
   if (action === 'reload') {

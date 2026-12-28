@@ -85,6 +85,9 @@ try {
   assert.equal((await tentative.check(true))?.sessionId, temporary, 'the first row carries no helper evidence');
   log('temporary-structured-work', temporary, { pid: helperOnlyPid });
   assert.equal(await tentative.check(), null, 'late proof must revoke a tentative binding with no alternative');
+  tentative.setIdleFor(600_000);
+  assert.equal(tentative.fullResolveIntervalMaxMs, 12_000, 'deep idle alone cannot prove thread ownership');
+  assert.equal(tentative.quiet, false);
   assert.equal(await finder(SessionFinder, helperOnlyPid).check(true), null,
     'when only a helper survives, process history must not bind it as a new session');
   log(26, oldId);
@@ -93,7 +96,13 @@ try {
   const shared = resolveHudStateFile(`shared-in-process-${process.pid}-ledger-${getCodexDataNamespace()}.json`);
   const firstSnapshot = fs.readFileSync(shared);
   const sqlCount = () => getProbeDiagnostics().sqlite?.count ?? 0;
-  live.setDeepIdle(true);
+  live.fullResolveIntervalMs = 12_000;
+  for (const [quiet, expected] of [[29_999, 12_000], [30_000, 18_000], [120_000, 30_000], [300_000, 45_000],
+    [600_000, 60_000], [0, 12_000]]) {
+    live.setIdleFor(quiet);
+    assert.equal(live.fullResolveIntervalMs, expected, 'process scan budget for ' + quiet);
+  }
+  live.setIdleFor(600_000);
   await releaseIdleSqliteWorker();
   const idleQueries = sqlCount();
   // Exercise both the frequent poll and the expensive cadence becoming due.
@@ -117,7 +126,7 @@ try {
   assert.equal((await live.check())?.sessionId, newId);
   log(33, oldId, { method: 'thread/resume' });
   assert.equal((await live.check())?.path, oldPath);
-  live.setDeepIdle(false);
+  live.setIdleFor(0);
   log(41, null, { target: 'codex_app_server::outgoing_message', notification: true });
   log(41, newId);
   // Delayed output on an old request must not move the UI backwards.
@@ -166,7 +175,7 @@ try {
   assert.equal(live.isAwaitingSessionId(), false);
 
   // Exercise the incremental path while full resolution is deeply idle.
-  live.setDeepIdle(true);
+  live.setIdleFor(600_000);
   live.lastFullResolveAt = Date.now();
   live.fullResolveIntervalMs = 60000;
   live.getProcessTree = async () => { throw new Error('fast polling must not rescan processes'); };
@@ -253,7 +262,7 @@ try {
     'same-inode snapshots beyond the current watermark cannot restore old facts');
   assert.equal((await recovered.check(true))?.path, oldPath);
 
-  recovered.setDeepIdle(true);
+  recovered.setIdleFor(600_000);
   executeSql(db, 'ALTER TABLE logs RENAME TO saving_logs');
   await recovered.check();
   const failedQueries = sqlCount();
@@ -388,7 +397,7 @@ try {
     for (const file of [active, copy]) executeSql(file, `UPDATE logs SET feedback_log_body=${quote(body)};`);
     const owner = finder(SessionFinder, writer.pid);
     assert.equal((await owner.check(true))?.sessionId, oldId, 'duplicated connection evidence is settled by a real OS descriptor');
-    owner.setDeepIdle(true);
+    owner.setIdleFor(600_000);
     await releaseIdleSqliteWorker();
     const multiQueries = sqlCount();
     owner.lastFullResolveAt = 0;

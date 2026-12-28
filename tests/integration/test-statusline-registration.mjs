@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
@@ -19,6 +19,9 @@ let version = 0, reloads = 0;
 let runningBuild = providerBuild;
 const verified = [];
 const writes = [];
+let dropResponse = 0;
+let refuseNext = false, omitVersion = false;
+const journal = join(home, '.codex-hud-preference.json');
 ws.on('connection', client => client.on('message', data => {
   const { id, method, params } = JSON.parse(data);
   if (id === undefined) return;
@@ -35,12 +38,20 @@ ws.on('connection', client => client.on('message', data => {
       assert.equal(params.expectedVersion, String(version));
       assert.equal(params.mergeStrategy, 'replace');
       const [section, key, nested] = params.keyPath.split('.');
+      if (refuseNext) {
+        refuseNext = false;
+        config[section][key] = selection;
+        version++;
+        return send(null, { code: -32000, message: 'conflict' });
+      }
       writes.push(params.keyPath);
       if (nested) config[section][key][nested] = params.value;
       else if (params.value === null) delete config[section][key];
       else config[section][key] = params.value;
       version++;
-      return send({ status: 'ok' });
+      if (dropResponse && --dropResponse === 0) return client.close();
+      if (omitVersion) return send({ status: 'ok' });
+      return send({ status: 'ok', version: String(version) });
     }
     case 'config/mcpServer/reload': reloads++; return send({});
     case 'mcpServer/resource/read':
@@ -163,6 +174,66 @@ try {
   await assert.rejects(daemon.checkPreference(), /Another status/);
   await assert.rejects(daemon.withProvider(true, async () => assert.fail()), /Another status/);
   assert.equal(config.tui.status_line_provider.server, 'custom');
+  assert(!existsSync(journal));
+
+  // The server applies the change but loses one ACK. Force a reconnect
+  // during both legs of the transaction without touching the user's daemon.
+  for (const leg of [1, 2]) {
+    daemon.close();
+    daemon = new Daemon();
+    await daemon.open();
+    config.tui = { status_line_provider: 'default', other: 'keep' };
+    dropResponse = leg;
+    let refreshed = false;
+    const change = daemon.withProvider(true, async () => {
+      refreshed = true;
+      assert.equal(statSync(journal).mode & 0o777, 0o600);
+      assert.ok(!readFileSync(journal, 'utf8').includes('keep'));
+    });
+    if (leg === 1) await assert.rejects(change, /failed or timed out/);
+    else await change;
+    assert.equal(refreshed, leg === 2);
+    assert.deepEqual(config.tui, { status_line_provider: 'default', other: 'keep' });
+    assert(!existsSync(journal));
+  }
+  daemon.close();
+  daemon = new Daemon();
+  await daemon.open();
+  const { reserve, confirmChange } = await import('../../dist/statusline/preference.js');
+  config.tui = {};
+  omitVersion = true;
+  await daemon.withProvider(true, async () => {
+    assert.equal(JSON.parse(readFileSync(journal, 'utf8')).applied, String(version));
+  });
+  omitVersion = false;
+  assert.deepEqual(config.tui, {});
+  refuseNext = true;
+  await assert.rejects(daemon.withProvider(true, async () => assert.fail()), /config\/value\/write failed/);
+  assert.deepEqual(config.tui.status_line_provider, selection);
+  assert(!existsSync(journal));
+  config.tui = {};
+  const orphan = reserve(journal, null, selection, String(version));
+  await assert.rejects(daemon.recoverPreference(false), /still in progress/);
+  await assert.rejects(daemon.checkPreference(), /recover-preference/);
+  config.tui = { status_line_provider: selection };
+  writeFileSync(journal, JSON.stringify({ ...orphan, owner: 2147483647 }));
+  await assert.rejects(daemon.recoverPreference(false), /No confirmed write/);
+  assert.deepEqual(config.tui.status_line_provider, selection);
+  confirmChange(journal, orphan, String(++version));
+  writeFileSync(journal, JSON.stringify({ ...orphan, owner: 2147483647 }));
+  assert.match(await daemon.recoverPreference(true), /Would restore/);
+  assert.deepEqual(config.tui.status_line_provider, selection);
+  assert(existsSync(journal));
+  version++;
+  await assert.rejects(daemon.recoverPreference(false), /changed since/);
+  assert.deepEqual(config.tui.status_line_provider, selection);
+  version--;
+  await daemon.recoverPreference(false);
+  assert.deepEqual(config.tui, {});
+  assert(!existsSync(journal));
+  writeFileSync(journal, '{invalid-private-data', { mode: 0o600 });
+  await assert.rejects(daemon.recoverPreference(true), error =>
+    /Cannot read/.test(error.message) && !error.message.includes('private-data'));
 } finally {
   daemon?.close();
   ws.close();

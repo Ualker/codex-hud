@@ -1,11 +1,15 @@
 import { lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isChinese } from '../render/locale.js';
+import { terminalStyle, type TerminalStyle } from '../render/colors.js';
+import { resetIcon } from '../utils/terminal-style.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { writePrivateState } from '../utils/state-dir.js';
 import { label, measurements, statusName, validThreadId, type Reading, type Snapshot } from './snapshot.js';
 
-export function detailLines(state: Snapshot, reading: Reading, chinese = isChinese): string[] {
+export function detailLines(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle): string[] {
+  const chinese = style.chinese ?? isChinese;
+  const reset = resetIcon(style.ascii || !style.color);
   const { thread, app } = state;
   const { model, permissions, approval, usage } = thread;
   const { percent, cache, quotas, capacity, used } = measurements(state, reading.now);
@@ -28,7 +32,7 @@ export function detailLines(state: Snapshot, reading: Reading, chinese = isChine
   if (percent != null) add('Context used', '上下文已用', percent + '%');
   add('Raw tokens in context', '上下文原始用量', used);
   add('Raw window', '原始上下文窗口', capacity);
-  for (const q of quotas) add(q.name + ' left', q.name + ' 剩余', q.left + '%' + (q.reset ? '  ↻ ' + q.reset : ''));
+  for (const q of quotas) add(q.name + ' left', q.name + ' 剩余', q.left + '%' + (q.reset ? '  ' + reset + ' ' + q.reset : ''));
   add('Est. tok/s', '估算输出速度 tok/s', reading.tps?.toFixed(1));
   add('Last TTFT (ms)', '最近首字延迟 ms', reading.ttftMs);
   if (cache != null) add('Cache hit', '累计缓存命中', cache + '%');
@@ -59,6 +63,7 @@ function publication(file: string): string | undefined {
 }
 
 export const detailsDirectory = '/tmp/codex-statusline-' + process.getuid?.();
+const writeInterval = 250;
 
 // Wire format consumed by the existing tmux codex-statusline --watch popup.
 // Only publish on a launcher-confirmed binding. No prompts, tool args or raw JSON.
@@ -71,19 +76,29 @@ export class Popup {
   private version?: string;
   private last?: string;
   private writtenAt = 0;
+  private identity?: string;
+  private timer?: NodeJS.Timeout;
+  private pending?: string;
 
-  constructor(private readonly dir = detailsDirectory, owner = process.ppid) {
+  constructor(private readonly dir = detailsDirectory, owner = process.ppid,
+    private readonly report: (source: string) => void = () => {}) {
     // A managed daemon parents many unrelated MCP children. Use the verified
     // foreground TUI for that pane, never the shared daemon PID.
     this.suffix = '.' + owner + '.json';
   }
 
-  close() {
-    if (this.file && this.version && publication(this.file) === this.version) rmSync(this.file, { force: true });
-    this.file = this.last = this.version = undefined;
+  private cancel() {
+    clearTimeout(this.timer);
+    this.timer = this.pending = undefined;
   }
 
-  publish(state: Snapshot, reading: Reading, chinese = isChinese): boolean {
+  close() {
+    this.cancel();
+    if (this.file && this.version && publication(this.file) === this.version) rmSync(this.file, { force: true });
+    this.file = this.last = this.version = this.identity = undefined;
+  }
+
+  publish(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle): boolean {
     const uid = process.getuid?.();
     const id = state.thread.id;
     if (uid === undefined || !validThreadId(id)) {
@@ -93,12 +108,40 @@ export class Popup {
     const dir = this.dir;
     const file = join(dir, id.toLowerCase() + this.suffix);
     if (file !== this.file) this.close();
-    const contents = JSON.stringify(detailLines(state, reading, chinese));
+    const contents = JSON.stringify(detailLines(state, reading, style));
+    const { agent, name, approval, permissions, workspace } = state.thread;
+    const identity = JSON.stringify([agent.state, name, approval, permissions, workspace.cwd, style]);
     // Switching back within the heartbeat interval must republish immediately.
     const current = this.file === file && this.version && publication(file) === this.version;
-    const age = reading.now - this.writtenAt;
-    if (current && this.last === contents && age >= 0 && age < 15000) return true;
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const age = Date.now() - this.writtenAt;
+    if (current && this.identity === identity && age >= 0) {
+      if (this.last === contents && age < 15000) {
+        this.cancel();
+        return true;
+      }
+      // A burst of token counts needs one trailing write, even if Codex
+      // stops redrawing. Never let an old timer reclaim a replacement's file.
+      if (age < writeInterval) {
+        this.pending = contents;
+        this.timer ??= setTimeout(() => {
+          const latest = this.pending;
+          this.cancel();
+          try {
+            if (latest && this.version && publication(file) === this.version) this.write(file, latest, uid, true);
+          } catch { this.report('details popup'); }
+        }, writeInterval - age).unref();
+        return true;
+      }
+    }
+    this.cancel();
+    const written = this.write(file, contents, uid, !!current);
+    this.identity = identity;
+    return written;
+  }
+
+  private write(file: string, contents: string, uid: number, current: boolean) {
+    const dir = this.dir;
+    if (!current) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = lstatSync(dir);
     if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) {
       throw new Error('Unsafe Codex status directory');
@@ -114,7 +157,7 @@ export class Popup {
     this.file = file;
     this.version = publication(file);
     this.last = contents;
-    this.writtenAt = reading.now;
+    this.writtenAt = Date.now();
     return this.version !== undefined;
   }
 }

@@ -8,7 +8,8 @@ export interface InputHandlers {
   wake(): void;
   editor(): LineEditor | undefined;
   edited(action: Exclude<LineEditorAction, 'switch'>): void;
-  key(input: string): void;
+  /** Return true when this key changes the target of Enter. */
+  key(input: string): boolean;
   mouse(event: MouseIntent): void;
 }
 
@@ -22,11 +23,14 @@ function hitTest(column: number, row: number) {
 export function createHudInput(handlers: InputHandlers) {
   let guardEnter = false;
   let wheel = 0;
+  const dispatch = (key: string) => {
+    const switched = handlers.key(key) === true;
+    if (key !== '\x1b[I' && key !== '\x1b[O') guardEnter = switched || key === '\u0014';
+  };
   const edit = (editor: LineEditor, key: string): void => {
     const action = editor.input(key);
     if (action === 'switch') {
-      guardEnter = true;
-      handlers.key('\u0014');
+      dispatch('\u0014');
     } else handlers.edited(action);
   };
   const reader = createTerminalReader(token => {
@@ -51,8 +55,8 @@ export function createHudInput(handlers: InputHandlers) {
     const editor = handlers.editor();
     if (editor) return edit(editor, token);
     if (token.startsWith('\x1b')) {
-      if (token === '\x1b' || /^\x1b\[(?:[ABCDIOZ]|[56]~)$/.test(token)) handlers.key(token);
-      else if (/^\x1bO[ABCD]$/.test(token)) handlers.key('\x1b[' + token[2]);
+      if (token === '\x1b' || /^\x1b\[(?:[ABCDIOZ]|[56]~)$/.test(token)) dispatch(token);
+      else if (/^\x1bO[ABCD]$/.test(token)) dispatch('\x1b[' + token[2]);
       return;
     }
     if (trailingEnter) return;
@@ -60,11 +64,8 @@ export function createHudInput(handlers: InputHandlers) {
     // command prefix. Once an editor opens it owns the remaining text.
     const opener = token.search(/[rR/]/);
     const commands = opener < 0 ? token : token.slice(0, opener + 1);
-    if (!/^[?abcdfgijkmnpqrtuvz/0-5 \r\n\t\u0003\u0014]+$/i.test(commands)) return;
-    for (const key of commands) {
-      handlers.key(key);
-      guardEnter = key === '\u0014';
-    }
+    if (!/^[?abcdfghijkmnpqrtuvz/0-5 \r\n\t\u0003\u0014]+$/i.test(commands)) return;
+    for (const key of commands) dispatch(key);
     const opened = handlers.editor();
     if (opened && commands.length < token.length) edit(opened, token.slice(commands.length));
   }, text => {

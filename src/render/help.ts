@@ -1,6 +1,6 @@
 import type { HudData } from '../types.js';
 import { settingWord, text } from './locale.js';
-import { colors, padEnd, sanitizeTerminalText, visualLength } from './colors.js';
+import { colors, icons, padEnd, sanitizeTerminalText, visualLength } from './colors.js';
 import { hudDetailsExpanded } from './detail-level.js';
 import { toolDetailsMode } from './lines/activity-line.js';
 import { renderPagedRows, wrapOverlayText } from './viewport.js';
@@ -8,7 +8,8 @@ import { renderPagedRows, wrapOverlayText } from './viewport.js';
 type KeyGroup = [string, string, string, string];
 
 function keyText(text: string): string {
-  return text.replace(/(^| · )([^ :]+(?=:)|[0-5gmu/](?= ))/g, (_, prefix, key) => prefix + colors.bold(key));
+  return text.replace(/(^| · )([^ :]+(?=:)|[0-5gmu/](?= ))/g, (_, prefix, key) => prefix + colors.bold(key))
+    .replaceAll(' · ', icons.separator);
 }
 
 /** Keep related keys together on wide screens. Drop headings before splitting commands. */
@@ -82,7 +83,7 @@ export function renderHelp(data: HudData, width: number, maxLines = 5, panel = f
   const sessions: KeyGroup = [
     text('Sessions', '会话'),
     text('B: history · wheel / 2x click', 'B: 最近会话 · 方向键、双击、滚轮'),
-    panel ? text('p: pin (*) · [me] current', 'p: 置顶 (*) · [me] 当前') : text('p: pin (*) · [me] single', 'p: 置顶 (*) · [me] 单会话'),
+    panel ? text('p: pin (*) · [me] current', 'p: 置顶 (*) · [当前] 本窗口') : text('p: pin (*) · [me] single', 'p: 置顶 (*) · [当前] 单会话'),
     text('u unread (+) · m toggle read', 'u 未读 (+) · m 标记已读/未读'),
   ];
   const filters: KeyGroup = [
@@ -98,6 +99,10 @@ export function renderHelp(data: HudData, width: number, maxLines = 5, panel = f
     panel ? text('Esc/q: close · z: focus', 'Esc/q: 关闭 · z: 专注') : text('Esc: close · z: focus', 'Esc: 关闭 · z: 专注'),
   ];
   const groups = overview ? [browse, sessions, filters, hud, display, edit] : [hud, display, browse, sessions, filters, edit];
+  if (panel) groups.push([text('Window', '窗口'),
+    text('Inspect: r refresh · R recovery', '检查页按 r 刷新 · R 查看恢复步骤'),
+    text('Preview: g glyphs · h height', '预览页按 g 检查字形 · h 切换高度'),
+    text('t theme · i icons · c width', 't 主题 · i 图标 · c 宽度')]);
   return renderPagedRows(text('HUD help', 'HUD 帮助'), '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
     panel, inlineNavigation: true, shortTitle: text('Help', '帮助'),
     context: data.overviewPeersOnly ? text('Live peers', '其他在线会话') : overview ? text('Overview', '总览')

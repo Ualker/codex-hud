@@ -73,8 +73,9 @@ export function sharedGitStatus(cwd: string, directory: string): Promise<GitStat
 
 // The native footer should never trigger a worktree scan. Use a fresh
 // companion snapshot if available and share only the cheap HEAD probe otherwise.
-async function readHead(cwd: string): Promise<{ branch: string | null }> {
-  const options = { cwd, timeout: 1200, maxBuffer: 8192, env: gitEnvironment() };
+async function readHead(cwd: string, signal?: AbortSignal): Promise<{ branch: string | null }> {
+  signal?.throwIfAborted();
+  const options = { cwd, timeout: 1200, maxBuffer: 8192, env: gitEnvironment(), signal };
   try {
     const { stdout } = await gitExec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], options);
     return { branch: stdout.trim() };
@@ -84,19 +85,21 @@ async function readHead(cwd: string): Promise<{ branch: string | null }> {
     if (code !== 1) throw error;
     // A detached HEAD has no symbolic name. Match the full status display
     // without reading the worktree or changing the normal one-probe path.
+    signal?.throwIfAborted();
     const { stdout } = await gitExec('git', ['rev-parse', '--verify', 'HEAD'], options);
     return { branch: detachedLabel(stdout.trim()) };
   }
 }
 
-export async function footerBranch(cwd: string, managed: boolean): Promise<string | undefined> {
-  if (!managed || process.env.GIT_DIR || process.env.GIT_WORK_TREE) return (await readHead(cwd)).branch ?? undefined;
+export async function footerBranch(cwd: string, managed: boolean, signal?: AbortSignal): Promise<string | undefined> {
+  if (!managed || process.env.GIT_DIR || process.env.GIT_WORK_TREE) return (await readHead(cwd, signal)).branch ?? undefined;
   const key = gitShareKey(await realpath(cwd));
+  signal?.throwIfAborted();
   const full = readSharedSnapshot(key, BRANCH_TTL_MS, reviveGitStatus);
   if (full) return full.branch ?? undefined;
   const head = await collectSharedSnapshot(key + '-head', BRANCH_TTL_MS, raw =>
     isRecord(raw) && (raw.branch === null || typeof raw.branch === 'string') ? { branch: raw.branch } : null,
-    () => readHead(cwd));
+    () => readHead(cwd, signal), signal);
   return head.branch ?? undefined;
 }
 

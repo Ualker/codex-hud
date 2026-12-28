@@ -38,7 +38,10 @@ Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json
 | Approval time seems short | Timing starts on the first confirmed pane prompt. A cold read cannot recover earlier waits. | 从实际观察到提示时开始计时，重开 HUD 无法补回此前的等待。 |
 | Two HUDs in a previous session | Check `--list` for `legacy split`. Preview `--migrate --target SESSION --dry-run` from another terminal. Keep the prompt empty and run again without `--dry-run`. | `legacy split` 表示旧布局。另开终端用 `--migrate --target SESSION --dry-run` 预检，确认输入框为空后去掉 `--dry-run` 执行。 |
 | Default footer after `/resume` or `/new` | Check `--list` and `--doctor`. A migrated window can show temporary tmux usage. Follow the [recovery steps](CONFIGURATION.md#one-way-migration--单向迁移). | 旧窗口回退后，先让输入框保持为空。若需恢复完整底栏，在另一终端预检 `codex-hud --migrate --target SESSION --dry-run`，核对后去掉 `--dry-run` 执行 |
-| Boxes or missing icons over SSH | Press `v` in the panel and cycle `i`. Use `CODEX_HUD_ICONS=ascii codex-hud --reload --target SESSION` if standard Unicode is missing too. | 字形取决于本地终端字体。默认模式不使用私用区字形，装好 Nerd Font 后才选 `nerd`。独立内嵌底栏需要下次启动才会应用更改 |
+| Boxes or missing icons over SSH | Press `v`, then `g` to check the client font. Cycle `i` and use `Enter` when offered. Choose `standard` or `ascii` for a portable set. | 字形由连接端绘制。按 `v`、`g` 检查实际字符，用 `i` 切换到标准或 ASCII，出现应用提示时按 `Enter`。 |
+| Multiple windows on one thread | The footer uses the narrowest width and common style. Activity from a specific pane, private details and shortcuts stay hidden until there is one owner. | 显示“多窗口”时按最窄宽度及共用样式排版，暂停窗格专属活动、私有详情和快捷键，避免串窗。 |
+| `settings-drift` | Compare `--reload --target SESSION --dry-run` against your launch settings. Keep the correct home and privacy options. | 运行设置与保存值不一致。先预检，核对数据目录、显示和隐私选项。 |
+| Pending HUD preference change | Review `codex-hud --recover-preference --dry-run` and the [recovery notes](CONFIGURATION.md#interrupted-preference-changes--底栏偏好恢复). | 检查是否有尚未完成的临时切换。仅在预检确认后执行恢复。 |
 
 `footer-default` means the default Codex footer was observed, even if temporary usage is visible. `footer-failed` means Codex could not render a complete HUD. `footer-outdated` means a recent request reached an older provider. Menus, selections, drafts and unrecognized screens can yield `unknown`. A successful provider probe alone cannot confirm visibility.
 

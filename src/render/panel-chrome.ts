@@ -8,15 +8,20 @@ export type PanelTab = typeof panelTabs[number];
 type Action = PanelTab | 'close' | 'help';
 type Shortcut = [key: string, label: string];
 
-const ascii = terminalStyle.ascii || !terminalStyle.color;
+type Preview = Pick<import('./preview.js').FooterPreview, 'editable'>;
 const labels = [text('Overview', '总览'), text('Current', '当前'), text('Agents', '子代理'),
   text('Attention', '待办'), text('History', '历史')];
-const shortLabels = [text('List', '总览'), text('Me', '当前'), text('Agents', '代理'),
-  text('Todo', '待办'), text('Past', '历史')];
+const shortLabels = [text('Over', '总览'), text('Curr', '当前'), text('Agts', '代理'),
+  text('Attn', '待办'), text('Hist', '历史')];
 
-function shortcuts(data: HudData, tab: PanelTab, preview: boolean): { keys: Shortcut[]; exit: Shortcut } {
-  if (preview) return { keys: [['t', text('theme', '主题')], ['i', text('icons', '图标')], ['c', text('width', '宽度')]],
-    exit: ['Esc/q', text('back', '返回')] };
+function shortcuts(data: HudData, tab: PanelTab, preview?: Preview): { keys: Shortcut[]; exit: Shortcut } {
+  const ascii = terminalStyle.ascii || !terminalStyle.color;
+  if (preview) {
+    const keys: Shortcut[] = [['t', text('theme', '主题')], ['i', text('icons', '图标')], ['g', text('glyphs', '字形')],
+      ['h', text('height', '高度')], ['c', text('width', '宽度')]];
+    if (preview.editable) keys.unshift(['Enter', text('apply', '应用')]);
+    return { keys, exit: ['Esc/q', preview.editable ? text('cancel', '取消') : text('back', '返回')] };
+  }
   const cancel: Shortcut = ['Esc', text('cancel', '取消')];
   const clear: Shortcut = ['Ctrl+U', text('clear', '清空')];
   const page: Shortcut = ['j/k', text('page', '翻页')];
@@ -26,6 +31,9 @@ function shortcuts(data: HudData, tab: PanelTab, preview: boolean): { keys: Shor
     exit: cancel,
   };
   if (data.helpVisible || data.inspectionVisible || data.planPage !== undefined) {
+    if (data.windowHealth) return {
+      keys: [['r', text('refresh', '刷新')], ['R', text('recovery', '恢复步骤')], page], exit: ['Esc/q', text('back', '返回')],
+    };
     return { keys: [page], exit: ['Esc/q', text('back', '返回')] };
   }
 
@@ -55,7 +63,7 @@ function shortcuts(data: HudData, tab: PanelTab, preview: boolean): { keys: Shor
 }
 
 /** Keep the escape key and primary actions together, dropping descriptions first. */
-export function panelKeyBar(data: HudData, tab: PanelTab, width: number, page?: string, preview = false): string {
+export function panelKeyBar(data: HudData, tab: PanelTab, width: number, page?: string, preview?: Preview): string {
   const { keys, exit } = shortcuts(data, tab, preview);
   if (page) keys.unshift(['j/k', page]);
   const key = (name: string) => theme.info(colors.bold(name));
@@ -73,7 +81,8 @@ export function panelKeyBar(data: HudData, tab: PanelTab, width: number, page?: 
 
 /** Measure labels in cells. The selected tab borrows one cell of whitespace
  * on each side, so switching tabs never moves a label under the mouse. */
-export function panelChrome(data: HudData, width: number, height: number, tab: PanelTab, preview = false) {
+export function panelChrome(data: HudData, width: number, height: number, tab: PanelTab, preview?: Preview) {
+  const ascii = terminalStyle.ascii || !terminalStyle.color;
   const top: string[] = [];
   const bottom: string[] = [];
   const ranges: { start: number; end: number; action: Action }[] = [];

@@ -2,6 +2,11 @@
 
 ## 2026-12-28
 
+- Recover interrupted temporary footer preferences with version checks. Stage observer reloads until the replacement proves the same Codex connection. Check effective settings, visible fallback width and duplicate-window routing.
+- Add window health and recovery guidance, a glyph test, window-specific themes and icons, fixed footer height and ordered metrics. Load the panel on demand and coalesce detail writes. Preserve label suffixes and guard Enter after view changes.
+- 临时底栏偏好支持版本核对与中断恢复。重载时先核实候选进程的连接，诊断会检查生效配置、临时用量的实际宽度及多窗口归属。
+- 新增窗口健康检查、恢复指引、字形检查、窗口级主题与图标、稳定高度和指标排序。面板按需加载，详情写入合并。标签满长时保留原文，切页后拦截紧邻的回车。
+
 - Detect default footers after `/resume` and `/new` in migrated sessions. Show temporary tmux usage where supported and guard manual recovery on macOS and Linux. Keep the ordinary Codex preference intact.
 - Keep recovery available after a reload resolves the same Node executable through a different symlink.
 - Use portable icons by default. Preview themes, widths and icon sets with `v`. Align context, remaining quota and active agent counts across views.

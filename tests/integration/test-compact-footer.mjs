@@ -90,6 +90,48 @@ try {
   const statusRow = () => tm('-S', viewer, 'capture-pane', '-pt', client).split('\n').at(-1);
   for (let i = 0; !statusRow().includes('HUD CTX') && i < 100; i++) await pause(50);
   assert.match(statusRow(), /HUD CTX 31% used 7d 78% left$/);
+  const heavy = { ...data, contextUsage: { percent: 100 }, rateLimits: {
+    primary: { window_minutes: 10080, used_percent: 0, resets_at: now / 1000 + 600 },
+    secondary: { window_minutes: 300, used_percent: 0, resets_at: now / 1000 + 600 },
+  } };
+  async function resize(columns) {
+    tm('-S', viewer, 'resize-window', '-t', client, '-x', String(columns), '-y', '31');
+    for (let i = 0; i < 100 && field('pane_width') !== String(columns); i++) await pause(30);
+    assert.equal(Number(field('pane_width')), columns);
+  }
+  async function expectUsage(expected) {
+    await tick({}, undefined, heavy);
+    for (let i = 0; !statusRow().endsWith(expected) && i < 130; i++) await pause(40);
+    assert.ok(statusRow().endsWith(expected), JSON.stringify({ expected, shown: statusRow() }));
+    assert.equal((await screen()).compact, true);
+  }
+  await resize(36);
+  assert.equal((await screen()).compact, false, 'a clipped old value is not a healthy fallback');
+  await expectUsage('C100% 5h100% 7d100% left');
+  await resize(42);
+  await expectUsage('CTX 100% 5h 100% 7d 100% left');
+  await resize(65);
+  tm('set-option', '-t', main, 'status-left-length', '39');
+  tm('set-option', '-t', main, 'status-left', 'X'.repeat(39));
+  await expectUsage('C100% 5h100% 7d100% left');
+  tm('set-option', '-t', main, 'status-left-length', '46');
+  assert.equal((await screen()).blocked, 'width');
+  await tick();
+  assert.equal(field('status-right'), inherited);
+  tm('set-option', '-ut', main, 'status-left');
+  tm('set-option', '-ut', main, 'status-left-length');
+  await resize(114);
+  tm('set-option', '-t', main, 'status-format[0]', '#{?window_bell_flag,#{status-right},my custom status}');
+  await tick();
+  assert.equal((await screen()).blocked, 'layout');
+  assert.equal((await screen()).compact, false);
+  assert.equal(field('status-right'), inherited, 'conditional custom layouts must be left alone');
+  tm('set-option', '-ut', main, 'status-format');
+  await tick();
+  for (let i = 0; !statusRow().includes('--migrate') && i < 40; i++) await pause(30);
+  assert.ok(statusRow().includes('--target ' + main + ' --dry-run'), 'tmux must not treat the pane ID as a time format');
+  executeSql(db, 'INSERT INTO logs VALUES ' + row(++cursor, owner, now + 1));
+  await expectUsage('HUD CTX 100% used 5h 100% 7d 100% left');
   const peer = tm('new-window', '-dP', '-F', '#{pane_id}', '-t', field('session_id') + ':', 'exec sleep 60');
   await tick();
   assert.equal(field('status-right'), inherited, 'a new user window recovers the whole session status');

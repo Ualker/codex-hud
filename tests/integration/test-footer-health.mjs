@@ -6,13 +6,13 @@ import { describeFooter, footerIssue } from '../../dist/statusline/health.js';
 
 const now = Date.now();
 const build = 'a'.repeat(64);
-const current = describeFooter('shared', 'migrated', 'native', { at: now, build }, build);
+const current = describeFooter('shared', 'migrated', { visible: 'native', compact: false }, { at: now, build }, build);
 assert.equal(current.requestBuild, 'current');
 assert.equal(footerIssue(current, '%1'), undefined);
 assert.match(footerIssue({ ...current, visible: 'classic' }, '%1').message, /--migrate --target %1/);
 assert.equal(footerIssue({ ...current, visible: 'failed' }, '%1').code, 'footer-failed');
-assert.equal(describeFooter('shared', 'override', 'unknown', { at: 1, build }, build).requestBuild, 'unknown');
-assert.equal(footerIssue(describeFooter('shared', 'override', 'native',
+assert.equal(describeFooter('shared', 'override', { visible: 'unknown', compact: false }, { at: 1, build }, build).requestBuild, 'unknown');
+assert.equal(footerIssue(describeFooter('shared', 'override', { visible: 'native', compact: false },
   { at: now, build: 'b'.repeat(64) }, build), '%1').code, 'footer-outdated');
 
 await withNativeWrapper(async ({ root, launch, tmux, control, env }) => {

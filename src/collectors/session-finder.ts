@@ -36,6 +36,7 @@ import {
   type DaemonClient,
   type ThreadEvent,
 } from './codex-daemon.js';
+import { DEEP_IDLE_AFTER_MS } from '../utils/idle-policy.js';
 import type { BindingHistoryEntry, SessionInfo } from '../types.js';
 import {
   DEFAULT_LOOKBACK_DAYS, customSessionsRoot, findActiveRollouts, findMostRecentRollout, findRolloutBySessionId,
@@ -892,7 +893,7 @@ export class SessionFinder {
   private runtimeHooksEnabled: boolean | null = null;
   private threadFactsCache = new Map<string, ThreadFacts>();
   private singleCandidate?: { revision: string; pids: string; sinceMs: number; row: ThreadCandidate };
-  private deepIdle = false;
+  private quiet = false;
   private daemonLink: DaemonLink | null = null;
   private readonly pagedLedgers = new Map<string, DatabaseLedger>();
   private otherLogsRevision: string | null = null;
@@ -1012,7 +1013,7 @@ export class SessionFinder {
         // Active daemon checks immediately need the same clients again for
         // pairing. Claim them together so staggered HUDs share that one set
         // and BSD ps does not first walk the system for just two PIDs.
-        const pids = process.platform === 'darwin' && !this.deepIdle && link.ledger.scope === 'daemon'
+        const pids = process.platform === 'darwin' && !this.quiet && link.ledger.scope === 'daemon'
           ? [...link.tree.daemonPids, ...link.tree.tuiPids] : [link.tuiPid, link.ledger.daemonPid];
         const births = await getProcessStartTimesMs(pids);
         alive = (link.tuiStartedAt === undefined || births.get(link.tuiPid) === link.tuiStartedAt) &&
@@ -1064,7 +1065,7 @@ export class SessionFinder {
         // Check ownership before reading this connection's next selection.
         force = true;
       } else if (ledger && !force) {
-        if (this.deepIdle && link.tuiStartedAt !== undefined && current && currentExists && !isLogBackedSession(current) &&
+        if (this.quiet && link.tuiStartedAt !== undefined && current && currentExists && !isLogBackedSession(current) &&
           link.ownershipRevision !== null && link.ownershipRevision === ledger.revision &&
           !threadWasUnloaded(ledger, current.sessionId)) {
           if (now - this.lastFullResolveAt < this.fullResolveIntervalMs) return current;
@@ -1197,26 +1198,20 @@ export class SessionFinder {
     return result;
   }
 
-  /**
-   * Deep idle stretches the full-resolve backoff cap; leaving deep idle
-   * clamps an already-stretched interval back so recovery is prompt.
-   */
-  setDeepIdle(deepIdle: boolean): void {
-    // An established, repeatedly verified connection has already reached
-    // the normal cap. Avoid a second ramp through 18s, 27s and 40.5s that
-    // wakes an otherwise sleeping SQLite worker. Lifecycle polls, explicit
-    // checks and changes of ownership still bypass this interval.
-    if (deepIdle && !this.deepIdle && this.daemonLink && this.currentSession &&
-        this.fullResolveIntervalMs >= FULL_RESOLVE_INTERVAL_MAX_MS) {
-      this.fullResolveIntervalMs = FULL_RESOLVE_INTERVAL_DEEP_IDLE_MAX_MS;
+  /** Only a proven, stable connection earns a slower process scan. The
+   * incremental lifecycle poll and forced evidence checks never back off. */
+  setIdleFor(ms: number): void {
+    const established = this.daemonLink?.tuiStartedAt !== undefined && this.currentSession &&
+      !isLogBackedSession(this.currentSession) && !this.catchingUp && !this.pendingOwnership && !this.lastCheckError;
+    const quiet = established && !this.daemonLink?.inferred ? ms : 0;
+    const limit = quiet >= DEEP_IDLE_AFTER_MS ? FULL_RESOLVE_INTERVAL_DEEP_IDLE_MAX_MS :
+      quiet >= 300_000 ? 45_000 : quiet >= 120_000 ? 30_000 : quiet >= 30_000 ? 18_000 : FULL_RESOLVE_INTERVAL_MAX_MS;
+    if (limit > this.fullResolveIntervalMaxMs && established && this.fullResolveIntervalMs >= FULL_RESOLVE_INTERVAL_MAX_MS) {
+      this.fullResolveIntervalMs = limit;
     }
-    this.deepIdle = deepIdle;
-    this.fullResolveIntervalMaxMs = deepIdle
-      ? FULL_RESOLVE_INTERVAL_DEEP_IDLE_MAX_MS
-      : FULL_RESOLVE_INTERVAL_MAX_MS;
-    if (this.fullResolveIntervalMs > this.fullResolveIntervalMaxMs) {
-      this.fullResolveIntervalMs = this.fullResolveIntervalMaxMs;
-    }
+    this.quiet = limit > FULL_RESOLVE_INTERVAL_MAX_MS;
+    this.fullResolveIntervalMaxMs = limit;
+    this.fullResolveIntervalMs = Math.min(this.fullResolveIntervalMs, limit);
   }
 
   private async idleBindingStillCurrent(link: DaemonLink, now: number): Promise<boolean> {

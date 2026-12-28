@@ -3,6 +3,7 @@ import { OverviewView } from '../../dist/ui/overview.js';
 import { LineEditor } from '../../dist/ui/line-editor.js';
 import { renderOverviewLayout } from '../../dist/render/overview.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
+import { projectLabels } from '../../dist/render/session-title.js';
 
 function sample(order, phase = 'thinking', percent = 91, age = 2) {
   return { namespace: 'test', updatedAt: new Date(), sessions: [...order].map(id => ({
@@ -28,6 +29,25 @@ function frame(view, snapshot, { self, pinned = [], group = 'status', filter = '
 }
 
 const fallback = new OverviewView();
+const similar = sample('ABC');
+similar.sessions[0].cwd = '/work/release/source/demo';
+similar.sessions[1].cwd = '/work/feature/source/demo';
+similar.sessions[2].cwd = similar.sessions[0].cwd;
+assert.deepEqual([...projectLabels(similar.sessions).values()], ['feature/demo', 'release/demo']);
+const overviewText = frame(new OverviewView(), similar, { width: 128 }).lines.join('\n');
+assert.match(overviewText, /release\/demo/);
+assert.match(overviewText, /feature\/demo/);
+assert.doesNotMatch(overviewText, /\/work\//);
+process.env.CODEX_HUD_HIDE_TITLES = '1';
+assert.deepEqual([...projectLabels(similar.sessions).values()], ['#1 demo', '#2 demo']);
+delete process.env.CODEX_HUD_HIDE_TITLES;
+const summary = sample('ABCDE', 'idle');
+summary.sessions[0].turnActivity.phase = 'failed';
+summary.sessions[1].turnActivity.phase = 'aborted';
+summary.sessions[2].pendingQuestionCount = 1;
+summary.sessions[3].freshPrompt = true;
+const heading = renderOverviewLayout({ overview: summary }, { barWidth: 8 }, 156, 12, 156, undefined, true).map(stripAnsi)[0];
+assert.match(heading, /1 failed.*1 stopped.*1 completed/);
 assert.equal(frame(fallback, sample('ABC')).selected.session.id, 'A');
 assert.equal(frame(fallback, sample('CBA')).order, 'ACB', 'same-priority refresh keeps the default target');
 const urgent = sample('BCA');

@@ -795,7 +795,7 @@ export function renderHud(data: HudData, options: RenderOptions): string[] {
   const pageWidth = height === 1 ? headingWidth : width;
   let rows: string[];
   if (data.labelDraft !== undefined) {
-    rows = renderLabelEditor(data.labelDraft, width, height, data.labelCursor);
+    rows = renderLabelEditor(data.labelDraft, width, height, data.labelCursor, data.editorLimited);
   } else if (data.helpVisible) {
     rows = renderHelp(data, pageWidth, options.maxLines, options.panel);
   } else if (data.inspectionVisible) {

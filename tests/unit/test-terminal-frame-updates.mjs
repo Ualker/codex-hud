@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { getRenderStats, renderToStdout, invalidateRenderedFrame } from '../../dist/render/index.js';
+import { renderToStdout, invalidateRenderedFrame } from '../../dist/render/index.js';
+import { getRenderStats } from '../../dist/utils/refresh-metrics.js';
 import { stripAnsi } from '../../dist/render/colors.js';
 
 const now = Date.now();

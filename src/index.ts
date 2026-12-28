@@ -3,29 +3,23 @@ import { FooterFeed } from './observer/footer.js';
 import { CompactFooter } from './observer/compact.js';
 import { tmux } from './observer/settings.js';
 import { PanelHost } from './panel/host.js';
-import { nativeDetails } from './panel/details.js';
 import { panelTabs, type PanelTab } from './render/panel-chrome.js';
-import { FooterPreview } from './render/preview.js';
 import { isRootRolloutForCwd } from './utils/rollout-wake.js';
 import { attentionFor, peerAttention, peerSummary, publishDiagnostics } from './utils/diagnostics.js';
 import { terminalStyle } from './render/colors.js';
-import { COLLECTOR_TICK_MS, collectorDue, RefreshMetrics, type RefreshReason } from './utils/refresh-metrics.js';
+import { COLLECTOR_TICK_MS, collectorDue, getRenderStats, RefreshMetrics, type RefreshReason } from './utils/refresh-metrics.js';
 import { syncInputStats } from './utils/regular-file.js';
 import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, type PreferenceSources,
   isLiveOverviewTarget, focusSession, focusPreviousSession, recentSessions, cancelNavigation } from './ui/state.js';
 import type { HistoryEntry } from './ui/session-history.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
-import { connectHudInput, setupHudInput, type InputHandlers } from './ui/input.js';
+import type { InputHandlers } from './ui/input.js';
 import { LineEditor, type LineEditorAction } from './ui/line-editor.js';
 import { installFatalHandlers } from './utils/fatal-error.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import {
-  GIT_CACHE_TTL_MS,
-  sharedGitStatus,
-  emptyGitStatus,
-} from './collectors/git.js';
+import { PanelProject } from './observer/project.js';
 import { SessionFinder, type SessionFile } from './collectors/session-finder.js';
 import { getInProcessTuiDiagnostics } from './collectors/in-process-tuis.js';
 import { getLedgerTailDiagnostics } from './collectors/ledger-tail.js';
@@ -37,15 +31,11 @@ import {
 import { RolloutIdentityError, RolloutParser } from './collectors/rollout.js';
 import { latestWindowObservedAt, liveWindows, windowObservedAtMs } from './collectors/rate-limit-windows.js';
 import {
-  collectSlowProjectSnapshot,
-  type SlowProjectSnapshot,
-} from './collectors/slow-project.js';
-import {
   hudBindingRowId,
   publishHudBinding,
 } from './collectors/open-huds.js';
 import { AccountQuota, ACCOUNT_LIMITS_INTERVAL_MS } from './collectors/account-quota.js';
-import { OverviewCollector } from './collectors/overview.js';
+import type { OverviewCollector } from './collectors/overview.js';
 import { ApprovalDetector, isApprovalProbeCandidate } from './collectors/approval-detector.js';
 import { StallDetector, isStallProbeCandidate } from './collectors/stall-detector.js';
 import { CodexLivenessProbe, isLivenessProbeCandidate } from './collectors/codex-liveness.js';
@@ -60,21 +50,11 @@ import { getSqliteDiagnostics, recentSqliteActivity } from './utils/sqlite-probe
 import { sampleCpu } from './utils/runtime-samples.js';
 import { getCodexDataNamespace } from './utils/codex-path.js';
 import {
-  GIT_SLOW_MS, PROJECT_DEEP_IDLE_MS, PROJECT_STALE_MS,
   liveCadence,
   type CadencePlan,
 } from './utils/idle-policy.js';
 import { HudFileWatcher } from './collectors/file-watcher.js';
-import {
-  renderToStdout,
-  getRenderStats,
-  enableMouseReporting,
-  type PanelView,
-  cleanupRenderer,
-  invalidateRenderedFrame,
-  renderFallbackFrame,
-  displayedOverviewRow,
-} from './render/index.js';
+import type { PanelView } from './render/index.js';
 import {
   cycleToolDetailsMode,
   setToolDetailsMode,
@@ -89,12 +69,10 @@ import { buildContextUsage } from './context-usage.js';
 import { currentBuildId } from '../scripts/build-identity.mjs';
 import type {
   HudData,
-  CodexConfig,
   HudDisplayMode,
   SessionOverview,
   CollectorHealth,
   CollectorHealthMap,
-  ProjectInfo,
   TurnActivity,
 } from './types.js';
 
@@ -130,7 +108,6 @@ const RENDER_ERROR_RETRY_INTERVAL = 1500;
 // Account-wide rate limits change only when some session on this machine
 // completes a turn, so a slow poll is enough; deep idle stretches it further.
 const ACCOUNT_LIMITS_DEEP_IDLE_INTERVAL_MS = 5 * 60_000;
-const PROJECT_CACHE_TTL_MS = 60_000;
 const OVERVIEW_CACHE_TTL_MS = 5000;
 
 // Current working directory for the HUD
@@ -159,7 +136,22 @@ let isRunning = true;
 let panelHost: PanelHost | undefined;
 let compactFooter: CompactFooter | undefined;
 let panel: PanelView | undefined;
-let popupInput: ReturnType<typeof connectHudInput> | undefined;
+let renderer: typeof import('./render/index.js') | undefined;
+let inputReader: typeof import('./ui/input.js');
+let details: typeof import('./panel/details.js');
+let appearance: typeof import('./panel/appearance.js');
+let health: typeof import('./panel/health.js');
+let inspection: HudData['windowHealth'];
+let recoverySteps = false;
+let popupInput: ReturnType<typeof inputReader.connectHudInput> | undefined;
+
+async function prepareView() {
+  if (renderer) return;
+  [renderer, inputReader, details, appearance, health] = await Promise.all([
+    import('./render/index.js'), import('./ui/input.js'), import('./panel/details.js'), import('./panel/appearance.js'),
+    import('./panel/health.js'),
+  ]);
+}
 let isShuttingDown = false;
 let collectorTimer: NodeJS.Timeout | undefined;
 let lastOverviewRefreshMs = 0;
@@ -391,7 +383,7 @@ function onSessionChange(session: SessionFile | null) {
 
   // Drop the old row synchronously, including any load begun before this
   // selection. A pending thread uses pane identity until its real ID arrives.
-  overviewCollector.noteBindingChanged();
+  overviewCollector?.noteBindingChanged();
   const previousId = sessionFinder.getPreviousSessionId();
   const overview = overviewCache.get();
   overviewCache.reset({ ...overview, sessions: [
@@ -436,90 +428,22 @@ const parseRolloutSafely = createParseQueue(async () => {
   }
 });
 
-const initialProject: ProjectInfo = {
-  cwd: HUD_CWD,
-  projectName: path.basename(HUD_CWD),
-  agentsMdCount: 0,
-  rulesCount: 0,
-  mcpCount: 0,
-  configsCount: 0,
-  extensionsCount: 0,
-  skillsCount: 0,
-  otherAgentSkillsCount: 0,
-  hooksCount: 0,
-  globalConfigActive: false,
-};
-// A config that fails to parse keeps serving the last one that did.
-let lastGoodConfig: CodexConfig = {};
-let forceNextAssetRefresh = false;
-const slowProjectCache = new AsyncSnapshotCache<SlowProjectSnapshot>(
-  {
-    config: {},
-    project: initialProject,
-    collectedAt: new Date(0),
-  },
-  async () => {
-    const cwd = HUD_CWD;
-    const forceAssetRefresh = forceNextAssetRefresh;
-    forceNextAssetRefresh = false;
-    try {
-      const snapshot = await collectSlowProjectSnapshot(
-        cwd,
-        {
-          runtimeHookOverrides: sessionFinder.getRuntimeHookOverrides(),
-          runtimeHooksEnabled: sessionFinder.getRuntimeHooksEnabled(),
-          forceAssetRefresh,
-        },
-        lastGoodConfig
-      );
-      if (cwd === HUD_CWD && !snapshot.configError) {
-        lastGoodConfig = snapshot.config;
-      }
-      return snapshot;
-    } catch (error) {
-      if (forceAssetRefresh) {
-        forceNextAssetRefresh = true;
-      }
-      throw error;
-    }
-  },
-  {
-    ttlMs: PROJECT_CACHE_TTL_MS,
-    staleAfterMs: PROJECT_STALE_MS,
-  }
-);
+const panelProject = new PanelProject(HUD_CWD, HUD_CWD_REAL, sessionFinder);
 const CODEX_DATA_NAMESPACE = getCodexDataNamespace();
 const accountQuota = new AccountQuota(CODEX_DATA_NAMESPACE, () => sessionFinder.getCurrentSession()?.path);
-
-// One `git status` per repository per cadence across HUDs, not per HUD.
-const gitCache = new AsyncSnapshotCache(
-  emptyGitStatus(),
-  () => sharedGitStatus(HUD_CWD, HUD_CWD_REAL),
-  {
-    ttlMs: GIT_CACHE_TTL_MS,
-    // The cadence policy legitimately stretches git refreshes to GIT_SLOW_MS
-    // (deep idle / non-repo cwd); "stale" must mean a refresh actually missed
-    // its schedule, not that the slow schedule is in effect. Real failures
-    // still surface immediately through the error status.
-    staleAfterMs: GIT_SLOW_MS * 1.5,
-  }
-);
 
 function updateWorkingDirectory(cwd: string): void {
   if (!path.isAbsolute(cwd) || cwd === HUD_CWD) return;
   HUD_CWD = cwd;
   HUD_CWD_REAL = realWorkingDirectory(cwd);
   sessionFinder.setTargetCwd(HUD_CWD_REAL);
-  gitCache.reset(emptyGitStatus());
-  slowProjectCache.reset({ config: lastGoodConfig,
-    project: { ...initialProject, cwd, projectName: path.basename(cwd) }, collectedAt: new Date(0) });
   void Promise.allSettled([
-    gitCache.refresh(true), refreshSlowProject(true),
+    panelProject.move(cwd, HUD_CWD_REAL),
     saveWorkingDirectory(HUD_TMUX_SESSION, HUD_CWD_REAL), publishCurrentHudBinding(),
   ]).then(requestRender);
 }
 
-const overviewCollector = new OverviewCollector();
+let overviewCollector: OverviewCollector | undefined;
 function currentOverviewRowId(): string | undefined {
   const sessionId = sessionFinder.getCurrentSession()?.sessionId;
   if (sessionId) return sessionId;
@@ -530,6 +454,10 @@ function currentOverviewRowId(): string | undefined {
 }
 
 async function refreshOverviewData(): Promise<SessionOverview> {
+  if (!overviewCollector) {
+    const { OverviewCollector } = await import('./collectors/overview.js');
+    overviewCollector ??= new OverviewCollector();
+  }
   const snapshot = await overviewCollector.refresh([
     overviewView.selectedId,
     ...overviewView.peerIds,
@@ -563,12 +491,13 @@ function scheduleOverviewRefresh(): void {
     try {
       await overviewCache.refresh(true);
       requestRender();
-      if (overviewCollector.hasPendingChanges()) scheduleOverviewRefresh();
+      if (overviewCollector?.hasPendingChanges()) scheduleOverviewRefresh();
     } catch { /* The regular refresh retries and retains the last snapshot. */ }
   }, Math.max(100, lastOverviewRefreshMs + 1000 - Date.now()));
 }
 
 let publicationRevision = 0;
+let publishedGeneration = 0;
 let publicationRetry: NodeJS.Timeout | undefined;
 
 // A delayed attempt reads the latest state. A newer selection, label edit,
@@ -596,12 +525,17 @@ async function publishCurrentHudBinding(retryMs = 300): Promise<void> {
   ).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
   if (isShuttingDown || revision !== publicationRevision) return;
   if (published === true) {
+    const switched = publishedGeneration !== bindingGeneration;
+    publishedGeneration = bindingGeneration;
+    const recovered = !!collectorHealth.publication;
     if (collectorHealth.publication) {
       delete collectorHealth.publication;
-      overviewCollector.noteBindingChanged();
+      overviewCollector?.noteBindingChanged();
       if (displayMode === 'overview') scheduleOverviewRefresh();
-      scheduleMainLoop(0);
     }
+    // Footer routing requires both the binding and its matching diagnostic.
+    // Publish that pair without waiting for an idle render interval.
+    if (recovered || (observer && switched)) scheduleMainLoop(0);
     return;
   }
   recordCollectorAttempt('publication');
@@ -674,32 +608,6 @@ async function refreshPaneDetectors(deepIdle: boolean = false): Promise<void> {
   renderNow('detector');
 }
 
-// Newest tool completion already reflected in the git snapshot. Codex's own
-// edits are what change the repository during a session, and the call that
-// made them completing is the moment the dirty marker should move.
-let lastToolCompletionMs = 0;
-
-function noteToolCompletions(): void {
-  const calls = rolloutParser.getCached()?.toolActivity.recentCalls ?? [];
-  let newest = lastToolCompletionMs;
-  for (const call of calls) {
-    if (call.status === 'running') {
-      continue;
-    }
-    const finishedAt = call.timestamp.getTime() + (call.duration ?? 0);
-    if (finishedAt > newest) {
-      newest = finishedAt;
-    }
-  }
-  if (newest > lastToolCompletionMs) {
-    lastToolCompletionMs = newest;
-    // The cache TTL coalesces a burst of completions into one spawn.
-    void gitCache.refresh().catch(() => {
-      // Cache health is rendered from the retained last-good snapshot.
-    });
-  }
-}
-
 /**
  * Parse rollout updates outside the render clock. Returns false when there is
  * no bound rollout or the parse failed. A parse that changed the result paints
@@ -761,7 +669,7 @@ async function refreshRolloutOnly(watcherSample?: () => void): Promise<boolean> 
     // Several file events can yield one frame. Measure from the first
     // event that actually advanced the bound parser, never from a poll.
     finishRolloutPaint ??= watcherSample;
-    noteToolCompletions();
+    panelProject.toolCompleted(rolloutParser.getCached()?.toolActivity.recentCalls ?? []);
     requestRender();
   }
   return true;
@@ -836,19 +744,7 @@ function refreshAgents(): Promise<void> {
  * this function; collectors update their caches independently.
  */
 function collectData(): HudData {
-  const slowData = slowProjectCache.get();
-  const slowHealth = slowProjectCache.getHealth();
-  const slowCollectorHealth: CollectorHealthMap =
-    slowHealth.status !== 'fresh'
-      ? { environment: slowHealth }
-      : slowData.configError
-        ? {
-            config: {
-              status: 'error',
-              lastAttemptAt: slowData.collectedAt,
-            },
-          }
-        : {};
+  const slowData = panelProject.snapshot;
   const overviewHealth =
     displayMode === 'overview'
       ? { overview: overviewCache.getHealth() }
@@ -858,6 +754,7 @@ function collectData(): HudData {
     sessionLabel: uiPreferences.label,
     labelDraft: labelEditor?.value,
     labelCursor: labelEditor?.cursor,
+    editorLimited: (labelEditor ?? overviewView.editor)?.limited,
     focusMode,
     configSources: overlay === 'inspection' ? inspectPreferences() : undefined,
     sessionHistory: overlay === 'history' && historyList ? {
@@ -884,15 +781,14 @@ function collectData(): HudData {
     overviewSearchCursor: overviewView.editor?.cursor,
     overviewSearching: overviewView.editor !== undefined,
     config: slowData.config,
-    git: gitCache.get(),
+    git: panelProject.gitStatus,
     project: slowData.project,
     sessionStart: SESSION_START,
     ...(hudBuildUpdated ? { hudBuildUpdated: true } : {}),
     slowProbes: slowProbes(),
     collectorHealth: {
       ...collectorHealth,
-      ...slowCollectorHealth,
-      git: gitCache.getHealth(),
+      ...panelProject.health(),
       ...overviewHealth,
     },
   };
@@ -1000,7 +896,7 @@ function collectData(): HudData {
 function computeCadence(nowMs = Date.now()): CadencePlan {
   return liveCadence({
     nowMs, lastWakeMs: lastWakeSignalMs, modifiedAt: sessionFinder.getCurrentSession()?.modifiedAt,
-    rollout: rolloutParser.getCached(), agents: cachedAgentActivity, gitIsRepo: gitCache.get().isGitRepo,
+    rollout: rolloutParser.getCached(), agents: cachedAgentActivity, gitIsRepo: panelProject.gitStatus.isGitRepo,
     peers: displayMode === 'overview' ? overviewCache.get().sessions : undefined,
     approval: approvalDetector.isApprovalNeeded(), interrupted: stallDetector.isLikelyInterrupted(), exited: codexLiveness.isCodexGone(),
   });
@@ -1017,7 +913,7 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
       footerApi: 1, lastFooterRequest: footerFeed?.report(sessionFinder.getDiagnostics()),
       hideTitles: process.env.CODEX_HUD_HIDE_TITLES === '1' } : {}),
     build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
-    probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector.getDiagnostics(),
+    probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: overviewCollector?.getDiagnostics() ?? { parserCount: 0, parsedLastRefresh: 0, sessionCount: 0 },
     processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
     rollout: rolloutParser.getDiagnostics(), cliVersion: data.session?.cliVersion,
     collectors: data.collectorHealth, protocol: data.protocolHealth,
@@ -1049,7 +945,7 @@ async function mainLoop(): Promise<void> {
   try {
     const data = paintFrame('cadence');
     const plan = computeCadence();
-    if (overviewHiddenAt && Date.now() - overviewHiddenAt >= 30_000 && overviewCollector.releaseIdleParsers()) {
+    if (overviewHiddenAt && Date.now() - overviewHiddenAt >= 30_000 && overviewCollector?.releaseIdleParsers()) {
       overviewHiddenAt = 0;
     }
     setSqliteDeepIdle(plan.deepIdle);
@@ -1058,20 +954,20 @@ async function mainLoop(): Promise<void> {
     void compactFooter?.tick(data, binding, footerFeed?.report(binding)?.at);
     publishDiagnostics(HUD_TMUX_SESSION, {
       namespace: CODEX_DATA_NAMESPACE, startedAt: SESSION_START,
-      panelOpen: observer ? !!panel : undefined,
+      panelOpen: observer ? !!panel : undefined, settingsId: observer?.settingsId,
       binding: { ...binding, lastChange: lastBindingChange, publicationPending: collectorHealth.publication?.status === 'error' },
       attention: binding.sessionId && !binding.error && !sessionFinder.isAwaitingSessionId() &&
         !freshPromptDetector.isPaneOnFreshSession() ? attentionFor(data) : undefined,
       sample: () => sampleRuntime(data, plan),
     }, displayMode === 'single', requestRender, plan.deepIdle);
-    sessionFinder.setDeepIdle(plan.deepIdle);
+    sessionFinder.setIdleFor(plan.idleReason === 'working' ? 0 : plan.idleForMs);
     scheduleMainLoop(plan.renderMs);
   } catch (error) {
     // stderr would land inside the rendered frame, so diagnostics go to the
     // log file. That is not enough on its own: the screen keeps whatever was
     // painted last, which reads as a healthy idle session. Say so in the pane.
     recordCollectorError('renderer', error);
-    if (!observer || panel) renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error', panel?.terminal);
+    if (!observer || panel) renderer?.renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error', panel?.terminal);
     scheduleMainLoop(RENDER_ERROR_RETRY_INTERVAL);
   }
 }
@@ -1100,38 +996,15 @@ async function shutdown(reload = false): Promise<void> {
   sessionFinder.stop();
   await Promise.allSettled([hudFileWatcher.stop(), overviewView.flush(), preferenceSave]);
   if (!staging) await publishHudBinding(HUD_TMUX_SESSION, null, null, HUD_CWD);
-  if (!observer) cleanupRenderer();
+  if (!observer) renderer?.cleanupRenderer();
   process.exit(reload ? 76 : 0);
 }
 
-async function refreshSlowProject(force: boolean = false): Promise<void> {
-  if (force) {
-    forceNextAssetRefresh = true;
-  }
-  try {
-    await slowProjectCache.refresh(force);
-  } catch {
-    return;
-  }
-
-  // A config event can arrive while an older request is in flight. Run one
-  // follow-up request so the new config/asset state is not lost to deduping.
-  if (forceNextAssetRefresh && isRunning) {
-    try {
-      await slowProjectCache.refresh(true);
-    } catch {
-      // Cache health retains the failure and the previous good snapshot.
-    }
-  }
-}
-
 function startCollectorTimer(): void {
-  let lastGit = 0;
   let lastAgents = 0;
   let lastSweep = 0;
   let lastDetectors = 0;
   let lastQuota = Date.now();
-  let lastProject = lastQuota;
 
   // One policy evaluation per tick, even for a busy overview. Collectors
   // remain independent so a slow subprocess never blocks another refresh.
@@ -1140,14 +1013,7 @@ function startCollectorTimer(): void {
     const now = Date.now();
     const plan = computeCadence(now);
 
-    if (collectorDue(now, lastGit, plan.gitMs)) {
-      lastGit = now;
-      void gitCache.refresh().catch(() => { /* Health retains the last good snapshot. */ });
-    }
-    if (collectorDue(now, lastProject, plan.deepIdle ? PROJECT_DEEP_IDLE_MS : 15_000)) {
-      lastProject = now;
-      void refreshSlowProject();
-    }
+    panelProject.tick(now, plan);
     if (collectorDue(now, lastBuildCheckMs, BUILD_CHECK_INTERVAL_MS)) {
       lastBuildCheckMs = now;
       checkBuildFreshness();
@@ -1207,6 +1073,19 @@ function paintFrame(reason: RefreshReason): HudData {
     data.overviewSearchSelectionId = overviewView.searchPickedId;
     if (data.inspectionVisible) data.overviewInspection = overviewView.inspected(overviewCache.get(), currentFilter());
   }
+  if (data.inspectionVisible && observer && panel && panelHost && (data.displayMode === 'single' ||
+      (data.overviewSelfSessionId && data.overviewInspection?.row?.id === data.overviewSelfSessionId))) {
+    const binding = sessionFinder.getDiagnostics();
+    if (!inspection || inspection.thread !== binding.sessionId || inspection.generation !== observer.settingsId ||
+        Date.now() - inspection.checkedAt >= 30_000) {
+      inspection = health.checkWindow(observer, panelHost.channel, binding, initialBuildId, footerFeed?.report(binding),
+        recoverySteps, requestRender);
+    }
+    data.windowHealth = inspection;
+  } else {
+    recoverySteps = false;
+    inspection = undefined;
+  }
   // A row can acquire a title one pass before its status. Retry n/N once
   // after the view has ordered the new rows, before painting the selection.
   if (pendingAttention && data.overview && overviewCache.get() !== pendingAttention.snapshot) {
@@ -1227,9 +1106,9 @@ function paintFrame(reason: RefreshReason): HudData {
   if (panel) {
     const binding = sessionFinder.getDiagnostics();
     panel.details = panel.tab === 'current' && !overlay && !panel.preview && binding.reliability === 'verified' && !data.codexExited
-      ? nativeDetails(binding.sessionId, binding.tuiPid, binding.tuiStartedAt, panel.terminal.columns) : undefined;
+      ? details.nativeDetails(binding.sessionId, binding.tuiPid, binding.tuiStartedAt, panel.terminal.columns) : undefined;
   }
-  if (!observer || panel) renderToStdout(data, panel);
+  if (!observer || panel) renderer?.renderToStdout(data, panel);
   finishRolloutPaint?.();
   finishRolloutPaint = undefined;
   delete collectorHealth.renderer;
@@ -1246,7 +1125,7 @@ function renderNow(reason: RefreshReason = 'interaction'): void {
     paintFrame(reason);
   } catch (error) {
     recordCollectorError('renderer', error);
-    if (!observer || panel) renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error', panel?.terminal);
+    if (!observer || panel) renderer?.renderFallbackFrame(collectorHealth.renderer?.errorSummary ?? 'unknown error', panel?.terminal);
     scheduleMainLoop(RENDER_ERROR_RETRY_INTERVAL);
   }
 }
@@ -1289,7 +1168,7 @@ function overviewKey(input: string, direction: number): boolean {
     overviewView.selectedId = undefined;
     persistUi();
   } else if (input.toLowerCase() === 'g') {
-    overviewView.selectedId ??= displayedOverviewRow()?.id;
+    overviewView.selectedId ??= renderer?.displayedOverviewRow()?.id;
     uiPreferences.group = uiPreferences.group === 'project' ? 'status' : 'project';
     persistUi();
     showUiNotice(text(`Group: ${uiPreferences.group}`, `分组 · ${uiPreferences.group === 'project' ? '项目' : '状态'}`));
@@ -1311,7 +1190,7 @@ function overviewKey(input: string, direction: number): boolean {
       return true;
     }
   } else if (['\r', '\n', 'p', 'm'].includes(input.toLowerCase())) {
-    const visible = displayedOverviewRow();
+    const visible = renderer?.displayedOverviewRow();
     // The first frame can already show [me] from the confirmed binding
     // while the peer scan is still pending. Enter, like a click on that
     // exact visible row, is a local tab change and needs no peer lookup.
@@ -1413,9 +1292,12 @@ function closeView() {
 function clearPanel() {
   cancelFocus();
   if (!isShuttingDown) noteWakeSignal();
+  panelProject.close();
   popupInput?.close();
   popupInput = undefined;
   panel = undefined;
+  inspection = undefined;
+  recoverySteps = false;
   overlay = undefined;
   historyList = undefined;
   labelEditor = undefined;
@@ -1428,7 +1310,7 @@ function clearPanel() {
   displayMode = 'single';
   overviewHiddenAt = Date.now();
   hudFileWatcher.setOverviewRolloutPaths([]);
-  invalidateRenderedFrame();
+  renderer?.invalidateRenderedFrame();
 }
 
 function selectTab(tab: PanelTab) {
@@ -1494,8 +1376,8 @@ function inputHandlers(): InputHandlers {
         return selectTab(panelTabs[(panelTabs.indexOf(panel.tab) + step + panelTabs.length) % panelTabs.length]);
       }
       const back = input === '\x1b' || input.toLowerCase() === 'q';
-      if (input.toLowerCase() === 'v') {
-        panel.preview = panel.preview ? undefined : new FooterPreview();
+      if (input.toLowerCase() === 'v' && observer) {
+        panel.preview = panel.preview ? undefined : appearance.openPreview(observer);
         uiNoticeUntil = 0;
         return renderNow();
       }
@@ -1503,6 +1385,13 @@ function inputHandlers(): InputHandlers {
         if (back || input === '?') {
           panel.preview = undefined;
           if (back || overlay === 'help') return renderNow();
+        } else if ((input === '\r' || input === '\n') && observer && panelHost) {
+          if (appearance.savePreview(panel.preview, observer, panelHost.channel)) {
+            panel.preview = undefined;
+            showUiNotice(text('Appearance saved for this window', '外观已应用到当前窗口'));
+            scheduleMainLoop(0);
+          }
+          return renderNow();
         } else {
           if (panel.preview.input(input)) renderNow();
           return;
@@ -1532,6 +1421,18 @@ function inputHandlers(): InputHandlers {
       if (entry) returnToSession(entry);
       return;
     }
+    if (panel && overlay === 'inspection' && (input === 'r' || input === 'R')) {
+      overlayPage = 0;
+      if (inspection) {
+        recoverySteps = input === 'R' && !recoverySteps;
+        if (inspection.result || inspection.failed) inspection = undefined;
+        else inspection.recovery = recoverySteps;
+      } else if (displayMode === 'overview') {
+        void overviewCache.refresh(true).then(requestRender).catch(() =>
+          showUiNotice(text('Overview refresh failed', '总览刷新失败')));
+      }
+      return renderNow();
+    }
     if (input === 'r' || input === 'R') {
       if (!panel) {
         overlay = undefined;
@@ -1552,9 +1453,9 @@ function inputHandlers(): InputHandlers {
       if (overlay === page) return dismissOverlay();
       overlay = page;
       if (overlay === 'inspection' && displayMode === 'overview') {
-        overviewView.inspect(displayedOverviewRow() ?? null);
+        overviewView.inspect(renderer?.displayedOverviewRow() ?? null);
         const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
-        if (selected && displayedOverviewRow()?.id === selected.id) overviewView.acknowledge(selected.id);
+        if (selected && renderer?.displayedOverviewRow()?.id === selected.id) overviewView.acknowledge(selected.id);
       }
       overlayPage = 0;
       uiNoticeUntil = 0;
@@ -1644,7 +1545,9 @@ function inputHandlers(): InputHandlers {
     edited: editLine,
     key: key => {
       lastRowClick = undefined;
+      const tab = panel?.tab, mode = displayMode, cover = overlay, preview = panel?.preview;
       handleKey(key);
+      return tab !== panel?.tab || mode !== displayMode || cover !== overlay || preview !== panel?.preview;
     },
     mouse: ({ click, wheel }) => {
       if (observer && !panel) return;
@@ -1698,7 +1601,7 @@ function inputHandlers(): InputHandlers {
 
 function resizeView() {
   noteWakeSignal();
-  invalidateRenderedFrame();
+  renderer?.invalidateRenderedFrame();
   renderNow('resize');
 }
 
@@ -1706,21 +1609,24 @@ async function setupTerminal() {
   if (!observer) {
     process.stdin.on('close', () => void shutdown());
     process.stdin.resume();
-    setupHudInput(inputHandlers());
+    await prepareView();
+    inputReader.setupHudInput(inputHandlers());
     process.stdout.on('resize', resizeView);
     process.on('SIGUSR1', toggleDisplayMode);
     process.on('SIGUSR2', cycleToolText);
     return;
   }
   panelHost = new PanelHost(observer.main, {
+    prepare: prepareView,
     footer: request => !staging && !isShuttingDown && !freshPromptDetector.isPaneOnFreshSession()
       ? footerFeed?.read(request, sessionFinder.getDiagnostics(), rolloutParser.getCached(), cachedAgentActivity,
         collectorHealth.rollout?.status === 'error' || !!cachedAgentActivity?.rootTrackingError) : undefined,
     open(view, terminal) {
-      invalidateRenderedFrame();
+      renderer?.invalidateRenderedFrame();
       panel = { terminal, tab: view, page: 0 };
-      enableMouseReporting(terminal);
-      popupInput = connectHudInput(inputHandlers());
+      void panelProject.open().then(requestRender);
+      renderer?.enableMouseReporting(terminal);
+      popupInput = inputReader.connectHudInput(inputHandlers());
       selectTab(view);
     },
     input: chunk => popupInput?.write(chunk),
@@ -1730,10 +1636,11 @@ async function setupTerminal() {
   });
   await panelHost.listen();
   if (staging) {
-    const { awaitHandoff } = await import('./observer/handoff.js');
-    if (!await awaitHandoff(observer, panelHost.channel, sessionFinder, initialBuildId)) {
+    const handoff = observer.reload ? (await import('./observer/reload.js')).awaitReload :
+      (await import('./observer/handoff.js')).awaitHandoff;
+    if (!await handoff(observer, panelHost.channel, sessionFinder, initialBuildId)) {
       panelHost.close();
-      process.exit(0);
+      process.exit(observer.reload ? 76 : 0);
     }
     staging = false;
   } else {
@@ -1775,12 +1682,12 @@ async function main(): Promise<void> {
   // Set up file watchers
   hudFileWatcher.onConfigChange(() => {
     noteWakeSignal();
-    void refreshSlowProject(true);
+    panelProject.configChanged();
   });
 
   hudFileWatcher.onOverviewChange(rolloutPath => {
     if (displayMode !== 'overview') return;
-    overviewCollector.noteRolloutChanged(rolloutPath);
+    overviewCollector?.noteRolloutChanged(rolloutPath);
     noteWakeSignal();
     scheduleOverviewRefresh();
   });
@@ -1802,13 +1709,13 @@ async function main(): Promise<void> {
       return;
     }
     const wakingOverview = displayMode === 'overview' && computeCadence().deepIdle;
-    overviewCollector.noteRolloutChanged(rolloutPath);
+    overviewCollector?.noteRolloutChanged(rolloutPath);
     const generation = bindingGeneration;
     const currentPath = sessionFinder.getCurrentSession()?.path;
     const watcherSample = rolloutPath === currentPath && event === 'change' ? startProbe('rolloutPaint') : undefined;
     const trackedAgent = agentActivityCollector.noteRolloutChanged(rolloutPath, event === 'add');
     const candidate = !trackedAgent && rolloutPath !== currentPath && await isRootRolloutForCwd(rolloutPath,HUD_CWD_REAL);
-    if (candidate) sessionFinder.setDeepIdle(false);
+    if (candidate) sessionFinder.setIdleFor(0);
     // Parsing the bound file must not wait for unrelated process/SQLite
     // probes. Add/unlink and other identity evidence still recheck binding.
     if (!trackedAgent && (rolloutPath !== currentPath || event !== 'change')) {
@@ -1847,8 +1754,7 @@ async function main(): Promise<void> {
     // Falls back to the bound session's own snapshot.
   });
   void Promise.allSettled([
-    gitCache.refresh(true),
-    refreshSlowProject(true),
+    ...(!observer ? [panelProject.open()] : []),
     ...(displayMode === 'overview' ? [overviewCache.refresh(true)] : []),
   ]).then(requestRender);
   // Spread background polling across panes launched together. The first

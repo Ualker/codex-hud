@@ -47,9 +47,13 @@ Press the tmux prefix, then `Shift+H` for Overview or `Shift+S` for Current. The
 
 按前缀键后用 `Shift+H` 打开总览，`Shift+S` 打开当前页。已有的个人绑定会保留，包括独立的 `codex-statusline --watch`。前缀为默认 `Ctrl+b` 且宽度足够时，底栏会提示可用键位。`codex-hud --panel` 和 `--details` 可用 `--target` 指定完整会话名或窗格 ID，命令等到弹窗关闭才返回。多个客户端连接时请直接在目标终端按键，同一会话一次只接受一个面板的操作。
 
-In a popup, press `v` to try the actual footer renderer with synthetic data. Use `t` to switch theme, `i` for icons and `c` for a 48-column split. Leave with `Esc`, `q` or `v`. The preview never saves settings. Outside the preview, `i` follows the inspected target and shows local runtime measurements in Current. `f` opens the other live sessions needing attention. Use `n` / `N` in Overview to include matching log-only sessions.
+In the panel press `v` for a synthetic footer. Cycle `i` for icons, `t` for theme, `h` for height, `g` for actual glyphs and `c` for a 48-column split. `Esc`, `q` or `v` cancels. With a shared provider and color enabled, `Enter` saves icons, theme and height to this window. The simulated width stays in the preview. Embedded providers and color-disabled terminals show settings to use at launch. For simultaneous windows on the same thread the shared footer uses their common display options.
 
-在面板内按 `v` 用示例数据预览实际底栏。按 `t` 切换深浅色，`i` 切换图标，`c` 模拟 48 列分屏。按 `Esc`、`q` 或 `v` 退出，不保存设置。平时按 `i` 查看选中目标的详情，当前页还会显示本地运行指标。按 `f` 查看其他在线会话的待办。在总览用 `n` / `N` 查找待处理项，包含匹配筛选条件的纯日志会话。
+Outside the preview, `i` inspects the selected target. In Current press `r` to refresh or `R` to see recovery instructions. Neither sends input to Codex. In Overview `*` marks a pin and `+` an unread item. `f` opens live peers needing attention. `n` and `N` move through matching items, including log-only sessions.
+
+在面板内按 `v` 用示例数据预览底栏。按 `i` 切换图标，`t` 切换主题，`h` 切换高度，`g` 查看实际字形，`c` 模拟 48 列。`Esc`、`q` 或 `v` 取消。在启用颜色的共享底栏上，`Enter` 把图标、主题和高度保存到当前窗口。模拟宽度仅供预览。内嵌底栏或禁用颜色时，请按预览给出的设置启动新窗口。多个窗口打开同一会话时，共享底栏取各窗口都能显示的设置。
+
+平时按 `i` 查看选中目标。在当前窗口的检查页按 `r` 刷新，`R` 查看恢复步骤，两者均不会向 Codex 发送输入。总览中 `*` 表示置顶，`+` 表示未读。按 `f` 查看其他在线会话的待办，`n` 和 `N` 在匹配的待处理项之间跳转，包含纯日志会话。
 
 In Current, the native snapshot supplies the model, reasoning level and service tier. Until it arrives, only values observed for the active session can appear. Global defaults can differ from this invocation. Explicit access warnings remain visible.
 
@@ -101,11 +105,17 @@ Drafts, selections, pending approvals, manual zoom and ambiguous ownership block
 
 New launches pin the provider with a process argument. An in-place migration preserves the running process, so it lacks that argument. Opening `/resume` (even cancelling it) or `/new` can reload the ordinary Codex preference. After the observer verifies a default footer at an empty prompt, a temporary tmux reading shows used context and remaining 5h/7d quotas. While `Binding` is visible, wait for the connection log and history to catch up before restoring the footer. `-` means no verified CTX reading. Expired quotas are omitted. No keys are sent for detection, fallback or normal reloads.
 
-This requires one unlinked window with one pane in an ungrouped session, a bottom status line that shows `status-right`, at least 38 cells of `status-right-length` and no session-local override. The observer releases its own temporary format when the native footer returns, ownership is lost or the layout changes. To restore the full footer, repeat the preview and command above. A migrated target keeps its observer. A visible native footer is left alone.
+Automatic fallback requires a single unlinked window and pane, an ungrouped session, the standard bottom status layout, `status-right-length` of at least 38, and no session-local right override. After reserving the left budget, the smaller of pane and client width must leave 24 cells. The layout expands at 29 and 38 cells. The observer releases its temporary format when the native footer returns, ownership is lost or the layout changes. Repeat the migration preview above to restore the full footer. A migrated target keeps its observer.
 
 新启动的 `codex-hud` 用进程参数固定底栏。原地迁移的旧进程没有这个参数，打开 `/resume`（包括取消）或执行 `/new` 都可能让 Codex 重读普通底栏设置。输入框为空且观察进程确认回退后，tmux 临时显示已用 CTX 和 5h、7d 剩余额度。看到 `Binding` 时请等连接记录和历史读取跟上再恢复完整底栏。`-` 表示还没有可核实的 CTX，过期额度会隐藏。自动检测、临时显示和普通重载都不发送按键。
 
-临时显示要求会话未分组、单窗口且未链接、单窗格、底部状态栏启用并包含 `status-right`、`status-right-length` 至少 38 列，且会话没有自定义 `status-right`。原生底栏恢复、绑定失效或布局不再满足条件时会撤下自己的临时格式。恢复完整底栏时，请在另一终端按上面步骤预检再执行。已迁移的窗口会保留原观察进程，原生底栏正常时不做修改。
+自动回退要求未分组的会话、单个未链接窗口和单窗格、标准底部状态栏、`status-right-length` 至少 38 列，且会话没有自定义 `status-right`。取客户端与窗格的较小宽度，扣除左侧预留后，至少还要有 24 列。可用宽度达到 29、38 列时依次恢复更多说明。原生底栏恢复、归属失效或布局改变时会撤下临时格式。用前述迁移命令预检并恢复完整底栏，保留已有观察进程。
+
+### Interrupted preference changes / 底栏偏好恢复
+
+Only explicit migration or recovery can temporarily select the status line provider. The HUD records the previous value, target, operation ID, process ID and versions in `$CODEX_HOME/.codex-hud-preference.json` with mode `0600`. A lost reply triggers a fresh read and a guarded restore. If the process exits first, run `codex-hud --recover-preference --dry-run` in the same Codex home. If the preview confirms the original preference or a safe restore, repeat without `--dry-run`. A live owner, unknown write version or intervening edit can prevent automated restoration. Check `tui.status_line_provider` in the user configuration, then rerun the preview. Leave the record intact until the preference is verified.
+
+只有显式迁移和恢复命令可能临时切换底栏服务。写入前，HUD 在 `$CODEX_HOME/.codex-hud-preference.json` 用 `0600` 权限记录原值、目标、操作 ID、进程号及配置版本。写入回执丢失时会重新读取配置并核对后恢复。若进程意外退出，在同一 Codex 数据目录下运行 `codex-hud --recover-preference --dry-run`。预检确认可以恢复或原值已经生效时，再去掉 `--dry-run` 执行。原进程仍在、写入版本未确认或配置被另行编辑时，工具不会强行覆盖。请核对用户配置中的 `tui.status_line_provider` 后重新预检，确认前保留恢复记录。
 
 ## Uninstall / 卸载
 
@@ -153,6 +163,9 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 | `CODEX_HUD_SHOW_OTHER_AGENT_SKILLS` | `0` | Legacy compatibility. `.agents` is included in Codex inventory, not counted separately | 保留兼容。`.agents` 已计入 Codex skill 清单，不再单列 |
 | `CODEX_HUD_NOTIFY_CMD` | (unset) | Run a shell command for `approval-needed`, `turn-interrupted`, `limit-reached`, `turn-failed` and `turn-completed` (at least three minutes). The event name is in `CODEX_HUD_EVENT`. JSON goes to stdin and `CODEX_HUD_EVENT_JSON`. Finished turns can include `turnDurationMs` and sanitized failure `error`. First observation after startup or rebind is silent. Each approval has its own five-minute cooldown. | 需要审批、意外中断、额度耗尽、回合失败或完成时执行，正常完成要求至少三分钟。`CODEX_HUD_EVENT` 存放事件名，stdin 与 `CODEX_HUD_EVENT_JSON` 传递 JSON，结束时可附 `turnDurationMs` 和脱敏的 `error`。启动或换绑后的首次观测只记录基线。每个审批独立冷却五分钟。 |
 | `CODEX_HUD_ICONS` | `standard` | Portable Unicode and color blocks. Use `nerd` for a terminal with a patched font, or `ascii` for plain symbols. | 默认保留彩色色块和 Unicode 进度条。终端已配置 Nerd Font 时可用 `nerd`，需要简单符号时用 `ascii`。 |
+| `CODEX_HUD_DEFAULT_ICONS` | unset | Sets a launch default when `CODEX_HUD_ICONS` is absent. Reload keeps each window's selection. | 只为未指定图标的新窗口设置默认值，重载时保留各窗口的选择。 |
+| `CODEX_HUD_FOOTER_HEIGHT` | `auto` | Use `stable` to keep three native footer rows during work and idle time. | 选 `stable` 时，原生底栏在工作与空闲时都保留三行。 |
+| `CODEX_HUD_METRICS` | `speed,ttft,cache` | Order or omit optional telemetry. Use `cache,speed` for two metrics or `none` to hide all three. | 按顺序显示可选指标。可用 `cache,speed` 只显示缓存与速度，或用 `none` 隐藏三项。 |
 | `CODEX_HUD_ASCII` | `0` | `1` overrides the icon mode. Explicitly reloading with only `CODEX_HUD_ICONS` clears a previous ASCII override. | `1` 优先使用 ASCII 进度条和状态符号。重载时单独指定 `CODEX_HUD_ICONS` 会清除继承的 ASCII 开关。 |
 | `CODEX_HUD_HYPERLINKS` | `1` | Set `0` at launch or reload to disable OSC 8 links. Basic terminals and `TERM=dumb` disable links automatically | 启动或重载时设为 `0` 可禁用 OSC 8 终端超链接。基础终端与 `TERM=dumb` 下自动禁用 |
 | `NO_COLOR` | (unset) | Disable ANSI colors when nonempty | 设置非空值后禁用 ANSI 颜色 |

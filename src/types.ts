@@ -726,9 +726,11 @@ export interface HudData {
   sessionLabel?: string;
   labelDraft?: string;
   labelCursor?: number;
+  editorLimited?: boolean;
   helpVisible?: boolean;
   helpPage?: number;
   inspectionVisible?: boolean;
+  windowHealth?: import('./panel/health.js').WindowHealth;
   inspectionPage?: number;
   /** Local HUD metrics, sampled only when inspecting the current session. */
   inspectionRuntime?: {

@@ -61,7 +61,16 @@ const plain = new FooterPreview({ ...current, color: false, nerd: true });
 const noColor = plain.render(114, 14).join('\n');
 assert.match(noColor, /Color disabled/);
 assert.doesNotMatch(noColor, /[^\x20-\x7e\n]/);
-for (const view of [preview, chinese, plain]) {
+const editable = new FooterPreview(current, true);
+assert.match(body(editable.render(120, 14)), /Enter applies to this window/);
+for (const key of ['g', 'h', 'i', 't']) assert.ok(editable.input(key));
+assert.deepEqual(editable.choice, { mode: 'nerd', theme: 'blue-purple-light', height: 'stable' });
+assert.match(body(editable.render(110, 14)), /Glyphs.*\n.* codex-hud.* main.* .*\n.*✓ Ready/);
+assert.ok(editable.input('i'));
+assert.doesNotMatch(body(editable.render(110, 14)), /[^\x20-\x7e\n]/);
+assert.match(body(editable.render(110, 14)), /#####-----.*~ 2h/);
+assert.deepEqual(settings(), before);
+for (const view of [preview, chinese, plain, editable]) {
   for (const columns of [1, 8, 16, 24, 32, 47, 48, 60, 80, 114, 139]) {
     for (const height of [1, 2, 4, 6, 8, 14]) {
       const lines = view.render(columns, height);

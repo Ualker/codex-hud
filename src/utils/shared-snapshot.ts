@@ -135,7 +135,8 @@ export function writeSharedSnapshot(
 /** Multiple clients may miss the cache on the same frame. Wait for the
  * elected reader, with a finite fallback if it crashed or cannot publish. */
 export async function collectSharedSnapshot<T>(key: string, ttlMs: number,
-  revive: (raw: unknown) => T | null, collect: () => Promise<T>): Promise<T> {
+  revive: (raw: unknown) => T | null, collect: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   const read = () => readSharedSnapshot(key, ttlMs, revive);
   const cached = read();
   if (cached !== null) return cached;
@@ -145,7 +146,7 @@ export async function collectSharedSnapshot<T>(key: string, ttlMs: number,
     // A previous owner can publish and release between our read and claim.
     if (release === 'busy') {
       for (const delay of [20, 40, 80, 160, 320, 640]) {
-        await pause(delay);
+        await pause(delay, undefined, { signal });
         const fresh = read();
         if (fresh !== null) return fresh;
       }
@@ -154,6 +155,7 @@ export async function collectSharedSnapshot<T>(key: string, ttlMs: number,
       if (raced !== null) return raced;
     }
     const result = await collect();
+    signal?.throwIfAborted();
     writeSharedSnapshot(key, result);
     return result;
   } finally {

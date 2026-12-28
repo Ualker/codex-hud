@@ -147,7 +147,7 @@ export function isLiveOverviewTarget(row: SessionOverviewItem): boolean {
   return !row.targets || row.targets.some(target => target.tmuxSession === row.tmuxSession &&
     target.tmuxPane === row.tmuxPane && !target.codexExited);
 }
-function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter, selected?: string): boolean {
+export function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter, selected?: string): boolean {
   if (filter === 'all') return true;
   if (filter === 'attention') return needsAttention(row);
   if (filter === 'unread') return Boolean(row.unread) || row.id === selected;

@@ -44,7 +44,7 @@ export interface Reading extends Activity {
   branch?: string;
   details?: boolean;
   keys?: string;
-  bindingPending?: boolean;
+  bindingStatus?: 'pending' | 'ambiguous' | 'unavailable';
   now: number;
 }
 

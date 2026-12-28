@@ -4,10 +4,10 @@ import { sessionTitle } from '../utils/privacy.js';
 import { COLLECTOR_ERROR_HINTS, COLLECTOR_LABELS, formatToolDuration, toolDisplayDetail, toolDetailsMode } from './lines/activity-line.js';
 import { isExpiredWindow, liveWindows } from '../collectors/rate-limit-windows.js';
 import { resolveOverviewSelection, isLiveOverviewTarget } from '../ui/state.js';
-import { colors, icons, sanitizeTerminalText, theme, truncate, visualLength } from './colors.js';
+import { colors, icons, sanitizeTerminalText, terminalStyle, theme, truncate, visualLength } from './colors.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderPagedRows, wrapOverlayText } from './viewport.js';
-import { formatRateWindow, quotaFreshness } from './lines/quota-line.js';
+import { exhaustionForecast, formatRateWindow, quotaFreshness } from './lines/quota-line.js';
 
 const phaseNames = {
   thinking: '思考中', 'running-tool': '使用工具', responding: '回复中', idle: '空闲', exited: '已退出',
@@ -60,7 +60,57 @@ function turnTiming(timing: NonNullable<NonNullable<ToolActivity['turn']>['timin
     (timing.partial ? text('Estimated turn ', '估计回合耗时 ') : text('Turn time ', '回合耗时 ')) + formatToolDuration(elapsed),
     text('tools ', '工具 ') + formatToolDuration(tools),
     text('other ', '其他 ') + formatToolDuration(elapsed - tools),
-  ].join(' · ');
+  ].join(icons.separator);
+}
+
+function windowStatus(check: NonNullable<HudData['windowHealth']>, binding: HudData['bindingInfo'],
+  add: (value: string, style?: (s: string) => string, inline?: boolean) => void) {
+  const { result, pane, thread, recovery } = check;
+  const footer = result?.footer;
+  const names = {
+    native: text('native HUD', '原生 HUD'), classic: text('Codex default', '已回退到 Codex 默认底栏'),
+    failed: text('incomplete', '显示不完整'), unknown: text('screen unrecognized', '当前画面无法确认'),
+  };
+  const state = footer ? names[footer.visible] : check.failed ? text('check failed', '核验失败') : text('checking', '核验中');
+  const attention = check.failed || footer?.visible === 'classic' || footer?.visible === 'failed';
+  add(text('Footer ', '底栏 ') + state, attention ? theme.warning : footer?.visible === 'native' ? theme.success : theme.dim);
+  if (footer?.compact) add(text('tmux usage visible', 'tmux 用量已显示'), theme.success, true);
+  if (footer?.compactBlocked) add(footer.compactBlocked === 'width'
+    ? text('tmux usage needs more space', 'tmux 用量栏空间不足')
+    : text('Custom tmux layout preserved', '已保留自定义 tmux 布局'), theme.warning, true);
+  if (footer?.launch === 'migrated' && footer.visible === 'classic') {
+    add(text('Migrated session without a startup override', '迁移的旧会话缺少启动覆盖参数'), theme.warning, true);
+  }
+  if (footer?.ambiguous) add(text('Multiple windows on this thread. Private details hidden.',
+    '多个窗口使用同一会话，已隐藏私有详情。'), theme.warning);
+  if (footer?.requestBuild === 'outdated') add(text('Provider build is outdated', '底栏服务仍在使用旧构建'), theme.warning, true);
+  if (result?.settings === 'drift') add(text('Saved settings differ from the running HUD', '保存的设置与运行中的 HUD 不一致'), theme.warning);
+  if (recovery && (result || check.failed)) {
+    if (result?.canRecover && binding?.reliability === 'verified' && !binding.error && !binding.waitingReason) {
+      add(text('At an empty Codex prompt, preview recovery in another terminal.', '等 Codex 提示符空闲且无草稿后，在另一终端预检。'), theme.info);
+      add('codex-hud --migrate --target ' + pane + ' --dry-run', colors.bold);
+      add(text('Check the pane and thread before repeating without --dry-run.', '核对窗格和会话，再去掉 --dry-run 执行。'), theme.dim);
+    } else if (result?.settings === 'drift' || footer?.ambiguous || check.failed || footer?.visible === 'failed') {
+      add('codex-hud --doctor --strict', theme.info);
+    } else if (footer?.requestBuild === 'outdated') {
+      add('codex-hud --reload-native --dry-run', theme.info);
+    } else if (footer?.visible === 'native') {
+      add(text('Native footer visible. No recovery needed.', '原生底栏可见，无需恢复。'), theme.success);
+    } else if (footer?.visible === 'classic' && footer.launch !== 'migrated') {
+      add(text('Review /statusline and launch options.', '请检查 /statusline 和启动参数。'), theme.info);
+    } else add(text('Close menus, wait for a verified thread and press r.', '关闭菜单，等待会话归属确认后按 r。'), theme.info);
+  }
+  if (thread) add(text('Thread ', '线程 ') + (thread.length > 16 ? thread.slice(0, 8) + '..' + thread.slice(-5) : thread), theme.value);
+  if (binding?.source) add([bindingLabel(binding.source), binding.reliability && bindingLabel(binding.reliability)].filter(Boolean).join(' '),
+    binding.reliability === 'verified' ? theme.success : theme.warning, true);
+  const style = terminalStyle.ascii || !terminalStyle.color ? 'ASCII' : terminalStyle.nerd ? 'Nerd Font' : text('standard', '标准');
+  add(text('Observer ', '观察进程 ') + process.pid + '  ' + pane + '  ' + style +
+    '  ' + (terminalStyle.stableHeight ? text('stable', '固定高度') : text('auto', '自动高度')), theme.value);
+  if (check.build) add(text('Build ', '构建 ') + check.build.slice(0, 12), theme.dim, true);
+  add('HUD RSS ' + formatSize(check.rss), theme.dim);
+  if (check.cpu.percentOfCore != null) add('CPU ' + check.cpu.percentOfCore + '% (' + formatCompactAge(check.cpu.windowMs) + ')', theme.dim, true);
+  if (footer?.lastRequestAt) add(text('Last footer request ', '上次底栏请求距今 ') +
+    formatCompactAge(Date.now() - footer.lastRequestAt), theme.dim, true);
 }
 
 /** Keep the selected target separate from the local HUD's collector state. */
@@ -70,10 +120,10 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   const title = text('HUD info', 'HUD 信息');
   if (inspection && !inspection.row) {
     const message = inspection.state === 'offline' ? text('Session offline', '会话已离线')
-      : inspection.state === 'loading' ? text('Checking session…', '正在核对会话…')
+      : inspection.state === 'loading' ? text('Checking session', '正在核对会话') + icons.ellipsis
       : inspection.state === 'changed' ? text('Target changed', '目标窗格已变更')
       : text('No selection', '尚未选择会话');
-    const back = inspection.state === 'loading' ? '' : text(' · Esc to reselect', ' · Esc 返回重选');
+    const back = inspection.state === 'loading' ? '' : text(`${icons.separator}Esc to reselect`, `${icons.separator}Esc 返回重选`);
     const notice = message + (visualLength(message + back) <= width ? back : '');
     return renderPagedRows(title, 'i', [theme.warning(notice)], 0, width, maxLines, { panel, inlineNavigation: true });
   }
@@ -85,7 +135,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     const rows = wrapOverlayText(text, width);
     const last = lines.length - 1;
     if (inline && rows.length === 1 && last >= 0 && visualLength(lines[last]) + 3 + visualLength(rows[0]) <= width) {
-      lines[last] += theme.dim(' · ') + style(rows[0]);
+      lines[last] += theme.dim(icons.separator) + style(rows[0]);
     } else {
       lines.push(...rows.map(style));
     }
@@ -110,7 +160,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     ? selected?.tmuxSession
       ? text('Target: ', '目标 ') + selected.tmuxSession
       : selected
-        ? text('Log only · no live HUD to open', '仅有日志 · 没有在线会话')
+        ? text(`Log only${icons.separator}no live HUD to open`, `仅有日志${icons.separator}没有在线会话`)
         : text('No available overview target', '总览没有可用目标')
     : text('Target: ', '目标 ') + (data.hudSession ?? text('no tmux target', '没有目标窗格'));
   const fullTarget = sanitizeTerminalText(target, true);
@@ -126,7 +176,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   if (inOverview && !selected) {
     add(text('Return to overview and select a session with j/k.', '请回到总览，用 j/k 选择会话。'), theme.warning, true);
   } else if (exited) {
-    add(text('Codex exited · no live HUD', 'Codex 已退出 · 会话离线'), theme.warning, true);
+    add(text(`Codex exited${icons.separator}no live HUD`, `Codex 已退出${icons.separator}会话离线`), theme.warning, true);
     if (!inOverview) add(text('Run codex in the main pane to restart', '在主窗格运行 codex 重新启动'), theme.value, true);
   } else if (selected?.unavailable) {
     add(text('Session log unavailable', '无法读取会话日志'), theme.error, true);
@@ -145,6 +195,11 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     add(text('No activity data', '暂无活动记录'), theme.dim, true);
   }
   if (questions) add(text(`Questions awaiting your reply: ${questions}`, `有 ${questions} 个问题等你回复`), theme.warning, true);
+  if (data.windowHealth) windowStatus(data.windowHealth, data.bindingInfo, add);
+  if (inOverview && selected && (selected.pinned || selected.unread)) {
+    if (selected.pinned) add(text('* pinned', '* 已置顶'), theme.info, true);
+    if (selected.unread) add(text('+ unread', '+ 未读'), theme.info, true);
+  }
   if (selected?.refreshing) add(text('Updating session log', '正在更新会话日志'), theme.dim, true);
   if (selected && selected === cursor && isLiveOverviewTarget(selected)) add(text('Enter in overview: open this target', '在总览中按 Enter 打开该会话'), theme.dim, true);
   if (binding?.error) add(text(`Binding error: ${binding.error}`, `归属检查失败 ${binding.error}`), theme.error, true);
@@ -158,33 +213,33 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     const exit = failure.result?.exitCode;
     const age = formatCompactAge(now - failure.endedAtMs);
     add([text('Last failure', '最近失败'), failure.name, detail, exit == null ? '' : `exit ${exit}`]
-      .filter(Boolean).join(' · '), theme.error);
+      .filter(Boolean).join(icons.separator), theme.error);
     add([text(`${age} ago`, `${age}前`), turn?.turnId && text(`Turn ${turn.turnId}`, `回合 ${turn.turnId}`)]
-      .filter(Boolean).join(' · '), theme.dim, true);
+      .filter(Boolean).join(icons.separator), theme.dim, true);
   }
   if (!inOverview && !awaitingFirst) {
     const timing = data.toolActivity?.turn?.timing;
     if (timing) add(turnTiming(timing, now));
     if (data.approvalWaitMs !== undefined && data.approvalWaitMs > 0) {
       const wait = formatToolDuration(data.approvalWaitMs);
-      add(text(`Observed approval wait ${wait} · may overlap tool time`, `观测到等待审批 ${wait}，可能与工具耗时重叠`), theme.dim);
+      add(text(`Observed approval wait ${wait}${icons.separator}may overlap tool time`, `观测到等待审批 ${wait}，可能与工具耗时重叠`), theme.dim);
     }
   }
   if (binding) {
     const checking = Boolean(binding.error || binding.waitingReason);
     const elapsed = binding.lastCheckAt ? formatCompactAge(now - binding.lastCheckAt) : undefined;
     const check = elapsed ? text(`Checked ${elapsed} ago`, `${elapsed}前核对`) : '';
-    if (check || checking) add([check, checking && text('Retrying automatically', '正在自动重试')].filter(Boolean).join(' · '), theme.dim, true);
+    if (check || checking) add([check, checking && text('Retrying automatically', '正在自动重试')].filter(Boolean).join(icons.separator), theme.dim, true);
   }
   if (!inOverview && !exited && !turn && !questions && !binding?.error && !binding?.waitingReason && (!data.session || awaitingFirst) &&
       !problems.some(([name]) => name === 'session' || name === 'rollout')) {
     add(text('Send a message in Codex to create a rollout', '在 Codex 中发送消息后会生成日志'), theme.value, true);
   }
 
-  const age = (at?: Date) => at ? text(` · ${formatCompactAge(now - at.getTime())} old`, ` · ${formatCompactAge(now - at.getTime())}前`) : '';
+  const age = (at?: Date) => at ? text(`${icons.separator}${formatCompactAge(now - at.getTime())} old`, `${icons.separator}${formatCompactAge(now - at.getTime())}前`) : '';
   for (const [name, health] of problems) {
     const reason = health.errorSummary ?? (health.errorKind && text(health.errorKind, COLLECTOR_ERROR_HINTS[health.errorKind]));
-    add(text(`This HUD · ${name}: ${health.status}${age(health.lastSuccessAt)}`, `本机 HUD · ${COLLECTOR_LABELS[name] ?? name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`),
+    add(text(`This HUD${icons.separator}${name}: ${health.status}${age(health.lastSuccessAt)}`, `本机 HUD${icons.separator}${COLLECTOR_LABELS[name] ?? name} ${collectorStatus[health.status]}${age(health.lastSuccessAt)}`),
       health.status === 'error' ? theme.error : theme.warning, true);
     if (reason) add(text(`Reason: ${reason}`, `原因 ${reason}`), theme.value, true);
   }
@@ -192,10 +247,10 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     ? text('unavailable', '未知') : data.pendingBytes + text(' bytes', ' 字节'));
   if (showBacklog && data.pendingBytes) {
     const lag = historyBytes !== undefined && runtime?.backlogMs ? formatToolDuration(runtime.backlogMs) : '';
-    add(lag ? backlog + text(` · queued for ${lag}`, ` · 已积压 ${lag}`) : backlog, theme.warning, true);
+    add(lag ? backlog + text(`${icons.separator}queued for ${lag}`, `${icons.separator}已积压 ${lag}`) : backlog, theme.warning, true);
   }
-  if (data.hudBuildUpdated) add(text('New HUD build available · codex-hud --reload', '有新版 HUD · codex-hud --reload'), theme.warning, true);
-  const doctor = text('Diagnostics: codex-hud --doctor --json', '本地诊断 · codex-hud --doctor --json');
+  if (data.hudBuildUpdated) add(text(`New HUD build available${icons.separator}codex-hud --reload`, `有新版 HUD${icons.separator}codex-hud --reload`), theme.warning, true);
+  const doctor = text('Diagnostics: codex-hud --doctor --json', `本地诊断${icons.separator}codex-hud --doctor --json`);
   const needsDoctor = Boolean(binding?.error || binding?.waitingReason || problems.length || selected?.unavailable);
   if (needsDoctor) add(doctor, theme.info, true);
 
@@ -213,7 +268,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     if (!inOverview) {
       const reliability = binding?.reliability;
       add(text('Binding: ', '归属 ') + (binding?.source ? bindingLabel(binding.source) : text('unknown', '未知')) +
-        (reliability ? ' · ' + bindingLabel(reliability) : ''),
+        (reliability ? icons.separator + bindingLabel(reliability) : ''),
         reliability && reliability !== 'verified' ? theme.warning : theme.value, true);
       if (binding?.evidence) add(bindingLabel(binding.evidence), theme.dim, true);
       if (binding?.paneId) add(text(`Main pane: ${binding.paneId}`, `主窗格 ${binding.paneId}`), theme.value, true);
@@ -233,7 +288,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
         const { idleReason, renderMs, rolloutFallbackMs } = runtime.cadence;
         const state = idleReason === 'deep-idle' ? text('deep idle', '深度休眠')
           : idleReason === 'working' ? text('working', '工作中') : text('recent activity', '近期活跃');
-        if (runtime.rssBytes !== undefined) add('HUD RSS ' + formatSize(runtime.rssBytes), theme.dim);
+        if (!data.windowHealth && runtime.rssBytes !== undefined) add('HUD RSS ' + formatSize(runtime.rssBytes), theme.dim);
         add(text('Cadence ', '调度 ') + state, theme.dim, runtime.rssBytes !== undefined);
         add(text('Refresh ', '刷新 ') + formatToolDuration(renderMs), theme.dim, true);
         add(text('Log fallback ', '日志兜底轮询 ') + formatToolDuration(rolloutFallbackMs), theme.dim, true);
@@ -242,7 +297,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
         add(text('Binding changes', '归属变更'), theme.info);
         for (const item of binding.history) {
           const age = formatCompactAge(now - item.at) + text(' ago', '前');
-          add(`${age} · ${bindingLabel(item.from)} ${icons.arrow} ${bindingLabel(item.to)} · ${bindingLabel(item.reason)}`);
+          add(`${age}${icons.separator}${bindingLabel(item.from)} ${icons.arrow} ${bindingLabel(item.to)}${icons.separator}${bindingLabel(item.reason)}`);
         }
       }
       const failures = !awaitingFirst && data.toolActivity?.recentFailures?.filter(item =>
@@ -253,13 +308,13 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
           const age = formatCompactAge(now - item.endedAtMs) + text(' ago', '前');
           const code = item.exitCode === undefined ? '' : `exit ${item.exitCode}`;
           const summary = toolDetailsMode() === 'off' ? '' : item.summary;
-          add([age, item.name, summary, code, item.turnId].filter(Boolean).join(' · '), theme.error);
+          add([age, item.name, summary, code, item.turnId].filter(Boolean).join(icons.separator), theme.error);
         }
       }
       if (data.session?.forkedFromId) add(text(`Forked from: ${data.session.forkedFromId}`, `派生自 ${data.session.forkedFromId}`), theme.dim);
       if (data.contextUsage?.compactCount) {
         const lastCompact = data.contextUsage.lastCompactTime
-          ? text(` · last ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())} ago`, ` · 上次在 ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())}前`) : '';
+          ? text(`${icons.separator}last ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())} ago`, `${icons.separator}上次在 ${formatCompactAge(now - data.contextUsage.lastCompactTime.getTime())}前`) : '';
         add(text(`Compacts: ${data.contextUsage.compactCount}${lastCompact}`, `上下文压缩 ${data.contextUsage.compactCount} 次${lastCompact}`), theme.dim);
       }
       const lastTurnMs = data.turnActivity?.lastTurnDurationMs;
@@ -274,7 +329,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
           ttftMs !== undefined && Number.isFinite(ttftMs) ? `TTFT: ${ttftMs < 1000 ? Math.round(ttftMs) + 'ms' : (ttftMs / 1000).toFixed(1) + 's'}` : '',
           cacheHitPct !== undefined ? text(`Cache hit: ${cacheHitPct}%`, `缓存命中 ${cacheHitPct}%`) : '',
         ].filter(Boolean);
-        if (perfParts.length) add(perfParts.join(' · '), theme.dim);
+        if (perfParts.length) add(perfParts.join(icons.separator), theme.dim);
       }
       const byType = data.toolActivity?.callsByType;
       if (byType) {
@@ -282,8 +337,8 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
           .filter(([, count]) => count > 0)
           .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
           .slice(0, 5)
-          .map(([name, count]) => `${sanitizeTerminalText(name)} ×${count}`);
-        if (topTools.length) add(text('Top tools: ', '常用工具 ') + topTools.join(' · '), theme.dim);
+          .map(([name, count]) => `${sanitizeTerminalText(name)} ${icons.multiply}${count}`);
+        if (topTools.length) add(text('Top tools: ', '常用工具 ') + topTools.join(icons.separator), theme.dim);
       }
       if (data.planProgress && data.planProgress.totalSteps > 0) {
         add(text(`Plan: ${data.planProgress.completedSteps}/${data.planProgress.totalSteps} steps (P to browse)`, `计划 ${data.planProgress.completedSteps}/${data.planProgress.totalSteps} 步（按 P 查看）`), theme.dim);
@@ -306,14 +361,16 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   const quotaMeta = [
     data.rateLimits?.plan_type ? text(`plan ${data.rateLimits.plan_type}`, `套餐 ${data.rateLimits.plan_type}`) : '',
     data.rateLimits?.credits?.balance ? text(`credits ${data.rateLimits.credits.balance}`, `余额 ${data.rateLimits.credits.balance}`) : '',
-  ].filter(Boolean).join(' · ');
-  add(quotaMeta ? `${quotaFreshness(data, now)} · ${quotaMeta}` : quotaFreshness(data, now));
+  ].filter(Boolean).join(icons.separator);
+  add(quotaMeta ? `${quotaFreshness(data, now)}${icons.separator}${quotaMeta}` : quotaFreshness(data, now));
   const expired = [data.rateLimits?.primary, data.rateLimits?.secondary]
     .filter(window => window != null && isExpiredWindow(window, now));
-  if (expired.length) add(text('Expired readings hidden · waiting for new data', '已隐藏过期额度，等待新读数'), theme.dim);
+  if (expired.length) add(text(`Expired readings hidden${icons.separator}waiting for new data`, '已隐藏过期额度，等待新读数'), theme.dim);
   for (const window of liveWindows(data.rateLimits, now)) {
     if (!window.window_minutes) continue;
     const projection = data.quotaProjections?.[window.window_minutes];
+    const forecast = exhaustionForecast(window, data.quotaProjections, now);
+    if (forecast) add(forecast, theme.warning, true);
     if (!projection?.baselineMs) continue;
     const duration = formatCompactAge(projection.baselineMs);
     const label = formatRateWindow(window.window_minutes);
@@ -321,14 +378,14 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   }
   if (!needsDoctor) add(doctor, theme.info);
   if (data.configSources?.length) {
-    add(text('Settings on this HUD · source', '本 HUD 设置及来源'), theme.info);
+    add(text(`Settings on this HUD${icons.separator}source`, '本 HUD 设置及来源'), theme.info);
     for (const { key, source, value } of data.configSources) {
       const setting = value !== undefined && key !== 'label' && key !== 'pinned' ? '=' + settingWord(value) : '';
       add(`${settingWord(key)}${setting} (${settingWord(source)})`, theme.value, true);
     }
   }
-  add(text('r: rename this HUD for an easier-to-recognize title', '按 r 重命名当前 HUD，方便在总览中识别'), theme.dim);
-  add(text('Share a redacted report', '导出脱敏诊断') + ' · codex-hud --doctor --share', theme.dim);
+  add(text('Esc then r to rename this HUD', '按 Esc 返回后按 r 重命名当前 HUD'), theme.dim);
+  add(text('Share a redacted report', '导出脱敏诊断') + `${icons.separator}codex-hud --doctor --share`, theme.dim);
   return renderPagedRows(settled ? text('Resolved', '待办已解决') : title, 'i', lines, data.inspectionPage ?? 0, width, maxLines,
     { panel, inlineNavigation: maxLines <= 4, shortTitle: settled ? text('Done', '已解决') : text('Info', '信息') });
 }

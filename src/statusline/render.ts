@@ -2,6 +2,8 @@ import { basename } from 'node:path';
 import { terminalStyle, truncate, usagePressure, visualLength, type TerminalStyle } from '../render/colors.js';
 import { isChinese } from '../render/locale.js';
 import { formatCompoundDuration } from '../utils/format-age.js';
+import { footerSymbols, metrics as defaultMetrics } from '../utils/terminal-style.js';
+import { contextLabel, unknownPercent, usedLabel } from './format.js';
 import { label, measurements, statusName, validCount, type Reading, type Snapshot } from './snapshot.js';
 
 const ribbon = { ink: '#111522', model: '#C6ACFF', project: '#8BC9FF', branch: '#64E4E0',
@@ -19,14 +21,15 @@ const width = (line: Line) => line.reduce((n, c) => n + visualLength(c.value), 0
 function appearance(style: TerminalStyle) {
   const palette = style.light ? light : dark;
   const ascii = style.ascii || !style.color;
-  return { ...palette, color: style.color, ascii, nerd: !ascii && style.nerd === true,
+  const nerd = !ascii && style.nerd === true;
+  return { ...palette, color: style.color, ascii, nerd, symbols: footerSymbols(ascii, nerd),
     muted: style.highContrast ? undefined : palette.muted, zh: style.chinese ?? isChinese };
 }
 type Style = ReturnType<typeof appearance>;
 
 function identity({ thread }: Snapshot, data: Reading, columns: number, style: Style): Line {
   const { model, agent } = thread;
-  const { ascii, color, nerd, zh } = style;
+  const { ascii, color, nerd, zh, symbols } = style;
   const fit = (value: string, limit: number) => truncate(value, limit, ascii ? '.' : '…');
   const name = label(model.display_name) || label(model.id) || 'Codex';
   const effort = label(model.reasoning_level);
@@ -34,10 +37,10 @@ function identity({ thread }: Snapshot, data: Reading, columns: number, style: S
     label(model.service_tier_display_name).toLowerCase() === 'fast';
   const state = agent.state;
   const status = statusName(state, zh);
-  const dot = state === 'ready' ? '✓ ' : state === 'waiting' ? '! ' : '● ';
+  const dot = state === 'ready' ? symbols.ready : state === 'waiting' ? symbols.wait : symbols.busy;
   const accent = state === 'waiting' ? ribbon.waiting : state === 'ready' ? ribbon.ready : ribbon.active;
-  const prefix = ascii ? '' : '✦ ';
-  const suffix = fast ? ascii ? ' Fast' : ' ϟ' : '';
+  const prefix = symbols.model;
+  const suffix = fast ? symbols.fast : '';
   const level = effort ? ' ' + effort : '';
   const full = fit(name, 27) + level;
   const short = name.split(' ', 1)[0];
@@ -48,7 +51,7 @@ function identity({ thread }: Snapshot, data: Reading, columns: number, style: S
   const labelSpace = columns - 2 * cost + (color ? 0 : cost);
   const room = labelSpace - visualLength(status);
   let modelText = prefix + full + suffix;
-  let mark = ascii ? '' : dot;
+  let mark = dot;
   if (visualLength(modelText + mark) > room) {
     mark = '';
     const compact = short + level;
@@ -72,7 +75,7 @@ function identity({ thread }: Snapshot, data: Reading, columns: number, style: S
       if (line.length) line.push(cell(' | '));
       line.push(cell(value));
     } else {
-      if (before && nerd) line.push({ value: '', color: before, background });
+      if (before && nerd) line.push({ value: symbols.divider, color: before, background });
       line.push({ value: ' ' + value + ' ', color: ribbon.ink, background, bold: true });
     }
     before = background;
@@ -82,21 +85,24 @@ function identity({ thread }: Snapshot, data: Reading, columns: number, style: S
   // the directory and branch in and out of an otherwise unchanged ribbon.
   let spare = labelSpace - visualLength(statusName('thinking', zh)) - visualLength(modelText + mark);
   const branch = label(data.branch);
-  const branchPrefix = nerd ? ' ' : 'git ';
-  const folder = nerd ? ' ' : '';
-  const branchRoom = Math.min(18, spare - cost - visualLength(branchPrefix));
-  const git = branch && branchRoom >= Math.min(5, visualLength(branch)) ? fit(branch, branchRoom) : '';
-  if (git) spare -= cost + visualLength(branchPrefix + git);
-  const projectRoom = Math.min(20, spare - cost - visualLength(folder));
-  if (projectRoom > 0) {
-    const project = label(basename(thread.workspace.cwd));
-    if (project && projectRoom >= Math.min(6, visualLength(project))) {
-      segment(folder + fit(project, projectRoom), ribbon.project);
-    }
+  const { branch: branchPrefix, folder } = symbols;
+  function take(value: string, prefix: string, min: number, max: number) {
+    const room = Math.min(max, spare - cost - visualLength(prefix));
+    if (!value || room < Math.min(min, visualLength(value))) return '';
+    const result = prefix + fit(value, room);
+    spare -= cost + visualLength(result);
+    return result;
   }
-  if (git) segment(branchPrefix + git, ribbon.branch);
+  // In a split, the project distinguishes two checkouts on main. Prefer
+  // a feature branch when it carries more specific worktree information.
+  const ordinary = branch === 'main' || branch === 'master';
+  const feature = ordinary ? '' : take(branch, branchPrefix, 5, 18);
+  const project = take(label(basename(thread.workspace.cwd)), folder, 6, 20);
+  const git = ordinary ? take(branch, branchPrefix, 5, 18) : feature;
+  if (project) segment(project, ribbon.project);
+  if (git) segment(git, ribbon.branch);
   segment(mark + status, accent);
-  if (nerd) line.push(cell('', before));
+  if (nerd) line.push(cell(symbols.end, before));
   return line;
 }
 
@@ -126,30 +132,30 @@ function usage({ contextBreakdown, percent, quotas }: Metrics, columns: number, 
     return level === 'danger' ? style.danger : level === 'warning' ? style.warn : base;
   }
   const ctxColor = percent == null ? muted : pressureColor(percent, style.ctx);
-  const ctxValue = percent == null ? (ascii ? '-' : '—') : percent + '%';
+  const ctxValue = percent == null ? unknownPercent(ascii) : percent + '%';
   const count = tokenCount(contextBreakdown);
   const windows = quotas.map(q => ({
-    ...q, value: q.left + '%', reset: q.reset ? (ascii ? ' ~' : ' ↻') + q.reset : '',
+    ...q, value: q.left + '%', reset: q.reset ? ' ' + style.symbols.reset + q.reset : '',
     color: pressureColor(100 - q.left, q.name === '5h' ? style.short : style.week),
   }));
   const line: Line = [];
   function meter(pct: number, size: number, color?: string) {
     if (!size) return;
     const n = pct === 0 ? 0 : pct === 100 ? size : Math.max(1, Math.min(size - 1, Math.round(pct * size / 100)));
-    if (n) line.push(cell((ascii ? '#' : '▮').repeat(n), color));
-    if (n < size) line.push(cell((ascii ? '-' : '▮').repeat(size - n), style.track));
+    if (n) line.push(cell(style.symbols.full.repeat(n), color));
+    if (n < size) line.push(cell(style.symbols.empty.repeat(size - n), style.track));
     line.push(cell(' '));
   }
 
   // Prefer the meaning of each percentage to a longer meter. In compact
   // splits the two allowances share one "left" label.
-  const base = 4 + ctxValue.length + windows.reduce((sum, q) => sum + q.name.length + 2 + q.value.length, 0);
+  const base = contextLabel.length + ctxValue.length + windows.reduce((sum, q) => sum + q.name.length + 2 + q.value.length, 0);
   if (base <= columns) {
-    const explainCtx = percent != null && base + 5 <= columns;
+    const explainCtx = percent != null && base + (windows.length ? 10 : 5) <= columns;
     const spare = columns - base - (explainCtx ? 5 : 0);
     const full = spare >= windows.length * 5;
     const separated = full && spare >= windows.length * 7;
-    const divider = ascii ? ' | ' : ' │ ';
+    const divider = ' ' + style.symbols.pipe + ' ';
 
     // Allow for 100%, reset clocks like 2h15m, and 999.9k/999.9k. A tick
     // across a digit boundary should not make the meters resize.
@@ -160,12 +166,12 @@ function usage({ contextBreakdown, percent, quotas }: Metrics, columns: number, 
       const bars = (percent == null ? 0 : ctx + 1) + (quota ? windows.length * (quota + 1) : 0);
       return bars + clock * resets + pair * tokens <= available;
     }) ?? [0, 0, 0, 0];
-    line.push(cell(explainCtx && zh ? 'CTX 已用 ' : 'CTX ', muted));
+    line.push(cell(explainCtx && zh ? usedLabel : contextLabel, muted));
     if (percent != null) meter(percent, bar, ctxColor);
     line.push(cell(ctxValue, ctxColor, percent != null));
     if (explainCtx && !zh) line.push(cell(' used', muted));
     if (counts && count) line.push(cell(count, muted));
-    if (!full && spare >= 6) line.push(cell((spare >= 7 ? divider : '  ') + (zh ? '剩余' : 'left'), muted));
+    if (!full && spare >= 5) line.push(cell((spare >= 7 ? divider : ' '.repeat(spare - 4)) + (zh ? '剩余' : 'left'), muted));
     for (const q of windows) {
       const note = full ? (zh ? ' 剩余' : ' left') : '';
       line.push(cell(separated ? divider : ' ', muted), cell(q.name + note + ' ', muted));
@@ -217,15 +223,25 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
   // leave the cache rate and latency in place.
   const telemetry = new Row([], first.room - 2);
   const speed = validCount(data.tps) ? [cell(data.tps.toFixed(1), undefined, true), cell(' tok/s', muted)] : [];
-  const deferSpeed = speed.length && !telemetry.append(speed);
-  if (validCount(data.ttftMs)) telemetry.append([cell('TTFT ', muted), cell((data.ttftMs / 1000).toFixed(1) + 's', undefined, true)]);
-  if (metrics.cache != null) telemetry.append([cell(zh ? '缓存 ' : 'Cache ', muted), cell(metrics.cache + '%', undefined, true)]);
+  let deferSpeed = false;
+  for (const metric of terminal.metrics ?? defaultMetrics) {
+    if (metric === 'speed' && speed.length) deferSpeed = !telemetry.append(speed);
+    if (metric === 'ttft' && validCount(data.ttftMs)) {
+      telemetry.append([cell('TTFT ', muted), cell((data.ttftMs / 1000).toFixed(1) + 's', undefined, true)]);
+    }
+    if (metric === 'cache' && metrics.cache != null) {
+      telemetry.append([cell(zh ? '缓存 ' : 'Cache ', muted), cell(metrics.cache + '%', undefined, true)]);
+    }
+  }
   first.append(telemetry.cells, 'right');
 
   const { thread } = snapshot;
   const busy = thread.agent.state !== 'ready' || !!data.agents?.length;
-  const pending = data.bindingPending ? (zh ? '绑定中' : 'Binding') : '';
-  const reserved = pending && !busy && available >= 32 ? visualLength(pending) + 1 : 0;
+  const pending = data.bindingStatus === 'ambiguous' ? (zh ? '多窗口' : 'Multi-pane')
+    : data.bindingStatus === 'unavailable' ? (zh ? '未连接' : 'Unlinked')
+    : data.bindingStatus === 'pending' ? (zh ? '绑定中' : 'Binding') : '';
+  const expanded = busy || terminal.stableHeight;
+  const reserved = pending && !expanded && available >= 32 ? visualLength(pending) + 1 : 0;
   const second = new Row(usage(metrics, available - reserved, style), available);
   const third = new Row([], available);
   const permission = label(thread.permissions?.display_name);
@@ -244,19 +260,19 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
     // Agent names and separators may use the space left after the counters.
     const required = groups.reduce((sum, group) => sum + 2 + width(group), 0);
     if (names?.length) {
-      const icon = !ascii && available >= 39 ? '◌ ' : '';
+      const icon = available >= 39 ? style.symbols.agents : '';
       third.append([cell(icon + (zh ? '子代理 ' : 'Agents '), muted), cell(String(names.length), undefined, true)]);
       if (available >= 68) for (const [i, agent] of names.slice(0, 2).entries()) {
         const budget = Math.min(12, third.room - required - 4);
         if (budget < 4) break;
         const name = label(agent);
-        if (name) third.append([cell(ascii ? '* ' : '● ', i ? style.short : style.week),
+        if (name) third.append([cell(style.symbols.agent, i ? style.short : style.week),
           cell(truncate(name, budget, ascii ? '.' : '…'))]);
       }
     }
     const separate = available >= 68 && third.room >= required + 3 * groups.length;
     for (const group of groups) {
-      if (separate && third.cells.length) third.append([cell(ascii ? '|  ' : '│  ', muted), ...group]);
+      if (separate && third.cells.length) third.append([cell(style.symbols.pipe + '  ', muted), ...group]);
       else third.append(group);
     }
     if (!hasActivity && permission && (available >= 60 || !third.cells.length)) third.append([cell(permission, muted)]);
@@ -265,18 +281,24 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
       const fallback = validCount(count) ? (zh ? '输出 ' : 'Out ') + count : label(thread.model.provider) || 'Codex';
       third.append([cell(truncate(fallback, available, ascii ? '.' : '…'), muted)]);
     }
+  } else if (expanded) {
+    if (pending) third.append([cell(pending, style.accent)]);
+    if (permission) third.append([cell(permission, muted)]);
+    const out = thread.usage.total?.output_tokens;
+    if (validCount(out)) third.append([cell(zh ? '累计输出 ' : 'Total out ', muted), cell(String(out))]);
+    if (!third.cells.length) third.append([cell(truncate(statusName('ready', zh), available, ascii ? '.' : '…'), muted)]);
   } else if (pending) {
     second.append([cell(pending, style.accent)], 'right', 1);
   } else if (permission && (available >= 60 || metrics.percent == null)) second.append([cell(permission, muted)]);
-  const last = busy ? third : second;
+  const last = expanded ? third : second;
   const keys = pending ? '' : data.keys ?? 'S';
-  const overview = keys.includes('H') ? (ascii ? 'C-b H ' : '⌃B ⇧H ') + (zh ? '总览' : 'Overview') : '';
-  const details = data.details && keys.includes('S') ? (ascii ? 'C-b S ' : '⌃B ⇧S ') + (zh ? '详情' : 'Details') : '';
+  const overview = keys.includes('H') ? style.symbols.overview + (zh ? '总览' : 'Overview') : '';
+  const details = data.details && keys.includes('S') ? style.symbols.details + (zh ? '详情' : 'Details') : '';
   const shortcuts = [overview, details].filter(Boolean).join('  ');
   for (const hint of [shortcuts, overview, details]) {
     if (hint && last.append([cell(hint, muted)], 'right', 3)) break;
   }
-  const lines = busy ? [first.cells, second.cells, third.cells] : [first.cells, second.cells];
+  const lines = expanded ? [first.cells, second.cells, third.cells] : [first.cells, second.cells];
   return style.color ? lines : lines.map(line => line.map(({ value }) => ({ value })));
 }
 

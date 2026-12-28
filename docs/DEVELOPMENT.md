@@ -33,6 +33,12 @@ CI 按文件记录耗时、退出码和时序敏感分组。重载预检失败�
 - macOS 和 Linux 共用 `main`。在不继承个人配置的 tmux 服务里分别验证文件原生事件和 `CHOKIDAR_USEPOLLING=1`，再从没读取 shell 配置的入口重载，核对 `runtime.resources.subscriptions.pollMs`。
 - Test real PTY input with `tests/integration/test-native-panel.mjs`, migration and key conflicts with `test-panel-bindings.sh`, and process replacement with `test-hud-control-commands.mjs` and `test-reload-all-dirs.mjs`. Keep the original Codex PID, pane ID and draft before and after the test.
 
+### Real CLI compatibility / 真实 CLI 兼容性
+
+Run `npm run test:e2e:resume` with Codex CLI 0.180.0 on PATH or set `CODEX_CLI_BIN` to its native executable. The manual [Codex CLI compatibility workflow](../.github/workflows/codex-compatibility.yml) pins that version. This test uses private homes, synthetic threads and a local offline endpoint. It exercises direct launches and migrated windows with the preference absent and explicitly set to `default`. For each it cancels the picker, switches to another thread and starts a new one. The recovery view must leave the process, draft and temporary reading alone.
+
+在独立副本中使用 Codex CLI 0.180.0 运行 `npm run test:e2e:resume`，或用 `CODEX_CLI_BIN` 指定原生可执行文件。GitHub Actions 的 Codex CLI compatibility 工作流可手动触发。测试使用私有目录、合成会话和离线端点，覆盖直接启动与旧窗口、未配置与显式 `default`、取消/切换/新建共 12 种组合。更新界面识别时须保留草稿、选区和未知菜单的拒绝测试。
+
 ## Benchmarks / 性能测量
 
 ```bash
@@ -44,6 +50,8 @@ npm run bench:runtime -- --instances 5 --seconds 10 --history-mib 2 --mode mixed
 Add `--child-cpu` to the runtime benchmark to sample exited subprocesses on macOS or Linux with Python 3. This optional sampler runs in the harness. `cpuMs` measures the renderer, `reapedChildCpuMs` measures exited children, and `subprocesses` counts launches by command. The sample just before shutdown excludes still-running children. Phase samples can include work started in a previous phase. The HUD itself has no Python dependency.
 
 运行时基准可加 `--child-cpu` 分开统计已退出子进程的 CPU 时间。该选项及其集成测试需要 Python 3。采样在各阶段边界与关闭前进行，无法计入当时仍在运行的子进程。子进程按回收时刻归入相应阶段。
+
+The native benchmark includes private popup file writes. `phases.deepMinute` requires `--idle-seconds 675` or longer. / 原生基准包含私有详情文件写入。空闲至少 675 秒时，`phases.deepMinute` 单列最后一分钟。
 
 The default native run measures a shared MCP provider and observer processes separately. See `runs[].footer` for first response, routing, completed frames and latency. / 默认原生基准分别统计共享 MCP 和观察进程。`runs[].footer` 区分首帧、路由就绪、完整帧和响应延迟。
 

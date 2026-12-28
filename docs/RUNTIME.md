@@ -10,7 +10,9 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 
 - `binding.evidence` distinguishes a direct TUI connect line (`connect-line`), a unique resume after restart (`reconnect`), a process-time match (`startup-timing`) and an unavailable start time (`unverified-start`). A later conflicting resume can revoke a match. Reconnect history advances up to five pages of 2,000 records per refresh. The cursor survives refreshes and the HUD reports catch-up until it reaches the watermark.
 - The foreground CLI keeps its tmux pane. A new session starts the supervisor from the pane shell. For an existing split, `--migrate` starts a background job on that exact tmux server. The supervisor and main shell must both be children of that server. The pane registration and the observer must agree on the job token. Both launches run the same observer, which must confirm the original thread or ready prompt after reload.
-- A shared provider routes only to one verified client generation for the requested thread. An embedded observer or a duplicate match cannot supply per-pane styling or activity. The provider gets a bounded summary of counts, active agent labels, plan progress and timing over the observer's private channel. The Codex snapshot renders immediately. A cold binding has up to five seconds to settle before the independent reader takes over. The fallback reads only the requested thread.
+- A unique, verified window can supply an activity endpoint and style to a shared provider. With several verified owners of one thread, the footer uses the smallest width and compatible display settings, with a multi-window badge. It excludes pane-specific activity, titles, details files, and shortcuts. Embedded clients never supply shared routes. The first frame uses the Codex snapshot. For up to five seconds the provider looks for the new route at 225 ms intervals on requests, then falls back to reading that thread independently. Established routes refresh on demand after 750 ms.
+- The first panel lease loads rendering and input modules and starts full Git and project inventory. Input received during loading remains ordered. A closed observer still follows the session and publishes binding changes promptly. Repeated details updates coalesce over 250 ms. Thread, privacy-sensitive identity, activity state, permissions and style changes bypass that delay.
+- Observer replacement stages the Node path, environment and settings on the main pane. The candidate must reproduce the thread, TUI generation, connection, build and proposed settings, and answer a private IPC check. The controller commits the new channel and preferences in the same guarded tmux command block. If handoff fails the supervisor can restart the observer from the committed values. `settingsStatus` compares a settings fingerprint and title privacy with the live observer.
 - The observer records the last matching frame request and its provider build. Probes and panel visits do not count. A migrated client with a silent provider can check the bottom ten rows of a stable pane at most once every three seconds. Detection requires a recognizable empty prompt. Screen text stays out of diagnostics. After a detected reset, the observer waits until the bound log cursor includes an event written by the same daemon after the composer returned. It inspects at most 512 recent row IDs. This also covers delayed SQLite batches and cancellation without a thread change. Only a verified owner may install or release the temporary tmux format. See [migration](CONFIGURATION.md#one-way-migration--单向迁移).
 - A large agent scan (at least 8 MiB unread) validates every committed JSONL line in a worker. Only tracking evidence crosses back into the renderer. A damaged root withdraws active rows and counts while the collector retries. A reopened long history restores recorded command failures even when a later outer call reports completion.
 - Overview scheduling preserves in-progress cursors, rotates changed logs and limits parser residency. A TTY receives a full repaint after resize and changed rows between resizes. Pipe consumers receive whole frames. Project health allows for the five-minute deep-idle interval. Quota freshness starts at the beginning of a scheduled scan.
@@ -104,7 +106,7 @@ The state index keeps at most four snapshots of up to 256 rows each, keyed by da
 
 After 30 seconds outside overview, discard overview parsers and keep compact verified rows. Deep idle drops local query results and releases native SQLite handles. If another session keeps the database busy, new idle handles use a 256 KiB page-cache target each. Waking restores normal defaults. These settings apply only to HUD read-only connections.
 
-The normal worker timeout is 30 seconds after the last completed read. In deep idle a quiet worker can retire after 8 seconds. An early restart restores the normal timeout to avoid cycling. Pending queries always finish before idle retirement. For a proven, stable connection in deep idle, full rediscovery can back off directly to 60 seconds. The two-second connection checks, explicit refreshes and file events remain active.
+The normal worker timeout is 30 seconds after the last completed read. In deep idle a quiet worker can retire after 8 seconds. An early restart restores the normal timeout to avoid cycling. Pending queries always finish before idle retirement. Only stable, verified connections can slow down full discovery. The ceiling rises to 18, 30, 45 and 60 seconds after 30 seconds, 2 minutes, 5 minutes and 10 minutes of quiet respectively. The two-second connection checks, explicit refreshes and file events remain active.
 
 Codex 0.164.0 `additional_tools` records are recognized as tool definitions. They do not trigger compatibility warnings or count as tool executions; other unknown record types still produce diagnostics.
 
@@ -154,7 +156,9 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 
 - `binding.evidence` 分为终端直接连接记录（`connect-line`）、重启后的唯一恢复记录（`reconnect`）、启动时间推测（`startup-timing`）和启动时间不可用（`unverified-start`）。后续出现矛盾时会撤销推导的匹配。每轮最多读取 5 页重连历史，每页 2,000 条，保留游标，追赶期间显示等待状态。
 - Codex 保留原主窗格。新会话由窗格 shell 启动监督进程。对已运行的旧分屏，`--migrate` 让同一 tmux 服务在后台启动监督进程。此时主窗格 shell 和监督进程都须由该服务直接启动，窗格登记的任务标识须与观察进程报告的一致。两种启动方式共用同一观察进程实现。重载后须重新确认原线程或就绪状态。
-- 共享底栏只接受能唯一确认的线程和客户端进程。内嵌客户端或歧义目标不会提供窗格样式或活动数据。底栏先绘制 Codex 快照，再从观察进程的私有通道获取计数、活跃子代理标签、计划进度和时间。冷启动时给归属确认和历史读取最多 5 秒，失效时仅独立读取目标线程。
+- 共享服务仅从归属唯一且已核验的窗口获取活动数据。同一线程有多个已核验窗口时，底栏显示“多窗口”，采用最窄宽度和共用样式，不引用任何单个窗口的活动端点、标题、详情文件或快捷键。内嵌客户端不参与共享路由。先绘制 Codex 快照，前 5 秒内按请求以 225 毫秒为间隔查找新归属，之后可独立读取当前线程。已确认的路由按需每 750 毫秒刷新。
+- 首次打开面板时加载渲染和输入模块，按原顺序处理加载时到达的按键，同时启动完整 Git、技能和规则采集。面板关闭时继续跟踪会话，绑定变更立即触发诊断发布。详情文件在 250 毫秒内合并连续更新，线程、标题、工作目录、活动状态、权限、样式等改变时立即发布。
+- 观察进程重载时先把新 Node 路径、环境和设置暂存在主窗格。候选进程必须核对原线程、TUI 进程代次、连接、构建及拟应用设置，并响应私有通道检查。控制端在同一个带条件的 tmux 命令块内提交新通道与偏好。交接失败时，监督进程可从原有设置重新启动观察进程。`settingsStatus` 核对保存的设置指纹、标题隐私与运行状态。
 - 观察进程记录最近一次匹配的真实底栏请求和服务构建。探针、面板访问均不计入。已迁移窗口收不到底栏请求时，最多每 3 秒检查一次尺寸稳定的窗格底部 10 行，只有识别出空输入框才判断回退。屏幕文字不写入诊断。回退后，观察进程检查已处理范围内最近 512 个日志行号，确认同一 daemon 在输入框恢复后产生的事件已落库，再显示 CTX。这能区分日志延迟和取消切换后线程不变的情况。临时 tmux 格式的设置和撤下均核验所有权，详见[迁移](CONFIGURATION.md#one-way-migration--单向迁移)。
 - 未读部分达到 8 MiB 时，子代理扫描在后台线程逐行验证完整 JSONL 记录，只把跟踪所需的证据交给渲染进程。根日志损坏时撤下活跃行和计数，修复后自动重试。重开长日志会恢复已有的命令失败记录，外层脚本结束也不会覆盖退出码。
 - 总览保留仍在追赶的解析进度，轮换处理发生变化的文件。终端在尺寸变化后完整绘制，平时仅更新变化的行。管道输出保持完整画面。项目扫描告警考虑 5 分钟的深度空闲间隔，额度刷新从采集开始时计时。
@@ -226,7 +230,7 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 单会话复用发布诊断的 tmux 调用读取 `@codex_hud_attention`。只有 pane、存活进程和数据范围匹配，且年龄不到 30 秒的信号会进入汇总。排除自身，同一线程只计一次。这项检查不读取其他会话日志。总览在当前 tmux 会话的 `@codex_hud_read` 中最多保留 128 份会话和回合摘要、读状态与时间，7 天有效。启动时一次读取偏好与回执，分别解码，单项损坏不影响另一项。搜索词仅留在进程内。
 
-点击 `[me]` 所在行或选中后按 `Enter`，当前 HUD 就会打开单会话页。在 cmux 2 中打开其他会话时，HUD 先核对目标 tmux 客户端与连接时记录的终端标识。只有目标终端正在运行且能确定唯一标签时才切换到该标签。匹配失败时，两个客户端均保持原来的连接。
+点击 `[当前]` 所在行或选中后按 `Enter`，当前 HUD 就会打开单会话页。在 cmux 2 中打开其他会话时，HUD 先核对目标 tmux 客户端与连接时记录的终端标识。只有目标终端正在运行且能确定唯一标签时才切换到该标签。匹配失败时，两个客户端均保持原来的连接。
 
 `b` 返回上一在线会话，`B` 列出本客户端最近 24 小时内访问的在线目标，最多 8 条。搜索确认后保留目标会话和窗格身份，跳转前核对来源客户端和目标，失效时要求重新选择。`z` 专注状态不写入偏好，进入总览或重载后自动清除。
 
@@ -248,7 +252,7 @@ Unix 上关闭同一文件的另一个描述符，可能释放进程内其他线
 
 退出总览 30 秒后释放总览专用解析器，保留已核验的精简行。进入深度空闲时清理本地查询缓存并释放 SQLite 连接。若其他会话持续写入，空闲时重新打开的各连接以 256 KiB 为页缓存目标，唤醒后恢复默认值。仅影响 HUD 的只读连接。
 
-原生 Worker 通常在最后一次查询完成 30 秒后回收。进入深度空闲后，安静的 Worker 可在 8 秒后退出。若短时间内重启，就恢复 30 秒等待，避免频繁启停。空闲回收不会打断待处理查询。已稳定核验的连接在深度空闲时可直接将完整重查间隔延长到 60 秒。每 2 秒的连接检查、显式刷新和文件事件仍会执行。
+原生 Worker 通常在最后一次查询完成 30 秒后回收。进入深度空闲后，安静的 Worker 可在 8 秒后退出。若短时间内重启，就恢复 30 秒等待，避免频繁启停。空闲回收不会打断待处理查询。仅归属稳定且已核实的连接可以放慢完整重查。安静 30 秒、2 分钟、5 分钟、10 分钟后，间隔上限分别为 18、30、45、60 秒。每 2 秒的连接检查、显式刷新和文件事件仍会执行。
 
 Codex 0.164.0 的 `additional_tools` 记录已按工具定义识别，不触发兼容警告，也不计为工具执行；其他未知记录类型仍保留诊断提示。
 

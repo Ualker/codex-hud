@@ -106,7 +106,7 @@ export function renderCompactAlerts(
   const cells: Array<[string, string, string?]> = [];
   const phase = data.codexExited ? 'exited' : data.paneFreshSession ? undefined : data.turnActivity?.phase;
   if (phase === 'exited') {
-    cells.push([theme.warning(text('Codex exited · run codex to restart', 'Codex 已退出 · 运行 codex 重启')),
+    cells.push([theme.warning(text(`Codex exited${icons.separator}run codex to restart`, `Codex 已退出${icons.separator}运行 codex 重启`)),
       theme.warning(text('Codex exited', 'Codex 已退出')), theme.warning(text('Exit', '退出'))]);
   }
   if (phase === 'awaiting-approval') cells.push([theme.warning(text('Approval needed', '等待审批')), theme.warning(text('Approval', '审批')), theme.warning(text('Ask', '批'))]);
@@ -150,6 +150,20 @@ export function renderCompactAlerts(
     tiny[0] = theme.error(icons.cross);
   }
   return truncateAnsi(tiny.join(' '), width);
+}
+
+// Only forecast exhaustion before the corresponding reset. Short or
+// low-utilization baselines do not warrant a warning in either view.
+export function exhaustionForecast(window: RateLimitWindow, projections: HudData['quotaProjections'], now: number) {
+  const minutes = window.window_minutes;
+  if (!minutes || !Number.isFinite(minutes) || !window.resets_at || !Number.isFinite(window.resets_at)) return;
+  const point = projections?.[minutes];
+  if (!point || !Number.isFinite(point.exhaustsAtMs) || point.exhaustsAtMs <= now ||
+      point.exhaustsAtMs >= window.resets_at * 1000 ||
+      ((window.used_percent ?? 0) < PROJECTION_MIN_PERCENT && (point.baselineMs ?? 0) < PROJECTION_MIN_BASELINE_MS)) return;
+  const label = formatRateWindow(minutes);
+  const when = formatExhaustionEta(point.exhaustsAtMs, now);
+  return text(label + ' empty ' + when, label + ' 预计 ' + when + ' 用尽');
 }
 
 export function renderRateLimitLine(
@@ -215,35 +229,11 @@ export function renderRateLimitLine(
   if (creditsExhausted) {
     parts.push(theme.error(text('credits: 0', '余额 0')));
   }
-  // The projected exhaustions, stated only while they precede their own
-  // window's reset — the only case where the pace changes what the user
-  // should do — labeled by window so the 5h and weekly forecasts cannot be
-  // confused, and placed last so a narrow pane truncates the forecasts
-  // before the facts.
-  const projections = data.quotaProjections;
-  if (projections && !options.compact) {
+  // A narrow pane always truncates the forecast before the actual readings.
+  if (data.quotaProjections && !options.compact) {
     for (const window of shownWindows) {
-      const windowMinutes = window.window_minutes;
-      if (windowMinutes === undefined || !Number.isFinite(windowMinutes)) {
-        continue;
-      }
-      const projection = projections[windowMinutes];
-      if (
-        !projection ||
-        ((window.used_percent ?? 0) < PROJECTION_MIN_PERCENT &&
-          (projection.baselineMs ?? 0) < PROJECTION_MIN_BASELINE_MS) ||
-        window.resets_at === undefined ||
-        !Number.isFinite(window.resets_at) ||
-        projection.exhaustsAtMs >= window.resets_at * 1000 ||
-        projection.exhaustsAtMs <= nowMs
-      ) {
-        continue;
-      }
-      parts.push(
-        colors.dim(
-          text(`${icons.arrow} ${formatRateWindow(windowMinutes)} empty ${formatExhaustionEta(projection.exhaustsAtMs, nowMs)}`, `${icons.arrow} ${formatRateWindow(windowMinutes)} 预计 ${formatExhaustionEta(projection.exhaustsAtMs, nowMs)} 用尽`)
-        )
-      );
+      const forecast = exhaustionForecast(window, data.quotaProjections, nowMs);
+      if (forecast) parts.push(colors.dim(icons.arrow + ' ' + forecast));
     }
   }
   const line = parts.join(inlineSeparator());
@@ -269,5 +259,5 @@ export function quotaFreshness(data: HudData, now = Date.now()): string {
   if (!ages.length && data.rateLimitsObservedAt) ages.push(`${text('observed ', '')}${formatCompactAge(now - data.rateLimitsObservedAt.getTime())}${text(' ago', '前')}`);
   const source = data.rateLimitsSource;
   const label = source === 'session log' ? '当前会话' : source === 'account logs' ? '账号日志' : '不可用';
-  return [text(`Quota: ${source ?? 'unavailable'}`, `额度来源 ${label}`), ...ages].join(' · ');
+  return [text(`Quota: ${source ?? 'unavailable'}`, `额度来源 ${label}`), ...ages].join(icons.separator);
 }

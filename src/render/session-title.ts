@@ -1,4 +1,33 @@
 import { sanitizeTerminalText, segmentGraphemes, truncate, truncateStart, visualLength } from './colors.js';
+import type { SessionOverviewItem } from '../types.js';
+
+// Resolve names across the whole list so scrolling does not rename a
+// checkout. Reveal at most one parent component, never an absolute path.
+export function projectLabels(rows: readonly SessionOverviewItem[]): Map<string, string> {
+  const paths = new Map<string, Set<string>>();
+  for (const { projectName, cwd } of rows) {
+    if (!projectName || !cwd) continue;
+    const group = paths.get(projectName) ?? new Set<string>();
+    group.add(cwd);
+    paths.set(projectName, group);
+  }
+  const labels = new Map<string, string>();
+  for (const [project, group] of paths) {
+    if (group.size < 2) continue;
+    const sorted = [...group].sort();
+    const dirs = sorted.map(path => path.split('/').filter(Boolean).slice(0, -1));
+    const depth = [1, 2].find(n => {
+      const parents = dirs.map(parts => parts.at(-n));
+      return parents.every(Boolean) && new Set(parents).size === dirs.length;
+    });
+    for (const [index, path] of sorted.entries()) {
+      const name = depth && process.env.CODEX_HUD_HIDE_TITLES !== '1'
+        ? dirs[index].at(-depth) + '/' + project : '#' + (index + 1) + ' ' + project;
+      labels.set(path, sanitizeTerminalText(name));
+    }
+  }
+  return labels;
+}
 
 /** Preserve both the task and a distinguishing suffix, including wide glyphs. */
 export function fitSessionTitle(title: string, width: number): string {

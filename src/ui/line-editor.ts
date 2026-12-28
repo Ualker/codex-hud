@@ -1,6 +1,7 @@
 import { sanitizeTerminalText, segmentGraphemes } from '../render/colors.js';
 
 const MAX_EDITOR_GRAPHEMES = 80;
+const MAX_EDITOR_BYTES = 4096;
 
 /** Share the same character and storage limits with saved labels. */
 export function editorGraphemes(text: string): string[] {
@@ -8,7 +9,7 @@ export function editorGraphemes(text: string): string[] {
   let bytes = 0;
   for (let i = 0; i < parts.length; i++) {
     bytes += Buffer.byteLength(parts[i]);
-    if (bytes > 4096) return parts.slice(0, i);
+    if (bytes > MAX_EDITOR_BYTES) return parts.slice(0, i);
   }
   return parts;
 }
@@ -19,6 +20,7 @@ export type LineEditorAction = 'save' | 'cancel' | 'shutdown' | 'switch' | undef
 export class LineEditor {
   private graphemes: string[];
   private cursorIndex: number;
+  limited = false;
 
   constructor(value: string, private readonly navigate?: (delta: -1 | 1) => void) {
     this.graphemes = editorGraphemes(value);
@@ -30,6 +32,7 @@ export class LineEditor {
   }
 
   set value(next: string) {
+    this.limited = false;
     this.graphemes = editorGraphemes(next);
     this.cursorIndex = this.graphemes.length;
   }
@@ -45,6 +48,7 @@ export class LineEditor {
 
   /** Receive one decoded key or a contiguous run of printable text. */
   input(key: string): LineEditorAction {
+    this.limited = false;
     switch (key) {
       case '\x03': return 'shutdown';
       case '\x14': return 'switch';
@@ -95,9 +99,19 @@ export class LineEditor {
     if (!text) return;
     const before = this.graphemes.slice(0, this.cursorIndex).join('');
     const after = this.graphemes.slice(this.cursorIndex).join('');
-    const mergedBefore = segmentGraphemes(before + text);
-    const mergedAll = editorGraphemes(before + text + after);
-    this.graphemes = mergedAll;
-    this.cursorIndex = Math.min(mergedBefore.length, this.graphemes.length);
+    // Bound only the inserted text. Truncating the merged value destroys
+    // the original suffix when pasting at Home or editing in the middle.
+    const budget = MAX_EDITOR_BYTES - Buffer.byteLength(before + after);
+    let inserted = '';
+    for (const part of segmentGraphemes(text)) {
+      const next = inserted + part;
+      if (Buffer.byteLength(next) > budget ||
+          segmentGraphemes(before + next + after).length > MAX_EDITOR_GRAPHEMES) break;
+      inserted = next;
+    }
+    this.limited = inserted !== text;
+    if (!inserted) return;
+    this.graphemes = segmentGraphemes(before + inserted + after);
+    this.cursorIndex = Math.min(segmentGraphemes(before + inserted).length, this.graphemes.length);
   }
 }

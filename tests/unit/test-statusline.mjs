@@ -1,17 +1,31 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setTimeout as pause } from 'node:timers/promises';
 import { join } from 'node:path';
 import { visualLength } from '../../dist/render/colors.js';
 import { renderStatusline, toUiTree } from '../../dist/statusline/render.js';
 import { measurements, OutputRate } from '../../dist/statusline/snapshot.js';
 import { detailLines, Popup } from '../../dist/statusline/details.js';
 import { statuslineFixture } from '../fixtures/statusline.mjs';
+import { metricOrder } from '../../dist/utils/terminal-style.js';
 
 const { state, data } = statuslineFixture();
 const plain = lines => lines.map(line => line.map(c => c.value).join(''));
 const wide = renderStatusline(state, data, 108);
 const [top, usage, activity] = plain(wide);
+const withMetrics = (columns, value) => plain(renderStatusline(state, data, columns, {
+  color: true, ascii: false, metrics: metricOrder(value),
+}));
+assert.match(withMetrics(150, 'cache, speed,ttft')[0], /Cache 94%.*tok\/s.*TTFT/);
+assert.throws(() => metricOrder('cache,cache'), /CODEX_HUD_METRICS/);
+assert.throws(() => metricOrder('latency'), /CODEX_HUD_METRICS/);
+for (let width = 1; width <= 160; width++) {
+  assert.doesNotMatch(withMetrics(width, 'none').join(''), /tok\/s|TTFT|Cache/);
+  const chosen = withMetrics(width, 'ttft,cache');
+  assert.doesNotMatch(chosen.join(''), /tok\/s/);
+  assert.ok(chosen.every(line => visualLength(line) <= width));
+}
 assert.match(top, /GPT-6\.2 high ϟ.*codex-hud.*main.*● Working.*48\.6 tok\/s.*TTFT 1\.2s.*Cache 94%/);
 assert.match(usage, /CTX .*38% .*190k\/500k.*5h .*64% ↻2h15m.*7d .*42% ↻3d6h/);
 assert.match(activity, /Agents 2.*review.*tests.*MCP 3.*Skills 1.*⌃B ⇧S/);
@@ -30,8 +44,9 @@ for (const style of [{ ...nerd, ascii: true }, { ...nerd, color: false }]) {
   assert.match(lines, /Fast.*codex-hud.*main.*Working/);
 }
 const narrow = plain(renderStatusline(state, data, 44));
-assert.match(narrow[0], /high .*main.*Working/);
-assert.doesNotMatch(narrow[0], /codex-hud|tok\/s/);
+assert.match(narrow[0], /high .*codex-hud.*Working/);
+assert.doesNotMatch(narrow[0], /main|tok\/s/);
+assert.match(plain(renderStatusline(state, { ...data, branch: 'fix-ui' }, 44))[0], /git fix-ui.*Working/);
 assert.match(narrow[1], /CTX 38% used .*5h left 64% .*7d left 42%/);
 assert.match(narrow[2], /Agents 2.*MCP 3.*Skills 1.*48.6 tok\/s/);
 const persistent = structuredClone(state);
@@ -71,7 +86,16 @@ for (const cols of [48, 60, 89, 90, 114, 120, 139]) {
 }
 assert.match(plain(renderStatusline(state, data, 32))[1], /CTX 38% used\s+left 5h 64% 7d 42%/);
 assert.match(plain(renderStatusline(state, data, 32, zh))[1], /CTX 已用 38%\s+剩余 5h 64% 7d 42%/);
-assert.match(detailLines(state, data, true).join(' '), /状态  工作中.*模型  GPT-6\.2/);
+for (let cols = 26; cols < 32; cols++) {
+  assert.match(plain(renderStatusline(state, data, cols))[1], /CTX .*38%.*left 5h 64% 7d 42%/);
+  assert.match(plain(renderStatusline(state, data, cols, zh))[1], /CTX .*38%.*剩余 5h 64% 7d 42%/);
+}
+assert.match(detailLines(state, data, zh).join(' '), /状态  工作中.*模型  GPT-6\.2/);
+for (const style of [{ ascii: true, color: true }, { ascii: false, color: false }]) {
+  const lines = detailLines(state, data, style).join(' ');
+  assert.match(lines, /~ 2h15m/);
+  assert.doesNotMatch(lines, /[^\x20-\x7e]/);
+}
 assert.doesNotMatch(plain(renderStatusline(state, data, 106, { color: false, ascii: false })).join(' '), /[^\x20-\x7e]/);
 const exhausted = structuredClone(state);
 exhausted.account.rate_limits[0].secondary_limit.used_percent = 100;
@@ -129,11 +153,15 @@ idle.thread.agent.state = 'ready';
 assert.equal(renderStatusline(idle, data, 90).length, 3, 'keep active agents visible');
 const quiet = plain(renderStatusline(idle, { now: data.now }, 90));
 assert.equal(quiet.length, 2);
+const steady = plain(renderStatusline(idle, { now: data.now, keys: 'HS', details: true }, 90, { ...zh, stableHeight: true }));
+assert.equal(steady.length, 3);
+assert.match(steady[2], /Workspace.*累计输出 8123.*总览.*详情/);
+assert.match(plain(renderStatusline(idle, { now: data.now, bindingStatus: 'unavailable' }, 32)).join(' '), /Unlinked/);
 assert.match(quiet[0], /✓ Ready/);
 assert.doesNotMatch(quiet.join(''), /tok\/s|TTFT|Agents|⌃B/);
 for (const [snapshot, status] of [[state, 'Working'], [idle, 'Ready']]) {
   for (const columns of [32, 48, 114]) {
-    const pending = { now: data.now, bindingPending: true };
+    const pending = { now: data.now, bindingStatus: 'pending' };
     const lines = plain(renderStatusline(snapshot, pending, columns));
     assert.equal(lines.length, snapshot === idle ? 2 : 3);
     assert.match(lines[0], new RegExp('GPT-6.2 high.*' + status));
@@ -170,14 +198,25 @@ try {
   const file = join(dir, name(state));
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, data));
+  const firstVersion = statSync(file, { bigint: true }).ctimeNs;
+  for (let tps = 0; tps <= 50; tps++) foreground.publish(state, { ...data, tps });
+  assert.equal(statSync(file, { bigint: true }).ctimeNs, firstVersion, 'token bursts are coalesced');
+  await pause(320);
+  assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, { ...data, tps: 50 }), 'publish the final frame');
+  foreground.publish(state, { ...data, tps: 99 });
+  foreground.publish(idle, data);
+  assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(idle, data), 'state changes are immediate');
   background.publish(other, data);
   assert.deepEqual(readdirSync(dir).sort(), [name(other), separate].sort());
   foreground.publish(state, data);
   background.close();
   assert.deepEqual(readdirSync(dir).sort(), [name(state), separate].sort(), 'rapid return to a live provider');
   const replacement = new Popup(dir);
+  foreground.publish(state, { ...data, tps: 1 });
   const newer = { ...data, branch: 'new-version' };
   replacement.publish(state, newer);
+  await pause(320);
+  assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, newer), 'a queued write cannot reclaim the replacement');
   foreground.close();
   assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, newer),
     'a retiring provider cannot remove its live replacement for the same thread and TUI');
@@ -187,9 +226,9 @@ try {
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
-for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }], [idle, { now: data.now, bindingPending: true }]]) {
+for (const [s, d] of [[state, data], [unsafe, long], [idle, { now: data.now }], [idle, { now: data.now, bindingStatus: 'pending' }]]) {
   for (const style of [nerd, { ascii: false, color: true }, { ascii: true, color: false },
-    { ascii: true, color: true }, { ...zh, light: true }, { ...zh, color: false }]) {
+    { ascii: true, color: true }, { ...zh, light: true }, { ...zh, color: false }, { ...zh, stableHeight: true }]) {
     for (let columns = 1; columns <= 160; columns++) {
       const lines = renderStatusline(s, d, columns, style);
       for (const line of plain(lines)) {

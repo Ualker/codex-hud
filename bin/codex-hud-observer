@@ -30,6 +30,7 @@ claimed=$(tmux if-shell -F -t "$target" "$guard" \
 owned="#{&&:#{==:#{@codex_hud_supervisor},$$},#{==:#{pane_pid},$CODEX_HUD_MAIN_PID}}"
 retire_channel() {
     local channel dir="/tmp/codex-hud-panels-$UID"
+    retired_channel=''
     # Restore inheritance even after a worker crash. Never remove a user's
     # replacement or a different supervisor's status line.
     if [[ -n "${CODEX_HUD_JOB:-}" ]]; then
@@ -40,6 +41,7 @@ retire_channel() {
     fi
     channel=$(tmux if-shell -F -t "$target" "$owned" \
         "display-message -p -t $target '#{@codex_hud_channel}' ; set-option -puq -t $target @codex_hud_channel" '') || return 0
+    retired_channel="$channel"
     if [[ "$channel" =~ ^[a-f0-9]{32}$ && -O "$dir" && ! -L "$dir" && -S "$dir/$channel.sock" ]]; then
         rm -f -- "$dir/$channel.sock"
     fi
@@ -65,10 +67,39 @@ stop() {
     exit 0
 }
 trap stop TERM HUP
+# Only a reload re-exec has a pending candidate. Its private settings
+# become canonical after the controller verifies its build, binding and IPC.
+unset CODEX_HUD_RELOAD_TOKEN
+pending=$(tmux show-option -pqv -t "$target" @codex_hud_reload)
+discard_pending() {
+    local key commands=''
+    for key in reload candidate next_settings next_node next_path; do
+        commands+="set-option -puq -t $target @codex_hud_$key ; "
+    done
+    tmux if-shell -F -t "$target" "#{&&:$owned,#{==:#{@codex_hud_reload},$pending}}" \
+        "${commands}display-message -p rollback" ''
+}
+if [[ "$pending" =~ ^[0-9]+-[a-f0-9]{32}$ ]]; then
+    if (( ${pending%%-*} > $(date +%s) )); then
+        export CODEX_HUD_RELOAD_TOKEN="$pending"
+    else
+        discard_pending
+    fi
+fi
 restarts=0
 while :; do
-    node_bin=$(tmux -u show-option -qv -t "$target" @codex_hud_node)
-    path=$(tmux -u show-option -qv -t "$target" @codex_hud_path)
+    if [[ -n "${CODEX_HUD_RELOAD_TOKEN:-}" ]]; then
+        node_bin=$(tmux -u show-option -pqv -t "$target" @codex_hud_next_node)
+        path=$(tmux -u show-option -pqv -t "$target" @codex_hud_next_path)
+        if [[ ! -x "$node_bin" || -z "$path" ]]; then
+            discard_pending
+            unset CODEX_HUD_RELOAD_TOKEN
+            continue
+        fi
+    else
+        node_bin=$(tmux -u show-option -qv -t "$target" @codex_hud_node)
+        path=$(tmux -u show-option -qv -t "$target" @codex_hud_path)
+    fi
     cwd=$(tmux -u show-option -qv -t "$target" @codex_hud_cwd)
     [[ -x "$node_bin" && -n "$path" && "$cwd" == /* ]] || exit 1
     cd -- "$cwd"
@@ -79,6 +110,12 @@ while :; do
     wait "$child" || status=$?
     child=''
     retire_channel
+    if [[ -n "${CODEX_HUD_RELOAD_TOKEN:-}" ]]; then
+        unset CODEX_HUD_RELOAD_TOKEN
+        # A controller can withdraw a rejected candidate first. If this
+        # child never owned a public channel, restart the committed worker.
+        if [[ "$(discard_pending)" == rollback || -z "$retired_channel" ]]; then continue; fi
+    fi
     case "$status" in
         76) exec bash "$root/bin/codex-hud-observer" "$@" ;;
         75|137|139) ;;

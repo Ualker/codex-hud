@@ -1,0 +1,30 @@
+name: Codex CLI compatibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  resume:
+    name: Codex 0.180.0 / Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux sqlite3
+          npm ci
+          npm install --prefix "$RUNNER_TEMP/codex" --global @openai/codex@0.180.0
+          echo "$RUNNER_TEMP/codex/bin" >> "$GITHUB_PATH"
+      - name: Exercise direct and migrated sessions with private offline homes
+        run: npm run test:e2e:resume

@@ -49,7 +49,7 @@ try {
   assert.equal((await finder.check(true))?.path, old, 'the database path wins over a newer filename');
   await releaseIdleSqliteWorker();
   for (const deepIdle of [false, true]) {
-    finder.setDeepIdle(deepIdle);
+    finder.setIdleFor(deepIdle ? 600_000 : 0);
     finder.threadFactsCache.get(id).fetchedAt = 0;
     const before = getProbeDiagnostics().sqlite.count;
     assert.equal((await finder.check(true))?.path, old);

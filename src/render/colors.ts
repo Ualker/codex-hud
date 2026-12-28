@@ -4,7 +4,7 @@
  */
 
 import { isChinese } from './locale.js';
-import { parseIconMode } from '../utils/icons.js';
+import { type Appearance, type Metric, effectiveIcons, metricOrder, resetIcon, stableHeight } from '../utils/terminal-style.js';
 
 // ANSI escape codes
 const ESC = '\x1b[';
@@ -15,8 +15,8 @@ const DIM = `${ESC}2m`;
 const NO_COLOR = process.env.NO_COLOR;
 const COLOR_ENABLED =
   (NO_COLOR === undefined || NO_COLOR === '') && process.env.TERM !== 'dumb';
-const iconMode = parseIconMode(process.env.CODEX_HUD_ICONS);
-const ASCII_MODE = process.env.CODEX_HUD_ASCII === '1' || iconMode === 'ascii';
+const iconMode = effectiveIcons(process.env);
+let ASCII_MODE = iconMode === 'ascii';
 const HIGH_CONTRAST = process.env.CODEX_HUD_HIGH_CONTRAST === '1';
 
 function ansi(code: string, text: string): string {
@@ -66,7 +66,7 @@ const palettes = new Map([
 const basicTerminal = /^(?:ansi|linux|vt\d+|screen|tmux|xterm|rxvt)(?:-color)?$/i.test(process.env.TERM ?? '') &&
   !/^(?:truecolor|24bit)$/i.test(process.env.COLORTERM ?? '');
 const themeName = process.env.CODEX_HUD_THEME ?? process.env.CODEX_HUD_TMUX_STYLE ?? '';
-const palette = basicTerminal ? undefined : palettes.get(themeName);
+let palette = basicTerminal ? undefined : palettes.get(themeName);
 const foreground = (text: string) => text;
 const accentMark = (text: string) => ansi(palette?.activity ?? '36', text);
 const accent = HIGH_CONTRAST ? foreground : accentMark;
@@ -91,10 +91,14 @@ export interface TerminalStyle {
   light?: boolean;
   highContrast?: boolean;
   chinese?: boolean;
+  stableHeight?: boolean;
+  metrics?: readonly Metric[];
 }
 export const terminalStyle: TerminalStyle = {
   color: COLOR_ENABLED, ascii: ASCII_MODE, highContrast: HIGH_CONTRAST, chinese: isChinese,
   ...(iconMode === 'nerd' && !ASCII_MODE && { nerd: true }),
+  ...(stableHeight(process.env.CODEX_HUD_FOOTER_HEIGHT) && { stableHeight: true }),
+  ...(process.env.CODEX_HUD_METRICS && { metrics: metricOrder(process.env.CODEX_HUD_METRICS) }),
   light: themeName === 'blue-purple-light' || (themeName !== 'blue-purple' && terminalTone === 'light'),
 };
 
@@ -102,9 +106,11 @@ export const terminalStyle: TerminalStyle = {
 // colliding with progress-bar tracks (▁) or OSC 8 link underlines. When the
 // terminal background polarity is unknown in the default theme, rely on the
 // bold accent indicator + highlighted title instead of guessing a dark/light bg.
-export const HAS_SELECTION_BACKGROUND = Boolean(
+const selectionBackground = () => Boolean(
   !HIGH_CONTRAST && COLOR_ENABLED && !basicTerminal && (palette?.selectionBg || terminalTone)
 );
+
+export let HAS_SELECTION_BACKGROUND = selectionBackground();
 
 const selectionStyle = (text: string): string => {
   if (HIGH_CONTRAST) return colors.inverse(text);
@@ -178,7 +184,7 @@ export const theme = {
 
 /** A quiet inline divider; column alignment uses whitespace instead. */
 export function inlineSeparator(): string {
-  return colors.dim(ASCII_MODE ? ' | ' : ' · ');
+  return colors.dim(icons.separator);
 }
 
 // Progress bar characters. Every glyph here stays inside the block-element
@@ -186,53 +192,76 @@ export function inlineSeparator(): string {
 // user's terminal font (measured on this machine, 2026-08-10), so the gauge
 // read as a broken staircase. A lower-eighth block keeps the track visible in
 // the same font and at the same height.
-export const progressChars = {
-  filled: ASCII_MODE ? '#' : '█',
-  empty: ASCII_MODE ? '-' : '▁',
-  half: ASCII_MODE ? '=' : '▄',
-};
+function progressSymbols(ascii: boolean) {
+  return {
+    filled: ascii ? '#' : '█',
+    empty: ascii ? '-' : '▁',
+    half: ascii ? '=' : '▄',
+  };
+}
 
 // Status icons
-export const icons = {
-  // Git
-  dirty: '*',
-  ahead: ASCII_MODE ? '^' : '↑',
-  behind: ASCII_MODE ? 'v' : '↓',
-  modified: '!',
-  added: '+',
-  deleted: ASCII_MODE ? '-' : '✘',
-  untracked: '?',
-  
-  // Activity. The half-filled circles ◐◓◑◒ and the pause glyph ⏸ are absent
-  // from the user's terminal font: the fallback glyph is wider than one cell
-  // and smears into its neighbour (measured on this machine, 2026-08-10). The
-  // verified-safe set is ● ○ · ▲ ▸ and the block elements, so the spinner is
-  // a pulsing dot and the pause marker a triangle.
-  check: ASCII_MODE ? 'OK' : '✓',
-  cross: ASCII_MODE ? 'X' : '✗',
-  running: ASCII_MODE ? '|' : '●',       // In-progress marker
-  // Alternate filled and hollow circles so the spinner stays legible and
-  // never collides with the inline dot separator `·`.
-  spinner: ASCII_MODE ? ['|', '/', '-', '\\'] : ['●', '○'],
-  pause: ASCII_MODE ? 'II' : '▲',
-  
-  // Info
-  // Text-style glyph: emoji have ambiguous VS16 widths in some terminals
-  // and every other HUD glyph is a text character.
-  plan: ASCII_MODE ? '=' : '≡',
-  // Hollow counterpart of the spinner family, for "nothing is running yet".
-  pending: ASCII_MODE ? 'o' : '○',
-  bullet: ASCII_MODE ? '>' : '▸',
-  multiply: ASCII_MODE ? 'x' : '×',
-  refresh: ASCII_MODE ? '~' : '↻',
-  descendant: ASCII_MODE ? '>' : '↳',
-  atLeast: ASCII_MODE ? '>=' : '≥',
-  arrow: ASCII_MODE ? '->' : '→',  // Trend / projection
-  
-  // Separators
-  pipe: '|',
-  bar: '│',
-};
+function panelSymbols(ascii: boolean) {
+  return {
+    // Git
+    dirty: '*',
+    ahead: ascii ? '^' : '↑',
+    behind: ascii ? 'v' : '↓',
+    modified: '!',
+    added: '+',
+    deleted: ascii ? '-' : '✘',
+    untracked: '?',
+
+    // Activity. The half-filled circles ◐◓◑◒ and the pause glyph ⏸ are absent
+    // from the user's terminal font: the fallback glyph is wider than one cell
+    // and smears into its neighbour (measured on this machine, 2026-08-10). The
+    // verified-safe set is ● ○ · ▲ ▸ and the block elements, so the spinner is
+    // a pulsing dot and the pause marker a triangle.
+    check: ascii ? 'OK' : '✓',
+    cross: ascii ? 'X' : '✗',
+    running: ascii ? '|' : '●',       // In-progress marker
+    // Alternate filled and hollow circles so the spinner stays legible and
+    // never collides with the inline dot separator `·`.
+    spinner: ascii ? ['|', '/', '-', '\\'] : ['●', '○'],
+    pause: ascii ? 'II' : '▲',
+
+    // Info
+    // Text-style glyph: emoji have ambiguous VS16 widths in some terminals
+    // and every other HUD glyph is a text character.
+    plan: ascii ? '=' : '≡',
+    // Hollow counterpart of the spinner family, for "nothing is running yet".
+    pending: ascii ? 'o' : '○',
+    bullet: ascii ? '>' : '▸',
+    multiply: ascii ? 'x' : '×',
+    refresh: resetIcon(ascii),
+    descendant: ascii ? '>' : '↳',
+    atLeast: ascii ? '>=' : '≥',
+    arrow: ascii ? '->' : '→',  // Trend / projection
+
+    // Separators
+    separator: ascii ? ' | ' : ' · ',
+    ellipsis: ascii ? '.' : '…',
+    pipe: '|',
+    bar: ascii ? '|' : '│',
+  };
+}
+
+export let progressChars = progressSymbols(terminalStyle.ascii);
+export let icons = panelSymbols(terminalStyle.ascii);
+
+// Only a guarded window preference change may update a live observer.
+// Keep the style object shared by diagnostics and the panel renderer.
+export function setAppearance(choice: Appearance) {
+  ASCII_MODE = choice.mode === 'ascii';
+  palette = basicTerminal ? undefined : palettes.get(choice.theme);
+  Object.assign(terminalStyle, {
+    ascii: ASCII_MODE, nerd: choice.mode === 'nerd', light: choice.theme === 'blue-purple-light',
+    stableHeight: choice.height === 'stable',
+  });
+  HAS_SELECTION_BACKGROUND = selectionBackground();
+  progressChars = progressSymbols(ASCII_MODE);
+  icons = panelSymbols(ASCII_MODE);
+}
 
 /**
  * Strip ANSI codes to get visual length
@@ -381,7 +410,7 @@ export function padEnd(text: string, width: number): string {
 /**
  * Truncate text to specified width (accounting for ANSI codes)
  */
-export function truncate(text: string, maxWidth: number, ellipsis = '…'): string {
+export function truncate(text: string, maxWidth: number, ellipsis = icons.ellipsis): string {
   if (maxWidth <= 0) return '';
   const stripped = stripAnsi(text);
   // stripAnsi is idempotent, so the memoized visualLength gives the same
@@ -407,7 +436,7 @@ export function truncate(text: string, maxWidth: number, ellipsis = '…'): stri
  * Truncate plain text from the start while preserving the most specific tail.
  * Useful for paths where the final directory components carry the most value.
  */
-export function truncateStart(text: string, maxWidth: number, ellipsis = '…'): string {
+export function truncateStart(text: string, maxWidth: number, ellipsis = icons.ellipsis): string {
   const stripped = stripAnsi(text);
   if (visualLength(stripped) <= maxWidth) return text;
   if (maxWidth <= 0) return '';
@@ -435,7 +464,7 @@ export function truncateStart(text: string, maxWidth: number, ellipsis = '…'):
  */
 const OSC8_CLOSE = '\x1b]8;;\x1b\\';
 
-export function truncateAnsi(text: string, maxWidth: number, ellipsis = '…'): string {
+export function truncateAnsi(text: string, maxWidth: number, ellipsis = icons.ellipsis): string {
   if (maxWidth <= 0) return '';
   if (visualLength(text) <= maxWidth) return text;
 

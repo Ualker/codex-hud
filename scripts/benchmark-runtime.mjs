@@ -113,6 +113,7 @@ function phaseSummary(current, previous = []) {
     cpuPercentPerHud: Number((100 * cpuMs / (durationMs * current.length)).toFixed(3)),
     rssEndMiB: Number(current.reduce((sum, item) => sum + item.rssMiB, 0).toFixed(2)),
     stdoutWrites: delta(item => item.stdoutWrites),
+    popupWrites: delta(item => item.popupWrites),
     ...(current[0].paintedRows !== undefined && {
       panelBytes: delta(item => item.panelBytes), paintedRows: delta(item => item.paintedRows),
       skippedFrames: delta(item => item.skippedFrames),
@@ -191,7 +192,7 @@ function stopChild(child) {
 const encode = (type, payload) => JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n';
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(CODEX_|CMUX_|TMUX|GIT_|XDG_|ZDOTDIR|NODE_OPTIONS|NODE_COMPILE_CACHE|FORCE_COLOR)/.test(key)));
-const report = { fixtureVersion: 6, node: process.version, platform: `${process.platform}/${process.arch}`, seconds, idleSeconds, wakeSeconds,
+const report = { fixtureVersion: 7, node: process.version, platform: `${process.platform}/${process.arch}`, seconds, idleSeconds, wakeSeconds,
   mode, active, concurrentStart, backgroundLogs, daemon, reconnect, historyMiB, historyRows, journalMode: 'wal',
   note: 'Observer totals include startup and shutdown. Provider metrics are separate. RSS includes shared pages. CPU excludes subprocesses. Phases cover mean observer duration. Footer timings measure synthetic requests to the real MCP server, excluding the Codex client and terminal compositor.', runs: [] };
 let succeeded = false;
@@ -321,9 +322,10 @@ try {
       const footer = {};
       let mcp;
       if (native) {
-        provider = launch('provider', 'statusline/server.js', ['--tmux', socket], run);
+        provider = launch('provider', 'statusline/server.js', ['--tmux', socket, '--popup=' + path.join(run, 'details')], run);
         mcp = footerProbe(provider);
         footer.startup = await mcp.untilComplete(observers, started);
+        assert.equal(fs.readdirSync(path.join(run, 'details')).length, observers.length, 'missing private popup files');
       }
       await verifyBindings(tmux, observers, 45_000);
       if (!native) await Promise.all(observers.map(openPanel));
@@ -389,12 +391,20 @@ try {
         beforeIdle = await snapshot();
         phases.reconnect = summarize(beforeIdle, previous);
       }
-      if (idleSeconds > 0) await waitForPhase(children, idleSeconds);
+      // A whole-idle average includes the ten-minute ramp. Isolate the
+      // final minute when the full sample falls inside deep idle.
+      let deepStart;
+      if (idleSeconds >= 675) {
+        await waitForPhase(children, idleSeconds - 60);
+        deepStart = await snapshot();
+        await waitForPhase(children, 60);
+      } else if (idleSeconds > 0) await waitForPhase(children, idleSeconds);
       clearInterval(noise);
       if (noiseError) throw noiseError;
       if (backgroundLogs) assert.ok(backgroundRows > 0, 'the noise writer must exercise the shared logs database');
       const idleMetrics = idleSeconds > 0 ? await snapshot() : beforeIdle;
       if (idleSeconds > 0) phases.idle = summarize(idleMetrics, beforeIdle);
+      if (deepStart) phases.deepMinute = summarize(idleMetrics, deepStart);
       const diagnostics = await verifyBindings(tmux, observers);
       const idleCadences = diagnostics.map(item => item.cadence);
       if (idleSeconds >= 630) assert.ok(idleCadences.every(plan => plan?.deepIdle), 'long idle must reach the real ten-minute cadence');

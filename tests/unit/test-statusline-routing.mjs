@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parsePanes, routeForFrame } from '../../dist/statusline/panes.js';
+import { parsePanes, routeForFrame, routesForPanes } from '../../dist/statusline/panes.js';
 import { AsyncSnapshotCache } from '../../dist/utils/async-snapshot-cache.js';
 import { Popup } from '../../dist/statusline/details.js';
 import { registration } from '../../dist/statusline/registration.js';
@@ -68,6 +68,35 @@ for (const other of [{ provider: 'embedded' }, { provider: 'external' }, { dead:
   assert(!excluded || excluded.embedded || (excluded.problem && excluded.problem !== 'ambiguous thread'));
 }
 assert(parsePanes([row('%1'), row('%2'), row('%3')].join('\n')).every(p => p.problem === 'ambiguous thread'));
+const multi = (style, style2) => routesForPanes(parsePanes([
+  row('%1', {}, { width: 118, terminalStyle: style }),
+  row('%2', {}, { width: 77, terminalStyle: style2 }),
+  row('%3', {}, { width: 27, provider: 'embedded' }),
+  row('%4', {}, { width: 18, owner: 333 }),
+].join('\n')));
+const rich = { ...lightStyle, nerd: true, stableHeight: true };
+const [common] = multi(rich, rich);
+assert.equal(common.width, 77);
+assert.equal(common.ambiguous, true);
+assert.deepEqual(multi({ ...lightStyle, metrics: ['ttft', 'speed'] }, {
+  ...lightStyle, metrics: ['cache', 'speed'],
+})[0].style.metrics, ['speed']);
+assert.equal(parsePanes(row('%1', {}, { terminalStyle: { ...lightStyle, metrics: 'invalid' } }))[0].style.metrics, undefined);
+assert.deepEqual(common.style, rich);
+assert(common.hideTitles && !common.tui && !common.observer && common.keys === '-');
+const [mixed] = multi(rich, pane.style);
+assert(mixed.style.ascii && !mixed.style.nerd && !mixed.style.color && !mixed.style.chinese && !mixed.style.stableHeight);
+const newer = { ...route, thread: 'new' };
+let clock = Date.now(), calls = 0;
+const initial = new AsyncSnapshotCache([], async () => ++calls === 1 ? [route] : [route, newer],
+  { now: () => clock, ttlMs: 225 });
+clock -= 350;
+await initial.refresh();
+clock += 350;
+assert.equal(await routeForFrame(initial, route.thread, true), route);
+assert.equal(calls, 1, 'a verified pane keeps its regular refresh interval');
+assert.equal(await routeForFrame(initial, newer.thread, true), newer);
+assert.equal(calls, 2, 'a new thread need not wait for the regular pane poll');
 assert.equal(parsePanes(row('%1', {}, { terminalStyle: { ...lightStyle, nerd: true } }))[0].style.nerd, true);
 assert(registration(process.execPath, true).env_vars.includes('CODEX_HUD_ICONS'));
 assert(!registration(process.execPath, true, '/socket').env_vars.includes('CODEX_HUD_ICONS'));

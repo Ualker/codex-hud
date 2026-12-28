@@ -32,20 +32,22 @@ function validActivity(value: unknown): value is Activity {
 
 class ThreadView {
   private popup?: Popup;
-  private popupOwner?: number;
+  private readonly lifetime = new AbortController();
   private wasIdle = false;
   private readonly rate = new OutputRate();
   private readonly activity: AsyncSnapshotCache<Activity>;
   private readonly git: AsyncSnapshotCache<string | undefined>;
   private fallback?: () => Promise<Activity>;
-  private readonly started = Date.now();
+  readonly started = Date.now();
   private pending = false;
+  private unavailable = false;
 
   constructor(readonly id: string, readonly cwd: string, private readonly display: Display,
     readonly owner: string, route?: Route) {
     this.activity = new AsyncSnapshotCache<Activity>({}, () => this.read(route),
       { ttlMs: 200, staleAfterMs: 6000, errorRetryMs: 3000 });
-    this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => footerBranch(cwd, !!display.routes), { ttlMs: BRANCH_TTL_MS });
+    this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => footerBranch(cwd, !!display.routes, this.lifetime.signal),
+      { ttlMs: BRANCH_TTL_MS });
   }
 
   private async read(route?: Route): Promise<Activity> {
@@ -60,28 +62,35 @@ class ThreadView {
     if (route?.observer) {
       try {
         const value = await readActivity(route.observer, this.id, route.tui, providerBuild);
+        if (this.lifetime.signal.aborted) return {};
         if (validActivity(value)) {
+          this.unavailable = false;
           this.fallback = undefined;
           return value;
         }
         if (value === null && settling) {
+          this.unavailable = false;
           this.pending = true;
           return {};
         }
         if (value !== null) this.display.report('observer activity');
-      } catch { this.display.report('observer activity'); }
+      } catch {
+        if (this.lifetime.signal.aborted) return {};
+        this.display.report('observer activity');
+      }
+      this.unavailable = true;
     }
     // Embedded, older and temporarily unavailable observers keep an
     // independent cursor. Never resolve a different session by directory.
-    this.fallback ??= createActivityReader(this.id);
+    this.fallback ??= createActivityReader(this.id, this.lifetime.signal);
     return this.fallback();
   }
 
   close() {
+    this.lifetime.abort();
     try { this.popup?.close(); }
     catch { this.display.report('details popup'); }
     this.popup = undefined;
-    this.popupOwner = undefined;
   }
 
   render(snapshot: Snapshot, route?: Route) {
@@ -91,28 +100,30 @@ class ThreadView {
     const now = Date.now();
     const idle = snapshot.thread.agent.state === 'ready';
     const health = this.activity.getHealth();
+    let bindingStatus: Reading['bindingStatus'];
+    if (route?.ambiguous) bindingStatus = 'ambiguous';
+    else if (routes && !route) bindingStatus = now - this.started < bindingGraceMs ? 'pending' : 'unavailable';
+    else if (this.unavailable) bindingStatus = 'unavailable';
+    else if (this.pending) bindingStatus = 'pending';
     const transition = idle !== this.wasIdle;
     this.wasIdle = idle;
     if (transition || !idle || this.pending || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || this.activity.get().agents?.length) {
-      void this.activity.refresh(transition).catch(() => report('thread history'));
+      void this.activity.refresh(transition).catch(() => { if (!this.lifetime.signal.aborted) report('thread history'); });
     }
-    void this.git.refresh().catch(() => report('Git branch'));
+    void this.git.refresh().catch(() => { if (!this.lifetime.signal.aborted) report('Git branch'); });
     const current = health.status === 'fresh' ? this.activity.get() : {};
     const data: Reading = {
       ...current, now, keys: routes ? route?.keys : process.env.CODEX_HUD_PANEL_KEYS, tps: this.rate.update(snapshot.thread, now),
-      bindingPending: !!routes && !route && now - this.started < bindingGraceMs,
+      bindingStatus,
       branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
     };
     if (popup) {
       const owner = routes ? route?.tui : process.ppid;
       try {
-        if (owner !== this.popupOwner) {
-          this.close();
-          this.popupOwner = owner;
-          if (owner) this.popup = popup(owner);
-        }
+        // The view lifetime already includes the owner and pane generation.
+        if (owner) this.popup ??= popup(owner);
         const visible = route?.hideTitles ? { ...snapshot, thread: { ...snapshot.thread, name: undefined } } : snapshot;
-        data.details = this.popup?.publish(visible, data, route?.style?.chinese);
+        data.details = this.popup?.publish(visible, data, route?.style);
       } catch { report('details popup'); }
     }
     const columns = routes ? (route ? Math.max(1, route.width - 4) : 32) : width();
@@ -144,16 +155,19 @@ export class FooterViews {
   async render(state: Snapshot) {
     const { id, workspace } = state.thread;
     const { routes, report } = this.display;
-    const route = routes && await routeForFrame(routes, id).catch(() => {
+    const key = routes ? id : '';
+    const started = this.views.get(key)?.thread.started;
+    const settling = !started || Date.now() - started < bindingGraceMs;
+    const route = routes && await routeForFrame(routes, id, settling).catch(() => {
       report('tmux pane map');
       return undefined;
     });
 
     // Embedded Codex owns one terminal, including after /new.
-    const key = routes ? id : '';
     // Transfer neither the rate window nor in-flight history reads to a
     // replacement client, even if the PID and thread are reused.
-    const owner = route ? [route.tui, route.observer?.channel, route.observer?.birth].join('/') : '';
+    const owner = route?.ambiguous ? 'ambiguous' :
+      route ? [route.tui, route.observer?.channel, route.observer?.birth].join('/') : '';
     let view = this.views.get(key);
     if (view && view.thread.id === id && view.thread.cwd === workspace.cwd && view.thread.owner === owner) {
       this.views.delete(key);

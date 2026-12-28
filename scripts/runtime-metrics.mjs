@@ -15,6 +15,13 @@ const phaseLoop = monitorEventLoopDelay({ resolution: 10 });
 phaseLoop.enable();
 const subprocesses = {};
 let stdoutWrites = 0;
+let popupWrites = 0;
+const rename = fs.renameSync;
+fs.renameSync = function(from, to) {
+  const result = rename(from, to);
+  if (typeof to === 'string' && to.includes('/details/') && to.endsWith('.json')) popupWrites++;
+  return result;
+};
 let renderStats;
 let peakRss = 0;
 let peakHeap = 0;
@@ -80,7 +87,7 @@ function flush(checkpoint = false) {
     mainPeakHeapMiB: peakHeap / 1048576, mainPeakExternalMiB: peakExternal / 1048576,
     sqliteWorker, samples: checkpoint ? samples : samples.slice(-1),
     eventLoopP95Ms: eventLoop.percentile(95) / 1e6, eventLoopMaxMs: eventLoop.max / 1e6,
-    stdoutWrites, ...renderStats?.(), fileDescriptors, subprocesses,
+    stdoutWrites, popupWrites, ...renderStats?.(), fileDescriptors, subprocesses,
     probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(),
     processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
   };
@@ -96,7 +103,7 @@ process.on('message', async message => {
   // Import only after observer startup has loaded the pane's own settings.
   // Closed panel sockets alone cannot prove the renderer skipped painting.
   if (!renderStats && process.argv[2] === '--observe') {
-    renderStats = (await import('../dist/render/index.js')).getRenderStats;
+    renderStats = (await import('../dist/utils/refresh-metrics.js')).getRenderStats;
   }
   const metrics = flush(true);
   process.send({ ...metrics, phaseP95Ms: phaseLoop.percentile(95) / 1e6, phaseMaxMs: phaseLoop.max / 1e6 });

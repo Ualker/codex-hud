@@ -7,8 +7,8 @@ import { guard } from '../utils/tmux-server.js';
 
 // Both publishers independently derive the same connection from the pane.
 // The public binding stays with the original renderer until the final swap.
-export function proof(binding: Record<string, unknown>, build: string) {
-  return createHash('sha256').update(JSON.stringify([build, binding.paneId, binding.sessionId,
+export function proof(binding: Record<string, unknown>, build: string, settingsId?: string) {
+  return createHash('sha256').update(JSON.stringify([build, settingsId, binding.paneId, binding.sessionId,
     binding.tuiPid, binding.tuiStartedAt, binding.daemonProcessUuid, binding.daemonConnectionId])).digest('hex');
 }
 

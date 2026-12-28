@@ -16,6 +16,8 @@ process.env.CODEX_HUD_THEME = option('--theme', 'default');
 process.env.CODEX_HUD_HIGH_CONTRAST = option('--high-contrast', '0');
 process.env.CODEX_HUD_ASCII = '0';
 process.env.CODEX_HUD_ICONS = 'standard';
+delete process.env.CODEX_HUD_FOOTER_HEIGHT;
+delete process.env.CODEX_HUD_METRICS;
 delete process.env.COLORFGBG;
 // Locale strings are resolved when the renderer loads. Render the Chinese
 // README examples in their own process with the same dimensions and palette.
@@ -80,7 +82,7 @@ function preview(name, title, value, columns = 116, visibleRows = 7, light = fal
   let raw = '';
   const terminal = { columns, rows, write(chunk) { raw += chunk; } };
   invalidateRenderedFrame();
-  const details = tab === 'current' ? formatDetails(detailLines(state, stats, chinese), columns) : undefined;
+  const details = tab === 'current' ? formatDetails(detailLines(state, stats, { chinese, color: true, ascii: false }), columns) : undefined;
   renderToStdout(value, { tab, page: 0, terminal, details });
   // The popup addresses rows absolutely. Capture the first full draw and
   // preserve its cell positions, including the bottom navigation bar.

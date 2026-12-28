@@ -13,10 +13,23 @@ const singlePane = guard({ session_windows: 1, window_panes: 1, window_linked: 0
   status: 'on', 'status-position': 'bottom', pane_dead: 0, '@codex_hud_unmanaged': '' });
 // Reserve a stable width for the full reading so the shorter "Binding"
 // placeholder never causes a narrow status line to toggle on and off.
-const width = 'HUD CTX 100% used 5h 100% 7d 100% left'.length;
-const fits = '#{e|>=:#{status-right-length},' + width + '}';
-export const compactLayout = '#{&&:' + singlePane + ',#{&&:' + fits + ',#{m:*status-right*,#{status-format[0]}}}}';
-interface ScreenCheck { visible: VisibleFooter; compact: boolean; height?: number; fits?: boolean; picker?: boolean }
+export const fullWidth = 'HUD CTX 100% used 5h 100% 7d 100% left'.length;
+export const shortWidth = 'CTX 100% 5h 100% 7d 100% left'.length;
+const minWidth = 'C100% 5h100% 7d100% left'.length;
+// Accept the built-in left/list/right template only. A conditional or
+// literal reference to status-right is not evidence of a visible slot.
+// Reserve the configured left limit without expanding a user's #() jobs.
+const standard = '#{m/r:^..align=left .*status-left-length.:status-left.*nolist align=right .*status-right-length.:status-right.*pop-default.*norange default.$,#{status-format[0]}}';
+const viewport = '#{?#{&&:#{client_width},#{e|<:#{client_width},#{pane_width}}},#{client_width},#{pane_width}}';
+const budget = '#{e|-:' + viewport + ',#{?status-left,#{status-left-length},0}}';
+const fits = '#{e|>=:#{status-right-length},' + fullWidth + '}';
+export function compactLayout(cells = minWidth) {
+  return '#{&&:' + singlePane + ',#{&&:' + standard + ',#{&&:' + fits + ',#{e|>=:' + budget + ',' + Math.max(minWidth, cells) + '}}}}';
+}
+interface ScreenCheck {
+  visible: VisibleFooter; compact: boolean; owned?: boolean; height?: number; room?: number; picker?: boolean;
+  blocked?: 'layout' | 'width';
+}
 
 // Public diagnostics contain only this classification. A menu, selection,
 // draft or unfamiliar Codex layout cannot prove that the footer was lost.
@@ -30,15 +43,18 @@ export async function inspectFooter(main: string, pid: number, height: number, c
     // ten rows on a stable screen and reject a resize in either direction.
     const meta = ['pane_pid', 'pane_height', 'pane_in_mode', 'pane_dead', '@codex_hud_channel',
       '@codex_hud_main_pane', 'cursor_flag', 'cursor_x', 'cursor_y'].map(k => '#{' + k + '}').join(' ') +
-      ' #{&&:#{?@codex_hud_compact,1,0},' + compactSelected + '} ' + compactLayout;
+      ' #{&&:#{?@codex_hud_compact,1,0},' + compactSelected + '} ' + compactLayout() +
+      ' ' + budget + ' #{w:#{@codex_hud_compact}} ' + fits;
     const { stdout } = await exec('tmux', ['-u', 'display-message', '-pt', main, meta,
       ';', 'capture-pane', '-pt', main, '-S', String(start)], { timeout: 1500, maxBuffer: 128 * 1024 });
     const lines = stdout.split('\n');
-    const [owner, rows, mode, dead, claim, pane, cursor, x, y, compact, room] = lines.shift()!.split(' ');
+    const [owner, rows, mode, dead, claim, pane, cursor, x, y, compact, ok, room, size, right] = lines.shift()!.split(' ');
     if (owner !== String(pid) || dead !== '0' || claim !== channel || pane !== main || !/^[1-9]\d*$/.test(rows)) return result;
     result.height = Number(rows);
-    result.fits = room === '1';
-    result.compact = compact === '1';
+    result.owned = compact === '1';
+    if (ok === '1' && Number(room) >= minWidth) result.room = Number(room);
+    else result.blocked = right !== '1' || Number(room) < minWidth ? 'width' : 'layout';
+    result.compact = result.owned && !!result.room && Number(size) > 0 && Number(size) <= result.room;
     if (rows !== String(height) || mode !== '0' || height < 7 || lines.length !== height - start + 1) return result;
     while (lines.at(-1) === '') lines.pop();
     result.picker = cursor === '0' && sessionListHint(lines);
@@ -52,16 +68,20 @@ export type FooterHealth = {
   launch: 'migrated' | 'override' | 'unknown';
   visible: VisibleFooter;
   compact: boolean;
+  compactBlocked?: ScreenCheck['blocked'];
+  ambiguous?: boolean;
   lastRequestAt?: number;
   requestBuild: 'current' | 'outdated' | 'unknown';
 };
 
 export function describeFooter(provider: FooterHealth['provider'], launch: FooterHealth['launch'],
-  visible: VisibleFooter, request: unknown, build: string | null, compact = false): FooterHealth {
+  screen: ScreenCheck, request: unknown, build: string | null): FooterHealth {
+  const { visible, compact, blocked } = screen;
   const r = request as { at?: number; build?: string } | undefined;
   const at = typeof r?.at === 'number' && r.at > 0 && r.at <= Date.now() ? r.at : undefined;
   const comparable = recentDiagnostic(at) && typeof r?.build === 'string' && /^[a-f0-9]{64}$/.test(r.build) && build;
   return { provider, launch, visible, compact, lastRequestAt: at,
+    ...(launch === 'migrated' && provider === 'shared' && visible === 'classic' && blocked && { compactBlocked: blocked }),
     requestBuild: comparable ? r!.build === build ? 'current' : 'outdated' : 'unknown' };
 }
 
@@ -81,7 +101,9 @@ export function footerIssue(footer: FooterHealth, pane: string) {
 export function footerLine(pane: string, footer: FooterHealth): string {
   const seen = footer.lastRequestAt ? Math.floor((Date.now() - footer.lastRequestAt) / 1000) + 's ago' : 'not observed';
   return '  ' + pane + ' · ' + footer.provider + ' · ' + footer.launch +
-    ' · footer ' + footer.visible + (footer.compact ? ' + tmux usage' : '') +
+    ' · footer ' + footer.visible + (footer.compact ? ' + tmux usage' :
+      footer.compactBlocked ? ' · tmux usage blocked by ' + footer.compactBlocked : '') +
+    (footer.ambiguous ? ' · multiple windows, private details disabled' : '') +
     ' · last request ' + seen + ' · provider build ' + footer.requestBuild;
 }
 
