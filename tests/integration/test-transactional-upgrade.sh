@@ -426,7 +426,7 @@ if [[ ! -f "$SUCCESS_ZSHRC" ]] \
   exit 1
 fi
 
-install_runs="$(grep -c ' ci$' "$NPM_LOG" || true)"
+install_runs="$(grep -c ' ci --include=dev$' "$NPM_LOG" || true)"
 build_runs="$(grep -c ' run build$' "$NPM_LOG" || true)"
 if [[ "$install_runs" -ne 9 || "$build_runs" -ne 8 ]]; then
   echo "unexpected staged npm counts: install=$install_runs build=$build_runs" >&2

@@ -136,6 +136,42 @@ tasks(work.map(row => row.id === 'short' ? waiting('short', 100, 'idle') : row))
 assert.equal(queue.selectedId, 'old', 'a settled task advances to the most urgent remaining item');
 tasks(work.filter(row => row.id !== 'old'));
 assert.equal(queue.selection('attention'), undefined, 'disappearing does not establish that a task was handled');
+for (const peersOnly of [false, true]) {
+  const search = new OverviewView();
+  if (peersOnly) search.openPeers(['alpha', 'beta']);
+  const alpha = { ...waiting('alpha', 1), title: 'target A', tmuxPane: '%11' };
+  const beta = { ...waiting('beta', 2), title: 'target B', tmuxPane: '%12' };
+  const scan = (...rows) => search.snapshot(sample(rows), [], 'self', undefined, 'status', 'attention');
+  scan(alpha, beta);
+  search.editor = new LineEditor('target');
+  scan(alpha, beta);
+  assert.equal(search.finishSearch(true, 'attention'), true);
+  assert.equal(search.selection('attention')?.tmuxPane, '%11');
+  scan({ ...alpha, turnActivity: activity('idle') }, beta);
+  assert.equal(search.selection('attention'), undefined, 'resolving a confirmed match cannot redirect the next Enter');
+  scan(beta);
+  assert.equal(search.selection('attention'), undefined, 'more scans do not select a replacement');
+  search.moveAttention('attention', 'self', 1);
+  assert.equal(search.selection('attention')?.tmuxPane, '%12');
+  search.editor = new LineEditor('target A');
+  scan(beta);
+  assert.equal(search.finishSearch(true, 'attention'), true);
+  scan(alpha, beta);
+  assert.equal(search.selection('attention'), undefined, 'no match was confirmed, even if one appears later');
+  search.move('attention', 'self', 1);
+  assert.equal(search.selection('attention')?.tmuxPane, '%11');
+}
+const checkingPeers = new OverviewView();
+checkingPeers.openPeers(['advertised']);
+const preparing = checkingPeers.snapshot(sample([{ id: 'advertised', tmuxSession: 'peer', tmuxPane: '%14', refreshing: true }]),
+  [], 'self', undefined, 'status', 'attention');
+assert.equal(checkingPeers.selection('attention'), undefined, 'a signal is not an actionable identity');
+const checkingFrame = renderOverviewLayout({ overview: preparing, overviewPeersOnly: true, overviewFilter: 'attention' },
+  { barWidth: 8 }, 80, 6, 80, {}, true).join('\n');
+assert.match(checkingFrame, /Checking 1 for pending items/);
+assert.doesNotMatch(checkingFrame, /No live peers|Peer attention 0/);
+checkingPeers.snapshot(sample([waiting('advertised', 5)]), [], 'self', undefined, 'status', 'attention');
+assert.equal(checkingPeers.selection('attention')?.id, 'advertised');
 const opened = view.snapshot(baseline, prefs.pinned);
 assert.equal(opened.sessions[0].id, 'idle');
 assert.ok(opened.sessions[0].pinned);

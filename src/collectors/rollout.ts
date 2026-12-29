@@ -27,7 +27,7 @@ import {
 } from '../protocol/tool-call.js';
 import { retainRateLimitWindows } from './rate-limit-windows.js';
 import {
-  ToolTimeline, rememberFailure, type ExecutionState, emptyExecutionState, observeSkillRead,
+  MAX_TOOL_CALL_ID_LENGTH, ToolTimeline, rememberFailure, type ExecutionState, emptyExecutionState, observeSkillRead,
   sessionTitleFromMessage, readSandboxMode, incrementCounter, mergeCounters, transitionTurn, parseTurnError,
   matchesActiveTurn, acceptsProgress, isStaleProgress, getMcpToolName, getMcpCallId, getMcpToolStatus,
   getMcpDurationMs, tokenUsageUpdate, mergeTokenUsage, commandEvidence, recordCommandExecution,
@@ -230,7 +230,8 @@ export async function parseRolloutFile(
     const prior = previous.toolActivity;
     toolActivity.totalCalls = prior.totalCalls;
     toolActivity.callsByType = { ...prior.callsByType };
-    toolActivity.recentCalls = prior.recentCalls.map(call => runningCalls.get(call.id) ?? { ...call });
+    toolActivity.recentCalls = prior.recentCalls.map(call =>
+      call.status === 'running' ? runningCalls.get(call.id) ?? { ...call } : { ...call });
     toolActivity.lastUpdateTime = prior.lastUpdateTime;
   }
 
@@ -275,10 +276,14 @@ export async function parseRolloutFile(
         (event !== 'turn-end' || call.result?.exitCode !== undefined)) {
       rememberFailure(executionState, turnActivity?.turnId, call, at.getTime());
     }
-    const index = isNew ? -1 : toolActivity.recentCalls.findIndex(previous => previous.id === call.id);
+    if (call.status !== 'running' && call.id.length <= MAX_TOOL_CALL_ID_LENGTH) {
+      executionState.receipts?.set(call.id, { timestamp: call.timestamp, name: call.name, failed: call.status === 'error' });
+    }
+    const index = isNew ? -1 : toolActivity.recentCalls.findIndex(previous =>
+      previous.id === call.id && previous.timestamp === call.timestamp);
     if (index >= 0) {
       toolActivity.recentCalls[index] = call;
-    } else {
+    } else if (event !== 'update') {
       toolActivity.recentCalls.push(call);
       if (toolActivity.recentCalls.length > maxRecentCalls) toolActivity.recentCalls.shift();
     }
@@ -339,6 +344,7 @@ export async function parseRolloutFile(
 
   const finishRunningCalls = (timestamp: Date, status: 'completed' | 'error'): void => {
     if (executionState.timeline) executionState.timeline.endedAtMs = timestamp.getTime();
+    executionState.receipts = undefined;
     executionState.plans.clear();
     for (const [callId, runningCall] of runningCalls) {
       const exitCode = commandFailures.get(callId);
@@ -373,6 +379,7 @@ export async function parseRolloutFile(
     }
     if (historyTools in raw) {
       const recovered = raw[historyTools];
+      executionState.receipts = recovered.receipts;
       const last = recovered.turn?.lastFailure;
       if (last && executionState.turn) {
         const { endedAtMs, ...call } = last;
@@ -589,7 +596,7 @@ export async function parseRolloutFile(
       continue;
     }
 
-    tokenUsage = mergeTokenUsage(tokenUsage, tokenUsageUpdate(payload));
+    tokenUsage = mergeTokenUsage(tokenUsage, tokenUsageUpdate(payload, turnActivity?.turnId));
     if (payload.type === 'plan_update' && payload.plan) {
       const plan = parsePlanSteps({ plan: payload.plan });
       if (plan) {
@@ -643,6 +650,7 @@ export async function parseRolloutFile(
           partial: recordIndex < (batch.historyRecords ?? 0) || batch.malformedLines > 0,
         };
         executionState.timeline = new ToolTimeline(startedAt.getTime());
+        executionState.receipts = new Map();
         executionState.timeline.partial = batch.malformedLines > 0;
       }
       if (runningCalls.size > 0) {
@@ -766,11 +774,16 @@ export async function parseRolloutFile(
 
       if (observed && executionState.turn) observed.servers.add(mcpName.split('/')[0]);
       lastToolActivityTime = timestamp;
-      // Some clients emit the correlated generic output before the MCP
-      // result. Enrich its recent entry instead of counting a second call.
-      const existingCall = runningCalls.get(callId) ?? toolActivity.recentCalls.find(call => call.id === callId);
+      // A generic output can arrive long before the MCP verdict. Even if
+      // it left the display, amend its count without replaying the interval.
+      const receipt = executionState.receipts?.get(callId);
+      const existingCall: ToolCall | undefined = runningCalls.get(callId) ??
+        toolActivity.recentCalls.find(call => call.id === callId &&
+          (!executionState.receipts || call.timestamp === receipt?.timestamp)) ??
+        (receipt?.name ? { id: callId, name: receipt.name, timestamp: receipt.timestamp,
+          status: receipt.failed ? 'error' : 'completed' } : undefined);
       if (payload.type === 'mcp_tool_call_begin') {
-        if (existingCall && existingCall.status !== 'running') continue;
+        if (receipt || (existingCall && existingCall.status !== 'running')) continue;
         if (!existingCall) {
           addToolCall(mcpName, callId, timestamp);
         }
@@ -809,13 +822,15 @@ export async function parseRolloutFile(
         const toolCall: ToolCall = {
           id: callId,
           name: mcpName,
-          timestamp,
+          timestamp: receipt?.timestamp ?? timestamp,
           status,
           duration,
         };
-        if (duration !== undefined) executionState.timeline?.add(timestamp.getTime() - duration, timestamp.getTime());
-        else if (executionState.timeline) executionState.timeline.partial = true;
-        rememberCall(toolCall, 'new');
+        if (!receipt && executionState.timeline) {
+          if (duration !== undefined) executionState.timeline.add(timestamp.getTime() - duration, timestamp.getTime());
+          else executionState.timeline.partial = true;
+        }
+        rememberCall(toolCall, 'new', timestamp);
       }
       if (
         turnActivity?.phase === 'running-tool' &&
@@ -942,6 +957,7 @@ export class RolloutParser {
       stagedCalls,
       this.cachedResult,
       { ...this.executionState, commandFailures: new Map(this.executionState.commandFailures),
+        receipts: this.executionState.receipts && new Map(this.executionState.receipts),
         observed: this.executionState.observed && {
           ...this.executionState.observed,
           servers: new Set(this.executionState.observed.servers),
@@ -964,7 +980,9 @@ export class RolloutParser {
       this.resetCursor();
       throw new RolloutIdentityError('Rollout changed identity while being read; retrying.');
     }
-    if (this.expectedId !== undefined && result.session?.id !== this.expectedId) {
+    // A new or truncated file has no identity until its first committed
+    // line. Publish an empty, pending result; never reuse the old session.
+    if (this.expectedId !== undefined && newOffset > 0 && result.session?.id !== this.expectedId) {
       this.generation++;
       this.resetCursor();
       throw new RolloutIdentityError();

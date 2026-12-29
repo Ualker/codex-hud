@@ -97,7 +97,7 @@ assert.match(sample(), /Project.*.*\nState.*\nCTX.*\nAgents.*\nKeys.*⌃B.*�
 assert.ok(examples.input('u'));
 assert.equal(examples.choice.mode, 'standard');
 assert.doesNotMatch(sample(), /\p{Private_Use}/u);
-assert.match(sample(), /▮{10}.*50%/);
+assert.match(sample(), /▮{5}▯{5}.*50%/);
 assert.ok(examples.input('s'));
 assert.match(sample(), /7d only/);
 assert.ok(chinese.input('s'));
@@ -113,7 +113,7 @@ actual.pane.height = 21;
 assert.match(body(actual.render(110, 14)), /Agents 2/);
 assert.ok(actual.input('g'));
 const swatch = actual.render(110, 14)[3];
-assert.match(swatch, /38;2;100;228;224.*▮{5}.*38;2;70;79;99.*▮{5}/);
+assert.match(swatch, /38;2;100;228;224.*▮{5}.*38;2;88;103;128.*▯{5}/);
 assert.ok(actual.input('b'));
 assert.match(body(actual.render(110, 14)), /▮{5}▯{5}.*50%/);
 for (const view of [preview, chinese, plain, editable, actual]) {

@@ -39,6 +39,8 @@ const THREAD_RANK_CONFIRMED = 2;
 interface ThreadFacts {
   stateVersion?: string;
   indexMissAt?: number;
+  /** After seeing a real file this thread can no longer be a pristine prompt. */
+  hadRollout?: boolean;
   rank: number;
   isSubagent: boolean;
   rolloutPath: string | null;
@@ -130,6 +132,16 @@ export async function queryThreadFactsFromState(
 /** Each finder owns its cache. Keep the bound ID even when a burst
  * of unrelated process candidates fills the bounded history. */
 export class ThreadFactsCache extends Map<string, ThreadFacts> {
+  invalidateRollout(id: string): void {
+    const facts = this.get(id);
+    if (!facts?.hadRollout) {
+      this.delete(id);
+      return;
+    }
+    facts.stateVersion = undefined;
+    facts.fetchedAt = -Infinity;
+  }
+
   currentState(id: string, quietAt?: number): ThreadFacts | undefined {
     const facts = this.get(id);
     if (!facts?.stateVersion) return;
@@ -162,11 +174,25 @@ export class ThreadFactsCache extends Map<string, ThreadFacts> {
   async annotate(bound: string | null, candidates: ThreadCandidate[]): Promise<AnnotatedThread[]> {
     const now = Date.now();
     const needsFetch: string[] = [];
-    let version: string | null | undefined;
+    let index: { databases: string[]; revision: string | null } | undefined;
+    const state = () => {
+      if (!index) {
+        const databases = databaseCandidates('state');
+        index = { databases, revision: databaseRevisions(databases) };
+      }
+      return index;
+    };
 
     for (const candidate of candidates) {
       const cached = this.get(candidate.threadId);
       if (!cached) {
+        needsFetch.push(candidate.threadId);
+        continue;
+      }
+      // An A -> B -> A switch can return before A's TTL expires. The
+      // current binding's revision check only covered B. Validate A's
+      // own path and child status before it can replace the selection.
+      if (candidate.threadId !== bound && state().revision !== cached.stateVersion) {
         needsFetch.push(candidate.threadId);
         continue;
       }
@@ -175,17 +201,14 @@ export class ThreadFactsCache extends Map<string, ThreadFacts> {
         // The facts TTL and the worker retirement delay are both 30 s.
         // A periodic lookup of an unchanged row would recreate the worker
         // every cycle, even before the ten-minute deep-idle threshold.
-        if (cached.rank === THREAD_RANK_CONFIRMED && cached.stateVersion && cached.rolloutPath && fs.existsSync(cached.rolloutPath)) {
-          if (version === undefined) version = databaseRevisions(databaseCandidates('state'));
-          if (version === cached.stateVersion) continue;
-        }
+        if (cached.rank === THREAD_RANK_CONFIRMED && cached.stateVersion && cached.rolloutPath &&
+          fs.existsSync(cached.rolloutPath) && state().revision === cached.stateVersion) continue;
         needsFetch.push(candidate.threadId);
       }
     }
 
     if (needsFetch.length > 0) {
-      const stateDbs = databaseCandidates('state');
-      const revision = databaseRevisions(stateDbs);
+      const { databases: stateDbs, revision } = state();
       const { facts: fetched, complete } = await queryThreadFactsFromState(needsFetch, stateDbs);
       const stateVersion = complete && revision && revision === databaseRevisions(stateDbs) ? revision : undefined;
       for (const threadId of needsFetch) {
@@ -201,6 +224,7 @@ export class ThreadFactsCache extends Map<string, ThreadFacts> {
         };
         // A lookup for a different thread cannot renew this binding's proof.
         facts.stateVersion = stateVersion;
+        facts.hadRollout = prior?.hadRollout;
         addRolloutEvidence(threadId, facts);
         if (!facts.rolloutPath && !facts.isSubagent && prior?.stateVersion && stateVersion && prior.stateVersion !== stateVersion) {
           facts.indexMissAt = now;

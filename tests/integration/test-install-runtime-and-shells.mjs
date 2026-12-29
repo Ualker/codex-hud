@@ -96,7 +96,7 @@ try {
   script('npm', [
     'case "$*" in',
     '  --version) echo test ;;',
-    '  ci) cp -R "$HUD_TEST_MODULES" node_modules ;;',
+    '  "ci --include=dev") cp -R "$HUD_TEST_MODULES" node_modules ;;',
     '  "run build") mkdir -p dist; touch dist/index.js dist/namespace.js ;;',
     '  *) exit 2 ;;', 'esac',
   ].join('\n'));
@@ -109,15 +109,17 @@ try {
     ":'", 'export HUD_AFTER_ALIAS=after', ''].join('\n');
   fs.writeFileSync(bashrc, originalBash);
   const shellFiles = [
-    { shell: 'zsh', flags: ['-f'], rc: path.join(home, '.zshrc'),
+    { shell: 'zsh', flags: ['-f'], rc: path.join(home, 'custom-zsh/.zshrc'),
       original: "export USER_SETTING=before\nalias codex='printf zsh-before\n:'\nexport USER_SETTING=after" },
-    { shell: 'fish', flags: ['--no-config'], rc: path.join(home, '.config/fish/config.fish'),
+    { shell: 'fish', flags: ['--no-config'], rc: path.join(home, 'custom-xdg/fish/config.fish'),
       original: "set -gx USER_SETTING before\nalias codex 'printf fish-before\ntrue'\nset -gx USER_SETTING after\n" },
   ];
   function evaluate(file) {
     return success(file.shell, [...file.flags, '-c', 'source "$HUD_TEST_RC"\neval codex; printf " %s" "$USER_SETTING"'],
       { env: { ...offline, HUD_TEST_RC: file.rc } });
   }
+  offline.ZDOTDIR = path.join(home, 'custom-zsh');
+  offline.XDG_CONFIG_HOME = path.join(home, 'custom-xdg');
   for (const file of shellFiles) {
     fs.mkdirSync(path.dirname(file.rc), { recursive: true });
     fs.writeFileSync(file.rc, file.original);
@@ -149,9 +151,16 @@ try {
   fs.writeFileSync(path.join(oldRecord, 'path'), bashrc + '\n');
   fs.writeFileSync(path.join(oldRecord, 'aliases'), "alias cx='past-cx'\n");
   success(installB, []);
+  delete offline.ZDOTDIR;
+  delete offline.XDG_CONFIG_HOME;
+  const activeCustom = shellFiles.map(file => fs.readFileSync(file.rc, 'utf8'));
+  const previewA = success(uninstallA, ['--dry-run']);
+  assert.doesNotMatch(previewA, /custom-zsh|custom-xdg/);
   const activeAliases = fs.readFileSync(bashrc, 'utf8');
   assert.equal(activeAliases.split('# codex-hud alias').length - 1, 8);
   success(uninstallA, []);
+  assert.deepEqual(shellFiles.map(file => fs.readFileSync(file.rc, 'utf8')), activeCustom,
+    'a recorded path cannot authorize removing another checkout’s aliases');
   assert.equal(fs.readFileSync(bashrc, 'utf8'), activeAliases, 'an old checkout cannot remove the active aliases');
   assert.ok(fs.existsSync(backup), 'original aliases stay with the active installer');
   assert.match(login('alias codex-hud'), /checkout\/bin\/codex-hud/);
@@ -167,6 +176,7 @@ try {
     'source "$HOME/.bashrc"\neval codex; printf " %s/%s" "$HUD_BEFORE_ALIAS" "$HUD_AFTER_ALIAS"']), 'original-alias before/after');
   assert.equal(fs.readFileSync(profile, 'utf8'), 'export HUD_LOGIN_PROBE=profile\n');
   assert.ok(!fs.existsSync(backup));
+  assert.ok(!fs.existsSync(path.join(home, '.codex-hud-backup-aliases.paths')));
 
   fs.writeFileSync(bashrc, 'export HUD_RC_COUNT=$(( ${HUD_RC_COUNT:-0} + 1 ))\n');
   fs.writeFileSync(bashProfile, '. "$HOME/.bashrc"\n');

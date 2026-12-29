@@ -90,6 +90,20 @@ try {
     other + "', '" + file(other, old).replaceAll("'", "''") + "');");
   const pair = await Promise.all([createActivityReader(other)(), readRoot()]);
   assert.deepEqual(pair, [{ ttftMs: 1220 }, {}], 'overlapping lookups never share state');
+  // A resumed thread can keep its first JSONL and continue in another
+  // file. The original cursor must follow the index in either direction.
+  const warm = createActivityReader(other);
+  assert.deepEqual(await warm(), { ttftMs: 1220 });
+  const continued = file(other);
+  fs.writeFileSync(continued, [canonicalSessionMeta({ id: other }), start('second', 8)]
+    .map(r => JSON.stringify(r) + '\n').join(''));
+  const move = target => executeSql(db, "UPDATE threads SET rollout_path='" +
+    target.replaceAll("'", "''") + "' WHERE id='" + other + "';");
+  move(continued);
+  assert.deepEqual(await warm(), { startedAt: (base + 8) * 1000 }, 'a new path drops the old TTFT');
+  assert.ok(fs.existsSync(file(other, old)));
+  move(file(other, old));
+  assert.deepEqual(await warm(), { ttftMs: 1220 }, 'an older indexed file wins over the recent filename');
   assert.deepEqual(await createActivityReader('invalid')(), {});
   const isolated = path.join(home, 'isolated');
   fs.mkdirSync(isolated);

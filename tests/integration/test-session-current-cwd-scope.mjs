@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-scope-')));
-const a = path.join(root, 'project-a'), b = path.join(root, 'project b');
+const a = path.join(root, 'project-a'), b = path.join(root, 'project | b');
 for (const dir of [a, b, 'home/.codex/sessions', 'tmux'].map(p => path.isAbsolute(p) ? p : path.join(root, p))) fs.mkdirSync(dir, { recursive: true });
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(TMUX|CODEX_|CMUX_|XDG_)/.test(key)));
 Object.assign(env, { HOME: path.join(root, 'home'), SHELL: '/bin/sh', TERM: 'xterm-256color', TMUX_TMPDIR: path.join(root, 'tmux'), HUD_SCOPE_REPO: repo });
@@ -52,6 +52,20 @@ try {
   assert.equal(select(b), `attach=${name}\ncontrol=${name}\nall=${name}`, 'all selectors share runtime cwd and namespace');
   const alias = path.join(root, 'alias'); fs.symlinkSync(b, alias);
   assert.equal(select(alias), select(b), 'directory aliases use canonical paths');
+  tmux('set-option', '-t', name, '@codex_hud_layout', 'native');
+  tmux('set-option', '-t', name, '@codex_hud_main_pane', main);
+  // A non-UTF-8 tmux client replaces control bytes in formatted rows.
+  // Retain both the detached-session and the list inventory in the C locale.
+  env.LC_ALL = 'C';
+  for (const renamed of ['test | name', 'codex-hud-renamed|one|two']) {
+    tmux('rename-session', '-t', main, renamed);
+    assert.equal(select(b), `attach=${renamed}\ncontrol=${renamed}\nall=${renamed}`);
+    const listed = execFileSync(path.join(repo, 'bin/codex-hud'), ['--list'], { cwd: b, env, encoding: 'utf8' });
+    assert.ok(listed.includes(renamed + '  ' + b + '  [detached]'), listed);
+    assert.ok(listed.includes('(newest here)'), listed);
+    assert.doesNotMatch(listed, /legacy split/);
+  }
+  tmux('rename-session', '-t', main, name);
   tmux('set-option', '-u', '-t', name, '@codex_hud_cwd');
   assert.match(select(a), new RegExp(`attach=${name}`), 'legacy sessions retain name fallback');
   assert.ok(!fs.existsSync(path.join(env.HOME, 'extra-lookup')),

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { control as controlObserver } from '../../dist/panel/endpoint.js';
 import { visualLength } from '../../dist/render/colors.js';
+import { historyKey, historyOption, recordVisit } from '../../dist/ui/session-history.js';
 import { recordTuiStart } from '../helpers/attached-wrapper.mjs';
 import { canonicalSessionMeta, taskStarted, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
 
@@ -199,6 +200,13 @@ setTimeout(() => process.exit(1), 90000).unref();
   await see('[Overview]', 'Esc/q close', '> [me]');
   click('[?]');
   await see('HUD help');
+  keys('i');
+  await see('HUD info', 'Target:', 'PanelFixture');
+  assert.doesNotMatch(screen(), /No selection|Target changed/);
+  keys('?');
+  await see('HUD help');
+  keys('Escape');
+  await see('HUD info', 'Target:', 'PanelFixture');
   keys('Escape');
   await see('[Overview]', '> [me]');
   click('[x]');
@@ -206,6 +214,37 @@ setTimeout(() => process.exit(1), 90000).unref();
 
   // A CLI request has exactly one destination until another client attaches.
   const session = inner('display-message', '-p', '#{session_name}');
+  // Two synthetic live destinations exercise real history selection and
+  // keyboard routing without navigating the attached client away from Codex.
+  const main = option('main_pane');
+  const { namespace } = snapshot('bound');
+  const clientKey = inner('list-clients', '-F', '#{client_pid}:#{client_created}');
+  const origin = historyKey(namespace, clientKey, { id, tmuxSession: session, tmuxPane: main, main });
+  const visits = ['first-visit', 'second-visit'].map(tmuxSession => {
+    const tmuxPane = inner('new-session', '-ds', tmuxSession, '-P', '-F', '#{pane_id}', 'exec sleep 90');
+    const binding = { namespace, tmuxSession, sessionId: tmuxSession, cwd: root };
+    inner('set-option', '-t', tmuxPane, '@codex_hud_pane', tmuxPane);
+    inner('set-option', '-t', tmuxPane, '@codex_hud_bound', Buffer.from(JSON.stringify(binding)).toString('base64'));
+    return { id: tmuxSession, tmuxSession, tmuxPane, main: tmuxPane, at: Date.now() };
+  });
+  inner('set-option', '-t', main, historyOption, recordVisit('', origin, session, visits[0], visits.slice(1)));
+  keys('C-b', 'S');
+  await see('[Current]');
+  keys('B');
+  await see('Recent sessions 1/2', 'first-visit', 'second-visit');
+  keys('j');
+  await see('Recent sessions 2/2', '> ' + visits[1].tmuxPane);
+  for (const [shortcut, heading] of [['?', 'HUD help'], ['i', 'HUD info']]) {
+    keys(shortcut);
+    await see(heading);
+    keys('Escape');
+    await see('Recent sessions 2/2', '> ' + visits[1].tmuxPane);
+  }
+  keys('q');
+  await see('MOCK draft queued');
+  for (const visit of visits) inner('kill-session', '-t', visit.tmuxSession);
+  inner('set-option', '-u', '-t', main, historyOption);
+  await expectDismissed();
   const commands = [
     [['--panel'], ['[Overview]', '> [me]']],
     [['--details', '--target', option('main_pane')], ['[Current]', 'PanelFixture']],

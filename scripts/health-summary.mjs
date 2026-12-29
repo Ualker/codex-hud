@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Read snapshots locally. Only the caller's aliases, build prefixes and
+// Only caller aliases, numeric versions, build prefixes, timestamps and
 // allowlisted counters can reach either output format.
 import { createReadStream, statSync } from 'node:fs';
+import { isVersion } from './build-identity.mjs';
 
 const maxInputMiB = 32;
 const usage = `node scripts/health-summary.mjs [--json] name=FILE [name=FILE ...]
@@ -51,6 +52,7 @@ function project(report, name) {
   const generatedAt = report.generatedAt ?? null;
   if (generatedAt !== null) check(typeof generatedAt === 'string' && new Date(generatedAt).toISOString() === generatedAt);
   const stats = shared ? report.sessions : report.summary;
+  const { version, buildVersion } = shared ? report : report.hud;
   const build = shared ? report.build : report.hud.buildId;
   check(build == null || (typeof build === 'string' && (shared ? /^[a-f0-9]{12}$/ : /^[a-f0-9]{64}$/).test(build)));
   const buildPending = shared ? report.buildPending : report.hud.buildPending;
@@ -73,6 +75,7 @@ function project(report, name) {
   }
   if (observers !== undefined) check(count(observers) <= fresh);
   return { name, generatedAt, build: build?.slice(0, 12) ?? null, buildPending, errorCount,
+    ...(isVersion(version) && { version }), ...(isVersion(buildVersion) && { buildVersion }),
     sessions: { total, fresh, observers: observers ?? null, bound, ready, bindingErrors,
       builds: builds(stats.builds, fresh), footers: footers == null ? null : footerCounts(footers, fresh) } };
 }
@@ -109,7 +112,9 @@ function format({ environments, buildConsistency, totals }) {
       ] : ['  Footer n/a']),
     ].join('\n');
   };
-  const rows = environments.map(row => group([row.name, row.build ?? 'unknown build',
+  const rows = environments.map(row => group([row.name,
+    row.version && row.version !== row.buildVersion && 'source v' + row.version,
+    row.buildVersion && 'HUD v' + row.buildVersion, row.build ?? 'unknown build',
     row.buildPending && 'build pending', row.generatedAt].filter(Boolean).join(' · '), row));
   const title = `Total · ${totals.environments} environments · build prefixes ${buildConsistency} (${totals.knownBuilds} known, ${totals.pendingBuilds} pending)`;
   if (rows.length > 1) rows.push(group(title, totals));

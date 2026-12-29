@@ -8,7 +8,7 @@ FAKE_BIN_DIR="$(mktemp -d)"
 TEST_HOME="$(mktemp -d)"
 LOG_DIR="$(mktemp -d)"
 ZDOTDIR_DIR="$TEST_HOME/zdotdir"
-FISH_CONFIG_DIR="$TEST_HOME/.config/fish"
+FISH_CONFIG_DIR="$TEST_HOME/alternate config | test/fish"
 FISH_CONFIG="$FISH_CONFIG_DIR/config.fish"
 MARKER="# codex-hud alias"
 FISH_BIN="$(command -v fish || true)"
@@ -89,7 +89,7 @@ cat > "$FAKE_BIN_DIR/npm" <<FAKE
 #!/usr/bin/env bash
 echo "npm \$*" >> "$LOG_DIR/npm.log"
 case "\$*" in
-  ci) mkdir -p node_modules; touch node_modules/.package-lock.json ;;
+  "ci --include=dev") mkdir -p node_modules; touch node_modules/.package-lock.json ;;
   "run build") mkdir -p dist; touch dist/index.js dist/namespace.js ;;
 esac
 exit 0
@@ -148,7 +148,7 @@ chmod +x "$FAKE_BIN_DIR/node" "$FAKE_BIN_DIR/npm" "$FAKE_BIN_DIR/codex" "$FAKE_B
 
 export PATH="$FAKE_BIN_DIR:$PATH"
 export HOME="$TEST_HOME"
-export XDG_CONFIG_HOME="$TEST_HOME/.config"
+export XDG_CONFIG_HOME="$(dirname "$FISH_CONFIG_DIR")"
 export ZDOTDIR="$ZDOTDIR_DIR"
 export SHELL="/bin/bash"
 
@@ -218,7 +218,29 @@ assert_fish_proxy_overrides() {
   fi
 }
 
-"$ROOT_DIR/bin/codex-hud-install" >"$LOG_DIR/install.log" 2>&1
+# Wrappers supply an implicit mode. Help or malformed arguments must never
+# enter the build, fetch, uninstall, or even create a shell/checkout lock.
+cp "$FISH_CONFIG" "$LOG_DIR/before.fish"
+for name in install sync upgrade uninstall; do
+  cmd="$ROOT_DIR/bin/codex-hud-$name"
+  for help in --help -h; do
+    out=$("$cmd" "$help")
+    [[ "$out" == *Usage:* ]] || exit 1
+  done
+  for bad in --unexpected --sync ""; do
+    if "$cmd" "$bad" >"$LOG_DIR/rejected" 2>&1; then
+      echo "accepted unexpected argument for $name: $bad" >&2
+      exit 1
+    fi
+  done
+done
+if "$ROOT_DIR/install.sh" --ensure-runtime --unknown >/dev/null 2>&1 ||
+   "$ROOT_DIR/uninstall.sh" --dry-run --unknown >/dev/null 2>&1; then exit 1; fi
+[[ ! -e "$ROOT_DIR/.cache" && ! -e "$HOME/.codex-hud-backup-aliases.lock" ]] || exit 1
+[[ ! -e "$LOG_DIR/npm.log" && ! -e "$LOG_DIR/git.log" && ! -e "$LOG_DIR/tmux.log" ]] || exit 1
+cmp "$FISH_CONFIG" "$LOG_DIR/before.fish"
+
+NODE_ENV=production "$ROOT_DIR/bin/codex-hud-install" >"$LOG_DIR/install.log" 2>&1
 assert_fish_proxy_overrides
 
 for file in "$HOME/.bashrc" "$HOME/.bash_profile" "$ZDOTDIR/.zshrc" "$FISH_CONFIG"; do
@@ -281,7 +303,28 @@ if ! grep -q '^git status --short --untracked-files=no$' "$LOG_DIR/git.log"; the
   exit 1
 fi
 
-"$ROOT_DIR/bin/codex-hud-uninstall" >"$LOG_DIR/uninstall.log" 2>&1
+# The shell that uninstalls need not inherit the original RC locations.
+metadata="$HOME/.codex-hud-backup-aliases.paths"
+[[ -f "$metadata" ]]
+cp "$metadata" "$LOG_DIR/paths"
+cp "$HOME/.bashrc" "$LOG_DIR/active.bashrc"
+rm "$HOME/.codex-hud-backup-aliases.lock"
+mkdir "$LOG_DIR/readonly"
+for command in mktemp touch mkdir rm mv cp chmod; do
+  printf '#!/bin/sh\necho %s >> "%s"\nexit 98\n' "$command" "$LOG_DIR/writes" > "$LOG_DIR/readonly/$command"
+  chmod +x "$LOG_DIR/readonly/$command"
+done
+preview=$(env -u ZDOTDIR -u XDG_CONFIG_HOME PATH="$LOG_DIR/readonly:$PATH" \
+  "$ROOT_DIR/bin/codex-hud-uninstall" --dry-run)
+[[ "$preview" == *"No changes made"* && "$preview" == *"$FISH_CONFIG"* && "$preview" == *"dotfiles/zshrc"* ]] || exit 1
+[[ ! -e "$LOG_DIR/writes" && ! -e "$HOME/.codex-hud-backup-aliases.lock" ]] || exit 1
+cmp "$metadata" "$LOG_DIR/paths"
+cmp "$HOME/.bashrc" "$LOG_DIR/active.bashrc"
+cmp "$FISH_CONFIG" "$TEST_HOME/installed.fish"
+cmp "$ZDOTDIR/.zshrc" "$LOG_DIR/.zshrc.installed"
+env -u ZDOTDIR -u XDG_CONFIG_HOME "$ROOT_DIR/bin/codex-hud-uninstall" >"$LOG_DIR/uninstall.log" 2>&1
+[[ ! -e "$metadata" ]] || exit 1
+if grep -q 'source ' "$LOG_DIR/uninstall.log"; then exit 1; fi
 
 for file in "$HOME/.bashrc" "$HOME/.bash_profile" "$ZDOTDIR/.zshrc" "$FISH_CONFIG"; do
   assert_alias_absent "$file" "codex-hud"

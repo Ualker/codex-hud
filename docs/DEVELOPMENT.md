@@ -1,5 +1,27 @@
 # Development / 开发与验证
 
+[Codex HUD v2.0.0](../CHANGELOG.md)
+
+## Release versions / 版本管理
+
+`package.json` is the source of the stable HUD release number (`X.Y.Z`). Put release notes under `Unreleased / 待发布` in [CHANGELOG.md](../CHANGELOG.md). Run **one** of the following commands in the repository root. The command moves those notes under a new release heading and updates both npm manifests and the version links in every current guide. It leaves Git, builds and running sessions untouched.
+
+HUD 版本以 `package.json` 为准，使用稳定版本号 `X.Y.Z`。先把变更写进 [更新记录](../CHANGELOG.md) 的 `Unreleased / 待发布`，然后按改动类型选择一条命令。脚本将待发布内容归入新版本，同步包清单、锁文件、四种语言的 README 和现役指南。它不会提交、打标签、构建或重载。历史记录及 Codex CLI、Node.js、tmux、协议版本保持原样。
+
+New translations and Markdown guides directly under `doc/` and `docs/` inherit this check. Copy the version link from a sibling guide. The historical log in `docs/PROGRESS.md` and archived issues are excluded.
+
+新增 README 译本或在 `doc/`、`docs/` 下新增一级 Markdown 指南时，沿用同目录指南开头的版本链接，后续升版会自动同步。历史日志 `docs/PROGRESS.md` 和旧问题归档不参与升版。
+
+| Command / 命令 | Change / 适用范围 |
+| --- | --- |
+| `npm run bump -- patch` | Compatible fix / 兼容性修复 |
+| `npm run bump -- minor` | Compatible feature / 向后兼容的新功能 |
+| `npm run bump -- major` | Breaking change / 不兼容的改动 |
+
+Run `npm run version:check` and the tests below before publishing. Release tags use `vX.Y.Z`. To check a proposed tag locally, pass it after `npm run version:check --`. CI validates the package, lockfile and guides on code changes. On pushes of `v*` tags it also verifies the exact tag name. This check never publishes an update. Keep checking the build fingerprint when deciding which running HUDs to reload.
+
+发布前运行 `npm run version:check` 和下方测试。Git 标签统一用 `vX.Y.Z`，可在 `npm run version:check --` 后附上候选标签校验。CI 检查清单、锁文件和文档，推送 `v*` 标签时还会比对完整标签名。校验不会发布版本。升级仍跟随当前跟踪分支，是否重载依据实际构建指纹判断。
+
 ## Test the checkout / 验证源码
 
 Use Node.js 20.19.0 or later, npm, tmux and Git. The integration suite also exercises the optional child CPU sampler with Python 3. Install `sqlite3` when Node cannot load `node:sqlite`. CI covers Linux on 20.19.0, 22.5.0, 22, 24 and 26, and macOS on 22, 24 and 26.
@@ -20,9 +42,9 @@ With Codex 0.180 installed, also run `npm run test:e2e:resume`. See [real CLI co
 
 如果此工作树是正在使用的安装，测试会改动它的 `dist`。建议在单独副本中验证，分别设置 `HOME`、`TMPDIR`、`TMUX_TMPDIR` 和 XDG 目录，并清除继承的 `TMUX`、`TMUX_PANE`、`CODEX_HOME`、`CODEX_SESSIONS_PATH`。并行对比两个版本时用独立的依赖目录和 tmux 服务。macOS 的 Unix socket 路径有长度限制，临时目录名应简短。
 
-The CI job summary records test filenames, elapsed seconds, exit status and a separate group for timing-sensitive cases. Reload preflight failures add pane dimensions, liveness and identity comparisons. The matrix report distinguishes jobs with no recorded steps from setup and test failures. The Linux Node 24 job compares the current build with the first parent when their dependency locks match. Timing deltas are informational.
+The CI job summary records test filenames, elapsed seconds, exit status and a separate group for timing-sensitive cases. Reload preflight failures add pane dimensions, liveness and identity comparisons. The matrix report distinguishes jobs with no recorded steps from setup and test failures. The Linux Node 24 job compares the current build with the first parent when their locked dependencies match, including HUD version changes. Timing deltas are informational.
 
-CI 按文件记录耗时、退出码和时序敏感分组。重载预检失败时，保留窗格尺寸、存活状态和进程是否一致，不写入命令或会话名。矩阵摘要区分无步骤、准备失败和测试阶段失败。Linux Node 24 在依赖锁文件一致时对比首个父提交，计时差异仅供观察。
+CI 按文件记录耗时、退出码和时序敏感分组。重载预检失败时，保留窗格尺寸、存活状态和进程是否一致，不写入命令或会话名。矩阵摘要区分无步骤、准备失败和测试阶段失败。Linux Node 24 在锁定的依赖一致时对比首个父提交，只修改 HUD 版本号仍可对比，计时差异仅供观察。
 
 ## Regression coverage / 回归场景
 

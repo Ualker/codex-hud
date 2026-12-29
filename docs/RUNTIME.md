@@ -1,5 +1,7 @@
 # Runtime and recovery / 运行与恢复
 
+[Codex HUD v2.0.0](../CHANGELOG.md)
+
 The native footer receives Codex status line snapshots for the displayed thread. `rollout-discovery.ts` finds canonical files and metadata, `session-finder.ts` resolves ownership, and the observer reads JSONL for panel activity. SQLite supplies discovery and binding evidence. Directory-scoped commands share `session_matches_current_directory`.
 
 JSONL revision checks read a bounded header and the previous append boundary, including same-inode growing rewrites and same-size rewrites with unchanged timestamps. Unchanged files read at most 1 KiB of guard bytes; append checks read at most 1.5 KiB. Consumed token/quota numbers must be finite and non-negative; malformed records preserve the last valid state and are counted.
@@ -33,7 +35,9 @@ The TUI connect line must match within one second of the first daemon request, a
 
 When native thread writer locks are enabled, a missing lock rules out a retired thread even if SQLite still has its original resume. If both SQLite and the shared ledger have lost the newer selection, the HUD waits for fresh evidence. A lock alone cannot identify a pane.
 
-Press `i` to inspect the binding, last check, pane, TUI and connection. In `runtime.binding.reliability`, `verified` means direct evidence, `inferred` means indirect evidence and `pending` means unresolved, catching up or a failed query. See `waitingReason` and `error` for context. On macOS and Linux, strict diagnostics compare available process start times and check the reported daemon. A stale ready flag cannot override an explicit wait for ownership. A renderer catching up on connection history may keep showing the last known thread. Strict diagnostics report `binding-pending` until it is verified again.
+Press `i` to inspect the binding, last check, pane, TUI and connection. In `runtime.binding.reliability`, `verified` means direct evidence, `inferred` means indirect evidence and `pending` means unresolved, catching up or a failed query. See `waitingReason` and `error` for context. On macOS and Linux, strict diagnostics compare available process start times and check the reported daemon. A stale ready flag cannot override an explicit wait for ownership. A renderer catching up on connection history may keep showing the last known thread. Strict diagnostics report `binding-pending` until it is verified again. If the log query fails, the panel waits for verification. Losing an existing rollout invalidates the binding until a matching file is found again. An empty, newly verified prompt can still wait for its first file.
+
+A standalone footer checks its file path on index changes and every 30 seconds. If several windows share one daemon thread, an ambiguous feed cannot identify the foreground window. After a switch the panel can check the live inventory every four seconds, then verify the TUI, thread and screen again. When quota, pane or Git scans overlap, a late result cannot replace a more recent sample. Quota freshness starts when the scan begins. Detail writers and lock owners keep a file descriptor open through handoff, so rapid reuse of an inode cannot give a retired process ownership of the new file.
 
 An explicit sessions directory outside the default tree limits discovery and binding to its real path. A symlink to the default tree retains the normal archive lookup. Agent metadata and parent links in any available state database keep child threads out of root selection. A file rotation or thread ID mismatch invalidates the parser snapshot. SQLite cursor checks compare a bounded set of historical rows to recognize an in-place restore. An edit confined to unsampled rows can escape detection.
 
@@ -59,9 +63,11 @@ A named exhaustion can be cleared only by its own reset or updated evidence. An 
 
 The bound rollout drains complete backlog batches with an event-loop yield between batches. Partial records wait for more bytes. Pending forks keep their parent and child cursors and track turn IDs for the lifetime of the tracked thread. Both `task_started` and `turn_started` open a turn. A yielded script stays active while polling its cell. Nested MCP `isError` results count as failures. A non-null turn error with an unknown shape prevents success notifications. Tagged progress cannot reopen a finished turn. Tool acknowledgements update the matching call ID in place. Plan proposals wait for successful completion, including a yielded cell, or an authoritative plan update.
 
-An agent keeps its original spawn time for file discovery across archive moves. Each turn has its own elapsed timer. A damaged fork source uses bounded retries while its revision is unchanged. A new revision triggers a new read.
+An agent keeps its original spawn time for file discovery across archive moves. Each turn has its own elapsed timer. A provisional start expires after two minutes or a matching parent completion or interruption. A child’s local turn and its live descendants take precedence. Inactive and expired children keep their file watches with a five-second fallback. Until a replacement root has its first complete record, the previous tree is withdrawn. A new child file can wait for its first complete header without a tracking error. A damaged fork source uses bounded retries while its revision is unchanged. A new revision triggers a new read.
 
-Each quota window keeps its own observation time, reset and trend. A credits-only update cannot make an older window look new. Match by pool and duration even if a window moves between slots. The summary uses the newest live window. Details show each live window’s age, also available in `runtime.quota.windows` as `minutes` and `observedAtMs`. When a named pool has only one window, discovery can continue through the eight-day lookback in batches, reusing cached tails for unchanged files.
+Each quota window keeps its own observation time, reset and trend. A credits-only update cannot make an older window look new. Match by pool and duration even if a window moves between slots. The summary uses the newest live window. Details show each live window’s age, also available in `runtime.quota.windows` as `minutes` and `observedAtMs`. When a named pool lacks a window or an explicit spending decision, the search can continue in batches through eight days of logs. An unscoped search checks up to 24 eligible files.
+
+Each file keeps up to four independent pool cursors, advancing only past complete lines. Tool output preserves earlier observations and their timestamps. A cold read normally covers the last 256 KiB. For the six newest files and active files, an empty page or a cut line occupying at least half the page allows one more 256 KiB read. A first reading buried deeper can remain unknown until a new event arrives.
 
 ### Operations and diagnostics
 
@@ -71,13 +77,13 @@ The tmux prefix followed by H or S opens the lightweight client on the requestin
 
 `--reload --all-dirs` scopes work to this checkout, Codex data namespace and tmux server. It restores the saved working directory, Node, PATH and observer settings. Targeted and same-directory reloads use the caller's Node and PATH, retaining each window's omitted display settings and polling interval. `--dry-run` reports preflight state without changing the build or running processes. `--outdated` requires a proven build difference. A cross-directory sweep skips old split sessions and foreign installations. A failed native target still makes the batch fail after trying the remaining sessions. `--reload-native` separately verifies the shared MCP provider per thread. See [configuration](CONFIGURATION.md) for updates and session recovery.
 
-`npm run build` records input and output fingerprints in `dist/.codex-hud-build.json`. Keep this file when moving `dist`. Startup checks the source, configuration, package files and emitted artifacts. Fast-forwarding a staged upgrade can change file timestamps without invalidating its build. `--list`, `--reload`, `--doctor` and the update reminder compare runtime code and the dependency lock. Identical code with different timestamps or declaration files does not require a reload.
+`npm run build` validates the package and lockfile versions and records `hudVersion` and the input and output fingerprints in `dist/.codex-hud-build.json`. Its `version` field describes the manifest schema. Keep this file when moving `dist`. The observer and MCP provider capture their release at startup. On launch a version-only change can reuse installed dependencies after verifying the lock, installed packages and imports. Any change in the locked dependency graph still requires installation. `--list`, `--reload`, `--doctor` and the update reminder compare runtime code and the dependency lock. Identical code with different timestamps or declaration files does not require a reload.
 
 The first completed binding check publishes diagnostics promptly, followed by a ten-second interval or twenty seconds in deep idle. `--doctor --json` reports `diagnosticsAgeMs` and `diagnosticsStatus`. A report older than 30 seconds is stale. For new renderers the pane PID must match the renderer or its supervisor. A missing, dead, replaced or unverified owner cannot certify a fresh HUD.
 
 `hud.provider.registration` compares the local user file with the expected shared registration. Possible values are `current`, `update-needed`, `different`, `missing`, `unreadable` and `unknown`. The check is passive, so `hud.provider.running` is `not-probed`. Compare each pane’s `footer.requestBuild` and observer `buildStatus` separately. Only a live activation probes the provider resource.
 
-In JSON, `hud.buildPending` reports whether the source needs a build. `hud.buildId` identifies the installed code, even while source edits are pending. The `summary` aggregates fresh snapshots. Each pane has a `buildStatus`. Runtime fields include `binding.lastChange` (time and evidence source), `cadence.idleReason`, `resources` (RSS, SQLite worker and subscription counts), `probes.psTable`, `probes.psStart` and native `sqlite.slowQueries` categories. `probes.ps` already includes both ps subtypes. The first snapshot and attention changes publish outside the periodic interval.
+In JSON, `hud.version` identifies the source release, `hud.buildVersion` the installed release, and `panes[].runtime.build.version` the observer at startup. `hud.buildPending` reports whether the source needs a build. `hud.buildId` identifies the installed code, even while source edits are pending. The `summary` aggregates fresh snapshots. Each pane has a `buildStatus`. Runtime fields include `binding.lastChange` (time and evidence source), `cadence.idleReason`, `resources` (RSS, SQLite worker and subscription counts), `probes.psTable`, `probes.psStart` and native `sqlite.slowQueries` categories. `probes.ps` already includes both ps subtypes. The first snapshot and attention changes publish outside the periodic interval.
 
 `panes[].footer` identifies the launch type, provider, visible footer and age of the most recent real request. After 30 seconds the current request expires. `lastSeenBuild` retains the earlier comparison, while `requestBuild` and `requestFresh` describe the current frame. Strict mode flags a recognized default, failed or recently outdated footer. A menu or draft can leave visibility unknown. `--share` exports aggregate counts. `--watch` skips screen captures.
 
@@ -95,7 +101,7 @@ Single view reads a short `@codex_hud_attention` signal on the same tmux call th
 
 Clicking the `[me]` row or pressing `Enter` on it opens single view in the same HUD. For another session in cmux 2, the target tmux client must match the terminal ID recorded on attach. The HUD focuses its only live tab. A missing or ambiguous match leaves both clients in place.
 
-`b` returns to the previous live session. `B` shows the client’s recent destinations (up to eight, less than 24 hours old). A confirmed search keeps its session and pane identity. Navigation verifies the source client and destination before switching. If a pane disappears, choose again. `z` is temporary and clears on entering overview or restarting the renderer.
+`b` returns to the previous live session. `B` shows the client’s recent destinations (up to eight, less than 24 hours old). Search keeps the previewed target across refreshes. If it changes or disappears, select again before jumping. Help and inspection preserve the previous page and history selection. Navigation verifies the source client and destination before switching. If a pane disappears, choose again. `z` is temporary and clears on entering overview or restarting the renderer.
 
 In a managed popup `f` toggles the list of other live HUDs needing attention. Dismiss it to restore the normal search, selection and filter. In Overview, `n/N` also see log-only issues. The older standalone overview uses `f` for all issues. `u` filters unread rows, `m` toggles a mark and `n/N` cycle through actionable rows within the current filter and search. The receipt limit applies after merging previous records. Manual marks and unread completions take priority over working and read rows.
 
@@ -190,7 +196,9 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 启用原生线程写锁时，即使 SQLite 还保留旧的恢复请求，HUD 也会排除已释放写锁的会话。如果 SQLite 和共享记录都丢失了后续切换信息，HUD 会等待新的证据。写锁本身不能确定会话属于哪个窗格。
 
-用 `i` 查看绑定、上次检查、窗格、TUI 和连接。诊断中的 `runtime.binding.reliability` 分为直接证据 `verified`、间接证据 `inferred` 和待确认 `pending`。追赶历史或查询失败时，可结合 `waitingReason` 和 `error` 定位原因。macOS 和 Linux 的严格诊断会核对可用的进程启动时间和已上报的 daemon。明确等待归属时，旧的就绪标记无法通过验收。追赶连接历史时可以继续显示上次确认的线程，严格诊断会报告 `binding-pending`，直到再次核实。
+用 `i` 查看绑定、上次检查、窗格、TUI 和连接。诊断中的 `runtime.binding.reliability` 分为直接证据 `verified`、间接证据 `inferred` 和待确认 `pending`。追赶历史或查询失败时，可结合 `waitingReason` 和 `error` 定位原因。macOS 和 Linux 的严格诊断会核对可用的进程启动时间和已上报的 daemon。明确等待归属时，旧的就绪标记无法通过验收。追赶连接历史时可以继续显示上次确认的线程，严格诊断会报告 `binding-pending`，直到再次核实。日志查询失败时，面板等待重新确认。曾经存在的会话文件消失后会撤销验证，直到再次找到匹配的文件。刚核验过的新会话仍可等待首次落盘。
+
+独立底栏在索引变化时重新定位日志，另有 30 秒兜底复查。多个窗口共享同一个 daemon 线程时，共享活动无法唯一指向某个窗口。切换后面板最多每 4 秒查一次在线窗格，再核对 TUI、线程和屏幕。额度、窗格或 Git 采集重叠时，按采样开始时间判断新旧，慢请求不能冲掉更新的结果。额度缓存从扫描开始计时。详情文件和锁在交接期间保留已打开的文件描述符，避免系统快速复用文件编号时，旧进程误删新文件。
 
 显式指定独立的 sessions 目录后，候选文件的真实路径必须在该目录内。指向默认目录的符号链接仍可使用默认归档。日志元数据或任一可用 state 库确认的子代理都不会接管主会话。日志轮换或线程 ID 不符时，解析器会丢弃旧快照。SQLite 游标通过有限的历史行抽样识别原地恢复，仅修改未采样行时可能无法检出。
 
@@ -218,9 +226,11 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 主会话对完整的积压记录连续分批读取，每批之间让出事件循环，末尾不完整的记录等后续写入。尚未开始新回合的 fork 会保留父子日志游标。跟踪中的线程保留其回合 ID 集合。`task_started` 和 `turn_started` 都能开启新回合。脚本让出执行后，轮询 cell 时仍标为进行中。嵌套的 MCP `isError` 也计入失败。即使无法提取错误摘要，非空的回合错误也会阻止成功通知。带回合 ID 的迟到进度无法重启已结束的回合。工具确认按调用 ID 更新，计划在工具成功返回或收到权威更新后生效，脚本让出执行时继续等相应 cell 的结果。
 
-子代理归档移动后按原始创建时间查找文件，耗时按本轮开始时间计算。fork 来源日志损坏后，在文件版本不变时逐步延长重试间隔，检测到文件修复后立即重读。
+子代理归档移动后按原始创建时间查找文件，耗时按本轮开始时间计算。等待首次启动最多两分钟，父级确认完成或中断时可提前结束等待。子代理自己的回合和活跃后代仍以各自记录为准。空闲或超时隐藏后保留文件监听，每五秒复查，文件有变化时立即唤醒。根日志重写时先撤下旧树，首行完整提交后再核验。新建的子代理文件首行尚未写完时，继续等待，不报跟踪失败。fork 来源日志损坏后，在文件版本不变时逐步延长重试间隔，检测到文件修复后立即重读。
 
-各额度窗口独立保留观测时间、重置时间和趋势。只更新 credits 不会刷新旧窗口的时间。同池窗口按时长匹配，交换位置时仍保留各自的告警和重置时间。摘要采用有效窗口的最新观测时间，详情逐个显示数据年龄。诊断的 `runtime.quota.windows` 列出各窗口的 `minutes` 和 `observedAtMs`。指定额度池缺少其中一个窗口时，采集器可在最近 8 天的候选日志中分批补查，未变化的文件复用尾部缓存。
+各额度窗口独立保留观测时间、重置时间和趋势。只更新 credits 不会刷新旧窗口的时间。同池窗口按时长匹配，交换位置时仍保留各自的告警和重置时间。摘要采用有效窗口的最新观测时间，详情逐个显示数据年龄。诊断的 `runtime.quota.windows` 列出各窗口的 `minutes` 和 `observedAtMs`。指定额度池缺少窗口或明确的支出控制状态时，采集器可在最近 8 天的候选日志中分批补查。未指定池时最多检查 24 份符合条件的文件。
+
+每份文件最多为四个额度池分别缓存读取位置，只推进到完整行的末尾。追加工具输出会保留先前的读数和原始时间。首次读取通常检查末尾 256 KiB。最新六份文件和活跃文件如果没有完整记录，或首行截断片段占了至少半页，最多再向前读取 256 KiB。更早且从未被读到的额度可能要等下一次更新才会显示。
 
 ### 操作与诊断
 
@@ -230,13 +240,13 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 `--reload --all-dirs` 限定在当前安装、Codex 数据范围和 tmux 服务，沿用各自保存的目录、Node、PATH 和观察进程设置。定向和同目录重载使用调用方的 Node、PATH，保留各窗口未显式覆盖的显示偏好和轮询间隔。`--dry-run` 预检时不构建、不替换进程。`--outdated` 只处理确认过期的构建。跨目录批量重载跳过旧分屏和其他安装，单项失败仍会继续尝试剩余目标并最终返回失败。`--reload-native` 独立核验共享底栏服务，逐个检查线程的构建。升级和会话恢复方式见[配置](CONFIGURATION.md)。
 
-`npm run build` 把输入和产物指纹写入 `dist/.codex-hud-build.json`。复制 `dist` 时要包含此文件。启动时核对源码、配置、包清单、锁文件和实际产物，暂存升级快进后即使源码时间变新也能直接复用。`--list`、`--reload`、`--doctor` 和更新提醒都按运行代码及依赖锁文件判断版本。只有时间或类型声明变化时，无需重载。
+`npm run build` 核对包清单和锁文件的版本，把 `hudVersion`、输入和产物指纹写入 `dist/.codex-hud-build.json`。其中 `version` 表示清单格式版本。复制 `dist` 时要包含此文件。观察进程和 MCP 底栏服务保留启动时的版本。仅升版时，启动器核实锁文件中除项目版本外的全部内容、已安装的包和运行依赖能否加载后，可复用原依赖。锁定的依赖发生变化时仍会重新安装。`--list`、`--reload`、`--doctor` 和更新提醒都按运行代码及依赖锁文件判断是否有更新。只有时间或类型声明变化时，无需重载。
 
 首次完成绑定检查后会立即补发诊断，之后通常约 10 秒发布一次，深度空闲时约 20 秒一次。`--doctor --json` 用 `diagnosticsAgeMs` 和 `diagnosticsStatus` 表示诊断时间与状态。超过 30 秒的样本视为过期。新版渲染器还会核对 pane 的 PID 是否与渲染器或其父进程相符，避免把替换前的记录当作当前状态。
 
 `hud.provider.registration` 比较用户配置文件与当前安装的共享注册，区分一致（`current`）、待更新（`update-needed`）、其他配置（`different`）、缺失、无法读取和未知。被动检查不会启动服务，`hud.provider.running` 为 `not-probed`。可分别查看每个窗格的最近底栏请求 `footer.requestBuild` 和观察进程 `buildStatus`。实际重载时才探测服务。
 
-`hud.buildPending` 表示源码是否待构建，`hud.buildId` 标识磁盘上现有的运行代码。`summary` 只汇总有效期内且归属可信的诊断，`buildStatus` 标识各 pane 的构建状态。运行时新增 `binding.lastChange`（时间与绑定依据）、`cadence.idleReason`、`resources`（RSS、SQLite Worker、订阅目标数量）、`probes.psTable`、`probes.psStart` 和原生 `sqlite.slowQueries` 分类计数。`probes.ps` 已包含两类子计数，不应重复相加。首次检查和待处理状态改变时会提前发布。
+`hud.version` 对应源码版本，`hud.buildVersion` 对应磁盘构建版本，`panes[].runtime.build.version` 对应观察进程启动时的版本。`hud.buildPending` 表示源码是否待构建，`hud.buildId` 标识磁盘上现有的运行代码。`summary` 只汇总有效期内且归属可信的诊断，`buildStatus` 标识各 pane 的构建状态。运行时新增 `binding.lastChange`（时间与绑定依据）、`cadence.idleReason`、`resources`（RSS、SQLite Worker、订阅目标数量）、`probes.psTable`、`probes.psStart` 和原生 `sqlite.slowQueries` 分类计数。`probes.ps` 已包含两类子计数，不应重复相加。首次检查和待处理状态改变时会提前发布。
 
 `panes[].footer` 分别报告启动方式、底栏服务、实际可见样式和最近真实请求时间。请求满 30 秒后过期。`lastSeenBuild` 保留上次构建比对结果，`requestBuild` 和 `requestFresh` 单独表示当前请求状态。严格模式报告已识别的默认底栏、显示失败和近期过期构建，菜单或草稿状态下可能无法判断。`--share` 只汇总计数，`--watch` 不抓取屏幕。
 
@@ -254,7 +264,7 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 点击 `[当前]` 所在行或选中后按 `Enter`，当前 HUD 就会打开单会话页。在 cmux 2 中打开其他会话时，HUD 先核对目标 tmux 客户端与连接时记录的终端标识。只有目标终端正在运行且能确定唯一标签时才切换到该标签。匹配失败时，两个客户端均保持原来的连接。
 
-`b` 返回上一在线会话，`B` 列出本客户端最近 24 小时内访问的在线目标，最多 8 条。搜索确认后保留目标会话和窗格身份，跳转前核对来源客户端和目标，失效时要求重新选择。`z` 专注状态不写入偏好，进入总览或重载后自动清除。
+`b` 返回上一在线会话，`B` 列出本客户端最近 24 小时内访问的在线目标，最多 8 条。搜索期间刷新会保留预览目标，跳转前核对来源客户端和目标，目标变化或消失时要求重新选择。退出帮助和检查页会恢复原页码与历史选项。`z` 专注状态不写入偏好，进入总览或重载后自动清除。
 
 在托管面板按 `f` 临时查看其他需要处理的在线 HUD，退出后恢复普通总览的搜索、选中项和筛选。总览中的 `n/N` 也会检查只有日志的待办。旧独立总览的 `f` 显示全部待办。`u` 只看未读，`m` 切换读状态，`n/N` 在当前搜索和筛选范围内循环选择下一项或上一项待处理会话。先合并历史回执再限制数量，优先保留手动标记和新完成的未读项。
 

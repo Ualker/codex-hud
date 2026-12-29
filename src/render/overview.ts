@@ -1,6 +1,6 @@
 /** Overview rows, column budgets and selection visibility. */
 import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
-import { needsAttention, resolveOverviewSelection } from '../ui/state.js';
+import { needsAttention, overviewStatus, resolveOverviewSelection } from '../ui/state.js';
 import { isChinese, settingWord, text } from './locale.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
 import { colors, theme, terminalStyle, contextBar, padEnd, HAS_SELECTION_BACKGROUND,
@@ -12,9 +12,8 @@ import { hudDetailsExpanded } from './detail-level.js';
 import { compactSessionTitle, fitOverviewTitles, fitSessionTitle, projectLabels } from './session-title.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
-import { attentionKind } from '../utils/detector-phases.js';
 import { attentionLabels } from './lines/peer-summary.js';
-import { canUseTurn, fleetLabels, phaseLabel } from './overview-status.js';
+import { fleetLabels, phaseLabel } from './overview-status.js';
 import { fitNotice, renderBuildNotice } from './viewport.js';
 
 // Keep only positions and identity. A re-ordered scan must never revive an
@@ -102,10 +101,12 @@ function overviewHeading(
   if (filter === 'attention') {
     const queue = { approvals: 0, questions: 0, issues: 0 };
     for (const row of sessions) {
-      const kind = attentionKind(row.turnActivity?.phase, row.pendingQuestionCount, row.unavailable);
+      const kind = overviewStatus(row).attention;
       if (kind) queue[kind]++;
     }
     for (const label of attentionLabels(queue)) append(label);
+    const checking = all.filter(row => overviewStatus(row).phase === 'updating').length;
+    if (checking && sessions.length) append(text(`${checking} checking`, `${checking} 项核对中`), theme.info);
     if (!panel) append(text('n/N next/prev', 'n/N 下个/上个'));
   }
   if (panel && filter === 'all' && sessions.length > 1) {
@@ -211,22 +212,25 @@ function rowTitle(row: SessionOverviewItem): string {
 }
 
 /** A short pane must identify the selected target even when warnings also need the row. */
-function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[], selected = true,
-  protectFirst = false): string {
-  const title = rowTitle(session) || overviewAddress(session);
+function compactSelectedRow(session: SessionOverviewItem, width: number, details: string[], selected: boolean,
+  protectFirst: boolean, self: boolean): string {
   const room = Math.max(0, width - 2);
   const pane = paneAddress(session);
-  const address = pane && title !== pane && room >= pane.length + 10 ? ' ' + pane : '';
-  const available = room - address.length;
-  const urgent = protectFirst || (canUseTurn(session) && needsAttention(session));
+  const title = rowTitle(session) || (pane ? '' : overviewAddress(session));
+  const address = pane ? ' ' + pane : '';
+  const urgent = protectFirst || needsAttention(session);
   const first = urgent ? visualLength(details[0] ?? '') : 0;
-  // When only a clipped title fragment would fit, let the complete pane
-  // stand for the task instead of clipping the pending question count too.
-  const spare = room - pane.length - 1 - first;
-  if (pane && first && spare >= 0 && spare < 4) {
-    const row = (selected ? '> ' : '  ') + details[0] + colors.dim(' ' + pane);
+  // At 19 physical columns a tmux popup has just 15 cells. An exact pane
+  // and a current marker are more useful than two identical title fragments.
+  const identity = self ? [text('[me] ', '[当前] '), text('me ', '我 '), '@ ', '@']
+    .find(label => visualLength(label) + first + address.length <= room) ?? (room > address.length ? '@' : '') : '';
+  const available = Math.max(0, room - address.length - visualLength(identity));
+  const finish = (body: string) => {
+    const suffix = room === pane.length ? pane : address;
+    const row = truncateAnsi((selected ? '> ' : '  ') + theme.info(identity) + body + colors.dim(suffix), width);
     return selected ? theme.selection(row) : row;
-  }
+  };
+  if (pane && (!title || available - first < 5)) return finish(truncateAnsi(details[0] ?? '', available));
   const detailSpace = Math.min(first, Math.max(0, available - 4));
   const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(available / 2), Math.max(0, available - detailSpace - 2));
   const budget = available - minimumTitle - 2;
@@ -237,8 +241,7 @@ function compactSelectedRow(session: SessionOverviewItem, width: number, details
     else if (!tail) tail = truncateAnsi(detail, budget);
   }
   const name = fitSessionTitle(title, available - (tail ? visualLength(tail) + 2 : 0));
-  const row = truncateAnsi(`${selected ? '> ' : '  '}${colors.bold(name)}${tail ? '  ' + tail : ''}${colors.dim(address)}`, width);
-  return selected ? theme.selection(row) : row;
+  return finish(colors.bold(name) + (tail ? '  ' + tail : ''));
 }
 
 export function renderOverviewLayout(
@@ -280,8 +283,11 @@ export function renderOverviewLayout(
   }, width) ?? (data.bindingInfo?.waitingReason && !data.codexExited
     ? theme.warning(truncate(text('? This HUD · confirming session ownership · i info', '? 当前 HUD · 核对会话归属中 · i 详情'), width)) : null);
   if (!allSessions.length) {
-    const summary = showFilters ? overviewHeading(data, [], 0, summaryWidth, compactColumns, panel).line : null;
+    const checking = filter === 'attention' && !data.overviewSearch
+      ? sessions.filter(row => overviewStatus(row).phase === 'updating').length : 0;
+    const summary = showFilters && !checking ? overviewHeading(data, [], 0, summaryWidth, compactColumns, panel).line : null;
     const message = !scanned ? text('Looking for sessions…', '正在查找会话…')
+      : checking ? text(`Checking ${checking} for pending items…`, `正在核对 ${checking} 个会话的待办…`)
       : data.overviewPeersOnly && !sessions.length ? (healthLine ? null : panel ? text('No live peers need attention · f overview', '其他在线会话暂无待办 · f 总览') : text('No live peers need attention · Esc return', '暂无待处理的在线会话 · Esc 返回'))
       : !sessions.length ? (healthLine ? null : text('No active sessions', '暂无活跃会话'))
       : data.overviewSearch ? text('No matching sessions · Esc clear', '无匹配会话 · Esc 清除')
@@ -380,20 +386,20 @@ export function renderOverviewLayout(
     const feedback = !separateBanner && notice;
     if (selected) {
       const phase = phaseLabel(selected, width);
-      const urgent = canUseTurn(selected) && needsAttention(selected);
+      const { attention, questions: count, turn } = overviewStatus(selected);
+      const urgent = Boolean(attention && (turn || count));
       const budget = Math.max(1, rowWidth - 6 - (selected.tmuxPane ? selected.tmuxPane.length + 1 : 0));
       const position = allSessions.length > 1 ? colors.dim(`${allSessions.indexOf(selected) + 1}/${allSessions.length}`) : '';
       if (includeQuota) {
         // Leave space for feedback if the complete set of actions still fits.
-        const signals = urgent ? { ...selected, rateLimits: data.rateLimits } : { rateLimits: data.rateLimits };
+        const signals = { turnActivity: turn, pendingQuestionCount: count, rateLimits: data.rateLimits };
         const space = budget - (feedback ? visualLength(feedback) + 1 : 0);
         const brief = space > 0 ? renderCompactAlerts(signals, space, now) : null;
         const status = brief && !brief.includes('…') ? brief : renderCompactAlerts(signals, budget, now);
         if (status) details.push(status);
       } else if (urgent) {
-        const count = selected.pendingQuestionCount;
         // Keep approval and pending questions together as a single cell.
-        const approval = selected.turnActivity?.phase === 'awaiting-approval';
+        const approval = attention === 'approvals';
         const shortPhase = approval && count && rowWidth <= 32 ? theme.warning(text('Appr', '审批')) : phase;
         const action = count ? (approval ? shortPhase + ' ' : '') + theme.warning(`Q${count}`) : phase;
         details.push(action);
@@ -410,13 +416,15 @@ export function renderOverviewLayout(
       if (indicators(selected)) details.push(indicators(selected));
       if (position && (urgent || !includeQuota)) details.push(position);
       if (!separateBanner) details.push(...alerts.filter(item => item !== notice && !(includeQuota && item === shortQuota)));
-      if (!urgent || (selected.pendingQuestionCount && selected.turnActivity?.phase !== 'awaiting-approval')) details.push(phase);
-      if (selected.id === data.overviewSelfSessionId) details.push(text('[me]', '[当前]'));
+      if (!urgent || (count && attention !== 'approvals')) details.push(phase);
       if (!selected.tmuxSession && !scanning && !data.uiNotice) details.push(text('log only', '仅日志'));
     }
-    const row = selected ? compactSelectedRow(selected, rowWidth, details, true, Boolean(includeQuota || feedback))
+    const row = selected ? compactSelectedRow(selected, rowWidth, details, true, Boolean(includeQuota || feedback),
+      selected.id === data.overviewSelfSessionId)
       : truncateAnsi([noTarget, ...(separateBanner ? [] : alerts)].join(' · '), rowWidth);
-    if (selected && rowWidth >= 5) measure?.overviewRows?.push({ session: selected, line: separateBanner ? 1 : 0, selected: true });
+    if (selected && rowWidth >= Math.max(5, 2 + paneAddress(selected).length)) {
+      measure?.overviewRows?.push({ session: selected, line: separateBanner ? 1 : 0, selected: true });
+    }
     const lines = separateBanner ? [truncateAnsi(banner, headingWidth), row] : [row];
     if (quotaCalm && !quotaAlert && lines.length < maxLines) lines.push(quotaCalm);
     return finish(lines, Math.max(lines.length, wanted));
@@ -446,11 +454,10 @@ export function renderOverviewLayout(
   });
   const desiredProjectWidth = Math.min(24, Math.max(...projectNames.map(visualLength)));
   const phaseLabels = visible.map(session => {
-    const usable = canUseTurn(session);
-    const phase = (terminalStyle.highContrast && (session.unavailable || (usable && needsAttention(session))) ? '! ' : '') +
+    const { current, questions: count, attention } = overviewStatus(session);
+    const phase = (terminalStyle.highContrast && attention ? '! ' : '') +
       phaseLabel(session, width);
-    const count = usable ? session.pendingQuestionCount : 0;
-    const agents = usable && (session.activeAgentCount ?? 0) > 0
+    const agents = current && (session.activeAgentCount ?? 0) > 0
       ? colors.dim(compactColumns ? ` · ${session.activeAgentCount}a` : text(` · ${session.activeAgentCount} ${session.activeAgentCount === 1 ? 'agent' : 'agents'}`, ` · ${session.activeAgentCount} 个子代理`))
       : '';
     if (!count) return phase + agents;
@@ -463,7 +470,7 @@ export function renderOverviewLayout(
   // Sessions without context data (never started, or a rollout that could not
   // be parsed) must still occupy the gauge column, or every column after them
   // shifts left and the table stops scanning as a table.
-  const contexts = visible.map(row => canUseTurn(row) ? row.contextUsage : undefined);
+  const contexts = visible.map(row => overviewStatus(row).current ? row.contextUsage : undefined);
   const contextText = (compact: boolean) => contexts.map(ctx => ctx ? renderContextUsed(ctx.percent, compact) : colors.dim('--'));
   let ctxDisplays = contextText(compactColumns);
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
@@ -587,16 +594,19 @@ export function renderOverviewLayout(
   const rows = visible.map((session, index) => {
     const isSelected = session === selected;
     const line = top.length + index;
-    if (tableWidth >= 5 && line < maxLines) {
+    if (tableWidth >= Math.max(5, 2 + paneAddress(session).length) && line < maxLines) {
       measure?.overviewRows?.push({ session, line, selected: isSelected });
     }
     if (compactRows) {
       const address = !session.tmuxSession && !scanning ? text('log', '日志') : '';
-      const phase = tableWidth <= 32 && canUseTurn(session) && session.pendingQuestionCount &&
-        session.turnActivity?.phase === 'awaiting-approval'
-        ? theme.warning(text('Appr Q', '审批 Q') + session.pendingQuestionCount) : phaseLabels[index];
-      return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, ctxDisplays[index].trimStart()],
-        isSelected, Boolean(paneAddress(session)));
+      const { current, questions, attention } = overviewStatus(session);
+      const approval = attention === 'approvals';
+      const phase = questions
+        ? theme.warning((approval ? text('Appr ', '审批 ') : '') + 'Q' + questions)
+        : tableWidth < 21 && approval ? theme.warning(text('Appr', '审批')) : phaseLabel(session, tableWidth);
+      const agents = current && session.activeAgentCount ? session.activeAgentCount + 'a' : '';
+      return compactSelectedRow(session, tableWidth, [phase, indicators(session), address, agents, ctxDisplays[index].trimStart()],
+        isSelected, Boolean(paneAddress(session)), session.id === data.overviewSelfSessionId);
     }
     const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);
     const name = address(session, addressBudget);
@@ -640,9 +650,8 @@ export function renderOverviewLayout(
  * The bound session as an overview row.
  *
  * Every column the overview shows for it is already collected for the single
- * view, so it can be listed before any scan has run. The tmux address is not
- * among them — that comes from the scan — and the row falls back to the short
- * id until the real snapshot replaces it.
+ * view, so it can be listed before any scan has run. A local viewer also
+ * knows its own pane. Capture that address before Help or Inspect opens.
  */
 function boundSessionAsOverviewItem(
   data: HudData
@@ -651,8 +660,12 @@ function boundSessionAsOverviewItem(
   if (!session) {
     return null;
   }
+  const viewerPane = data.hudSession === process.env.CODEX_HUD_TMUX_SESSION ? process.env.TMUX_PANE : undefined;
   return {
     id: session.id,
+    ...(data.hudSession && session.id === data.overviewSelfSessionId ? {
+      tmuxSession: data.hudSession, tmuxPane: viewerPane ?? data.bindingInfo?.paneId ?? undefined,
+    } : {}),
     cwd: session.cwd ?? data.project.cwd,
     projectName: data.project.projectName,
     title: sessionTitle(session.title),

@@ -16,7 +16,7 @@ import {
 } from '../protocol/tool-call.js';
 import { retainRateLimitWindows } from './rate-limit-windows.js';
 import {
-  ToolTimeline, type ToolLedger, rememberFailure, sessionTitleFromMessage, parseTurnError, getMcpToolName,
+  MAX_TOOL_CALL_ID_LENGTH, ToolTimeline, type ToolLedger, rememberFailure, sessionTitleFromMessage, parseTurnError, getMcpToolName,
   getMcpToolStatus, getMcpDurationMs, tokenUsageUpdate, mergeTokenUsage, type CommandEvidence,
   commandEvidence, recordCommandExecution, canObserveCommand, resolveActiveCall, closeToolCall,
 } from './rollout-events.js';
@@ -101,11 +101,14 @@ function closeHistoricalCall(readings: HistoricalReadings, id: string, record: R
   const mcp = event?.type === 'mcp_tool_call_end' ? event : undefined;
   const terminal = !!event && !mcp;
   if (!request && !mcp) return;
-  const enriched = mcp && !request && turn.recent.some(call => call.id === id);
+  const receipt = !request && mcp ? readings.receipts?.get(id) : undefined;
   const end = turnTimestampMs(event?.completed_at) ?? Date.parse(record.timestamp);
   const duration = mcp && getMcpDurationMs(mcp);
-  const start = request ? Date.parse(request.request.timestamp) : end - (duration ?? 0);
-  if (readings.timeline && !enriched) {
+  const start = request ? Date.parse(request.request.timestamp) : receipt?.timestamp.getTime() ?? end - (duration ?? 0);
+  if (!terminal && !receipt && id.length <= MAX_TOOL_CALL_ID_LENGTH) {
+    readings.receipts?.set(id, { timestamp: new Date(start) });
+  }
+  if (readings.timeline && !receipt) {
     if (terminal || (!request && duration === undefined)) readings.timeline.partial = true;
     else readings.timeline.add(start, end);
   }
@@ -140,6 +143,7 @@ function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings, 
       const id = event.turn_id;
       if (!turn || !id || id !== turn.id) {
         readings.openTurn = { id, calls: new Map(), recent: [] };
+        readings.receipts = new Map();
         readings.turn = { calls: 0, partial: true };
         readings.timeline = new ToolTimeline(turnTimestampMs(event.started_at) ?? Date.parse(record.timestamp));
       }
@@ -167,6 +171,7 @@ function trackHistoricalCall(record: RolloutLine, readings: HistoricalReadings, 
       for (const id of turn.calls.keys()) closeHistoricalCall(readings, id, record);
       if (readings.timeline) readings.timeline.endedAtMs = turnTimestampMs(event.completed_at) ?? Date.parse(record.timestamp);
       readings.openTurn = undefined;
+      readings.receipts = undefined;
     } else if (event.type === 'mcp_tool_call_end' && event.call_id && getMcpToolName(event)) {
       closeHistoricalCall(readings, event.call_id, record);
     } else if (event.type === 'mcp_tool_call_begin' && event.call_id && getMcpToolName(event) && !turn.calls.has(event.call_id)) {
@@ -239,7 +244,7 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
       readings.lastTurn.endedAtMs = turnTimestampMs(payload.completed_at) ?? Date.parse(record.timestamp);
     }
     trackHistoricalCall(record, readings);
-    const update = readings.usage && tokenUsageUpdate(payload);
+    const update = readings.usage && tokenUsageUpdate(payload, readings.lastTurn?.turnId);
     if (readings.usage && update) {
       readings.usage.info = mergeTokenUsage(readings.usage.info, update);
       readings.usage.timestamp = record.timestamp;
@@ -572,19 +577,24 @@ export async function readRolloutBatch(
   // rather than render a bound session with no capacity information.
   let hasTokenCount = false;
   let tailHasUsage = false;
-  let tailHasBothWindows = false;
+  let tailHasQuota = false;
   for (const record of tail.records) {
     const event = record.payload as EventMsgPayload;
     if (record.type !== 'event_msg' || (event.type !== 'token_count' && event.type !== 'rate_limit')) continue;
     if (event.rate_limits) {
-      tailHasBothWindows ||= event.rate_limits.primary?.used_percent != null &&
-        event.rate_limits.secondary?.used_percent != null;
+      // The spend control survives all window updates until an explicit
+      // release. Two percentages alone do not supersede that part of history.
+      tailHasQuota ||= event.rate_limits.primary?.used_percent != null &&
+        event.rate_limits.secondary?.used_percent != null && event.rate_limits.spend_control_reached != null;
     }
     if (event.type === 'token_count') {
       hasTokenCount = true;
-      tailHasUsage ||= Boolean(event.info?.last_token_usage && event.info.total_token_usage && event.info.model_context_window != null);
+      // We have not recovered the preceding turn ID yet. A tagged reading
+      // might belong to a replay, so only an untagged one can skip recovery.
+      tailHasUsage ||= !event.turn_id && Boolean(event.info?.last_token_usage &&
+        event.info.total_token_usage && event.info.model_context_window != null);
     }
-    if (tailHasUsage && tailHasBothWindows) break;
+    if (tailHasUsage && tailHasQuota) break;
   }
   if (!hasTokenCount) {
     return readWholeSpan(0);
@@ -598,7 +608,7 @@ export async function readRolloutBatch(
     planCalls: new Map(),
     planCells: new Set(),
     usage: tailHasUsage ? undefined : { info: null, timestamp: '' },
-    quota: tailHasBothWindows ? undefined : { limits: null, timestamp: '' },
+    quota: tailHasQuota ? undefined : { limits: null, timestamp: '' },
   };
   // One ordered recovery buffer. A long history must not be copied again
   // to prepend the header or append the live tail.
@@ -628,7 +638,7 @@ export async function readRolloutBatch(
     }
   }
   records.push({ [historyTools]: {
-    turn: readings.turn, timeline: readings.timeline, failures: readings.failures,
+    turn: readings.turn, timeline: readings.timeline, failures: readings.failures, receipts: readings.receipts,
   } });
   if (readings.usage?.info) {
     records.push({ timestamp: readings.usage.timestamp, type: 'event_msg',

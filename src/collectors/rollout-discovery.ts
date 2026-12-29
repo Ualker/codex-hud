@@ -61,7 +61,9 @@ function readFirstLine(filePath: string): string | null {
       const chunkSize = length === 0 ? 4096 : 64 * 1024;
       const buffer = Buffer.allocUnsafe(Math.min(chunkSize, MAX_JSONL_RECORD_BYTES - length));
       const count = readInputSync(fd, buffer, length);
-      if (count === 0) break;
+      // The parser and the agent tracker both commit through a newline.
+      // A JSON-shaped prefix is not yet a binding, even if JSON.parse accepts it.
+      if (count === 0) return null;
       const bytes = buffer.subarray(0, count);
       const newline = bytes.indexOf(0x0a);
       const fragment = newline < 0 ? bytes : bytes.subarray(0, newline);

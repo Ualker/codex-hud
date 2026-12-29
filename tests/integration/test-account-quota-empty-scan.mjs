@@ -10,7 +10,8 @@ import { findLatestAccountRateLimits } from '../../dist/collectors/account-limit
 import { writeSharedSnapshot } from '../../dist/utils/shared-snapshot.js';
 import { canonicalSessionMeta, writeRolloutFile } from '../helpers/agent-rollout-fixture.mjs';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-quota-empty-'));
+// The collector resolves symlinks such as /tmp -> /private/tmp on macOS.
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hud-quota-empty-')));
 process.env.HOME = root;
 process.env.CODEX_HOME = path.join(root, '.codex');
 process.env.XDG_STATE_HOME = path.join(root, 'state');
@@ -22,6 +23,7 @@ const padding = { type: 'response_item', timestamp: now.toISOString(), payload: 
 const open = fsp.open;
 let tailBytes = 0;
 let boundaryBytes = 0;
+let appendOffset;
 let unreadable;
 try {
   const files = Array.from({ length: 24 }, (_, i) => {
@@ -34,7 +36,8 @@ try {
     const handle = await open(file, ...args);
     if (file.endsWith('.jsonl')) {
       const read = handle.read.bind(handle);
-      const boundary = (await handle.stat()).size - 256 * 1024 - 1;
+      const boundary = (file === files[0] && appendOffset !== undefined
+        ? appendOffset : (await handle.stat()).size - 256 * 1024) - 1;
       handle.read = async (...params) => {
         const result = await read(...params);
         // The single preceding byte proves whether the tail starts on a line.
@@ -71,16 +74,18 @@ try {
   `], { encoding: 'utf8' });
   assert.deepEqual(JSON.parse(peer), { reading: null, tails: 0 }, 'a new process shares the confirmed miss');
 
-  fs.appendFileSync(files[0], JSON.stringify({ timestamp: now.toISOString(), type: 'event_msg', payload: {
+  appendOffset = fs.statSync(files[0]).size;
+  const appended = JSON.stringify({ timestamp: now.toISOString(), type: 'event_msg', payload: {
     type: 'rate_limit', rate_limits: { limit_id: 'codex', primary: { used_percent: 99 } },
-  } }) + '\n');
+  } }) + '\n';
+  fs.appendFileSync(files[0], appended);
   writeSharedSnapshot('account-limits-empty-unscoped', null, Date.now() - ACCOUNT_LIMITS_INTERVAL_MS - 1);
   unreadable = path.basename(files[0]);
   await assert.rejects(firstHud.refresh(true), /Unable to finish reading account quota/);
   unreadable = undefined;
   const recovered = await new AccountQuota('empty', () => files[0]).refresh();
   assert.equal(recovered.limits.primary.used_percent, 99, 'another HUD retries after a read error at the same file version');
-  assert.equal(tailBytes, 256 * 1024, 'only the appended file needed another tail read');
+  assert.equal(tailBytes, Buffer.byteLength(appended), 'only the appended record is read after recovery');
   assert.equal(boundaryBytes, 1, 'only the changed file requires a fresh alignment check');
   console.log('test-account-quota-empty-scan: PASS');
 } finally {

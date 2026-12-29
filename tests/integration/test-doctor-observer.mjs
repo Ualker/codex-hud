@@ -85,6 +85,12 @@ try {
   assert.deepEqual(report.panes.map(p => p.pane), [main], 'an earlier user split must not override the main registration');
   assert.equal(report.summary.fresh, 1);
   const shared = doctor(['--share']);
+  const version = JSON.parse(fs.readFileSync(path.join(checkout, 'package.json'), 'utf8')).version;
+  for (const hud of [report.hud, shared]) {
+    assert.equal(hud.version, version);
+    assert.equal(hud.buildVersion, version);
+    assert.equal(hud.buildPending, false);
+  }
   assert.equal(shared.sessions.fresh, 1);
   for (const key of ['PRIVATE', 'mainPid', 'parentPid', 'ownerStartedAt', namespace, checkout]) {
     assert.ok(!JSON.stringify(shared).includes(key));

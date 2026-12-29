@@ -1,5 +1,7 @@
 # Configuration / 配置
 
+[Codex HUD v2.0.0](../CHANGELOG.md)
+
 [English](../README.md) · [中文](../README.zh.md) · [Runtime / 运行机制](RUNTIME.md)
 
 Set display options in the launching shell. Targeted and same-directory reloads preserve omitted display settings and the polling interval. Set an explicit value to override, or an empty string to clear. Use `0` to disable title privacy or polling. Notification commands, log destinations and external skills and hook paths come from the caller. Cross-directory reloads reuse each session's entire saved environment. Session preferences can supersede initial display options. Press `i` in the panel to inspect their sources.
@@ -25,10 +27,11 @@ When two absolute Node paths resolve to the same running executable, the HUD kee
 | Launch / 启动 | Behavior | 行为 |
 | --- | --- | --- |
 | `codex`, `codex-hud resume` | Shared provider with a panel. Falls back to an embedded provider if daemon setup fails or a personal registration conflicts. | 共享底栏服务及面板。共享服务不可用或同名注册冲突时，用内嵌服务。 |
+| `codex-hud --hud-version [--json]` | Print the HUD version, Git revision and build status without starting Codex. `--version` alone goes to the CLI. | 显示 HUD 版本、Git 提交和构建状态，不启动 Codex。单独的 `--version` 交由 Codex CLI 处理。 |
 | `codex-hud resume --help`, `codex-hud fork -h` | Forward CLI help and version flags directly. Option values and text after `--` stay literal. | 帮助和版本查询直接交给 Codex，不新建 HUD。选项值与 `--` 后的文字按原样传递。 |
 | `codex-hud --no-daemon` | Embedded provider plus the panel. A profile or custom CLI config can also select this path. | 面板和内嵌底栏。指定配置档或临时配置也可能使用此路径。 |
 | `codex-hud --native`, `codex-hud --native resume` | Local footer only, no managed panel or persistent registration. Put `--native` first. | 仅在本次启动内启用底栏，无托管面板，不写注册。把 `--native` 放在最前面。 |
-| `--remote`, `--cloud` | Preserve the requested endpoint and authentication. The launcher does not install a provider on an external server. | 原样传递指定的远端和认证参数，不在外部服务上安装底栏。 |
+| `--remote`, `--cloud` | Preserve the requested endpoint and authentication. With `--native`, the launcher warns and continues without the local footer. | 保留指定的远端和认证参数。与 `--native` 合用时先提示，再继续连接，跳过本地底栏。 |
 
 | Field | Meaning | 口径 |
 | --- | --- | --- |
@@ -38,9 +41,9 @@ When two absolute Node paths resolve to the same running executable, the HUD kee
 | `tok/s`, `TTFT` | Estimated output per elapsed second between observed counts, and the last reported time to first token | 按工作期间累计输出量的变化估算速度，包含等待工具的时间。完成时可保留末次估算。首字延迟取最近一次完成事件的实测值 |
 | `Agents`, `Plan`, `MCP`, `Skills` | Active children, plan progress, distinct MCP servers and skills observed in the current turn | 活跃子代理、计划进度和本轮记录中识别出的服务、技能去重数。日志不全时可能少计，未观察到就省略 |
 
-The footer consumes the displayed thread's snapshot. Local Git and matching session logs enrich it asynchronously. A missing log never selects a different thread by directory. The provider honors `CODEX_HOME`, `CODEX_SESSIONS_PATH`, `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` and `CODEX_HUD_HIDE_TITLES`. A managed pane supplies its own language, terminal theme, contrast, color and icon settings even when other panes share the daemon. Narrow splits drop the project or branch before the reasoning level. Context turns amber at 75% used and red at 90%. Allowances turn amber at 25% left and red at 10%.
+The footer consumes the displayed thread's snapshot. Local Git and matching session logs enrich it asynchronously. A missing log never selects a different thread by directory. The provider honors `CODEX_HOME`, `CODEX_SESSIONS_PATH`, `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` and `CODEX_HUD_HIDE_TITLES`. A managed pane supplies its own language, terminal theme, contrast, color and icon settings even when other panes share the daemon. Narrow splits drop the project or branch before the reasoning level. CTX shows usage. A divider separates it from the remaining allowances before the shared “left” label can appear. The Unicode meters use solid and hollow cells, and ASCII uses `#` and `-`. Context turns amber at 75% used and red at 90%. Allowances turn amber at 25% left and red at 10%.
 
-原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。共享 Daemon 时，每个窗格分别使用自己的语言、主题、对比度、颜色及图标设置。窄屏会先隐藏目录或分支，尽量保留完整推理档位。上下文已用达到 75% 时显示橙色，达到 90% 时显示红色。额度剩余不超过 25% 时用橙色提醒，不超过 10% 时改用红色。
+原生快照提供当前线程、模型和用量。Git 分支和本地会话记录异步补充。只读匹配的线程，不按目录猜测。共享 Daemon 时，每个窗格分别使用自己的语言、主题、对比度、颜色及图标设置。窄屏会先隐藏目录或分支，尽量保留完整推理档位。CTX 表示已用，5h 和 7d 表示剩余。窄窗优先用分隔线区分两组数字，空间足够时再加上“剩余”。Unicode 进度条用实心和空心格，ASCII 用 `#` 和 `-`。上下文已用达到 75% 时显示橙色，达到 90% 时显示红色。额度剩余不超过 25% 时用橙色提醒，不超过 10% 时改用红色。
 
 ## Panel and keys / 面板和按键
 
@@ -76,6 +79,10 @@ Managed providers share a 750 ms pane map for the same checkout, Codex data root
 
 同一安装目录、Codex 数据目录和 tmux 服务下的原生底栏共享 750 毫秒内的窗格信息。刷新较慢时，同一进程排队的请求合计最多等 30 毫秒。同一实际目录可复用 3.5 秒内的 Git 状态，缺失时由一个进程查询 HEAD，无需扫描工作区。独立启动的内嵌底栏单独查询分支。
 
+In Overview, `/` previews matches. `Enter` saves the selection and a second `Enter` opens it. When the selected window changes or disappears, choose again with `j` or `k`. `Esc` from Help or inspection restores the previous page and cursor. With a custom tmux prefix, use that prefix for the configured shortcuts. The footer hides the literal `Ctrl+b` hint.
+
+在总览用 `/` 预览搜索结果，`Enter` 确认选择，再按一次打开。目标换绑或消失后用 `j`、`k` 重选。从帮助或检查页按 `Esc` 返回时保留原页码和光标。自定义 tmux 前缀时，使用实际前缀触发已绑定的快捷键，底栏会隐藏 `Ctrl+b` 提示。
+
 ## Updates and session recovery / 更新与会话恢复
 
 ```bash
@@ -99,9 +106,17 @@ The launcher supplies `tui.status_line_provider` to the foreground Codex process
 
 ## Uninstall / 卸载
 
+Preview the affected observers, shortcuts and aliases with `codex-hud-uninstall --dry-run` or `./uninstall.sh --dry-run`. Install, sync, upgrade and uninstall commands accept `--help` and reject unknown options before making changes.
+
+用 `codex-hud-uninstall --dry-run` 或 `./uninstall.sh --dry-run` 预览涉及的观察进程、快捷键和别名。安装、同步、升级和卸载命令都支持 `--help`，遇到未知参数会在修改前退出。
+
 `codex-hud-uninstall` stops verified HUD processes and removes managed aliases. It keeps the Codex panes and MCP settings. After those sessions exit, use `codex mcp get codex-hud` to verify the entry still points to this checkout. Only remove a matching entry with `codex mcp remove codex-hud` before deleting the checkout.
 
 `codex-hud-uninstall` 停止已核验归属的 HUD 进程，移除托管别名，保留 Codex 主窗格和 MCP 设置。等相关会话退出后，先用 `codex mcp get codex-hud` 核对路径。仅当登记仍指向本目录时，才用 `codex mcp remove codex-hud` 移除它，再删除安装目录。
+
+Installation and sync record custom zsh and fish configuration paths in `~/.codex-hud-backup-aliases.paths` so removal can find the right files even if `ZDOTDIR` or `XDG_CONFIG_HOME` changes. For older installations without a record, run the uninstaller with the original environment. Open a new shell to pick up restored aliases.
+
+安装或同步时，自定义 zsh、fish 配置文件的实际路径会登记在 `~/.codex-hud-backup-aliases.paths`。之后即使 `ZDOTDIR` 或 `XDG_CONFIG_HOME` 改变，卸载也能定位原文件。老版本未登记过的自定义路径需在原环境卸载。卸载后新开终端即可使用恢复的别名。
 
 ## Data and privacy / 数据与隐私
 
@@ -136,7 +151,7 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 | `CODEX_HUD_ANIMATION` | `1` | Set `0` for static activity glyphs. text status still updates | 设为 `0` 固定活动图标，保留文字状态变化 |
 | `CODEX_HUD_THEME` | follows `CODEX_HUD_TMUX_STYLE` | `default`, `blue-purple` for dark terminals, or `blue-purple-light` for light terminals. Honors `NO_COLOR` | HUD 强调色可选 `default`、深色终端用的 `blue-purple` 和浅色终端用的 `blue-purple-light`，支持 `NO_COLOR` |
 | `COLORFGBG` | terminal setting | The last color index hints at the terminal background. Explicit dark or light themes take precedence. | 默认按终端报告的背景色序号选择明暗，显式选择的深浅主题优先 |
-| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` gives empty meter cells a distinct shape and uses the terminal foreground for activity, model and auxiliary text. selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` | `1` 用不同形状区分进度条实心和空心部分，用终端前景色显示活动、模型和辅助文字，取消淡化。概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
+| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` increases contrast for empty meter cells and uses the terminal foreground for activity, model and auxiliary text. Selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` | `1` 增强空心格的对比度，用终端前景色显示活动、模型和辅助文字。概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
 | `CODEX_HUD_HIDE_TITLES` | `0` | `1` hides prompt-derived session titles and uses separate overview snapshots without those titles. explicit `--label` values remain visible. Persists on reload. set `0` explicitly to disable | `1` 隐藏提示词生成的会话标题，使用不含这些标题的独立总览缓存。手动 `--label` 保留。重载沿用，显式设为 `0` 关闭 |
 | `CODEX_HUD_LOG_FILE` | per-user default | Append HUD diagnostics (watcher/render/tracking errors) to this file. Defaults to `~/Library/Logs/codex-hud/hud.log` on macOS, `$XDG_STATE_HOME/codex-hud/hud.log` elsewhere. set `off` to discard them | 将 HUD 诊断信息（watcher/渲染/追踪错误）追加写入该文件。macOS 默认 `~/Library/Logs/codex-hud/hud.log`，其他平台为 `$XDG_STATE_HOME/codex-hud/hud.log`。设为 `off` 则丢弃 |
 | `CODEX_HUD_NO_ATTACH` | `0` | Deprecated: force a new session instead of attaching | 已废弃：强制新建会话而不复用 |
@@ -150,7 +165,7 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 | `CODEX_HUD_ASCII` | `0` | `1` overrides the icon mode. Explicitly reloading with only `CODEX_HUD_ICONS` clears a previous ASCII override. | `1` 优先使用 ASCII 进度条和状态符号。重载时单独指定 `CODEX_HUD_ICONS` 会清除继承的 ASCII 开关。 |
 | `CODEX_HUD_HYPERLINKS` | `1` | Set `0` at launch or reload to disable OSC 8 links. Basic terminals and `TERM=dumb` disable links automatically | 启动或重载时设为 `0` 可禁用 OSC 8 终端超链接。基础终端与 `TERM=dumb` 下自动禁用 |
 | `NO_COLOR` | (unset) | Disable ANSI colors when nonempty | 设置非空值后禁用 ANSI 颜色 |
-| `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | Running-agent presentation timeout. positive safe integer milliseconds only | running agent 的界面 timeout。只接受正 safe integer 毫秒值 |
+| `CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS` | `900000` | Timeout for an active turn in milliseconds. Use a positive safe integer. A pending start has a separate two-minute limit. | 运行中的子代理超过该时长无活动后隐藏。只接受正安全整数，单位为毫秒。等待首次启动另有两分钟上限。 |
 | `CODEX_HOME` | `~/.codex` | Codex home directory | Codex home 目录 |
 | `CODEX_SESSIONS_PATH` | (unset) | Override sessions directory | 覆盖 sessions 目录 |
 

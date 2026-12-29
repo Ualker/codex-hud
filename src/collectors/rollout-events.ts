@@ -71,6 +71,10 @@ export interface ToolLedger {
   turn?: ToolActivity['turn'];
   timeline?: ToolTimeline;
   failures: { id: string; startedAtMs?: number; value: FailureSummary }[];
+  /** Only the open turn needs to match a generic output to a delayed MCP
+   * verdict. A timestamp without a name represents an interval recovered
+   * from skipped history, not yet included in the displayed call totals. */
+  receipts?: Map<string, { timestamp: Date; name?: string; failed?: boolean }>;
 }
 
 export function rememberFailure(state: ToolLedger, turnId: string | undefined, call: ToolCall, endedAtMs: number): void {
@@ -117,7 +121,7 @@ export function observeSkillRead(skills: Set<string>, command?: string): void {
 }
 
 const MAX_TOOL_NAME_COMPONENT_LENGTH = 80;
-const MAX_TOOL_CALL_ID_LENGTH = 512;
+export const MAX_TOOL_CALL_ID_LENGTH = 512;
 
 /** Keep room for the task after a long path; renderers compact and clip it. */
 const MAX_SESSION_TITLE_LENGTH = 240;
@@ -285,7 +289,10 @@ export function isStaleProgress(record: RolloutLine, turn: TurnActivity | null):
     case 'task_complete':
       return !matchesActiveTurn(turn, event.turn_id, false);
     case 'turn_aborted':
-      return !matchesActiveTurn(turn, event.turn_id, true);
+      // A delayed untagged cancellation has no authority over a final
+      // verdict. Legacy logs may also omit the opening turn ID.
+      return !matchesActiveTurn(turn, event.turn_id, true) || (!event.turn_id &&
+        (turn?.phase === 'idle' || turn?.phase === 'failed' || turn?.phase === 'aborted'));
     case 'plan_update':
     case 'item_completed':
     case 'agent_reasoning':
@@ -357,8 +364,13 @@ export function getMcpDurationMs(payload: EventMsgPayload): number | undefined {
   return Number.isFinite(durationMs) ? durationMs : undefined;
 }
 
-export function tokenUsageUpdate(payload: EventMsgPayload): TokenUsageInfo | undefined {
-  if (payload.type === 'token_count') return payload.info ?? undefined;
+export function tokenUsageUpdate(payload: EventMsgPayload, turnId: string | undefined): TokenUsageInfo | undefined {
+  if (payload.type === 'token_count') {
+    // A late reading can still carry fresh account quota. Ignore only the
+    // mismatched context counters, not the entire event or final turn totals.
+    if (turnId && payload.turn_id && payload.turn_id !== turnId) return;
+    return payload.info ?? undefined;
+  }
   if (isTurnStart(payload.type) && payload.model_context_window) {
     return { model_context_window: payload.model_context_window };
   }

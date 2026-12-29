@@ -2,13 +2,18 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hasRibbon, nativeUsageRow, provisionalUsage } from './format.js';
 import { frameHealth, type FrameHealth } from './telemetry.js';
+import { tmuxServer } from '../utils/tmux-server.js';
+import { listPanes } from './panes.js';
 
 const exec = promisify(execFile);
 export type VisibleFooter = 'native' | 'classic' | 'failed' | 'unknown';
 type CaptureIssue = 'copy-mode' | 'capture-timeout' | 'capture-failed' | 'pane-changed';
 export type FooterReason = CaptureIssue | 'narrow' | 'composer' | 'overlay' | 'unrecognized' | 'initializing';
 type FooterObservation = { visible: VisibleFooter; transitioning?: boolean; reason?: FooterReason };
-export type PanelSample = { state: 'clear' | 'switching' } | { state: 'unknown'; reason: CaptureIssue };
+export type PanelSample =
+  | { state: 'clear'; shared?: (thread: string, tui: number, birth: number) => Promise<boolean> }
+  | { state: 'switching' }
+  | { state: 'unknown'; reason: CaptureIssue };
 
 // Codex paints the new transcript before asking the provider for its
 // first frame. The old observer can still be perfectly healthy here.
@@ -107,7 +112,19 @@ export async function inspectFooter(main: string, pid: number, height: number, c
 export async function panelTransition(owner: { main: string; mainPid: number; supervisor: number }, channel: string): Promise<PanelSample> {
   const screen = await sample(owner.main, owner.mainPid, channel, undefined, owner.supervisor);
   if (typeof screen === 'string') return { state: 'unknown', reason: screen };
-  return { state: transitionVisible(screen.lines) ? 'switching' : 'clear' };
+  if (transitionVisible(screen.lines)) return { state: 'switching' };
+  // A shared thread deliberately sends no per-pane IPC. Only query live
+  // routes if the panel is otherwise waiting for such a confirmation.
+  return { state: 'clear', async shared(thread, tui, birth) {
+    const server = tmuxServer(process.env.TMUX);
+    if (!server) return false;
+    try {
+      const panes = await listPanes(server.slice(0, server.lastIndexOf(',')));
+      return panes.some(p => p.main === owner.main && p.thread === thread && p.tui === tui &&
+        p.problem === 'ambiguous thread' && p.observer?.channel === channel &&
+        p.observer.pid === process.pid && p.observer.birth === birth);
+    } catch { return false; }
+  } };
 }
 
 export type FooterHealth = FrameHealth & FooterObservation & {

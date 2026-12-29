@@ -58,6 +58,17 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, session
   assert.match(userHook, /user-hook/);
   assert.doesNotMatch(userHook, /codex-hud-resize/);
 
+  const preview = run(second, 'codex-hud-uninstall', ['--dry-run']);
+  assert.ok(preview.includes('Would stop the HUD observer in ' + b.session), preview);
+  assert.ok(!preview.includes(a.session), preview);
+  assert.doesNotMatch(preview, /Prefix\+[HS]/, 'another checkout still depends on the keys');
+  assert.ok(!fs.existsSync(path.join(env.HOME, '.codex-hud-backup-aliases.lock')));
+  for (const host of [a, b]) {
+    assert.equal(host.diagnostics().pid, host.pid);
+    host.assertIntact();
+    host.checkMain();
+  }
+
   // Attaching through another checkout can select the existing session.
   // It must not adopt the observer, rewrite the root, or add a new CLI.
   tmux('detach-client', '-s', '=' + a.session);
@@ -81,6 +92,11 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, session
   // Spoofing the session marker cannot authorize a different installation.
   // The observer itself attests its original build location.
   tmux('set-option', '-t', a.session, '@codex_hud_root', second);
+  const mixed = run(second, 'codex-hud-uninstall', ['--dry-run']);
+  assert.ok(mixed.includes('Keeping ' + a.session), mixed);
+  assert.ok(mixed.includes('Would stop the HUD observer in ' + b.session), mixed);
+  assert.doesNotMatch(mixed, /Prefix\+[HS]/);
+  assert.equal(gone(b.pid), false);
   assert.match(run(second, 'codex-hud', ['--reload', '--target', a.session], 1), /Observer checkout mismatch/);
   const removed = run(second, 'codex-hud-uninstall');
   assert.match(removed, /Stopped HUD observer/);
@@ -92,6 +108,13 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, session
   assert.deepEqual([key('H'), key('S')], sharedKeys, 'a remaining checkout still uses shared panel keys');
   assert.equal(key('N'), userN);
   tmux('set-option', '-t', a.session, '@codex_hud_root', checkout);
+  const last = run(checkout, 'codex-hud-uninstall', ['--dry-run']);
+  assert.match(last, /Prefix\+H/);
+  assert.match(last, /Prefix\+S/);
+  assert.doesNotMatch(last, /Prefix\+N/);
+  assert.deepEqual([key('H'), key('S')], sharedKeys);
+  assert.equal(hook(), userHook);
+  a.assertIntact();
   assert.match(run(checkout, 'codex-hud-uninstall'), /Stopped HUD observer/);
   await a.retired();
   b.checkMain();

@@ -101,12 +101,67 @@ try {
   const finished = create(event('task_started', 'A'), ask('a'), accepted('a'),
     event('task_complete', 'A'), event('turn_aborted'));
   assert.equal((await finished.parse()).pendingQuestionCount, 1, 'an unscoped abort cannot cancel a finished turn');
+  assert.equal((await finished.parse()).turnActivity.phase, 'idle');
+  const failed = create(event('task_started', 'A'), event('task_complete', 'A', { error: { message: 'failed' } }));
+  const failure = await failed.parse();
+  append(event('turn_aborted'));
+  for (const parser of [failed, reader()]) {
+    const after = await parser.parse();
+    assert.deepEqual(after.turnActivity, failure.turnActivity);
+    assert.deepEqual(after.lastEventTime, failure.lastEventTime);
+  }
+
+  const quota = used_percent => ({ limit_id: 'codex',
+    primary: { used_percent, window_minutes: 300 }, secondary: { used_percent: 25, window_minutes: 10080 } });
+  const usage = (turn, total_tokens, fields = {}) => event('token_count', turn, {
+    info: { last_token_usage: { total_tokens }, total_token_usage: { total_tokens }, model_context_window: 128000 },
+    ...fields,
+  });
+  for (const inHistory of [false, true]) {
+    const active = create(event('task_started', 'A'), usage('A', 500), event('task_complete', 'A'),
+      event('task_started', 'B'), usage('B', 42000, { rate_limits: { ...quota(13), spend_control_reached: true } }));
+    await active.parse();
+    const late = usage('A', 500, { rate_limits: { ...quota(17), spend_control_reached: null } });
+    if (inHistory) append(late);
+    append(item('reasoning', undefined, { content: 'x'.repeat(2400000) }));
+    append(inHistory ? event('token_count', 'B', { info: null }) : late);
+    const reopened = reader();
+    for (const parser of [active, reopened]) {
+      const result = await parser.parse();
+      assert.equal(result.partialHistory, parser === reopened);
+      assert.equal(result.tokenUsage.last_token_usage.total_tokens, 42000, 'an older turn cannot reset context');
+      assert.equal(result.rateLimits.primary.used_percent, 17, 'the same event can still update account quota');
+      assert.equal(result.rateLimits.spend_control_reached, true, 'a full pair of windows cannot release a control');
+      assert.equal(result.protocolHealth.malformedLines, 0);
+    }
+    append(event('task_complete', 'B'), usage('B', 43000, { rate_limits: { ...quota(18), spend_control_reached: false } }));
+    for (const parser of [active, reopened, reader()]) {
+      const final = await parser.parse();
+      assert.equal(final.tokenUsage.last_token_usage.total_tokens, 43000, 'same-turn final receipts remain valid');
+      assert.equal(final.rateLimits.spend_control_reached, false);
+    }
+    append(usage(undefined, 44000));
+    assert.equal((await active.parse()).tokenUsage.last_token_usage.total_tokens, 44000);
+  }
 
   const concurrent = create(event('task_started', 'A'),
     item('function_call_output', 'large', { output: 'x'.repeat(4567890) }), row('compacted', {}));
   const results = await Promise.all(Array.from({ length: 4 }, () => concurrent.parse()));
   assert.deepEqual(results.map(result => result.compactCount), [0, 1, 1, 1]);
   assert.equal(concurrent.getDiagnostics().offset, fs.statSync(file).size);
+
+  const poolChange = create(event('task_started', 'active'),
+    usage('active', 5000, { rate_limits: { ...quota(19), spend_control_reached: true } }),
+    event('rate_limit', undefined, { rate_limits: { limit_id: 'other', spend_control_reached: false } }));
+  await poolChange.parse();
+  append(item('reasoning', undefined, { content: 'x'.repeat(2400000) }),
+    usage('active', 5500, { rate_limits: { ...quota(15), limit_id: 'other', spend_control_reached: null } }));
+  for (const parser of [poolChange, reader()]) {
+    const result = await parser.parse();
+    assert.equal(result.rateLimits.limit_id, 'other');
+    assert.equal(result.rateLimits.spend_control_reached, false, 'the preceding pool cannot reassert its block');
+    assert.equal(result.rateLimits.primary.used_percent, 15);
+  }
   console.log('test-rollout-replay-boundaries: PASS');
 } finally {
   fs.rmSync(root, { recursive: true });

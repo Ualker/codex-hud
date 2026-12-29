@@ -7,6 +7,8 @@ import { sanitizeDisplayText } from '../utils/display-text.js';
 import { getSessionsDir } from '../utils/codex-path.js';
 import { findDisplayedRollout } from '../collectors/session-finder.js';
 import { scopedRolloutPath, type SessionFile } from '../collectors/rollout-discovery.js';
+import { databaseCandidates } from '../collectors/state-databases.js';
+import { databaseRevisions } from '../collectors/thread-facts.js';
 import { createParseQueue } from '../utils/parse-queue.js';
 import { isWorkingPhase } from '../utils/detector-phases.js';
 import { validThreadId } from './snapshot.js';
@@ -50,15 +52,25 @@ export function createActivityReader(threadId: string, signal?: AbortSignal): ()
     idleCheckIntervalMs: 5000,
   });
   let file: SessionFile | null = null;
+  let stateVersion: string | null = null;
+  let locatedAt = 0;
 
   return createParseQueue(async (): Promise<Activity> => {
     signal?.throwIfAborted();
-    if (!file || scopedRolloutPath(file.path, getSessionsDir()) !== file.path) {
+    // A continuation can leave the original file intact. Check committed
+    // index revisions, including WAL writes, and periodically retry the
+    // directory fallback for installs without an authoritative index row.
+    const now = Date.now();
+    const version = databaseRevisions(databaseCandidates('state'));
+    if (!file || !version || version !== stateVersion || now < locatedAt || now - locatedAt >= 30_000 ||
+      scopedRolloutPath(file.path, getSessionsDir()) !== file.path) {
       file = await findDisplayedRollout(threadId);
       signal?.throwIfAborted();
-      if (!file) return {};
-      parser.setRolloutPath(file.path, threadId);
+      stateVersion = version;
+      locatedAt = now;
+      parser.setRolloutPath(file?.path ?? null, file?.sessionId);
       agents.setRootSession(file);
+      if (!file) return {};
     }
     try {
       let data = await parser.parse();

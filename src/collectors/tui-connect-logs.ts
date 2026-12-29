@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { getCodexHome } from '../utils/codex-path.js';
+import { getProcessStartTimesMs } from './process-start-times.js';
 import { CONNECT_TOLERANCE_MS, START_SLACK_MS, STARTUP_WINDOW_MS, type DaemonClient } from './codex-daemon.js';
 
 const execute = promisify(execFile);
@@ -111,12 +112,19 @@ function startupTime(writer: Writer, startMs: number): Stamp | undefined {
 const cache = new Map<string, { startMs: number; stamp?: Stamp; retryAt: number }>();
 
 export async function readTuiConnectTimes(
-  clients: readonly DaemonClient[], frames?: Map<string, ResumeFrame>
+  clients: readonly DaemonClient[] | string, frames?: Map<string, ResumeFrame>
 ): Promise<Map<string, number>> {
   const result = new Map<string, number>();
   let dir: string;
   try { dir = fs.realpathSync(path.join(getCodexHome(), 'log', 'tui')); }
   catch { return result; }
+  // A cold lookup without a logs database has only the pane's TUI PID.
+  // Older installs lack this directory and never need an extra ps probe.
+  if (typeof clients === 'string') {
+    const startMs = (await getProcessStartTimesMs([clients])).get(clients);
+    if (startMs === undefined) return result;
+    clients = [{ pid: clients, startMs }];
+  }
   const now = Date.now();
   const accept = (pid: string, stamp: Stamp) => {
     result.set(pid, stamp.at);

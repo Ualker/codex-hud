@@ -59,7 +59,8 @@ const MAX_FILES_SEARCHED = 24;
 /**
  * Bytes to read from the end of each rollout. `token_count` records are small
  * and arrive at the end of every turn, so the tail almost always contains
- * several. A file whose tail holds none simply does not contribute.
+ * several. A large output can fill an entire page; only a hot file gets
+ * one additional page in that case.
  */
 const TAIL_BYTES = 256 * 1024;
 
@@ -88,37 +89,69 @@ function mergeReadings(
   return { limits, observedAt: newer.observedAt };
 }
 
-/** A newer credit event must not end the scan before a fresher window is found. */
+/** A credit event or even a full pair of windows says nothing about a
+ * separately recorded spending control. Stop only once each clock is known. */
 function scanCutoff(reading: AccountRateLimits, pool?: string): number {
   const { limits, observedAt } = reading;
   const primary = windowObservedAtMs(limits.primary, observedAt);
   const secondary = windowObservedAtMs(limits.secondary, observedAt);
   if (primary == null) return -Infinity;
-  if (secondary != null) return Math.min(primary, secondary);
-  // In an unscoped, budgeted scan a one-slot record is sufficient. Once
-  // bound to a pool, a complementary slot can be in any earlier file.
-  return pool === undefined && !Object.hasOwn(limits, 'secondary') ? primary : -Infinity;
+  // The unscoped startup probe can still finish on a single-slot record.
+  // A bound pool may have complementary evidence in any earlier file.
+  if (pool === undefined && !Object.hasOwn(limits, 'secondary')) return primary;
+  if (secondary == null || limits.spend_control_reached == null) return -Infinity;
+  return Math.min(primary, secondary, limits.spendControlObservedAtMs ?? observedAt.getTime());
 }
 
-/** Latest compatible reading, including a credit-only event after its windows. */
+interface TailSnapshot {
+  nextOffset: number;
+  reading: AccountRateLimits | null;
+  lookbackPending: boolean;
+}
+
+/** Only consume committed lines not already represented in the prior
+ * reading. An append with no quota events cannot re-date or erase it. */
 async function readTailSnapshot(
   rolloutPath: string,
   size: number,
-  pool: string | undefined
-): Promise<AccountRateLimits | null | undefined> {
+  pool: string | undefined,
+  hot: boolean,
+  previous?: TailSnapshot
+): Promise<TailSnapshot | undefined> {
+  const cursor = previous?.nextOffset ?? 0;
+  const start = Math.max(cursor, size - TAIL_BYTES);
+  const read = (from: number, toOffset: number) => readCompleteJsonl<RolloutRecord>(
+    rolloutPath, from, { skipMalformed: true, alignToLineStart: from > 0, toOffset }
+  );
   let records: RolloutRecord[];
+  let nextOffset: number;
+  let lookbackPending = false;
   try {
-    const batch = await readCompleteJsonl<RolloutRecord>(
-      rolloutPath,
-      Math.max(0, size - TAIL_BYTES),
-      { skipMalformed: true, alignToLineStart: size > TAIL_BYTES, toOffset: size }
-    );
+    const batch = await read(start, size);
+    if (batch.truncated || batch.nextOffset + (batch.pendingBytes ?? 0) < size) return;
+    // No newline means nextOffset is the arbitrary page start, not a
+    // committed record boundary. Keep the earlier cursor in that case.
+    nextOffset = batch.nextOffset > start ? batch.nextOffset : cursor;
     records = batch.records;
+    // A tail starting inside a giant tool output can carry no complete
+    // quota line. Read the preceding page without decoding the giant line.
+    const obscured = start > cursor && (!records.length || batch.recordsStartOffset - start >= TAIL_BYTES / 2);
+    if (obscured && hot) {
+      const previousStart = Math.max(cursor, start - TAIL_BYTES);
+      const prior = await read(previousStart, start);
+      if (prior.truncated) return;
+      if (prior.nextOffset > previousStart) nextOffset = Math.max(nextOffset, prior.nextOffset);
+      records = prior.records.concat(records);
+    } else if (obscured) {
+      // A previously cold file can become active without changing its size.
+      lookbackPending = true;
+      nextOffset = cursor;
+    }
   } catch {
     return undefined;
   }
 
-  let newest: AccountRateLimits | null = null;
+  let newest = previous?.reading ?? null;
   for (const record of records) {
     const payload = record?.payload;
     if (record?.type !== 'event_msg' || (payload?.type !== 'token_count' && payload?.type !== 'rate_limit')) continue;
@@ -130,7 +163,7 @@ async function readTailSnapshot(
     if (pool !== undefined && limits.limit_id != null && limits.limit_id !== pool && hasRateLimitSignal(limits)) continue;
     newest = mergeReadings(newest, { limits, observedAt: new Date(entry.timestamp) });
   }
-  return newest;
+  return { reading: newest, nextOffset, lookbackPending };
 }
 
 interface QuotaCandidate {
@@ -140,19 +173,30 @@ interface QuotaCandidate {
 }
 
 type RolloutMetadata = NonNullable<ReturnType<typeof peekRolloutMetadata>>;
-// The discovery cache owns the metadata lifetime. A successful lookup with
-// no matching record is reusable for the same pool (including no pool).
-const pooledTails = new WeakMap<RolloutMetadata, {
-  pool?: string; version: FileVersion; reading: AccountRateLimits | null;
-}>();
+// One metadata generation, a small number of independent pool cursors.
+// Include negative results so switching back does not reopen every file.
+const MAX_CACHED_POOLS = 4;
+type CachedTail = TailSnapshot & { version: FileVersion };
+const pooledTails = new WeakMap<RolloutMetadata, Map<string | undefined, CachedTail>>();
 
-async function readCandidateTail(file: string, metadata: RolloutMetadata, pool?: string) {
+async function readCandidateTail(file: string, metadata: RolloutMetadata, hot: boolean, pool?: string) {
   const version = metadata.version;
-  const cached = pooledTails.get(metadata);
-  if (cached && cached.pool === pool && sameFileVersion(cached.version, version)) return cached.reading;
-  const reading = await readTailSnapshot(file, version.size, pool);
-  if (reading !== undefined) pooledTails.set(metadata, { pool, version, reading });
-  return reading;
+  const pools = pooledTails.get(metadata) ?? new Map<string | undefined, CachedTail>();
+  pooledTails.set(metadata, pools);
+  const previous = pools.get(pool);
+  if (previous && !(hot && previous.lookbackPending) && sameFileVersion(previous.version, version)) {
+    return previous.reading;
+  }
+  // Discovery reuses the metadata object only across verified appends.
+  // Replacement, truncation and pool changes cannot inherit a cursor.
+  const tail = await readTailSnapshot(file, version.size, pool, hot, previous);
+  if (!tail) return;
+  if (previous && peekRolloutMetadata(file) !== metadata) return;
+  if (pools.get(pool) === previous) {
+    pools.set(pool, { version, ...tail });
+    if (pools.size > MAX_CACHED_POOLS) pools.delete(pools.keys().next().value);
+  }
+  return tail.reading;
 }
 
 async function quotaCandidates(activePaths: readonly string[], now: number) {
@@ -237,11 +281,12 @@ export async function findLatestAccountRateLimits(
     start += batch.length;
     const reads = [];
     for (const { file, stat, active } of batch) {
-      const metadata = peekRolloutMetadata(file, active || start <= SCAN_BATCH_FILES ? undefined : stat);
+      const hot = active || start <= SCAN_BATCH_FILES;
+      const metadata = peekRolloutMetadata(file, hot ? undefined : stat);
       const expected = parseRolloutFilename(path.basename(file))?.sessionId;
       if (!metadata) complete = false;
       if (metadata?.sessionId && (!expected || expected === metadata.sessionId)) {
-        reads.push(readCandidateTail(file, metadata, pool));
+        reads.push(readCandidateTail(file, metadata, hot, pool));
       }
     }
     opened += reads.length;

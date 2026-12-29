@@ -55,7 +55,7 @@ record_dependency_inputs() {
     local root="$1" stamp="${2:-$1/node_modules/.codex-hud-inputs}" mode="${3:-record}"
     mkdir -p "$stamp" &&
         cp "$root/package.json" "$root/package-lock.json" "$stamp/" &&
-        node "$root/scripts/runtime-dependencies.mjs" "$root" "$mode" > "$stamp/required"
+        node "$root/scripts/runtime-dependencies.mjs" "$root" "$mode" "${4:-}" > "$stamp/required"
 }
 
 runtime_dependencies_present() {
@@ -93,13 +93,15 @@ adopt_legacy_dependencies() (
         prior="$stamp"
     fi
     if [[ -d "$prior" ]]; then
-        # A different lock or missing required files must still trigger ci.
-        cmp -s "$root/package-lock.json" "$prior/package-lock.json" || return 1
+        # Missing files with unchanged inputs still require ci. When the HUD
+        # version changed, verify the entire lock apart from its two release fields.
         if cmp -s "$root/package.json" "$prior/package.json"; then return 1; fi
+    else
+        prior=""
     fi
     temp=$(mktemp -d "$root/.cache/.legacy-inputs.XXXXXX") || return 1
     trap 'rm -rf "$temp"' EXIT
-    record_dependency_inputs "$root" "$temp" verify &&
+    record_dependency_inputs "$root" "$temp" verify "$prior" &&
         cmp -s "$root/package.json" "$temp/package.json" &&
         cmp -s "$root/package-lock.json" "$temp/package-lock.json" &&
         [[ "$(dependency_tree_identity "$root")" == "$identity" ]] || return 1

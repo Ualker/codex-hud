@@ -14,6 +14,9 @@ export interface AgentSpawnSeed {
 }
 
 export type AgentLifecycle = 'starting' | 'running' | 'idle';
+// A spawn is provisional until the child writes its first local turn. This
+// budget is independent of the configurable timeout for an actual turn.
+const STARTUP_GRACE_MS = 120_000;
 type AgentTreeEntry = NonNullable<AgentActivity['tree']>[number];
 
 export interface AgentState {
@@ -22,6 +25,7 @@ export interface AgentState {
   agentPath: string;
   label: string;
   lifecycle: AgentLifecycle;
+  startupClosed?: boolean;
   activeTurnId: string | null;
   startedAtMs: number | null;
   terminalTurn?: TurnClock;
@@ -244,7 +248,7 @@ type VisibleAgentState =
   | { status: 'tracking-error' }
   | { status: 'starting' | 'running'; startedAtMs: number };
 
-function visibleAgentState(
+export function visibleAgentState(
   state: AgentState,
   nowMs: number,
   inactivityTimeoutMs: number
@@ -257,6 +261,7 @@ function visibleAgentState(
     if (state.startedAtMs === null) {
       throw new Error('Invalid starting agent state: startedAtMs is required.');
     }
+    if (state.startupClosed || nowMs - state.startedAtMs >= STARTUP_GRACE_MS) return null;
     return { status: 'starting', startedAtMs: state.startedAtMs };
   }
 
@@ -424,42 +429,34 @@ function isStartedActivityKind(value: unknown): boolean {
   );
 }
 
-export function normalizeAgentSpawnSeed(record: unknown): AgentSpawnSeed | null {
+export function normalizeAgentSpawnSeed(record: unknown,
+  onClosed?: (id: string, agentPath: string, at: number) => void
+): AgentSpawnSeed | null {
   const entry = asRecord(record);
   if (entry?.type !== 'event_msg') {
     return null;
   }
 
   const payload = asRecord(entry.payload);
-  if (payload?.type === 'sub_agent_activity') {
-    if (!isStartedActivityKind(payload.kind)) {
-      return null;
-    }
-
-    return createAgentSpawnSeed(
-      payload.event_id,
-      payload.occurred_at_ms,
-      payload.agent_thread_id,
-      payload.agent_path
-    );
-  }
-
-  if (payload?.type !== 'item_completed') {
-    return null;
-  }
-
-  const item = asRecord(payload.item);
-  if (item?.type !== 'SubAgentActivity') {
-    return null;
-  }
-
+  if (!payload) return null;
+  const legacy = payload.type === 'sub_agent_activity';
+  const item = legacy ? payload : payload.type === 'item_completed' ? asRecord(payload.item) : null;
+  if (!item || (!legacy && item.type !== 'SubAgentActivity')) return null;
+  const at = legacy ? payload.occurred_at_ms : payload.completed_at_ms;
   if (!isStartedActivityKind(item.kind)) {
+    // Only a matching, dated parent marker may withdraw an unconfirmed
+    // start. Child turn records and any live descendants remain authoritative.
+    if ((item.kind === 'completed' || item.kind === 'interrupted') &&
+        typeof item.agent_thread_id === 'string' && typeof item.agent_path === 'string' &&
+        typeof at === 'number' && Number.isFinite(at)) {
+      onClosed?.(item.agent_thread_id, item.agent_path, at);
+    }
     return null;
   }
 
   return createAgentSpawnSeed(
-    item.id,
-    payload.completed_at_ms,
+    legacy ? item.event_id : item.id,
+    at,
     item.agent_thread_id,
     item.agent_path
   );

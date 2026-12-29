@@ -5,6 +5,7 @@ const zh = process.argv[2] === 'zh';
 process.env.CODEX_HUD_LANG = zh ? 'zh' : 'en';
 const { renderOverviewLayout } = await import('../../dist/render/overview.js');
 const { renderInspection } = await import('../../dist/render/inspection.js');
+const { filteredSessions, overviewStatus } = await import('../../dist/ui/state.js');
 const { setHudDetails } = await import('../../dist/render/detail-level.js');
 const { setAppearance, stripAnsi, visualLength } = await import('../../dist/render/colors.js');
 
@@ -44,6 +45,28 @@ const uncertain = paint([
 ], 140);
 assert.match(uncertain.lines[0], zh ? /1 项异常.*1 项空闲.*1 项刷新.*1 项退出/ : /1 issue.*1 idle.*1 updating.*1 exited/);
 assert.doesNotMatch(uncertain.lines[0], /running|waiting|completed|运行|等待|完成/);
+const partial = [sessions[0], sessions[5]].map(row => ({ ...row, refreshing: true }));
+const failedRead = { ...sessions[2], unavailable: true };
+const incomplete = [...partial, failedRead];
+for (const filter of ['running', 'waiting', 'completed']) {
+  assert.deepEqual(filteredSessions(incomplete, filter), [], 'a stale turn is not ' + filter);
+}
+assert.deepEqual(filteredSessions(incomplete, 'attention'), [failedRead]);
+assert.equal(overviewStatus(failedRead).attention, 'issues');
+const unavailableQueue = paint(incomplete, 120, failedRead.id, 6, { overviewFilter: 'attention' });
+assert.match(unavailableQueue.lines[0], zh ? /1 项异常.*2 项核对中/ : /1 issue.*2 checking/);
+assert.doesNotMatch(unavailableQueue.lines.join('\n'), /Q3|to answer|待答/);
+const details = row => renderInspection({ displayMode: 'overview', overviewInspection: { row, state: 'active' } },
+  100, 16, true).map(stripAnsi).join('\n');
+assert.match(details(sessions[2]), /Questions awaiting|问题等你回复/);
+assert.doesNotMatch(details(sessions[2]), /State: idle|状态 空闲/);
+assert.doesNotMatch(details(failedRead), /Questions awaiting|问题等你回复|State: idle|状态 空闲/);
+assert.match(details(partial[0]), /Updating session log|正在更新会话日志/);
+assert.doesNotMatch(details(partial[0]), /State: thinking|状态 思考中/);
+const approvalWithBadLog = { ...sessions[1], unavailable: true };
+assert.deepEqual(filteredSessions([approvalWithBadLog], 'waiting'), [approvalWithBadLog]);
+assert.match(details(approvalWithBadLog), /Approval needed|等待审批/);
+assert.doesNotMatch(details(approvalWithBadLog), /Questions awaiting|问题等你回复/);
 for (const height of [1, 2, 3]) {
   const stale = paint([{ ...sessions[1], neverStarted: true }, sessions[3]], 18, 'task-1', height);
   assert.doesNotMatch(stale.lines[stale.active.line], /Appr|审批|Q2/);
@@ -51,6 +74,20 @@ for (const height of [1, 2, 3]) {
 
 for (const expanded of [false, true]) {
   setHudDetails(expanded);
+  // 94% of a 19-column split, less the two tmux popup borders, is 15 cells.
+  for (const width of [15, 16, 28]) {
+    for (const activeAgentCount of [0, 3]) {
+      const twins = ['%141', '%241'].map((tmuxPane, i) => ({ ...sessions[i], tmuxPane,
+        title: '全面审查本地项目', activeAgentCount, pendingQuestionCount: 0, turnActivity: { phase: 'awaiting-approval' } }));
+      const { lines, rows } = paint(twins, width, twins[0].id);
+      assert.equal(rows.length, 2);
+      for (const { session, line } of rows) {
+        assert.ok(lines[line].includes(session.tmuxPane), lines[line]);
+        assert.match(lines[line], /Appr|审批/);
+        if (session.id === twins[1].id) assert.match(lines[line], zh ? /当前|我/ : /me/, lines[line]);
+      }
+    }
+  }
   for (const width of [17, 18, 24, 27, 32, 36, 48, 80, 138]) {
     const { rows, lines } = paint(sessions, width);
     for (const { line, session } of rows) {

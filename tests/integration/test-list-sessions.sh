@@ -18,8 +18,8 @@ trap cleanup EXIT
 
 cat > "$FAKE_BIN_DIR/tmux" <<FAKE
 #!/usr/bin/env bash
-if [[ -n "\${STUB_QUERY_LOG:-}" ]]; then printf 'tmux %s\n' "\${1:-}" >> "\$STUB_QUERY_LOG"; fi
 if [[ "\${1:-}" == -u ]]; then shift; fi
+if [[ -n "\${STUB_QUERY_LOG:-}" ]]; then printf 'tmux %s\n' "\${1:-}" >> "\$STUB_QUERY_LOG"; fi
 cmd="\${1:-}"
 shift || true
 case "\$cmd" in
@@ -31,7 +31,8 @@ case "\$cmd" in
       if [[ "\$*" == "-F #{session_name}" ]]; then
         printf '%s\n' "\$STUB_SESSIONS" | cut -d'|' -f1
       else
-        printf '%s\n' "\$STUB_SESSIONS"
+        # The first seven pipes encode fixture columns. The cwd is literal.
+        printf '%s\n' "\$STUB_SESSIONS" | awk '{for(i=0; i<7; i++) sub(/[|]/, "\037"); print}'
       fi
     fi
     ;;
@@ -162,7 +163,7 @@ assert_contains "$out" "HUD: missing" "and an unknown HUD pane is reported as su
 # scan is needed. Observer builds are checked live in test-reload-all-dirs.
 query_log="$TEST_HOME/queries"
 STUB_QUERY_LOG="$query_log" run_list "$sessions" "$panes" >/dev/null
-[[ "$(grep -c '^tmux -u$' "$query_log")" == 1 ]]
+[[ "$(grep -c '^tmux list-panes$' "$query_log")" == 1 ]]
 [[ "$(grep -c '^tmux list-sessions$' "$query_log")" == 1 ]]
 
 # Modern sessions carry scope and recency in the inventory, including cwd's

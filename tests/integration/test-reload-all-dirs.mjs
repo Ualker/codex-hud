@@ -98,6 +98,8 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapsho
   assert.equal(run(['--list']).match(/HUD: observer outdated/g)?.length, 2);
   const preview = run([...filtered, '--dry-run']);
   assert.match(preview, /main %\d+ \| running [a-f0-9]{12} -> disk [a-f0-9]{12}/);
+  const release = JSON.parse(fs.readFileSync(path.join(checkout, 'package.json'))).version;
+  assert.ok(preview.includes('HUD v' + release + ' -> v' + release), 'different builds of the same release must still reload');
   assert.match(preview, /watcher polling .*notifications on .*Node v[\d.]+ \(preflight, unchanged\) \| PATH saved \(saved differs from caller\) \| settings unchanged/);
   assert.match(preview, /2 would reload, 0 failed, 3 skipped/);
   for (const host of [a, b]) assert.ok(preview.includes('Would reload ' + host.session + ' (build: outdated)'));

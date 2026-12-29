@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/hud-map.XXXXXXXX)
-unset TMUX TMUX_PANE
+unset TMUX TMUX_PANE ZDOTDIR XDG_CONFIG_HOME CODEX_HOME CODEX_SESSIONS_PATH
 export TMUX_TMPDIR="$root" HOME="$root" SHELL=/bin/bash
 trap 'tmux kill-server 2>/dev/null || :; rm -rf "$root"' EXIT
 source bin/lib/common.sh
@@ -63,6 +63,17 @@ set_marker channel 0123456789abcdef0123456789abcdef
 [[ "$(guard "$main")" == 0 ]]
 tmux set-option -p -t "$main" @codex_hud_main_pid "$pid"
 [[ "$(guard "$main")" == 1 ]]
+# The external viewer still works with a custom prefix. Only the advertised
+# Ctrl+b hint should change. No local CLI or provider is started by the stub.
+printf '%s\n' '#!/bin/bash' '[[ "$*" == *--popup* ]] || exit 7' 'echo "$CODEX_HUD_PANEL_KEYS"' > "$root/codex"
+chmod +x "$root/codex"
+for pair in C-a:- C-b:S; do
+    tmux set-option -t lab prefix "${pair%:*}"
+    keys=$(PATH="$root:$PATH" TMUX_PANE="$main" TMUX="$(tmux display-message -pt lab '#{socket_path},#{pid},0')" \
+        CMUX_CODEX_HOOKS_DISABLED=1 bin/codex-hud --native -- --remote)
+    [[ "$keys" == "${pair#*:}" ]] || exit 1
+done
+[[ "$(states)" == 'hud user user' ]]
 second=$(tmux split-window -d -t "$main" -P -F '#{pane_id}' -l 8 'exec sleep 120')
 [[ "$(guard "$second")" == 0 ]]
 tmux set-option -p -t "$main" @codex_hud_main_pid 1

@@ -78,36 +78,46 @@ class ThreadView {
 
   private async read(route?: Route): Promise<Activity> {
     if (route?.observer) {
+      let confirm: ReturnType<Popup['confirmation']>;
+      let approved = false;
+      try { confirm = this.popup?.confirmation(); }
+      catch { this.display.report('details popup'); }
       try {
         const value = await readActivity(route.observer, this.id, route.tui, providerBuild, this.quota);
         if (this.lifetime.signal.aborted) return {};
+        // Scanning and history errors also prove ownership. A refused,
+        // malformed or unreachable feed cannot grant a new publication.
+        if (value !== 'failed' && value !== null && !validActivity(value)) {
+          this.display.report('observer activity');
+          return this.unavailable('failed');
+        }
+        approved = true;
         if (value === 'failed') return this.unavailable('failed');
-        if (validActivity(value)) {
+        if (value !== null) {
           this.setStatus(undefined);
           this.failures = 0;
           this.verified = { at: Date.now(), activity: value };
           this.releaseFallback();
           return value;
         }
-        if (value === null) {
-          // A verified scan or a partial JSONL line can take arbitrarily
-          // long. Never spawn a second reader while the observer is healthy.
-          this.setStatus('scanning');
-          this.failures = 0;
-          this.releaseFallback();
-          const last = this.verified;
-          if (last && Date.now() >= last.at && Date.now() - last.at < 6000) return last.activity;
-          this.verified = undefined;
-          return {};
-        }
-        this.display.report('observer activity');
-        return this.unavailable('failed');
+        // A verified scan or a partial JSONL line can take arbitrarily
+        // long. Never spawn a second reader while the observer is healthy.
+        this.setStatus('scanning');
+        this.failures = 0;
+        this.releaseFallback();
+        const last = this.verified;
+        if (last && Date.now() >= last.at && Date.now() - last.at < 6000) return last.activity;
+        this.verified = undefined;
+        return {};
       } catch (error) {
         if (this.lifetime.signal.aborted) return {};
         if (error instanceof BindingRejected) return this.unavailable('pending');
         this.display.report('observer activity');
         // Losing the transport cannot undo an explicit binding refusal.
         if (this.status === 'pending') return {};
+      } finally {
+        try { confirm?.(approved); }
+        catch { this.display.report('details popup'); }
       }
       this.setStatus('unavailable');
       this.verified = undefined;
@@ -158,27 +168,34 @@ class ThreadView {
     const bindingStatus = this.status;
     const transition = idle !== this.wasIdle;
     this.wasIdle = idle;
-    if (transition || !idle || this.status || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || this.activity.get().agents?.length) {
-      void this.activity.refresh(transition).catch(() => { if (!this.lifetime.signal.aborted) report('thread history'); });
-    }
-    if (bindingStatus === 'pending') {
-      return toUiTree(renderUnrouted(snapshot, now, !recentDiagnostic(this.statusSince, now)));
-    }
-    void this.git.refresh().catch(() => { if (!this.lifetime.signal.aborted) report('Git branch'); });
+    const pending = bindingStatus === 'pending';
+    if (!pending) void this.git.refresh().catch(() => { if (!this.lifetime.signal.aborted) report('Git branch'); });
     const current = health.status === 'fresh' ? this.activity.get() : {};
     const data: Reading = {
-      ...current, now, keys: routes ? route?.keys : process.env.CODEX_HUD_PANEL_KEYS, tps: this.rate.update(snapshot.thread, now),
+      ...current, now, keys: routes ? route?.keys : process.env.CODEX_HUD_PANEL_KEYS,
+      tps: pending ? undefined : this.rate.update(snapshot.thread, now),
       bindingStatus, statusSince: this.statusSince,
       branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
     };
-    if (popup) {
+    if (popup && !pending) {
       const owner = routes ? route?.tui : process.ppid;
       try {
         // The view lifetime already includes the owner and pane generation.
         if (owner) this.popup ??= popup(owner);
         const visible = route?.hideTitles ? { ...snapshot, thread: { ...snapshot.thread, name: undefined } } : snapshot;
-        data.details = this.popup?.publish(visible, data, route?.style, route?.liveDetails);
+        data.details = this.popup?.publish(visible, data, route?.style, route?.liveDetails, !!route?.observer);
       } catch { report('details popup'); }
+    }
+    // Stage the latest formatted details before starting IPC. Publication
+    // can finish without another frame, even after an idle /resume.
+    const claim = this.popup?.needsConfirmation && !bindingStatus;
+    if (transition || claim || !idle || bindingStatus || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || current.agents?.length) {
+      void this.activity.refresh(transition || claim).catch(() => { if (!this.lifetime.signal.aborted) report('thread history'); });
+    }
+    // Losing our publication to another provider also invalidates the
+    // cached activity for this frame. Keep native usage while reconfirming.
+    if (pending || (claim && health.lastSuccessAt)) {
+      return toUiTree(renderUnrouted(snapshot, now, pending && !recentDiagnostic(this.statusSince, now)));
     }
     const size = routes ? route : terminalSize();
     const columns = size ? Math.max(1, size.width - 4) : routes ? 32 : 56;

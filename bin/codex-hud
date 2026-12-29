@@ -330,9 +330,14 @@ sessions_in_current_directory() {
 
 # Uninstall preserves the user's session name. A previous launcher name
 # remains useful to the user, but must never make a retired session a target.
+# Use a control byte rejected in tmux names, not a printable character that
+# can occur in both a renamed session and its working directory.
+SESSION_FIELD_SEPARATOR=$'\037'
 list_managed_sessions() {
     local managed='#{||:#{m:codex-hud-*,#{session_name}},#{&&:#{==:#{@codex_hud_layout},native},#{?@codex_hud_main_pane,1,0}}}'
-    tmux list-sessions -F "#{?@codex_hud_unmanaged,,#{?$managed,$1,}}" 2>/dev/null | sed '/^$/d'
+    local IFS="$SESSION_FIELD_SEPARATOR"
+    # Without -u, a client in the C locale turns the separator into "_".
+    tmux -u list-sessions -F "#{?@codex_hud_unmanaged,,#{?$managed,$*,}}" 2>/dev/null | sed '/^$/d'
 }
 
 is_registered_session() {
@@ -347,10 +352,11 @@ claim_detached_session() {
     local rows created id attached owner name marker stored claimed pending
     local deadline=$((SECONDS + 30))
     while true; do
-        rows=$(list_managed_sessions '#{session_created}|#{session_id}|#{session_attached}|#{@codex_hud_attach_owner}|#{session_name}|#{@codex_hud_namespace}|#{@codex_hud_cwd}' \
-            | LC_ALL=C sort -t '|' -k1,1n -k2.2,2n) || rows=""
+        rows=$(list_managed_sessions '#{session_created}' '#{session_id}' '#{session_attached}' \
+            '#{@codex_hud_attach_owner}' '#{session_name}' '#{@codex_hud_namespace}' '#{@codex_hud_cwd}' \
+            | LC_ALL=C sort -t "$SESSION_FIELD_SEPARATOR" -k1,1n -k2.2,2n) || rows=""
         pending=0
-        while IFS='|' read -r created id attached owner name marker stored; do
+        while IFS="$SESSION_FIELD_SEPARATOR" read -r created id attached owner name marker stored; do
             [[ "$id" =~ ^\$[0-9]+$ && "$attached" == "0" ]] || continue
             session_matches_current_directory "$name" "$marker" "$stored" || continue
             if [[ -n "$owner" ]]; then
@@ -708,6 +714,11 @@ main() {
 
     if [[ "$mode" == native ]]; then
         resolve_codex_cli
+        resolve_launch_options "${codex_args[@]}"
+        if [[ "$PROVIDER_MODE" == external ]]; then
+            warn "External Codex endpoints do not support the local --native footer. Continuing without it."
+            exec "${CMUX_CLEAN_ENV[@]}" "$CODEX_CLI_PATH" "${codex_args[@]}"
+        fi
         native_statusline "${codex_args[@]}"
         return
     fi
@@ -825,7 +836,8 @@ Usage: codex-hud [HUD options] [Codex arguments]
   --reload-native [--dry-run]     Check or refresh the shared footer provider
   --doctor [--strict [--json] | --json | --share | --watch [SECONDS]]
   --kill [--target TARGET | --all] Close the selected session, including Codex
-  --hud-version                   Show this wrapper's version
+  --hud-version [--json]          Show HUD source version, Git revision and installed build
+  --version                       Show the Codex CLI version
   --help                          Show this help
 
 TARGET is an exact session name or pane ID. --all is scoped to this directory.
@@ -887,11 +899,11 @@ kill_session_guard() {
 kill_session() {
     local scope="${1:-current}"
     local rows selected id session_name result guard matched=0 failed=0
-    rows=$(list_managed_sessions '#{session_id}|#{session_name}')
+    rows=$(list_managed_sessions '#{session_id}' '#{session_name}')
     if [[ "$scope" != "all" ]]; then
-        selected=$(resolve_control_session "$(cut -d '|' -f2- <<< "$rows")") || return 1
+        selected=$(resolve_control_session "$(cut -d "$SESSION_FIELD_SEPARATOR" -f2- <<< "$rows")") || return 1
     fi
-    while IFS='|' read -r id session_name; do
+    while IFS="$SESSION_FIELD_SEPARATOR" read -r id session_name; do
         [[ "$id" =~ ^\$[0-9]+$ ]] || continue
         if [[ "$scope" == all ]]; then
             session_matches_current_directory "$session_name" || continue
@@ -938,9 +950,9 @@ list_sessions() {
     local rows panes name main_pane hud_pane attached cwd hud_state status
 
     echo "Active codex-hud sessions:"
-    rows=$(list_managed_sessions \
-        "#{session_name}|#{@codex_hud_main_pane}|#{@codex_hud_pane}|#{?session_attached,attached,detached}|#{session_created}|#{session_id}|#{@codex_hud_namespace}|#{@codex_hud_cwd}" \
-        2>/dev/null | awk -F'|' '$1 ~ /^codex-hud-/ || ($2 ~ /^%[0-9]+$/ && $3 == "" && $6 ~ /^[$][0-9]+$/ && length($7) == 16)') || rows=""
+    rows=$(list_managed_sessions '#{session_name}' '#{@codex_hud_main_pane}' '#{@codex_hud_pane}' \
+        '#{?session_attached,attached,detached}' '#{session_created}' '#{session_id}' '#{@codex_hud_namespace}' '#{@codex_hud_cwd}' \
+        2>/dev/null | awk -F "$SESSION_FIELD_SEPARATOR" '$1 ~ /^codex-hud-/ || ($2 ~ /^%[0-9]+$/ && $3 == "" && $6 ~ /^[$][0-9]+$/ && length($7) == 16)') || rows=""
     if [[ -z "$rows" ]]; then
         echo "  (none)"
         return 0
@@ -956,13 +968,13 @@ list_sessions() {
     # Recency is informational; automatic attachment selects detached sessions.
     local newest_here created session_id marker stored
     newest_here=$(
-        while IFS='|' read -r name main_pane hud_pane attached created session_id marker stored; do
+        while IFS="$SESSION_FIELD_SEPARATOR" read -r name main_pane hud_pane attached created session_id marker stored; do
             if session_matches_current_directory "$name" "$marker" "$stored"; then
-                printf '%s|%s|%s\n' "$created" "$session_id" "$name"
+                printf '%s\037%s\037%s\n' "$created" "$session_id" "$name"
             fi
-        done <<< "$rows" | LC_ALL=C sort -t '|' -k1,1n -k2.2,2n -k3,3 | tail -n1 | cut -d'|' -f3
+        done <<< "$rows" | LC_ALL=C sort -t "$SESSION_FIELD_SEPARATOR" -k1,1n -k2.2,2n -k3,3 | tail -n1 | cut -d "$SESSION_FIELD_SEPARATOR" -f3
     )
-    while IFS='|' read -r name main_pane hud_pane attached created session_id marker stored; do
+    while IFS="$SESSION_FIELD_SEPARATOR" read -r name main_pane hud_pane attached created session_id marker stored; do
         [[ -n "$name" ]] || continue
         # The path is the last field and may itself contain the separator, so
         # take everything after the four fixed fields.
@@ -1081,18 +1093,6 @@ reload_hud_all() {
         info "HUD reload results: ${#reloaded[@]} succeeded, $failed failed, $skipped skipped."
     fi
     [[ "$failed" -eq 0 ]]
-}
-
-show_hud_version() {
-    local version="unknown"
-    local revision="unknown"
-    if command_exists node && [[ -f "$HUD_DIR/package.json" ]]; then
-        version=$(node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(String(p.version || "unknown"));' "$HUD_DIR/package.json")
-    fi
-    if command_exists git; then
-        revision=$(git -C "$HUD_DIR" rev-parse --short HEAD 2>/dev/null || printf "unknown")
-    fi
-    echo "codex-hud $version ($revision)"
 }
 
 # HUD options precede Codex arguments, whose own parsing remains untouched.
@@ -1274,8 +1274,8 @@ case "${1:-}" in
         exit 0
         ;;
     --hud-version)
-        show_hud_version
-        exit 0
+        [[ "$#" == 1 || ( "$#" == 2 && "$2" == --json ) ]] || error "Usage: codex-hud --hud-version [--json]"
+        exec node "$HUD_DIR/scripts/version.mjs" show "${@:2}"
         ;;
 esac
 

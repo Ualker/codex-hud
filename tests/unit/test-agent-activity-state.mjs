@@ -86,15 +86,18 @@ check('typed seed creates a visible starting state with a leaf label', () => {
     trackingError: null,
   });
 
-  const activity = deriveAgentActivity({
+  const at = nowMs => deriveAgentActivity({
     rootThreadId: 'root',
     nodes: [state],
-    nowMs: 10_000_000,
+    nowMs,
     inactivityTimeoutMs: 1,
   });
+  const activity = at(12_345 + 119_999);
   assert.equal(activity.rows[0].status, 'starting');
   assert.equal(activity.rows[0].elapsedStartedAt.getTime(), 12_345);
   assert.equal(activity.rows[0].lastActivityAt.getTime(), 12_345);
+  assert.equal(at(12_345 + 120_000).activeAgentCount, 0, 'the separate startup grace has expired');
+  assert.equal(at(10_000_000).visibleAgentCount, 0, 'an old unconfirmed seed must not stay visible forever');
 });
 
 check('local task_started enters running and resets the timer', () => {

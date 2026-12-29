@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
@@ -169,6 +170,47 @@ test('a missing slot reuses cold files, but observes old files that change and c
   }
 });
 
+test('a full pair without control reuses cold tails, including when alternating pools', async () => {
+  const pools = ['busy-one', 'busy-two'];
+  const files = new Set(Array.from({ length: 40 }, (_, i) => writeLog(i, {
+    limit_id: pools[i % 2], primary: { ...primary, used_percent: 12 + i },
+    secondary: { ...primary, window_minutes: 10080, used_percent: 80 }, spend_control_reached: null,
+  })));
+  const read = pool => findLatestAccountRateLimits([], pool);
+  for (const pool of pools) await read(pool);
+  const openSync = fs.openSync, open = fsp.open;
+  let guards = 0, tails = 0;
+  fs.openSync = function(file, ...args) {
+    if (files.has(file)) guards++;
+    return openSync(file, ...args);
+  };
+  fsp.open = function(file, ...args) {
+    if (files.has(file)) tails++;
+    return open(file, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    for (const pool of pools) assert.equal((await read(pool)).limits.limit_id, pool);
+    assert.equal(tails, 0, 'unchanged per-pool tails should not be reopened');
+    assert.ok(guards <= 12, 'only the six newest candidates need content guards per scan');
+  } finally {
+    fs.openSync = openSync;
+    fsp.open = open;
+    syncBuiltinESMExports();
+  }
+});
+
+test('a cold file promoted to active can recover the unchanged page behind a long output', async () => {
+  const pool = 'promoted';
+  const file = writeLog(25, { ...hourly, limit_id: pool });
+  fs.appendFileSync(file, row('response_item', { type: 'function_call_output', call_id: 'a',
+    output: 'x'.repeat(300000) }, new Date(now - 25000).toISOString()));
+  const modified = new Date(now - 24000);
+  fs.utimesSync(file, modified, modified);
+  assert.equal(await findLatestAccountRateLimits([], pool), null, 'a cold file has only one page');
+  assert.equal((await findLatestAccountRateLimits([file], pool)).limits.primary.used_percent, 100);
+});
+
 test('approval A, B, A remembers both identities for the entire cooldown', () => {
   const notifier = new HudNotifier({ command: 'test', runCommand: async () => {} });
   const observe = (approvalId, ms) => notifier.observe({ 'approval-needed': Boolean(approvalId) },
@@ -241,4 +283,85 @@ test('all 24 reading orders converge on the latest independent window observatio
       rateLimitAlertKind(limits, now + 5000), observedAt.getTime()],
     ['codex', 5, 13, null, now + 3000], order.join(','));
   }
+});
+
+test('a large append cannot erase a known reading, refresh its age or transfer it after replacement', async () => {
+  const pool = 'long-output';
+  const file = writeLog(51, { ...hourly, limit_id: pool });
+  writeLog(52, { limit_id: pool, primary: { ...primary, used_percent: 15 } });
+  const read = () => findLatestAccountRateLimits([file], pool);
+  const first = await read();
+  const append = text => fs.appendFileSync(file, text);
+  const output = bytes => row('response_item', {
+    type: 'function_call_output', call_id: 'large', output: 'x'.repeat(bytes),
+  }, new Date(now).toISOString());
+  append(output(800000));
+  assert.deepEqual(await read(), first, 'a verified append retains the prior time and alert');
+  const later = row('event_msg', { type: 'rate_limit',
+    rate_limits: { limit_id: pool, primary: { ...primary, used_percent: 20 } } }, new Date(now).toISOString());
+  append(later.slice(0, -1));
+  assert.deepEqual(await read(), first, 'a final line without a newline is uncommitted');
+  append('\n');
+  const fresh = await read();
+  assert.equal(fresh.limits.primary.used_percent, 20);
+  assert.equal(rateLimitAlertKind(fresh.limits, now), null);
+  const replacement = file + '.new';
+  fs.writeFileSync(replacement, fs.readFileSync(file, 'utf8').split('\n')[0] + '\n' + output(900000));
+  fs.renameSync(replacement, file);
+  assert.equal((await read()).limits.primary.used_percent, 15, 'a replacement cannot borrow the original reading');
+  const cold = writeLog(50, { ...hourly, limit_id: pool });
+  fs.appendFileSync(cold, output(270000));
+  assert.equal((await read()).limits.primary.used_percent, 100, 'a single output filling the hot tail gets a bounded lookback');
+});
+
+test('an independent control behind a full batch survives until an explicit same-pool release', async () => {
+  const pool = 'control';
+  const pair = { limit_id: pool, primary: { ...primary, used_percent: 15 },
+    secondary: { ...primary, window_minutes: 10080, used_percent: 20 }, spend_control_reached: null };
+  for (let i = 60; i < 66; i++) writeLog(i, pair);
+  writeLog(67, { limit_id: pool, spend_control_reached: true });
+  writeLog(59, { limit_id: 'unrelated', spend_control_reached: false });
+  const read = () => findLatestAccountRateLimits([], pool);
+  const blocked = await read();
+  assert.equal(blocked.limits.limit_id, pool);
+  assert.equal(blocked.limits.spend_control_reached, true);
+  assert.equal(blocked.limits.spendControlObservedAtMs, now - 67000);
+  assert.equal(rateLimitAlertKind(blocked.limits, now), 'reached');
+  writeLog(66, { limit_id: pool, spend_control_reached: false });
+  const clear = await read();
+  assert.equal(clear.limits.spend_control_reached, false);
+  assert.equal(clear.limits.spendControlObservedAtMs, now - 66000);
+  assert.equal(rateLimitAlertKind(clear.limits, now), null);
+});
+
+test('an unfinished giant output and pool switches preserve independent cursors', async () => {
+  const a = 'pool-a', b = 'pool-b';
+  const file = writeLog(80, { ...hourly, limit_id: a, spend_control_reached: true });
+  const read = pool => findLatestAccountRateLimits([file], pool);
+  const first = await read(a);
+  const append = text => fs.appendFileSync(file, text);
+  const stamp = new Date(now).toISOString();
+  const release = row('event_msg', { type: 'rate_limit', rate_limits: {
+    limit_id: b, primary: { ...primary, used_percent: 12 }, spend_control_reached: false,
+  } }, stamp);
+  append(release + row('response_item', { type: 'function_call_output',
+    call_id: 'big', output: 'x'.repeat(310000) }, stamp).slice(0, -4));
+  assert.equal((await read(b)).limits.primary.used_percent, 12);
+  assert.deepEqual(await read(a), first);
+  append('x'.repeat(400000) + '"}}\n');
+  for (const scope of [a, b, a, b]) {
+    const result = await read(scope);
+    assert.equal(result.limits.limit_id, scope);
+    assert.equal(result.limits.spend_control_reached, scope === a);
+    assert.equal(rateLimitAlertKind(result.limits, now), scope === a ? 'reached' : null);
+  }
+  const retained = row('event_msg', { type: 'rate_limit', rate_limits: {
+    limit_id: a, primary: { ...primary, used_percent: 32 }, spend_control_reached: false,
+  } }, stamp);
+  append(retained);
+  assert.equal((await read(a)).limits.primary.used_percent, 32);
+  assert.equal((await read(b)).limits.primary.used_percent, 12);
+  fs.truncateSync(file);
+  assert.equal(await read(a), null);
+  assert.equal(await read(b), null);
 });

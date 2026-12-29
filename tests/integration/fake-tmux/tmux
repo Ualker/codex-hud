@@ -65,11 +65,11 @@ case "$cmd" in
     esac
     ;;
   list-sessions)
-    if [[ "${@: -1}" == *'#{session_created}|#{session_id}|#{session_attached}|#{@codex_hud_attach_owner}|#{session_name}|#{@codex_hud_namespace}|#{@codex_hud_cwd}'* ]]; then
+    if [[ "${@: -1}" == *$'#{session_created}\037#{session_id}\037#{session_attached}\037#{@codex_hud_attach_owner}\037#{session_name}\037#{@codex_hud_namespace}\037#{@codex_hud_cwd}'* ]]; then
       if [[ -n "${TMUX_SESSION_LIST:-}" ]]; then
         index=0
         while IFS= read -r name; do
-          printf '%s|$%s|0||%s||%s\n' "$index" "$index" "$name" "${TMUX_STORED_CWD:-}"
+          printf '%s\037$%s\0370\037\037%s\037\037%s\n' "$index" "$index" "$name" "${TMUX_STORED_CWD:-}"
           index=$((index + 1))
         done <<< "$TMUX_SESSION_LIST"
       fi

@@ -76,6 +76,16 @@ try {
   assert.equal(fs.statSync(modules).ino, installed);
   assert.equal(verificationCount() - beforeLegacy, 1,
     'healthy legacy dependencies are verified only once across repeated launches');
+  // A release changes the two root version fields. Reuse a verified tree
+  // without hiding any change in the actual dependency graph.
+  const beforeRelease = verificationCount();
+  manifest.version = '1.0.1';
+  write('package.json', JSON.stringify(manifest));
+  resolveLock();
+  ensure();
+  ensure();
+  assert.equal(fs.statSync(modules).ino, installed, 'release metadata alone must not reinstall dependencies');
+  assert.equal(verificationCount() - beforeRelease, 1);
   // A lock-only change must invalidate even a markerless installation.
   const lock = JSON.parse(fs.readFileSync(path.join(checkout, 'package-lock.json')));
   fs.cpSync(path.join(checkout, 'vendor/fixture'), path.join(checkout, 'vendor/next'), { recursive: true });
@@ -85,6 +95,11 @@ try {
   write('package-lock.json', JSON.stringify(lock));
   const check = run('bash', ['-c', 'source scripts/build-lock.sh; runtime_dependencies_present "$PWD"'], false);
   assert.equal(check.status, 1);
+  manifest.version = lock.version = lock.packages[''].version = '1.0.2';
+  write('package.json', JSON.stringify(manifest));
+  write('package-lock.json', JSON.stringify(lock));
+  assert.equal(run('bash', ['-c', 'source scripts/build-lock.sh; adopt_legacy_dependencies "$PWD"'], false).status, 1,
+    'a release must not mask a changed dependency resolution');
   // A separately deployed production-only tree still has everything its
   // already compiled renderer needs, and must not fetch omitted dev tools.
   fs.mkdirSync(path.join(checkout, 'vendor/dev-tool'));
@@ -96,6 +111,15 @@ try {
   run('npm', ['ci','--omit=dev','--ignore-scripts']);
   ensure();
   assert.ok(!fs.existsSync(path.join(modules,'dev-tool')), 'keep a healthy offline production install');
+  // Only a stale build needs dev dependencies. NODE_ENV and a configured
+  // omit list must not keep the staging install from obtaining its compiler.
+  env.NODE_ENV = 'production';
+  env.npm_config_omit = 'dev';
+  fs.appendFileSync(path.join(checkout, 'build.cjs'), '\nrequire.resolve("dev-tool/package.json");\n');
+  fs.unlinkSync(entry);
+  ensure();
+  assert.ok(fs.existsSync(path.join(modules, 'dev-tool/package.json')));
+  assert.equal(fs.readFileSync(entry, 'utf8'), 'installed');
   console.log('test-runtime-dependency-inputs: PASS');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

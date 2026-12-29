@@ -95,6 +95,22 @@ for (const peersOnly of [false, true]) {
 }
 
 const logs = new OverviewView();
+const local = new OverviewView();
+const startup = { sessions: [], updatedAt: new Date(0) };
+const bound = { id: 'me', title: 'first frame', tmuxSession: target, tmuxPane: '%41' };
+const measure = { wantedRows: 0 };
+renderHud({ ...overview, overview: startup, overviewSelfSessionId: bound.id, overviewSelectionId: undefined,
+  session: { id: bound.id, title: bound.title }, bindingInfo: { paneId: bound.tmuxPane } },
+  { width: 100, maxLines: 5, panel: true, measure });
+const firstTarget = measure.overviewRows.find(row => row.selected).session;
+assert.equal(firstTarget.tmuxPane, bound.tmuxPane);
+assert.equal(firstTarget.tmuxSession, target);
+local.inspect(firstTarget);
+assert.equal(local.inspected(startup, 'all').state, 'loading');
+const scanned = { sessions: [bound], updatedAt: new Date() };
+local.snapshot(scanned, [], bound.id);
+assert.equal(local.inspected(scanned, 'all').row, bound);
+assert.equal(local.inspected({ ...scanned, sessions: [{ ...bound, tmuxPane: '%42' }] }, 'all').state, 'changed');
 const history = { sessions: [{ id: 'logs', title: 'old task' }], updatedAt: new Date() };
 logs.inspect(history.sessions[0]);
 assert.equal(logs.inspected({ sessions: [], updatedAt: new Date(0) }, 'all').state, 'loading',

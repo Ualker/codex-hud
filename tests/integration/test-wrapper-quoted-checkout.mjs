@@ -32,7 +32,7 @@ try {
     const rc = path.join(root, shell + '.rc');
     const env = { PATH: process.env.PATH, HOME: root, WRAPPER_PATH: marker, MARKER: '# codex-hud alias',
       INSTALL_CMD_PATH: marker, SYNC_CMD_PATH: marker, UPGRADE_CMD_PATH: marker, UNINSTALL_CMD_PATH: marker, HUD_TEST_RC: rc };
-    const write = spawnSync('bash', ['-c', aliasFunctions + '\nwrite_aliases "$1" "$2"', 'fixture', rc, shell], { env, encoding: 'utf8' });
+    const write = spawnSync('bash', ['-c', aliasFunctions + '\nwrite_aliases "$2" > "$1"', 'fixture', rc, shell], { env, encoding: 'utf8' });
     assert.equal(write.status, 0, write.stderr);
     const flags = shell === 'bash' ? ['-O', 'expand_aliases'] : shell === 'fish' ? ['--no-config'] : ['-f'];
     const invoke = spawnSync(shell, [...flags, '-c', `source "$HUD_TEST_RC"\neval 'codex-resume "two words"'`], { env, encoding: 'utf8' });

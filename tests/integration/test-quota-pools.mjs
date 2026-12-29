@@ -94,6 +94,47 @@ try {
   assert.equal(peer.read().reading.limits.primary.used_percent, 85, 'late scan did not publish stale shared data');
   fs.unlinkSync(delayed);
 
+  {
+    // Two windows can sample the same pool concurrently after a slow read.
+    // Hold the first read past the follower's wait, then finish it last.
+    const overlap = writeThread(91, [record(3, 'codex', 91)]);
+    const load = () => new AccountQuota('overlap', () => overlap).refresh();
+    const openOriginal = fsp.open;
+    let notified, release, captured = false;
+    const blocked = new Promise(resolve => { notified = resolve; });
+    const hold = new Promise(resolve => { release = resolve; });
+    fsp.open = async (file, ...args) => {
+      const handle = await openOriginal(file, ...args);
+      if (!captured && path.basename(file) === path.basename(overlap)) {
+        captured = true;
+        const read = handle.read.bind(handle);
+        handle.read = async (...params) => {
+          const result = await read(...params);
+          notified();
+          await hold;
+          return result;
+        };
+      }
+      return handle;
+    };
+    syncBuiltinESMExports();
+    const slow = load();
+    try {
+      await blocked;
+      fs.appendFileSync(overlap, JSON.stringify(record(1, 'codex', 17)) + '\n');
+      const newer = await load();
+      assert.equal(newer.limits.primary.used_percent, 17);
+    } finally {
+      release();
+      fsp.open = openOriginal;
+      syncBuiltinESMExports();
+    }
+    const late = await slow, shared = await load();
+    assert.deepEqual([late.limits.primary.used_percent, shared.limits.primary.used_percent], [17, 17],
+      'a late quota result cannot replace the newer reading in either cache');
+    fs.unlinkSync(overlap);
+  }
+
   const bound = writeThread(0, [record(120, 'codex', 10)]);
   writeThread(1, [record(60, 'codex', 98), record(55, 'alternate', 15)]);
   // The first 32 files all belong to another pool. Neither its newest

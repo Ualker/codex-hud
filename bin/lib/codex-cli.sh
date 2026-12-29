@@ -181,7 +181,7 @@ resolve_launch_roots() {
 # Add the native MCP footer only to this interactive invocation. The embedded
 # app server shares this pane's controlling tty, including after a resize.
 native_statusline() {
-    local node_bin override popup="" arg skip=0
+    local node_bin override popup="" prefix
     local mode=(--no-daemon)
     if [[ -z "${CODEX_HUD_ICONS+x}" && -n "${CODEX_HUD_DEFAULT_ICONS:-}" ]]; then
         export CODEX_HUD_ICONS="$CODEX_HUD_DEFAULT_ICONS"
@@ -191,17 +191,17 @@ native_statusline() {
     node_version_supported || error "Node.js 20.19+ is required for the native status line."
     build_hud
     [[ -f "$HUD_DIR/dist/statusline/server.js" ]] || error "Build the native status line with npm run build."
+    # An external viewer remains usable under a custom prefix. Only advertise
+    # the literal Ctrl+b shortcut when it reaches that viewer in this pane.
+    export CODEX_HUD_PANEL_KEYS=-
     if [[ -n "${TMUX:-}" ]] && has_statusline_viewer; then
         popup=--popup
+        if [[ "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]] &&
+            prefix=$(tmux display-message -p -t "$TMUX_PANE" '#{prefix}' 2>/dev/null) && [[ "$prefix" == C-b ]]; then
+            CODEX_HUD_PANEL_KEYS=S
+        fi
     fi
-    for arg in "$@"; do
-        if [[ "$skip" == 1 ]]; then skip=0; continue; fi
-        if codex_option_takes_value "$arg"; then skip=1; continue; fi
-        case "$arg" in
-            --) break ;;
-            --no-daemon) mode=() ;;
-        esac
-    done
+    if [[ "$PROVIDER_MODE" == no-daemon ]]; then mode=(); fi
     override=$("$node_bin" "$HUD_DIR/dist/statusline/registration.js" "$popup") || return 1
     exec "${CMUX_CLEAN_ENV[@]}" \
         "$CODEX_CLI_PATH" "${mode[@]}" -c "$override" -c 'tui.alternate_screen="always"' \

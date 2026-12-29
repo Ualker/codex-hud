@@ -5,7 +5,7 @@ import type { FooterRequest } from '../statusline/telemetry.js';
 import { parseRfc3339Ms, validRateLimits } from '../protocol/rollout-record.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { recentDiagnostic } from '../utils/diagnostics-contract.js';
-import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
+import { claimSharedRefresh, publishSharedSample, readSharedSnapshot } from '../utils/shared-snapshot.js';
 import { resolveHudStateFile } from '../utils/state-dir.js';
 import {
   findLatestAccountRateLimits, selectRateLimits, type AccountRateLimits,
@@ -75,8 +75,8 @@ export class AccountQuota {
     if (!lookup) return null;
     const { pool } = lookup;
     const key = `account-limits-${this.namespace}-${poolKey(pool)}`;
-    // Use the same clock as the polling schedule. A slow read must not
-    // keep the snapshot fresh through the next scheduled attempt.
+    // Measure from the scheduled attempt, including any wait for another
+    // window and the bound-path lookup, so the next poll cannot miss its tick.
     const started = Date.now();
     const readShared = () => readSharedSnapshot(key, ACCOUNT_LIMITS_INTERVAL_MS - 1, reviveReading);
     const shared = readShared();
@@ -99,7 +99,14 @@ export class AccountQuota {
       // other HUDs as well, including A -> B -> A in the same named pool.
       if (lookup !== this.lookup) return null;
       if (reading === undefined) throw new Error('Unable to finish reading account quota from rollouts.');
-      writeSharedSnapshot(key, reading, started);
+      // Order scans by acquisition time and keep the original polling
+      // window even if a slower reader finishes just before the next poll.
+      const conflict = publishSharedSample(key, reading, started, 'sample');
+      if (conflict) {
+        const newer = readShared();
+        if (newer === confirmedMiss) return null;
+        if (newer || conflict === 'newer') return newer;
+      }
       return reading;
     } finally {
       if (typeof release === 'function') release();

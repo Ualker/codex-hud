@@ -5,7 +5,7 @@ import { panelChrome } from '../../dist/render/panel-chrome.js';
 import { setAppearance, stripAnsi, visualLength } from '../../dist/render/colors.js';
 
 const check = {
-  thread: '01900000-1234-1234-1234-123456789abc', build: 'b'.repeat(64), pane: '%17', recovery: true,
+  thread: '01900000-1234-1234-1234-123456789abc', build: 'b'.repeat(64), version: '4.12.3', pane: '%17', recovery: true,
   cpu: { percentOfCore: 0.32, windowMs: 32_000 }, rss: 56 * 1024 * 1024,
   result: { settings: 'current', footer: {
     visible: 'classic', launch: 'override', provider: 'shared', requestBuild: 'current',
@@ -21,6 +21,7 @@ const data = {
 const inspect = (override = {}) => renderInspection({ ...data, ...override }, 122, 100, true).map(stripAnsi).join('\n');
 assert.match(inspect(), /Footer Codex default.*Review \/statusline and launch options/s);
 assert.match(inspect(), /HUD RSS 56\.0 MiB.*CPU 0\.32%/);
+assert.ok(inspect().includes('HUD v4.12.3  Build bbbbbbbbbbbb'));
 assert.match(inspect(), /5h empty in /);
 assert.doesNotMatch(inspect({ quotaProjections: { 300: { baselineMs: 120000, exhaustsAtMs: now + 700_000 } } }), /empty in/);
 check.result.footer.visible = 'native';

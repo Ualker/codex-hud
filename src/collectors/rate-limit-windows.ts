@@ -161,9 +161,10 @@ export function latestWindowObservedAt(
 }
 
 export function hasRateLimitSignal(limits: RateLimitSnapshot): boolean {
+  // An explicit release belongs to the named pool just like a block.
   return statesRateLimitWindow(limits) ||
     Boolean(limits.rate_limit_reached_type) ||
-    limits.spend_control_reached === true;
+    limits.spend_control_reached != null;
 }
 
 /** Bare credit records can name a separate pool (premium) from the windows (codex). */

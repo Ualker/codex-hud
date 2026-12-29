@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { currentBuildId } from '../../scripts/build-identity.mjs';
+import { installedBuild } from '../../scripts/build-identity.mjs';
 import { isRecord } from '../protocol/tool-call.js';
 import { effectiveIcons, footerColors, metricOrder, stableHeight } from '../utils/terminal-style.js';
 import { styleKeys } from '../observer/settings.js';
@@ -9,7 +9,7 @@ import { readRegularText } from '../utils/regular-file.js';
 
 // Pin the executing files at process startup. A later install must not let
 // an old MCP child report the new build just because dist changed on disk.
-export const providerBuild = currentBuildId(fileURLToPath(new URL('../../', import.meta.url)));
+export const { id: providerBuild, version: providerVersion } = installedBuild(fileURLToPath(new URL('../../', import.meta.url)));
 
 export function registration(command: string, popup: boolean, socket?: string) {
   const args = [fileURLToPath(new URL('server.js', import.meta.url))];

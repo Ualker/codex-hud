@@ -1,24 +1,11 @@
 import type { SessionOverviewItem } from '../types.js';
-import { matchesFilter, needsAttention } from '../ui/state.js';
+import { overviewStatus } from '../ui/state.js';
+import { isWorkingPhase } from '../utils/detector-phases.js';
 import { colors, theme, visualLength } from './colors.js';
 import { text } from './locale.js';
 
-/** Cached turns can outlive the prompt or be mid-refresh. Counts and labels
- * must agree about which observations still describe the visible task. */
-export function canUseTurn(row: SessionOverviewItem): boolean {
-  return !row.neverStarted && !row.freshPrompt && !row.unavailable;
-}
-
-function phaseOf(row: SessionOverviewItem) {
-  if (!canUseTurn(row)) return row.unavailable ? 'unavailable' : 'ready';
-  if (row.refreshing && !needsAttention(row)) return 'updating';
-  const phase = row.turnActivity?.phase;
-  if (row.pendingQuestionCount && (!phase || phase === 'idle')) return 'waiting';
-  return phase;
-}
-
 export function phaseLabel(row: SessionOverviewItem, width: number): string {
-  switch (phaseOf(row)) {
+  switch (overviewStatus(row).phase) {
     case 'ready': return colors.dim(text('Ready', '就绪'));
     case 'updating': return colors.dim(text('Updating', '刷新中'));
     case 'waiting': return theme.warning(text(width < 36 ? 'Wait' : 'Waiting', '等待'));
@@ -44,15 +31,15 @@ export function fleetLabels(sessions: readonly SessionOverviewItem[], room: numb
   let waiting = 0, issues = 0, running = 0, idle = 0, updating = 0, exited = 0, unknown = 0;
   let failed = 0, stopped = 0, completed = 0;
   for (const row of sessions) {
-    const phase = phaseOf(row);
+    const { phase, turn, attention } = overviewStatus(row);
     if (phase === 'ready') idle++;
     else if (phase === 'updating') updating++;
-    else if (matchesFilter(row, 'waiting')) waiting++;
-    else if (needsAttention(row)) {
+    else if (attention === 'approvals' || attention === 'questions') waiting++;
+    else if (attention === 'issues') {
       issues++;
       if (phase === 'failed') failed++;
       if (phase === 'interrupted' || phase === 'aborted') stopped++;
-    } else if (matchesFilter(row, 'running')) running++;
+    } else if (isWorkingPhase(turn?.phase)) running++;
     else if (phase === 'idle') { idle++; completed++; }
     else if (phase === 'exited') exited++;
     else unknown++;

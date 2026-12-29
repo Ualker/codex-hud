@@ -6,7 +6,7 @@ import { sessionBranch, sessionTitle } from '../utils/privacy.js';
 import { COLLECTOR_ERROR_HINTS, COLLECTOR_LABELS } from './lines/activity-line.js';
 import { formatToolDuration, toolDisplayDetail, toolDetailsMode } from './lines/tool-display.js';
 import { isExpiredWindow, liveWindows } from '../collectors/rate-limit-windows.js';
-import { resolveOverviewSelection, isLiveOverviewTarget } from '../ui/state.js';
+import { resolveOverviewSelection, isLiveOverviewTarget, overviewStatus } from '../ui/state.js';
 import { colors, icons, sanitizeTerminalText, terminalStyle, theme, truncate, visualLength } from './colors.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { renderPagedRows, wrapOverlayText } from './viewport.js';
@@ -157,7 +157,8 @@ function windowStatus(check: NonNullable<HudData['windowHealth']>, binding: HudD
   const style = terminalStyle.ascii || !terminalStyle.color ? 'ASCII' : terminalStyle.nerd ? 'Nerd Font' : text('standard', '标准');
   add(text('Observer ', '观察进程 ') + process.pid + '  ' + pane + '  ' + style +
     '  ' + (terminalStyle.stableHeight ? text('stable', '固定高度') : text('auto', '自动高度')), theme.value);
-  if (check.build) add(text('Build ', '构建 ') + check.build.slice(0, 12), theme.dim, true);
+  if (check.build) add((check.version ? 'HUD v' + check.version + '  ' : '') +
+    text('Build ', '构建 ') + check.build.slice(0, 12), theme.dim, true);
   add('HUD RSS ' + formatSize(check.rss) + (check.rssSource ? ' (' + check.rssSource + ')' : ''), theme.dim);
   if (check.pss) add('PSS ' + formatSize(check.pss), theme.dim, true);
   if (check.cpu.percentOfCore != null) add('CPU ' + check.cpu.percentOfCore + '% (' + formatCompactAge(check.cpu.windowMs) + ')', theme.dim, true);
@@ -205,8 +206,9 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   const historyBytes = data.session && !awaitingFirst && !binding?.error && !binding?.waitingReason
     ? runtime?.historyBytes : undefined;
   const showBacklog = !inOverview && !awaitingFirst && (!runtime || historyBytes !== undefined);
-  const turn = fresh ? undefined : inOverview ? selected?.turnActivity : data.turnActivity;
-  const questions = fresh ? 0 : inOverview ? selected?.pendingQuestionCount : data.pendingQuestionCount;
+  const status = selected && overviewStatus(selected);
+  const turn = fresh ? undefined : inOverview ? status?.turn : data.turnActivity;
+  const questions = fresh ? 0 : inOverview ? status?.questions : data.pendingQuestionCount;
   const exited = turn?.phase === 'exited' || (!inOverview && data.codexExited);
   const target = inOverview
     ? selected?.tmuxSession
@@ -230,29 +232,32 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
   } else if (exited) {
     add(text(`Codex exited${icons.separator}no live HUD`, `Codex 已退出${icons.separator}会话离线`), theme.warning, true);
     if (!inOverview) add(text('Run codex in the main pane to restart', '在主窗格运行 codex 重新启动'), theme.value, true);
-  } else if (selected?.unavailable) {
-    add(text('Session log unavailable', '无法读取会话日志'), theme.error, true);
-    add(text('Check the rollout path and read access', '请检查日志路径和读取权限'), theme.value, true);
-  } else if (turn?.phase === 'awaiting-approval') {
-    add(text('Approval needed', '等待审批'), theme.warning, true);
+  } else if (turn?.phase === 'awaiting-approval' || selected?.unavailable) {
+    if (turn?.phase === 'awaiting-approval') add(text('Approval needed', '等待审批'), theme.warning, true);
+    if (selected?.unavailable) {
+      add(text('Session log unavailable', '无法读取会话日志'), theme.error, true);
+      add(text('Check the rollout path and read access', '请检查日志路径和读取权限'), theme.value, true);
+    }
   } else if (turn?.phase === 'failed' || turn?.phase === 'interrupted' || turn?.phase === 'aborted') {
     add(turn.phase === 'interrupted' ? text('Turn likely interrupted', '回合可能已中断') : text(`Turn ${turn.phase}`, `回合${turn.phase === 'failed' ? '失败' : '已取消'}`), theme.error, true);
     const reason = turn.lastTurnError?.message ?? turn.lastTurnError?.code;
     if (reason) add(text(`Reason: ${reason}`, `原因 ${reason}`), theme.value, true);
-  } else if (turn && !binding?.error && !binding?.waitingReason) {
+  } else if (turn && status?.phase !== 'waiting' && !binding?.error && !binding?.waitingReason) {
     add(text(`State: ${turn.phase.replace('-', ' ')}`, `状态 ${phaseNames[turn.phase]}`), theme.value, true);
   } else if (awaitingFirst) {
     add(text('Waiting for first message', '等待首条消息'), theme.value, true);
-  } else if ((selected || data.session) && !binding?.error && !binding?.waitingReason && !problems.length) {
+  } else if (!questions && !selected?.refreshing && (selected || data.session) && !binding?.error && !binding?.waitingReason && !problems.length) {
     add(text('No activity data', '暂无活动记录'), theme.dim, true);
   }
   if (questions) add(text(`Questions awaiting your reply: ${questions}`, `有 ${questions} 个问题等你回复`), theme.warning, true);
+  if (selected?.refreshing && !fresh && !selected.unavailable) {
+    add(text('Updating session log', '正在更新会话日志'), theme.dim, true);
+  }
   if (data.windowHealth) windowStatus(data.windowHealth, data.bindingInfo, add);
   if (inOverview && selected && (selected.pinned || selected.unread)) {
     if (selected.pinned) add(text('* pinned', '* 已置顶'), theme.info, true);
     if (selected.unread) add(text('+ unread', '+ 未读'), theme.info, true);
   }
-  if (selected?.refreshing) add(text('Updating session log', '正在更新会话日志'), theme.dim, true);
   if (selected && selected === cursor && isLiveOverviewTarget(selected)) add(text('Enter in overview: open this target', '在总览中按 Enter 打开该会话'), theme.dim, true);
   if (binding?.error) add(text(`Binding error: ${binding.error}`, `归属检查失败 ${binding.error}`), theme.error, true);
   if (binding?.waitingReason) add(text('Reason: ', '原因 ') + bindingLabel(binding.waitingReason), theme.warning, true);

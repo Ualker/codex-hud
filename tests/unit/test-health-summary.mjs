@@ -70,6 +70,10 @@ try {
   assert.match(text, /build prefixes mixed/);
   assert.match(text, /Footer 6\/8 checked.*2 native.*2 classic.*2 unknown/);
   assert.match(text, /Fresh 6\/8.*observers 6.*binding errors 2/);
+  assert.match(run(['test=-'], { ...share, version: '2.3.1', buildVersion: '2.3.1' }), /test · HUD v2\.3\.1 · a{12}/);
+  const staged = { ...full, hud: { ...full.hud, version: '2.3.2', buildVersion: '2.3.1' } };
+  assert.match(run(['test=-'], staged), /source v2\.3\.2 · HUD v2\.3\.1 · a{12} · build pending/);
+  assert.equal(run(['test=-'], { ...share, version: privateText, buildVersion: privateText }), run(['test=-'], share));
 
   // Legacy --share lacks pane observations. Never turn absent data into zero.
   const older = { ...share, build: undefined, sessions: { ...sessions, observers: undefined, footers: undefined } };

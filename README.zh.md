@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD
+# Codex HUD [v2.0.0](./CHANGELOG.md)
 
 在 Codex 输入框下看模型、推理档位、上下文和额度。工作时最多三行，空闲且没有活跃子代理时收成两行。总览和详情按需弹出，关闭后可以继续编辑原来的草稿。
 
@@ -32,6 +32,8 @@ codex-hud --attach
 **首次启动**会尝试在当前 `CODEX_HOME/config.toml` 登记 `mcp_servers.codex-hud`，供本机的共享 daemon 调用。底栏和全屏偏好仅对这次启动生效。遇到同名的自定义注册时保留原值，改用本次进程的内嵌服务。希望直接用内嵌服务可执行 `codex-hud --no-daemon`。只要底栏、无需 tmux 或面板时用 `codex-hud --native [resume]`。详见[启动方式和数据范围](./docs/CONFIGURATION.md)。
 
 `codex exec`、`codex --version` 等非交互指令直接交给 Codex。用 `codex help` 查看 CLI 帮助，`codex-hud --help` 查看启动器选项。
+
+用 `codex-hud --hud-version` 查看 HUD 的源码版本、Git 提交和本机构建。脚本可追加 `--json`。`codex-hud --version` 显示 Codex CLI 的版本。
 
 ## 总览和当前会话
 
@@ -65,7 +67,7 @@ codex-hud --attach
 
 总览按会话统计工作、等待、异常和空闲数量。同名项目有不同分支时，宽窗会显示启动时记录的 `@分支`。按 `i` 可查看完整标题和手动标签。
 
-可用 `CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'` 自定义原生底栏颜色。高对比度模式使用内置配色和形状不同的进度条。详见[配置说明](docs/CONFIGURATION.md)。
+可用 `CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'` 自定义原生底栏颜色。进度条默认用实心和空心区分用量。高对比度模式加强空心格的对比度，辅助文字使用终端前景色。详见[配置说明](docs/CONFIGURATION.md)。
 
 也可以从另一个 shell 执行 `codex-hud --panel --target %15` 或 `codex-hud --details --target %15`，把 `%15` 换成实际窗格编号或完整会话名。多个终端连接同一会话时，请在目标终端里使用快捷键。每个会话同时只接收一个面板的操作。
 
@@ -103,7 +105,7 @@ codex-hud --doctor --strict
 - `--reload --target SESSION` 仅重载该会话的观察进程，保留 Codex、主窗格和未指定的显示偏好。`--all` 限当前目录，`--all-dirs` 沿用各会话保存的环境和目录，限当前安装、tmux 服务及 Codex 数据范围。`--outdated` 只更新确认过期的构建。
 - `--reload-native` 更新共享的底栏服务。内嵌服务跟随启动它的 CLI，下一次启动时加载新版本。
 - 旧窗口在 `/resume` 后丢失底栏时，先保存草稿，等任务结束后退出 Codex。在新终端进入原目录，运行 `codex-hud resume` 选回原对话。底栏参数只对这次启动生效，普通 `codex` 的默认设置保持不变。
-- `codex-hud-uninstall` 移除本安装管理的别名和可核验的观察进程，保留 Codex 主窗格。`codex-hud --kill --target SESSION` 会结束整个目标会话，包括 Codex。
+- 用 `codex-hud-uninstall --dry-run` 预览要移除的内容。`codex-hud-uninstall` 移除本安装管理的别名和可核验的观察进程，保留 Codex 主窗格。`codex-hud --kill --target SESSION` 会结束整个目标会话，包括 Codex。
 
 [配置](./docs/CONFIGURATION.md) · [排障](./docs/TROUBLESHOOTING.md) · [运行机制](./docs/RUNTIME.md) · [开发和验证](./docs/DEVELOPMENT.md) · [更新记录](./CHANGELOG.md)
 

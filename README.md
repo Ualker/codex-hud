@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD
+# Codex HUD [v2.0.0](./CHANGELOG.md)
 
 See the model, reasoning level, context and remaining quotas below the Codex prompt. The footer uses up to three lines while working and two at rest with no active agents. Open the session panel when you need more, then close it to continue your draft.
 
@@ -22,6 +22,8 @@ cd codex-hud
 ```
 
 The installer writes shell aliases. Open a fresh terminal, change to a project and run `codex`. Use `codex help` for the CLI or `codex-hud --help` for the launcher. Commands such as `codex exec` and `codex --version` run directly.
+
+Run `codex-hud --hud-version` for the HUD version, Git revision and installed build. Add `--json` for scripts. `codex-hud --version` reports the Codex CLI version.
 
 ```bash
 codex-hud --new-session --label "Regression tests"
@@ -69,7 +71,7 @@ During `/resume` the shared footer keeps one ASCII usage row while it verifies t
 
 Overview counts sessions by state. When similar projects have different branches, `@branch` shows the branch recorded at session start. Press `i` to read the full title and label.
 
-To customize the native footer, try `CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'`. High contrast uses the built-in colors and distinct meter shapes. See [Configuration](docs/CONFIGURATION.md).
+To customize the native footer, try `CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'`. Meters use solid and hollow cells even with the default palette. High contrast makes the empty cells more visible and uses the terminal foreground for labels. See [Configuration](docs/CONFIGURATION.md).
 
 From another shell, use `codex-hud --panel --target %15` or `codex-hud --details --target %15` with the actual pane ID or exact session name. If multiple clients are attached, use the shortcut in the intended terminal. Only one client can interact with a session panel at a time.
 
@@ -101,7 +103,7 @@ codex-hud --doctor --strict
 - `--reload --target SESSION` replaces the observer while keeping Codex and its pane alive. Omitted display preferences carry over. `--all` is directory-scoped. `--all-dirs` uses each session's saved environment and directory within this installation, tmux server and Codex data home. `--outdated` selects only proven stale builds.
 - `--reload-native` refreshes the shared provider. An embedded provider loads the new version on the next CLI launch.
 - If an older window loses the HUD after `/resume`, save any draft, wait for work to finish and exit Codex. From a fresh terminal in the same directory, run `codex-hud resume` and select the conversation. New launches keep the provider on that process and preserve the ordinary `codex` default.
-- `codex-hud-uninstall` removes managed aliases and stops verified observers while keeping the main panes. `codex-hud --kill --target SESSION` closes the whole session including Codex.
+- Preview removal with `codex-hud-uninstall --dry-run`. `codex-hud-uninstall` removes managed aliases and stops verified observers while keeping the main panes. `codex-hud --kill --target SESSION` closes the whole session including Codex.
 
 [Configuration](./docs/CONFIGURATION.md) · [Troubleshooting](./docs/TROUBLESHOOTING.md) · [Runtime](./docs/RUNTIME.md) · [Development](./docs/DEVELOPMENT.md) · [Changelog](./CHANGELOG.md)
 

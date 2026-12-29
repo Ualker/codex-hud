@@ -130,5 +130,45 @@ try {
       assert.equal(prior.toolActivity.recentCalls[0].status, 'running');
     }
   }
+  // Every generic receipt can precede its MCP verdict. The presentation
+  // window must not determine how many calls or intervals actually ran.
+  const ids = Array.from({ length: 11 }, (_, i) => 'lookup-' + i);
+  const prefix = [canonicalSessionMeta(), start('parallel'), ...ids.map(generic), ...ids.map(output)];
+  const receipts = ids.map(mcpEnd);
+  receipts[0].payload.result = { Err: 'failed' };
+  for (const maxRecent of [1, 10, 20]) {
+    fs.writeFileSync(file, encode(prefix));
+    const live = new RolloutParser(maxRecent); live.setRolloutPath(file);
+    const before = (await live.parse()).toolActivity;
+    fs.appendFileSync(file, encode(receipts));
+    const cold = new RolloutParser(maxRecent); cold.setRolloutPath(file);
+    for (const parser of [live, cold]) {
+      const current = (await parser.parse()).toolActivity;
+      assert.equal(current.totalCalls, ids.length);
+      assert.equal(current.turn.calls, ids.length);
+      assert.deepEqual(current.callsByType, { 'docs/search': ids.length });
+      assert.deepEqual(current.turn.timing, before.turn.timing);
+      assert.equal(current.turn.lastFailure.id, ids[0]);
+      assert.equal(current.recentCalls.length, Math.min(maxRecent, ids.length));
+    }
+    assert.deepEqual(before.callsByType, { search: ids.length });
+    fs.appendFileSync(file, encode([start('next'), { ...mcpEnd(ids[0]), payload: {
+      ...receipts[0].payload, turn_id: 'next', result: { Ok: {} },
+    } }]));
+    const next = (await live.parse()).toolActivity;
+    assert.equal(next.turn.calls, 1, 'an ID can be reused in a new turn');
+    assert.equal(next.totalCalls, ids.length + 1);
+  }
+  // When the request and the generic receipt are both in skipped history,
+  // a later MCP result must not count the same interval a second time.
+  const padding = record('response_item', { type: 'reasoning', content: 'x'.repeat(2400000) }, ++second);
+  const token = record('event_msg', { type: 'token_count', info: { model_context_window: 128000 } }, ++second);
+  fs.writeFileSync(file, encode([...prefix, padding, ...receipts, token]));
+  const restored = new RolloutParser(1); restored.setRolloutPath(file);
+  const recovered = await restored.parse();
+  assert.equal(recovered.partialHistory, true);
+  assert.equal(recovered.toolActivity.turn.timing.partial, false);
+  assert.equal(recovered.toolActivity.turn.timing.toolMs, (2 * ids.length - 1) * 1000);
+  assert.equal(recovered.toolActivity.turn.lastFailure.id, ids[0]);
   console.log('test-rollout-batch-invariance: PASS (64 partitions, terminal/reset paths, turn isolation, parallel MCP)');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

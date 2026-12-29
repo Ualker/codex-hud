@@ -36,7 +36,7 @@ UPGRADE_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-upgrade"
 UNINSTALL_CMD_PATH="$SCRIPT_DIR/bin/codex-hud-uninstall"
 BACKUP_FILE="$HOME/.codex-hud-backup-aliases"
 MARKER="# codex-hud alias"
-MODE="install"
+MODE=""
 BUILD_TRANSACTION_ROOT=""
 BUILD_CANDIDATE=""
 BUILD_BACKUP_ROOT=""
@@ -238,6 +238,14 @@ add_alias() {
         touch "$rc_file"
     fi
     
+    # Register a custom location before publishing aliases. Uninstall checks
+    # the contents too, so interruption cannot authorize an unrelated edit.
+    if [[ ( "$shell_name" == zsh && "$1" != "$HOME/.zshrc" ) ||
+          ( "$shell_name" == fish && "$1" != "$HOME/.config/fish/config.fish" ) ]]; then
+        local dir
+        dir=$(CDPATH= cd -P -- "$(dirname "$rc_file")" && pwd -P) || return 1
+        custom_rc_paths record "$shell_name" "$dir/${rc_file##*/}" || return 1
+    fi
     # Preserve user overrides after the managed block in every shell, and
     # keep repeated install/sync byte-for-byte stable.
     rewrite_managed_aliases "$rc_file" "$shell_name" install || return 1
@@ -251,7 +259,8 @@ build_project_at() {
     local project_dir="$1"
     if [[ "${2:-install}" == install ]]; then
         step "Installing Node.js dependencies..."
-        (cd "$project_dir" && npm ci) || return 1
+        # A source build needs TypeScript even in a production container.
+        (cd "$project_dir" && npm ci --include=dev) || return 1
     fi
     
     step "Building TypeScript project..."
@@ -538,7 +547,12 @@ main() {
                 ! verify_renderer_imports "$SCRIPT_DIR"; then
                 build_local_checkout install
             elif runtime_needs_build "$SCRIPT_DIR"; then
-                build_local_checkout reuse
+                # A current production-only runtime never needs build tools.
+                if node "$SCRIPT_DIR/scripts/runtime-dependencies.mjs" "$SCRIPT_DIR" build; then
+                    build_local_checkout reuse
+                else
+                    build_local_checkout install
+                fi
             fi
             return 0 ;;
         install)
@@ -600,29 +614,18 @@ main() {
     echo "To uninstall from the repo root: ${YELLOW}./bin/codex-hud-uninstall${NC}"
 }
 
-# Parse flags first
-case "${1:-}" in
-    --help|-h)
-        show_help
-        exit 0
-        ;;
-    --ensure-runtime) MODE=ensure-runtime; shift ;;
-    --sync)
-        MODE="sync"
-        shift
-        ;;
-    --upgrade)
-        MODE="upgrade"
-        shift
-        ;;
-    --install|"")
-        MODE="install"
-        [[ "${1:-}" == "--install" ]] && shift
-        ;;
-    *)
-        error "Unknown option: $1"
-        ;;
-esac
-
-# Run main
-with_checkout_lock "$SCRIPT_DIR" build main "$@"
+# Wrappers prepend their mode. Validate the entire invocation before even
+# creating a lock file, including help and unexpected trailing arguments.
+help_requested=0
+for arg in "$@"; do
+    case "$arg" in
+        --help|-h) help_requested=1 ;;
+        --ensure-runtime|--sync|--upgrade|--install)
+            [[ -z "$MODE" ]] || error "Only one install mode is allowed."
+            MODE="${arg#--}" ;;
+        *) error "Unknown option: $arg" ;;
+    esac
+done
+if [[ "$help_requested" == 1 ]]; then show_help; exit 0; fi
+MODE="${MODE:-install}"
+with_checkout_lock "$SCRIPT_DIR" build main

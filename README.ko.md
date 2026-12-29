@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD
+# Codex HUD [v2.0.0](./CHANGELOG.md)
 
 Codex 입력창 아래에서 모델, 추론 수준, 컨텍스트 사용량과 남은 한도를 확인할 수 있습니다. 작업 중에는 최대 세 줄, 실행 중인 하위 에이전트가 없는 대기 상태에서는 두 줄로 표시합니다. 자세한 정보는 패널을 열어 확인하고, 닫은 뒤에는 작성하던 내용을 이어서 입력할 수 있습니다.
 
@@ -22,6 +22,8 @@ cd codex-hud
 ```
 
 설치 프로그램이 셸 별칭을 추가합니다. 새 터미널을 열고 프로젝트 폴더에서 `codex`를 실행하세요. `codex exec`와 `codex --version` 등은 Codex로 바로 전달합니다. 실행기 옵션은 `codex-hud --help`에서 확인하세요.
+
+`codex-hud --hud-version`으로 HUD 소스 버전, Git 커밋, 설치된 빌드를 확인할 수 있습니다. 스크립트에서는 `--json`을 추가하세요. `codex-hud --version`은 Codex CLI 버전을 표시합니다.
 
 ```bash
 codex-hud --new-session --label "회귀 테스트"
@@ -62,7 +64,7 @@ tmux 접두 키(기본 `Ctrl+b`)를 눌렀다 뗀 다음 **`Shift+H`로 세션 �
 
 `/resume` 중에는 공유 하단 표시줄에 사용량이 ASCII 한 줄로 표시됩니다. `Binding`은 현재 세션 확인 중이고, `Syncing`은 기록을 읽거나 로그가 완성되기를 기다리는 중입니다. 현재 세션에서 `i`를 누르면 최근 상태 변화와 한도 정보의 출처를 확인할 수 있습니다.
 
-`CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'`로 하단 표시줄 색상을 지정할 수 있습니다. 고대비 모드에서는 기본 색상과 서로 다른 막대 모양을 사용합니다. [설정](docs/CONFIGURATION.md)을 참고하세요.
+`CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'`로 하단 표시줄 색상을 지정할 수 있습니다. 기본 막대에서도 채운 칸과 빈 칸을 구분합니다. 고대비 모드에서는 빈 칸을 더 뚜렷하게 표시하고 보조 텍스트에 터미널 전경색을 사용합니다. [설정](docs/CONFIGURATION.md)을 참고하세요.
 
 다른 셸에서도 `codex-hud --panel --target %15` 또는 `codex-hud --details --target %15`로 열 수 있습니다. `%15`를 실제 창 ID 또는 정확한 세션 이름으로 바꾸세요. 여러 터미널이 연결되어 있으면 대상 터미널에서 단축키를 사용하세요. 한 세션의 패널은 한 번에 한 클라이언트에서만 조작할 수 있습니다.
 
@@ -84,7 +86,7 @@ codex-hud --doctor --strict
 - `codex-hud-sync`는 현재 소스를 빌드하고 `codex-hud-upgrade`는 추적 브랜치의 업데이트를 검증합니다. `--reload --target SESSION`은 관찰 프로세스만 교체하고 생략한 표시 설정을 유지합니다. `--all`은 현재 디렉터리에 적용합니다. `--all-dirs`는 같은 설치 경로와 tmux 서버, Codex 데이터 범위에서 각 세션에 저장된 환경을 사용합니다.
 - `--reload-native`는 공유 공급자를 갱신합니다. 내장 공급자는 다음에 실행할 때 갱신됩니다.
 - 기존 창에서 `/resume` 후 하단 표시줄이 사라지면 초안을 저장하고 작업이 끝난 뒤 Codex를 종료하세요. 새 터미널에서 원래 디렉터리로 이동해 `codex-hud resume`으로 대화를 다시 선택하세요. 하단 표시줄 설정은 해당 프로세스에만 적용되므로 일반 `codex`의 기본값은 유지됩니다.
-- `codex-hud-uninstall`은 관리하는 별칭을 지우고 소유권을 확인한 관찰 프로세스를 종료합니다. `--kill --target SESSION`은 Codex를 포함한 세션 전체를 종료합니다.
+- `codex-hud-uninstall --dry-run`으로 제거 대상을 미리 확인하세요. `codex-hud-uninstall`은 관리하는 별칭을 지우고 소유권을 확인한 관찰 프로세스를 종료합니다. `--kill --target SESSION`은 Codex를 포함한 세션 전체를 종료합니다.
 
 [설정](./docs/CONFIGURATION.md) · [문제 해결](./docs/TROUBLESHOOTING.md) · [동작 방식](./docs/RUNTIME.md) · [개발](./docs/DEVELOPMENT.md) · [변경 기록](./CHANGELOG.md)
 

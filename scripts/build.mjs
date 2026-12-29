@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { buildInputs, describeBuild, manifestName, matchesBuild, outputFiles, readManifest, verifyRuntimeImports } from './build-identity.mjs';
+import { buildInputs, describeBuild, lockedVersion, manifestName, matchesBuild, outputFiles, readManifest, verifyRuntimeImports } from './build-identity.mjs';
 
 function compile(root) {
   const inputs = buildInputs(root);
+  lockedVersion(root); // Reject a partial version bump before tsc writes to dist.
   const previous = readManifest(root);
   const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
   const result = spawnSync(process.execPath, [tsc, '--noEmitOnError', '--listEmittedFiles'], {

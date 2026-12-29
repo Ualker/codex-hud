@@ -11,8 +11,8 @@ import {
 import { logHudError } from '../utils/hud-log.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
 import {
-  type AgentSpawnSeed, type AgentState, createAgentState, reduceAgentLifecycleRecord, deriveAgentActivity,
-  normalizeAgentSpawnSeed,
+  type AgentState, createAgentState, reduceAgentLifecycleRecord, deriveAgentActivity,
+  normalizeAgentSpawnSeed, visibleAgentState,
 } from './agent-lifecycle.js';
 
 export const AGENT_INACTIVITY_TIMEOUT_ENV =
@@ -176,19 +176,9 @@ function sourceChanged(source: Pick<PendingFork, 'path' | 'version'>): boolean {
   }
 }
 
-function validateChildCanonicalMeta(
-  records: readonly unknown[],
-  resolvedSessionId: string,
-  node: TrackedAgentNode
-): void {
+function validateChildCanonicalMeta(record: unknown, node: TrackedAgentNode): void {
   const context = `Agent ${node.threadId}`;
-  if (resolvedSessionId !== node.threadId) {
-    throw new Error(
-      `${context} resolved rollout session mismatch: expected ${node.threadId}, received ${resolvedSessionId}.`
-    );
-  }
-
-  const payload = requireCanonicalSessionMeta(records, node.threadId, context);
+  const payload = requireCanonicalSessionMeta([record], node.threadId, context);
   const source = asRecord(payload.source);
   const subagent = asRecord(source?.subagent);
   const threadSpawn = asRecord(subagent?.thread_spawn);
@@ -437,7 +427,7 @@ export class AgentActivityCollector {
     if (generation !== this.generation) return false;
     const forkChanged = root.pendingFork !== undefined && sourceChanged(root.pendingFork);
     if (
-      root.canonicalValidated && !forkChanged && root.offset <= observedVersion.size &&
+      !forkChanged && root.offset <= observedVersion.size &&
       !root.needsReplay &&
       root.trackingError === null &&
       root.lastObservedVersion && sameFileVersion(root.lastObservedVersion, observedVersion)
@@ -466,7 +456,6 @@ export class AgentActivityCollector {
     const addedTurns = new Set<string>();
     let forkError: string | undefined;
     const stagedNodes = new Map<string, TrackedAgentNode>();
-    const touchedThreadIds = new Set<string>();
     const prepareFork = async (sourceId: string): Promise<void> => {
       try {
         candidate.pendingFork = await this.readRootForkTurnIds(sourceId, (path, version, error) => {
@@ -499,11 +488,7 @@ export class AgentActivityCollector {
           if (!started || candidate.pendingFork.turnIds.has(started)) return;
           candidate.pendingFork = undefined;
         }
-        const seed = normalizeAgentSpawnSeed(record);
-        if (seed !== null) {
-          touchedThreadIds.add(seed.childThreadId);
-          this.stageSeed(stagedNodes, seed, candidate.session.sessionId, replaced);
-        }
+        this.stageChild(stagedNodes, record, candidate.session.sessionId, replaced);
       });
     } catch (error) {
       if (generation !== this.generation) return false;
@@ -522,9 +507,8 @@ export class AgentActivityCollector {
       throw error;
     }
     if (generation !== this.generation) return false;
-    if (!candidate.canonicalValidated) {
-      requireCanonicalSessionMeta([], root.session.sessionId, `Root ${root.session.sessionId}`);
-    }
+    // Until the first newline, commit only an empty tree and the sampled
+    // file revision. The first complete record must still validate above.
     const finalVersion = readFileVersion(root.session.path, observedVersion);
     if (candidate.offset > finalVersion.size || fileWasReplaced(observedVersion, finalVersion)) {
       if (generation !== this.generation) return false;
@@ -532,15 +516,6 @@ export class AgentActivityCollector {
     }
     if (generation !== this.generation) return false;
     if (replaced) this.nodes.clear();
-    for (const id of touchedThreadIds) {
-      const existing = this.nodes.get(id);
-      if (existing) {
-        this.nodes.set(id, {
-          ...existing,
-          nextCheckAtMs: 0,
-        });
-      }
-    }
     for (const id of addedTurns) candidate.physicalTurnIds.add(id);
     candidate.lastObservedVersion = observedVersion;
     candidate.trackingError = null;
@@ -584,6 +559,17 @@ export class AgentActivityCollector {
     return { path: source.path, version, turnIds };
   }
 
+  private resolveChildPath(threadId: string, since: number): string {
+    const resolved = this.resolveRollout(threadId, since);
+    if (!resolved) throw new Error('exact active/archive rollout is unavailable.');
+    if (resolved.sessionId !== threadId) {
+      throw new Error(
+        `Agent ${threadId} resolved rollout session mismatch: expected ${threadId}, received ${resolved.sessionId}.`
+      );
+    }
+    return resolved.path;
+  }
+
   private async collectNode(threadId: string, nowMs: number): Promise<void> {
     const generation = this.generation;
     const current = this.nodes.get(threadId);
@@ -593,12 +579,12 @@ export class AgentActivityCollector {
     }
 
     // Failing nodes retry on a backoff instead of rescanning every cycle.
-    // Idle nodes are woken by file events, with a bounded stat fallback for
-    // missed watcher events and resumed agents.
+    // Idle and expired nodes still have watches and a bounded fallback.
+    // An active node always checks the file once before it can expire.
     if (current.trackingError !== null && current.nextRetryAtMs > nowMs) {
       return;
     }
-    if (current.trackingError === null && current.lifecycle === 'idle' && current.nextCheckAtMs > nowMs) return;
+    if (current.trackingError === null && current.nextCheckAtMs > nowMs) return;
 
     const parent =
       current.parentThreadId === root.session.sessionId
@@ -622,18 +608,8 @@ export class AgentActivityCollector {
 
     let readSource: { file: string; version: FileVersion } | undefined;
     try {
-      let rolloutPath = current.rolloutPath;
-      let resolvedSessionId: string | null = null;
+      let rolloutPath = current.rolloutPath ?? this.resolveChildPath(current.threadId, resolveSinceMs);
       let readOffset = current.offset;
-      if (rolloutPath === null) {
-        const resolved = this.resolveRollout(current.threadId, resolveSinceMs);
-        if (resolved === null) {
-          throw new Error('exact active/archive rollout is unavailable.');
-        }
-        rolloutPath = resolved.path;
-        resolvedSessionId = resolved.sessionId;
-      }
-
       let observedVersion: FileVersion | null = null;
       try {
         observedVersion = readFileVersion(rolloutPath, current.invalidRecord?.version ?? current.lastObservedVersion);
@@ -651,7 +627,7 @@ export class AgentActivityCollector {
         current.offset <= observedVersion.size &&
         sameFileVersion(current.lastObservedVersion, observedVersion)
       ) {
-        current.nextCheckAtMs = nowMs + this.idleCheckIntervalMs;
+        current.nextCheckAtMs = this.nextCheck(current, nowMs, false);
         return;
       }
 
@@ -662,40 +638,32 @@ export class AgentActivityCollector {
           fileWasReplaced(current.lastObservedVersion, observedVersion));
       let candidate = replaced ? resetNode(current) : { ...current };
       const addedTurns = new Set<string>();
-      if (replaced) {
-        readOffset = 0;
-        resolvedSessionId = current.threadId;
-      }
+      if (replaced) readOffset = 0;
       const stagedNodes = new Map<string, TrackedAgentNode>();
       const replay = async (): Promise<void> => {
         if (observedVersion) {
-          readSource = { file: rolloutPath!, version: observedVersion };
+          readSource = { file: rolloutPath, version: observedVersion };
           const invalid = current.invalidRecord;
           if (invalid?.file === rolloutPath && invalid.parentTurns === parent.physicalTurnIds &&
             invalid.parentTurnCount === parent.physicalTurnIds.size &&
             !fileWasReplaced(invalid.version, observedVersion) && await invalid.error.stillPresent()) throw invalid.error;
         }
-        const nextOffset = await scanAgentRecords('child', rolloutPath!, readOffset, observedVersion?.size ?? 0, (record) => {
+        const nextOffset = await scanAgentRecords('child', rolloutPath, readOffset, observedVersion?.size ?? 0, (record) => {
           if (!candidate.canonicalValidated) {
-            if (resolvedSessionId === null) {
-              throw new Error('unvalidated agent rollout must be resolved before canonical validation.');
-            }
-            validateChildCanonicalMeta([record], resolvedSessionId, candidate);
+            validateChildCanonicalMeta(record, candidate);
             candidate.canonicalValidated = true;
-            candidate.rolloutPath = rolloutPath;
           }
           const started = collectPhysicalTurnId(record, addedTurns);
           if (started && !parent.physicalTurnIds.has(started)) candidate.localBoundaryFound = true;
           if (candidate.localBoundaryFound) {
             candidate = { ...candidate, ...reduceAgentLifecycleRecord(candidate, record) };
-            const seed = normalizeAgentSpawnSeed(record);
-            if (seed !== null) this.stageSeed(stagedNodes, seed, candidate.threadId, replaced);
+            this.stageChild(stagedNodes, record, candidate.threadId, replaced);
           }
         });
+        // A newly created file can precede the first newline. Watch it
+        // immediately, but accept no local activity until its header validates.
+        candidate.rolloutPath = rolloutPath;
         candidate.offset = nextOffset;
-        if (!candidate.canonicalValidated) {
-          validateChildCanonicalMeta([], resolvedSessionId!, candidate);
-        }
       };
       try {
         await replay();
@@ -704,17 +672,7 @@ export class AgentActivityCollector {
           throw error;
         }
 
-        const resolved = this.resolveRollout(current.threadId, resolveSinceMs);
-        if (resolved === null) {
-          throw new Error('exact active/archive rollout is unavailable.');
-        }
-        if (resolved.sessionId !== current.threadId) {
-          throw new Error(
-            `Agent ${current.threadId} resolved rollout session mismatch: expected ${current.threadId}, received ${resolved.sessionId}.`
-          );
-        }
-        rolloutPath = resolved.path;
-        resolvedSessionId = resolved.sessionId;
+        rolloutPath = this.resolveChildPath(current.threadId, resolveSinceMs);
         observedVersion = readFileVersion(rolloutPath, current.lastObservedVersion);
         replaced = true;
         readOffset = 0;
@@ -731,16 +689,11 @@ export class AgentActivityCollector {
         throw new Error('Agent rollout changed while reading; retrying.');
       }
       candidate.lastObservedVersion = observedVersion ?? finalVersion;
-      // A fast follow-up can share the watch event that ended this turn.
-      // Recheck once after that burst. An unchanged file resumes the idle cadence.
-      const checkInterval = current.rolloutPath && candidate.lifecycle === 'idle'
-        ? Math.min(COALESCED_WRITE_RECHECK_MS, this.idleCheckIntervalMs)
-        : this.idleCheckIntervalMs;
-      candidate.nextCheckAtMs = nowMs + checkInterval;
       if (generation !== this.generation) return;
       for (const id of addedTurns) candidate.physicalTurnIds.add(id);
       if (replaced) this.removeDescendants(candidate.threadId);
       candidate.trackingError = null;
+      candidate.nextCheckAtMs = this.nextCheck(candidate, nowMs, current.rolloutPath !== null);
       candidate.invalidRecord = undefined;
       this.commitNodeSuccess(current, candidate, stagedNodes.values());
     } catch (error) {
@@ -751,18 +704,36 @@ export class AgentActivityCollector {
     }
   }
 
-  private stageSeed(
+  private nextCheck(node: TrackedAgentNode, nowMs: number, changed: boolean): number {
+    if (visibleAgentState(node, nowMs, this.inactivityTimeoutMs)) return 0;
+    // A fast follow-up may share the watch event that ended this turn.
+    const delay = changed ? Math.min(COALESCED_WRITE_RECHECK_MS, this.idleCheckIntervalMs) : this.idleCheckIntervalMs;
+    return nowMs + delay;
+  }
+
+  private stageChild(
     staged: Map<string, TrackedAgentNode>,
-    seed: AgentSpawnSeed,
+    record: unknown,
     parentThreadId: string,
     rebuilding: boolean
   ): void {
+    const seed = normalizeAgentSpawnSeed(record, (id, path, at) => {
+      const child = staged.get(id) ?? (rebuilding ? undefined : this.nodes.get(id));
+      if (child?.parentThreadId === parentThreadId && child.agentPath === path &&
+          child.lifecycle === 'starting' && at >= child.spawnedAtMs) {
+        staged.set(id, { ...child, startupClosed: true, nextCheckAtMs: 0 });
+      }
+    });
+    if (!seed) return;
     const id = seed.childThreadId;
     if (id === parentThreadId || id === this.root?.session.sessionId || staged.has(id)) return;
     // During subtree replay only that parent's previous children can be replaced.
     const existing = this.nodes.get(id);
-    if (existing && (!rebuilding || (parentThreadId !== this.root?.session.sessionId &&
-      existing.parentThreadId !== parentThreadId))) return;
+    if (existing && !rebuilding) {
+      if (existing.parentThreadId === parentThreadId) staged.set(id, { ...existing, nextCheckAtMs: 0 });
+      return;
+    }
+    if (existing && parentThreadId !== this.root?.session.sessionId && existing.parentThreadId !== parentThreadId) return;
     staged.set(seed.childThreadId, {
       ...createAgentState(seed, parentThreadId),
       spawnedAtMs: seed.occurredAtMs,

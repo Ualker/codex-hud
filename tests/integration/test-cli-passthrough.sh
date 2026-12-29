@@ -115,6 +115,9 @@ check_forwarding exec -- --new-session
 check_forwarding --strict-config --remote unix:// --profile work migrate-nfs-db --help
 check_forwarding -c 'model="fixture"' --help
 check_forwarding --cloud exec --help
+check_forwarding --native --remote unix:// resume --last
+check_forwarding --native --cloud --env 'demo project'
+check_forwarding --native resume --remote=unix:// --remote-auth-token-env TEST_NAME
 check_forwarding --env 'demo project' exec --help
 check_forwarding --env=demo --cloud agents --help
 check_forwarding --cloud --env exec --profile work completion zsh

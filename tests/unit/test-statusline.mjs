@@ -102,8 +102,9 @@ rollover.thread.usage.context = { used_tokens: 500000, context_window_size: 5000
 rollover.account.rate_limits[0].primary_limit.used_percent = 0;
 rollover.account.rate_limits[0].secondary_limit.resets_at = data.now / 1000 + 59 * 60;
 for (const cols of [60, 80, 89, 96, 110]) {
-  const meters = s => plain(renderStatusline(s, data, cols))[1].match(/▮+/g);
+  const meters = s => plain(renderStatusline(s, data, cols))[1].match(/[▮▯]+/g).map(value => value.length);
   assert.equal(meters(state).length, 3);
+  assert.equal(plain(renderStatusline(state, data, cols))[1].match(/▮+▯+/g).length, 3);
   assert.deepEqual(meters(rollover), meters(state), 'digit and countdown changes must not resize meters');
 }
 const zh = { ascii: false, color: true, chinese: true };
@@ -134,9 +135,21 @@ for (let cols = 62; cols <= 130; cols++) {
   assert.ok(nativeUsageRow(row));
   assert.ok(visualLength(row) <= cols);
 }
-for (let cols = 26; cols < 32; cols++) {
-  assert.match(plain(renderStatusline(state, data, cols))[1], /CTX .*38%.*left 5h 64% 7d 42%/);
-  assert.match(plain(renderStatusline(state, data, cols, zh))[1], /CTX .*38%.*剩余 5h 64% 7d 42%/);
+for (const style of [zh, nerd, { color: true, ascii: false }, { color: false, ascii: true }]) {
+  for (let cols = 23; cols <= 27; cols++) {
+    assert.equal(plain(renderStatusline(state, data, cols, style))[1], 'CTX 38% ' + (style.ascii ? '|' : '│') + ' 5h 64% 7d 42%');
+  }
+  for (const height of [14, 15, 21]) for (let cols = 19; cols <= 140; cols++) {
+    const row = plain(renderStatusline(state, data, cols, style, height))[height === 14 ? 0 : 1];
+    assert.doesNotMatch(row, /38% (?:left|剩余)/);
+    if (row.includes('left 5h') || row.includes('剩余 5h')) {
+      const mini = /^CTX (?:已用 )?(?:▮▯▯|#--) 38%/.test(row);
+      const meter = mini ? style.ascii ? '#- ' : '▮▯ ' : '';
+      const label = style.chinese ? '剩余' : 'left';
+      assert.ok(row.includes((style.ascii ? '|' : '│') + ' ' + label + ' 5h ' + meter + '64% 7d ' + meter + '42%'), row);
+    }
+    assert.ok(visualLength(row) <= cols);
+  }
 }
 assert.match(detailLines(state, data, zh).join(' '), /状态  工作中.*模型  GPT-6\.2/);
 for (const style of [{ ascii: true, color: true }, { ascii: false, color: false }]) {
@@ -195,6 +208,9 @@ for (const light of [true, false]) {
     }
   }
   const high = renderStatusline(state, progressing, 128, { ...style, highContrast: true });
+  const normal = renderStatusline(state, progressing, 128, style)[1].find(cell => cell.value.includes('▯'));
+  const foreground = luminance(normal.color), background = luminance(light ? '#ffffff' : '#0d1117');
+  assert.ok((Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05) >= 3);
   assert.equal(high[1][0].color, undefined, 'use terminal foreground for metadata');
   const track = high[1].find(cell => cell.value.includes('▯'));
   const ink = luminance(track.color);
@@ -302,6 +318,30 @@ try {
     'a retiring provider cannot remove its live replacement for the same thread and TUI');
   replacement.close();
   assert.deepEqual(readdirSync(dir), [separate], 'only this Codex PID can be retired');
+  const late = new Popup(dir);
+  assert.equal(late.publish(state, data, undefined, true, true), false);
+  const confirm = late.confirmation();
+  assert.deepEqual(readdirSync(dir), [separate], 'a managed draft waits for a live observer');
+  background.publish(other, data);
+  confirm(true);
+  late.close();
+  assert.deepEqual(readdirSync(dir).sort(), [name(other), separate].sort(),
+    'a confirmation started before the handoff cannot revoke the new publication');
+  background.close();
+  // Two atomic replacements can reuse the first inode within a single
+  // filesystem tick. Old timers, confirmations and cleanup still lose.
+  for (let i = 0; i < 24; i++) {
+    assert.equal(foreground.publish(state, data), true);
+    assert.equal(late.publish(other, data, undefined, true, true), false);
+    const pending = late.confirmation();
+    assert.equal(replacement.publish(state, data), true);
+    assert.equal(replacement.publish(state, newer), true);
+    pending(true);
+    foreground.close();
+    late.close();
+    assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, newer));
+    replacement.close();
+  }
   assert.equal(foreground.publish({ thread: { id: '../bad' } }, data), false);
 } finally {
   rmSync(dir, { recursive: true, force: true });

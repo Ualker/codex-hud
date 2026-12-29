@@ -5,6 +5,7 @@ import { terminalStyle, type TerminalStyle } from '../render/colors.js';
 import { resetIcon } from '../utils/terminal-style.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { writePrivateState } from '../utils/state-dir.js';
+import { claimFile, holdPublication, type Publication } from '../utils/publication.js';
 import { label, measurements, statusName, validThreadId, type Reading, type Snapshot } from './snapshot.js';
 
 export function detailLines(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle): string[] {
@@ -55,13 +56,6 @@ export function detailLines(state: Snapshot, reading: Reading, style: TerminalSt
   return rows;
 }
 
-// Atomic publication changes the inode. A retiring provider can outlive its
-// replacement, including when both use the very same thread and TUI.
-function publication(file: string): string | undefined {
-  const stat = lstatSync(file, { throwIfNoEntry: false, bigint: true });
-  if (stat?.isFile()) return [stat.dev, stat.ino, stat.ctimeNs].join('/');
-}
-
 export const detailsDirectory = '/tmp/codex-statusline-' + process.getuid?.();
 const liveInterval = 250;
 const backgroundInterval = 1250;
@@ -73,13 +67,13 @@ export class Popup {
   // Only the foreground child receives reads. Key the popup by their shared
   // Codex process, whose tty identifies this pane to codex-statusline.
   private readonly suffix: string;
-  private file?: string;
-  private version?: string;
+  private owned?: Publication;
   private last?: string;
   private writtenAt = 0;
   private identity?: string;
   private timer?: NodeJS.Timeout;
   private pending?: string;
+  private draft?: { file: string; contents: string; identity: string; uid: number };
   private live = true;
 
   constructor(private readonly dir = detailsDirectory, owner = process.ppid,
@@ -96,11 +90,52 @@ export class Popup {
 
   close() {
     this.cancel();
-    if (this.file && this.version && publication(this.file) === this.version) rmSync(this.file, { force: true });
-    this.file = this.last = this.version = this.identity = undefined;
+    this.draft = undefined;
+    const owned = this.owned;
+    this.owned = this.last = this.identity = undefined;
+    if (!owned) return;
+    const unlock = claimFile(join(this.dir, this.suffix + '.publishing'));
+    try {
+      if (typeof unlock === 'function' && owned.current()) rmSync(owned.file, { force: true });
+    } finally {
+      owned.close();
+      if (typeof unlock === 'function') unlock();
+    }
   }
 
-  publish(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle, live = true): boolean {
+  get needsConfirmation() { return !!this.draft; }
+
+  private files() {
+    return readdirSync(this.dir)
+      .filter(name => name.endsWith(this.suffix) && validThreadId(name.slice(0, -this.suffix.length)))
+      .sort().map(name => join(this.dir, name));
+  }
+
+  // Capture the existing publication before asking the live observer.
+  // Neither a delayed confirmation nor a cached route can displace a
+  // different generation published while that request was in flight.
+  confirmation(): ((approved: boolean) => void) | undefined {
+    const draft = this.draft;
+    if (!draft) return;
+    this.checkDirectory(draft.uid, true);
+    const expected: Publication[] = [];
+    const release = () => { for (const p of expected) p.close(); };
+    try {
+      for (const file of this.files()) expected.push(holdPublication(file));
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return approved => {
+      try {
+        if (!approved || this.draft !== draft) return;
+        this.draft = undefined;
+        if (this.write(draft.file, draft.contents, draft.uid, false, expected)) this.identity = draft.identity;
+      } finally { release(); }
+    };
+  }
+
+  publish(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle, live = true, managed = false): boolean {
     const opening = live && !this.live;
     this.live = live;
     const writeInterval = live ? liveInterval : backgroundInterval;
@@ -112,7 +147,7 @@ export class Popup {
     }
     const dir = this.dir;
     const file = join(dir, id.toLowerCase() + this.suffix);
-    if (file !== this.file) this.close();
+    if (this.owned && file !== this.owned.file) this.close();
     const contents = JSON.stringify(detailLines(state, reading, style));
     const { agent, name, approval, permissions, workspace } = state.thread;
     // Coalesce counters and rates only. An identity, policy, tool or task
@@ -120,7 +155,16 @@ export class Popup {
     const identity = JSON.stringify([agent.state, name, approval, permissions, workspace.cwd, style, state.thread.model,
       state.app?.cli_version, state.config?.profile, reading.branch, reading.agents, reading.plan, reading.mcps, reading.skills]);
     // Switching back within the heartbeat interval must republish immediately.
-    const current = this.file === file && this.version && publication(file) === this.version;
+    const current = this.owned?.current() ?? false;
+    if (managed && !current) {
+      this.cancel();
+      if (this.draft?.file === file) {
+        this.draft.contents = contents;
+        this.draft.identity = identity;
+      } else this.draft = { file, contents, identity, uid };
+      return false;
+    }
+    this.draft = undefined;
     const age = Date.now() - this.writtenAt;
     if (current && this.identity === identity && age >= 0) {
       if (this.last === contents && age < 15000) {
@@ -135,37 +179,43 @@ export class Popup {
           const latest = this.pending;
           this.cancel();
           try {
-            if (latest && this.version && publication(file) === this.version) this.write(file, latest, uid, true);
+            if (latest) this.write(file, latest, uid, true);
           } catch { this.report('details popup'); }
         }, writeInterval - age).unref();
         return true;
       }
     }
     this.cancel();
-    const written = this.write(file, contents, uid, !!current);
+    const written = this.write(file, contents, uid, current);
     this.identity = identity;
     return written;
   }
 
-  private write(file: string, contents: string, uid: number, current: boolean) {
+  private checkDirectory(uid: number, create: boolean) {
     const dir = this.dir;
-    if (!current) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = lstatSync(dir);
     if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) {
       throw new Error('Unsafe Codex status directory');
     }
-    if (!current) {
-      for (const name of readdirSync(dir)) {
-        if (name.endsWith(this.suffix) && validThreadId(name.slice(0, -this.suffix.length)) && join(dir, name) !== file) {
-          rmSync(join(dir, name), { force: true });
-        }
-      }
-    }
-    writePrivateState(file, contents);
-    this.file = file;
-    this.version = publication(file);
-    this.last = contents;
-    this.writtenAt = Date.now();
-    return this.version !== undefined;
+  }
+
+  private write(file: string, contents: string, uid: number, current: boolean, expected?: Publication[]) {
+    this.checkDirectory(uid, !current);
+    const unlock = claimFile(join(this.dir, this.suffix + '.publishing'));
+    if (typeof unlock !== 'function') return false;
+    try {
+      if (current && !this.owned?.current()) return false;
+      const previous = current ? [] : this.files();
+      if (expected && previous.length && (previous.length !== expected.length ||
+          expected.some((p, i) => p.file !== previous[i] || !p.current()))) return false;
+      writePrivateState(file, contents);
+      this.owned?.close();
+      this.owned = holdPublication(file);
+      this.last = contents;
+      this.writtenAt = Date.now();
+      for (const old of previous) if (old !== file) rmSync(old, { force: true });
+      return true;
+    } finally { unlock(); }
   }
 }

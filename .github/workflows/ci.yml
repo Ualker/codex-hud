@@ -3,11 +3,34 @@ name: CI
 on:
   push:
     branches: [main, 74server, 'feature/**', 'integrate/**']
+    tags: ['v*']
   pull_request:
 
 jobs:
+  version:
+    name: HUD release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check package, lockfile, documentation and release tag
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            node scripts/version.mjs check "$GITHUB_REF_NAME"
+          else
+            npm run version:check
+          fi
+
   test:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    if: github.ref_type != 'tag'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -54,12 +77,18 @@ jobs:
         if: runner.os == 'Linux' && matrix.node == '24'
         shell: bash
         run: |
-          if ! git rev-parse --verify -q HEAD^ >/dev/null || ! git diff --quiet HEAD^ HEAD -- package-lock.json; then
-            echo 'No comparable parent with the same dependency lock.' >> "$GITHUB_STEP_SUMMARY"
+          if ! git rev-parse --verify -q HEAD^ >/dev/null; then
+            echo 'No parent available for comparison.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           parent=$(mktemp -d)
           git archive HEAD^ | tar -x -C "$parent"
+          # The two root version fields also change on a metadata-only release.
+          if ! git diff --quiet HEAD^ HEAD -- package-lock.json &&
+             ! node scripts/runtime-dependencies.mjs "$PWD" verify "$parent" >/dev/null; then
+            echo 'No comparable parent with the same locked dependencies.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           cp -R node_modules "$parent/"
           (cd "$parent" && npm run build)
           node scripts/benchmark-hud.mjs --build "$parent/dist" > "$RUNNER_TEMP/before.json"
@@ -68,7 +97,7 @@ jobs:
 
   matrix-report:
     name: Matrix outcomes
-    if: always()
+    if: always() && github.ref_type != 'tag'
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 3

@@ -1,9 +1,8 @@
 import type { ContextUsage, OverviewFilter, OverviewInspection, SessionOverview, SessionOverviewItem, TurnActivity } from '../types.js';
 import { compareOverviewSessions, phaseRank } from '../collectors/overview-order.js';
-import { filteredSessions, isLiveOverviewTarget, moveSelection, needsAttention, nextAttention,
+import { filteredSessions, isLiveOverviewTarget, moveSelection, needsAttention, nextAttention, overviewStatus,
   receiptsOption, resolveOverviewSelection, selectedSession, writeUiState, type UiPreferences } from './state.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { attentionKind } from '../utils/detector-phases.js';
 import { CompletionHistory } from './completions.js';
 import type { LineEditor } from './line-editor.js';
 
@@ -35,7 +34,7 @@ function withLocalActivity(rows: SessionOverviewItem[], self?: string, local?: L
 }
 
 type Address = Pick<SessionOverviewItem, 'id' | 'tmuxSession' | 'tmuxPane'>;
-type Cursor = Address & { provisional?: boolean; pending?: boolean };
+type Cursor = Address & { provisional?: boolean; pending?: boolean; confirmed?: boolean };
 
 function address(row: Address): Address {
   return { id: row.id, tmuxSession: row.tmuxSession, tmuxPane: row.tmuxPane };
@@ -51,7 +50,7 @@ function isSettled(row: SessionOverviewItem): boolean {
 }
 
 function priority(row: SessionOverviewItem): number {
-  switch (attentionKind(row.turnActivity?.phase, row.pendingQuestionCount, row.unavailable)) {
+  switch (overviewStatus(row).attention) {
     case 'approvals': return 0;
     case 'questions': return 1;
     case 'issues': return 2;
@@ -211,7 +210,8 @@ export class OverviewView {
       const old = before.get(row.id);
       const since = old && sameTarget(old, row) && priority(old) === priority(row) &&
         old.turnActivity?.turnId === row.turnActivity?.turnId ? old.attentionSince : undefined;
-      const started = row.pendingQuestionCount ? row.lastActivityAt : row.turnActivity?.since;
+      const { questions, turn } = overviewStatus(row);
+      const started = questions ? row.lastActivityAt : turn?.since;
       return { ...row, attentionSince: since ?? started ?? row.lastActivityAt ?? now };
     }).sort((a, b) => priority(a) - priority(b) ||
       (a.attentionSince?.getTime() ?? 0) - (b.attentionSince?.getTime() ?? 0));
@@ -252,15 +252,19 @@ export class OverviewView {
     const settled = filter === 'attention' && this.cursor?.pending && cursorRow && isSettled(cursorRow);
     if (this.peers) {
       const { signals } = this.peers;
+      // Keep checking peers in the snapshot for the heading. Only actionable
+      // tasks pass the attention filter used for selection and navigation.
       this.rows = this.rows.filter(row => row.id !== self && row.tmuxSession !== this.viewer &&
-        !row.freshPrompt && !row.neverStarted && isLiveOverviewTarget(row) && needsAttention(row));
+        !row.freshPrompt && !row.neverStarted && isLiveOverviewTarget(row) && (row.refreshing || needsAttention(row)));
       // Prefer advertised tasks when priority and waiting time tie.
       if (signals.size) this.rows.sort((a, b) => Number(signals.has(b.id)) - Number(signals.has(a.id)));
     }
     if (filter === 'attention') {
       this.orderAttention(previous, snapshot.updatedAt);
       if (!this.editor && (settled || this.selectedId === undefined)) {
-        this.selectedId = filteredSessions(this.rows, filter, this.query)[0]?.id;
+        // Queue advancement is useful until Enter confirms a search target.
+        // Its second Enter must never activate the replacement task.
+        this.selectedId = this.cursor?.confirmed ? '' : filteredSessions(this.rows, filter, this.query)[0]?.id;
       }
     }
     const scope = JSON.stringify([this.namespace, self, this.peersOnly, group, filter, this.query, pinned]);
@@ -315,6 +319,7 @@ export class OverviewView {
   move(filter: OverviewFilter, self: string | undefined, delta: number): void {
     const { rows, selected } = this.resolve(filter, self);
     const id = moveSelection(rows, selected?.id, delta);
+    if (id === undefined) return;
     if (this.editor) this.rememberPreview(rows.find(row => row.id === id));
     else this.selectedId = id;
   }
@@ -335,7 +340,9 @@ export class OverviewView {
       this.search = this.editor.value.trim();
       // Empty is an explicit missing cursor. Undefined enables automatic
       // selection and could silently enter the replacement on another Enter.
-      this.selectedId = changed ? '' : selected?.id;
+      this.cursor = !changed && selected
+        ? { ...address(selected), pending: needsAttention(selected), confirmed: true }
+        : { id: '' };
     }
     this.editor = undefined;
     return !changed;

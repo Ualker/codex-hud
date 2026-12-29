@@ -68,6 +68,7 @@ export class PanelSessions {
   wait(wait: PendingPanel, ready: () => void, changed: () => void) {
     let closed = false;
     let running = false;
+    let nextInventory = 0;
     let timer: NodeJS.Timeout;
     const schedule = () => {
       const age = Date.now() - wait.since;
@@ -78,11 +79,33 @@ export class PanelSessions {
       clearTimeout(timer);
       running = true;
       const before = wait.reason;
-      const sample = await this.sample();
+      let sample = await this.sample();
       if (closed) return;
       if (manual || (sample.state === 'clear' && (this.lookup || before !== 'binding'))) await this.recheck();
       if (closed) return;
-      if (sample.state === 'clear' && this.confirmed(wait, this.finder.getDiagnostics())) {
+      let binding = this.finder.getDiagnostics();
+      let confirmed = this.confirmed(wait, binding);
+      if (!confirmed && sample.state === 'clear' && sample.shared && wait.switching &&
+          binding.source === 'daemon-connection' && verifiedSelection(binding) && binding.sessionId === wait.previous &&
+          binding.sessionId && binding.tuiPid && binding.tuiStartedAt && Date.now() >= nextInventory) {
+        // Ambiguous routes never send activity to an individual observer.
+        // A fresh process check and a clear screen are still required after
+        // the inventory, which can itself span a switch or a closed lease.
+        const { sessionId, tuiPid, tuiStartedAt } = binding;
+        nextInventory = Date.now() + 4000;
+        const shared = await sample.shared(sessionId, tuiPid, tuiStartedAt);
+        if (closed) return;
+        if (shared) {
+          await this.recheck(true);
+          if (closed) return;
+          sample = await this.sample();
+          if (closed) return;
+          binding = this.finder.getDiagnostics();
+          confirmed = verifiedSelection(binding) && binding.source === 'daemon-connection' &&
+            binding.sessionId === sessionId && binding.tuiPid === tuiPid && binding.tuiStartedAt === tuiStartedAt;
+        }
+      }
+      if (sample.state === 'clear' && confirmed) {
         closed = true;
         return ready();
       }

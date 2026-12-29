@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { historyKey, readHistory, recordVisit } from '../../dist/ui/session-history.js';
+import { OverlayStack } from '../../dist/ui/overlays.js';
 
 const now = Date.now();
 const address = index => ({
@@ -32,4 +33,34 @@ assert.equal(new Set(items.map(s => s.tmuxSession)).size, 8);
 assert.equal(items[0].id, 'thread-3');
 assert.ok(!items.some(item => item.tmuxSession === target.tmuxSession));
 assert.ok(full.length <= 16384);
+const pages = new OverlayStack();
+const pending = pages.openHistory();
+pages.open('help');
+assert.equal(pages.history, pending, 'a history read can finish underneath help');
+pending.entries = items;
+pending.loading = false;
+pages.back();
+pending.selected = 1;
+pages.open('inspection');
+pages.page = 2;
+pages.open('help');
+pages.page = 4;
+pages.back();
+assert.equal(pages.name, 'inspection');
+assert.equal(pages.page, 2);
+pages.back();
+assert.equal(pages.name, 'history');
+assert.equal(pages.history.entries[pages.history.selected], items[1]);
+pages.reset();
+assert.equal(pages.history, undefined, 'closing the tab invalidates outstanding results');
+for (const page of ['agents', 'plan']) {
+  pages.open(page);
+  pages.page = 3;
+  pages.open('help');
+  pages.open('inspection');
+  pages.back();
+  assert.equal(pages.name, page);
+  assert.equal(pages.page, 3);
+  pages.reset();
+}
 console.log('test-session-history: PASS');

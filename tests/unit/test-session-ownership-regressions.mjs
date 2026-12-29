@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SessionFinder } from '../../dist/collectors/session-finder.js';
+import { verifiedSelection } from '../../dist/observer/session-state.js';
 import { readSqliteRevision, releaseIdleSqliteWorker, getSqliteWorkerResources } from '../../dist/collectors/sqlite.js';
 import { DatabaseLedger } from '../../dist/collectors/database-ledger.js';
 import { getSqliteDiagnostics } from '../../dist/utils/sqlite-probe.js';
@@ -66,6 +67,122 @@ try {
   process.env.XDG_STATE_HOME = path.join(root, 'state');
   process.env.CODEX_HUD_MAIN_PANE = '%3';
   delete process.env.CODEX_SESSIONS_PATH;
+
+  for (const managed of [false, true]) {
+    const { db, request, connect, finder, rollout } = fixture('unreadable-' + managed, managed);
+    if (managed) connect(1, stamp);
+    rollout(main);
+    rollout(side);
+    request(2, 'thread/start', main);
+    const owner = finder();
+    assert.equal((await owner.check(true))?.sessionId, main);
+    const proved = owner.getDiagnostics();
+    assert.equal(verifiedSelection(proved), true);
+
+    // Make queries fail on the same database inode after a real switch.
+    // This exercises the lock/error path without a timing-sensitive timeout.
+    request(3, 'thread/resume', side);
+    executeSql(db, 'ALTER TABLE logs RENAME TO unavailable;');
+    for (const force of [false, true, false]) {
+      assert.equal((await owner.check(force))?.sessionId, main, 'retain the last selection for recovery');
+      const pending = owner.getDiagnostics();
+      assert.equal(pending.reliability, 'pending');
+      assert.equal(verifiedSelection(pending), false, 'old details must stay hidden on query failure');
+      assert.equal(pending.lastCheckAt, proved.lastCheckAt);
+    }
+    executeSql(db, 'ALTER TABLE unavailable RENAME TO logs;');
+    assert.equal((await owner.check())?.sessionId, side);
+    assert.equal(verifiedSelection(owner.getDiagnostics()), true);
+    for (const method of ['getPanePid', 'getProcessTree']) {
+      const probe = owner[method];
+      owner[method] = async () => null;
+      await owner.check(true);
+      assert.equal(verifiedSelection(owner.getDiagnostics()), false, 'missing ' + method + ' cannot renew ownership');
+      owner[method] = probe;
+      await owner.check();
+      assert.equal(verifiedSelection(owner.getDiagnostics()), true);
+    }
+  }
+
+  {
+    const { home, db, request, connect, finder, rollout } = fixture('missing-logs', true);
+    const previous = process.env.TMUX;
+    process.env.TMUX = path.join(root, 'socket') + ',9213,0';
+    const snapshots = path.join(home, 'shell_snapshots');
+    fs.mkdirSync(snapshots);
+    fs.writeFileSync(path.join(snapshots, side + '.' + BigInt(Date.now()) * 1_000_000n + '.sh'),
+      "export TMUX='" + process.env.TMUX + "'\nexport TMUX_PANE='%3'\n");
+    rollout(main);
+    rollout(side);
+    connect(1, stamp);
+    request(2, 'thread/start', main);
+    const warm = finder();
+    assert.equal((await warm.check(true))?.sessionId, main);
+    const birth = warm.getDiagnostics().tuiStartedAt;
+    await releaseIdleSqliteWorker();
+    fs.renameSync(db, db + '.away');
+    for (let i = 0; i < 2; i++) {
+      assert.equal(await warm.check(true), null, 'a known connection cannot use a sibling snapshot without logs');
+      assert.equal(verifiedSelection(warm.getDiagnostics()), false);
+    }
+    assert.equal((await finder().check(true))?.sessionId, side, 'an unrelated daemon cannot veto legacy pane snapshots');
+    const dir = path.join(home, 'log', 'tui');
+    fs.mkdirSync(dir, { recursive: true });
+    const writer = fs.openSync(path.join(dir, main + '.1.log'), 'w');
+    try {
+      fs.writeSync(writer, new Date(birth + 1000).toISOString() +
+        ' DEBUG connected app-server platform has_platform_family=true has_platform_os=true\n');
+      const cold = finder();
+      assert.equal(await cold.check(true), null, 'a process-owned connect log also rules out snapshots on cold start');
+      assert.equal(verifiedSelection(cold.getDiagnostics()), false);
+      fs.renameSync(db + '.away', db);
+      for (const owner of [cold, warm]) assert.equal((await owner.check(true))?.sessionId, main);
+    } finally {
+      fs.closeSync(writer);
+      if (previous === undefined) delete process.env.TMUX;
+      else process.env.TMUX = previous;
+    }
+  }
+
+  for (const managed of [false, true]) {
+    const { home, request, connect, finder, rollout, changes } = fixture('rapid-resume-' + managed, managed);
+    const state = path.join(home, 'state_5.sqlite');
+    const first = rollout(main);
+    const moved = rollout(main, '02');
+    const peer = rollout(side, '01');
+    executeSql(state, `CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);
+      CREATE TABLE thread_spawn_edges(child_thread_id TEXT);
+      INSERT INTO threads VALUES (${quote(main)}, ${quote(first)}), (${quote(side)}, ${quote(peer)});`);
+    if (managed) connect(1, stamp);
+    request(2, 'thread/start', main);
+    const owner = finder();
+    assert.equal((await owner.check(true))?.path, first);
+    request(3, 'thread/resume', side);
+    assert.equal((await owner.check())?.path, peer);
+    executeSql(state, `UPDATE threads SET rollout_path=${quote(moved)} WHERE id=${quote(main)};`);
+    request(4, 'thread/resume', main);
+    assert.equal((await owner.check(true))?.path, moved, 'the first check must validate the returning target');
+    request(5, 'thread/resume', side);
+    assert.equal((await owner.check())?.path, peer);
+    executeSql(state, `INSERT INTO thread_spawn_edges VALUES (${quote(main)});`);
+    request(6, 'thread/resume', main);
+    assert.equal((await owner.check())?.path, peer, 'an inactive thread may since have gained a child edge');
+
+    for (let i = 0; i < 4; i++) await owner.check(true);
+    owner.setIdleFor(600_000);
+    assert.equal(owner.discovery.intervalMs, 60_000);
+    const before = changes.length;
+    if (!managed) executeSql(state, `DELETE FROM threads WHERE id=${quote(side)};`);
+    fs.unlinkSync(peer);
+    assert.equal(await owner.check(), null, 'a missed unlink cannot leave an absent file verified for a minute');
+    assert.equal(verifiedSelection(owner.getDiagnostics()), false);
+    assert.equal(await owner.check(true), null, 'a removed file cannot become a log-only first-turn prompt');
+    assert.deepEqual(changes.slice(before), [null], 'only withdraw the published session once');
+    rollout(side, '01');
+    assert.equal(await owner.noteRolloutAppeared(peer), true);
+    assert.equal(owner.getCurrentSession()?.path, peer);
+    assert.deepEqual(changes.slice(before), [null, side]);
+  }
 
   // A verified empty thread has a real owner but no JSONL. Replaying 30
   // two-second polls must keep SQL asleep and still consume new evidence.

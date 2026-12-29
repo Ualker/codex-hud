@@ -1,6 +1,6 @@
 {
   "name": "codex-hud",
-  "version": "0.2.0",
+  "version": "2.0.0",
   "description": "Real-time statusline HUD for OpenAI Codex CLI",
   "type": "module",
   "main": "dist/index.js",
@@ -8,6 +8,8 @@
     "codex-hud": "./bin/codex-hud"
   },
   "scripts": {
+    "bump": "node scripts/version.mjs bump",
+    "version:check": "node scripts/version.mjs check",
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "dev": "tsc --watch",

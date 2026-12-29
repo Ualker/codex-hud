@@ -1,15 +1,13 @@
-import { createRequire } from 'node:module';
 import { isAbsolute } from 'node:path';
 import { isRecord } from '../protocol/tool-call.js';
-import { providerBuild } from './registration.js';
+import { providerBuild, providerVersion } from './registration.js';
 import type { Snapshot } from './snapshot.js';
 import type { toUiTree } from './render.js';
 
 const protocol = '2026-07-28';
 const versionKey = 'io.modelcontextprotocol/protocolVersion';
 const capabilities = { resources: {}, tools: {} };
-const { version } = createRequire(import.meta.url)('../../package.json') as { version: string };
-const serverInfo = { name: 'codex-hud', version };
+const serverInfo = { name: 'codex-hud', version: providerVersion ?? 'unknown' };
 type Render = (snapshot: Snapshot) => Promise<ReturnType<typeof toUiTree>>;
 
 const uri = 'ui://codex-hud/footer';

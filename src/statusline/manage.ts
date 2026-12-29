@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { Daemon } from './daemon.js';
+import { providerVersion } from './registration.js';
 import { listPanes } from './panes.js';
 import { getCodexHome } from '../utils/codex-path.js';
 import { tmux } from '../observer/settings.js';
@@ -33,9 +34,10 @@ async function manage() {
     if (!launch) {
       const count = threads.length + (threads.length === 1 ? ' thread' : ' threads');
       const registration = 'registration ' + (changed ? 'update' : 'unchanged');
+      const release = providerVersion ? 'HUD v' + providerVersion + ', ' : '';
       console.log(action === 'preview'
-        ? 'Preview native provider ' + build + ' on disk (' + count + ', ' + registration + ', running build not probed)'
-        : 'Verified native provider ' + build + ' (' + count + ', ' + registration + ')');
+        ? 'Preview native provider ' + build + ' on disk (' + release + count + ', ' + registration + ', running build not probed)'
+        : 'Verified native provider ' + build + ' (' + release + count + ', ' + registration + ')');
     }
   } finally { daemon.close(); }
 }

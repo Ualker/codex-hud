@@ -1,24 +1,31 @@
 # Troubleshooting / 排障
 
+[Codex HUD v2.0.0](../CHANGELOG.md)
+
 [English](../README.md) · [中文](../README.zh.md) · [Configuration / 配置](CONFIGURATION.md)
 
 ## Which diagnostic should I use? / 如何选择诊断命令
 
 | Command | Use | 适用场景 |
 | --- | --- | --- |
+| `codex-hud --hud-version [--json]` | Compare source and installed versions without starting Codex | 查看源码版本、Git 提交及磁盘构建，无需启动 Codex |
 | `codex-hud --doctor` | Check runtime imports, SQLite, shell aliases, build status and recent errors | 环境自检，检查依赖、别名、构建和近期错误 |
 | `codex-hud --doctor --share` | Print a local aggregate JSON report for sharing | 只导出汇总，不含会话名、路径、原始日志、命令或逐窗格详情 |
 | `codex-hud --doctor --json` | Inspect individual panes and errors locally | 本地排查单个窗格，输出包含私有标识，退出码为零也可能有错误 |
 | `codex-hud --doctor --strict --json` | Check `strict.ok`, `checked`, `processScan` and `issues` | 验收本安装和当前数据目录，发现异常或没有匹配 HUD 时返回失败 |
 | `codex-hud --doctor --watch 30` | Compare successive measurements for 30 seconds | 查看 30 秒内 CPU、内存、SQLite 等变化。切换进程后重新建立基线 |
 
+`--hud-version --json` reports the checkout's `version`, Git `revision` and `dirty` status, and the installed `buildVersion`, `buildId` and `buildPending` flag. Archives may have no Git information. Missing or older builds may have no recorded version. For a live observer, check `panes[].runtime.build.version` and `buildStatus` in `--doctor --json`. A provider's last request is separate evidence.
+
+`--hud-version --json` 的 `version` 对应源码，`revision` 和 `dirty` 表示 Git 提交及本地改动，`buildVersion`、`buildId` 和 `buildPending` 对应磁盘构建及是否待构建。归档可能没有 Git 信息，旧构建可能没有版本记录。用 `--doctor --json` 的 `panes[].runtime.build.version` 和 `buildStatus` 核对在跑的观察进程。底栏服务的最近请求另行核验。
+
 To save a report, use `codex-hud --doctor --share > hud-summary.json`. The report includes build and platform details, counts of sessions and collectors by status, resource usage and probe timings. Review it before sharing. A missing metric means the running builds supplied no comparable samples. No command here uploads a report.
 
 使用 `codex-hud --doctor --share > hud-summary.json` 在本地保存汇总。文件保留平台、版本和构建摘要、会话与采集器状态计数、资源和耗时统计。分享前请检查内容。没有样本时不要把缺失的指标当成零。旧构建不支持 `--share` 时，先更新构建再导出。
 
-Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json Train=train.json`. Add `--json` for machine-readable totals. The names you choose are printed. The script compares 12-digit build prefixes and keeps missing measurements separate from zero.
+Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json Train=train.json`. Add `--json` for machine-readable totals. The names you choose are printed. The script shows source and installed versions when available, compares 12-digit build prefixes and keeps missing measurements separate from zero.
 
-多环境汇总可用 `node scripts/health-summary.mjs Mac=mac.json Train=train.json`，加 `--json` 可导出结构化结果。脚本只读取本地报告，显示指定的别名、构建前 12 位和汇总指标。完整的 `--json` 报告含私有信息，跨机器收集请用 `--share`。
+多环境汇总可用 `node scripts/health-summary.mjs Mac=mac.json Train=train.json`，加 `--json` 可导出结构化结果。脚本只读取本地报告，显示指定的别名、可用的源码及构建版本、构建指纹前 12 位和汇总指标。完整的 `--json` 报告含私有信息，跨机器收集请用 `--share`。
 
 ## Symptoms / 常见现象
 

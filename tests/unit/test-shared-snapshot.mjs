@@ -34,6 +34,9 @@ try {
   };
   const expired = Array.from({ length: 70 }, (_, i) => stale(`shared-sqlite-${i.toString(16).padStart(20, '0')}.json`));
   expired.push(stale('shared-git-abcdef123456-head.json'), stale('shared-git-abcdef123456-head.json.collecting'));
+  for (const suffix of ['.collecting', '.publishing']) {
+    expired.push(stale('shared-account-limits-0123456789abcdef-unscoped.json' + suffix));
+  }
   expired.push(stale('shared-process-starts-1234567890abcdef.json.collecting'));
   expired.push(stale('shared-process-starts-1234567890abcdef-fedcba0987654321.json.collecting'));
   for (const type of ['ledger-tail', 'process-history']) {
@@ -85,10 +88,50 @@ try {
   const crashed = stale('shared-probe.json.collecting');
   assert.equal(claimSharedRefresh('probe'), undefined, 'a crashed leader falls back to local collection');
   assert.equal(fs.existsSync(crashed), false);
+  const expiredOwner = claimSharedRefresh('probe');
+  fs.utimesSync(crashed, 1, 1);
+  assert.equal(claimSharedRefresh('probe'), undefined);
+  const successor = claimSharedRefresh('probe');
+  expiredOwner();
+  expiredOwner();
+  assert.equal(claimSharedRefresh('probe'), 'busy', 'a late release must leave the new owner in place');
+  successor();
 
   // A slow tmux scan can finish between two retries. Simulate the actual
   // publication time, not the later instant at which the waiter wakes up.
   const pause = timers.setTimeout;
+  // A pane scan may take 2.5 seconds, while followers wait at most 1.26.
+  // Newer samples win regardless of the order in which probes complete.
+  for (const late of [true, false]) {
+    const key = 'overlap-' + late;
+    let now = realNow(), finish;
+    try {
+      Date.now = () => now;
+      timers.setTimeout = async ms => { now += ms; };
+      syncBuiltinESMExports();
+      const first = collectSharedSnapshot(key, 225, revive, () => new Promise(resolve => { finish = resolve; }));
+      const next = await collectSharedSnapshot(key, 225, revive, async () => {
+        if (!late) {
+          finish({ value: 1 });
+          assert.equal((await first).value, 1);
+        }
+        return { value: 2 };
+      });
+      assert.equal(next.value, 2);
+      if (late) {
+        now += 100;
+        finish({ value: 1 });
+        assert.equal((await first).value, 2, 'the local cache must not regress either');
+      }
+      assert.equal(readSharedSnapshot(key, 225, revive).value, 2);
+      now += late ? 126 : 226;
+      assert.equal(readSharedSnapshot(key, 225, revive), null, 'an obsolete return cannot renew the publication');
+    } finally {
+      Date.now = realNow;
+      timers.setTimeout = pause;
+      syncBuiltinESMExports();
+    }
+  }
   for (const published of [350, 900, 1200, Infinity]) {
     const key = 'route-' + published;
     const unlock = claimSharedRefresh(key);

@@ -65,6 +65,7 @@ try {
   await until(() => snapshot('diagnostics').binding.lastCheckAt, 'first lookup');
   const first = snapshot('diagnostics');
   assert.equal(first.role, 'observer');
+  assert.equal(first.build.version, JSON.parse(fs.readFileSync('package.json', 'utf8')).version);
   assert.equal(first.resources.refresh.paintedRows, 0, 'closed popup must not paint');
   assert.throws(() => execFileSync(wrapper, ['--reload', '--target', session],
     { env, stdio: 'pipe', timeout: 16000 }), /No verified thread or ready prompt.*--doctor --strict/,

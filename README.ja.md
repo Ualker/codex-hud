@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD
+# Codex HUD [v2.0.0](./CHANGELOG.md)
 
 Codex の入力欄の下に、モデル、推論レベル、コンテキスト使用量、残りの利用枠を表示します。処理中は最大 3 行、サブエージェントも停止している待機中は 2 行です。詳しい情報は必要なときにパネルで開けます。閉じると入力中の下書きに戻ります。
 
@@ -22,6 +22,8 @@ cd codex-hud
 ```
 
 インストーラーはシェルのエイリアスを設定します。新しい端末を開いてプロジェクトに移動し、`codex` を実行してください。`codex exec` や `codex --version` は Codex に直接渡されます。ランチャーのヘルプは `codex-hud --help` で確認できます。
+
+HUD のソースのバージョン、Git コミット、インストール済みのビルドは `codex-hud --hud-version` で確認できます。スクリプトでは `--json` を付けてください。`codex-hud --version` は Codex CLI のバージョンを表示します。
 
 ```bash
 codex-hud --new-session --label "動作確認"
@@ -62,7 +64,7 @@ tmux のプレフィックス（標準は `Ctrl+b`）を押して離し、**`Shi
 
 `/resume` の際、共有フッターは使用量を ASCII で 1 行に表示します。`Binding` はセッションの確認中、`Syncing` は履歴の読み込み中またはログの書き込み待ちです。現在のセッションで `i` を押すと、最近の状態と利用枠の情報源を確認できます。
 
-`CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'` でフッターの色を指定できます。高コントラストでは標準の配色を使用し、バーの形状も変わります。[設定](docs/CONFIGURATION.md)を参照してください。
+`CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'` でフッターの色を指定できます。通常のバーでも塗りつぶしと白抜きを使い分けます。高コントラストでは白抜き部分を見やすくし、補助テキストに端末の前景色を使います。[設定](docs/CONFIGURATION.md)を参照してください。
 
 別のシェルから `codex-hud --panel --target %15` または `codex-hud --details --target %15` でも開けます。`%15` は実際のペイン ID または完全なセッション名に置き換えてください。複数の端末から接続している場合は目的の端末でキーを押します。操作できるのはセッションごとに 1 端末です。
 
@@ -84,7 +86,7 @@ codex-hud --doctor --strict
 - `codex-hud-sync` は現在のソースをビルドし、`codex-hud-upgrade` は追跡ブランチの更新を検証します。`--reload --target SESSION` は監視プロセスだけを更新し、省略した表示設定を引き継ぎます。`--all` は現在のディレクトリに限定されます。`--all-dirs` は同じインストール先、tmux サーバー、Codex のデータ範囲に属する各セッションの保存済み環境を使います。
 - `--reload-native` は共有プロバイダーを更新します。組み込みのプロバイダーは次回起動時に更新されます。
 - 古いウィンドウで `/resume` 後にフッターが消えた場合は、下書きを保存し、作業の完了を待って Codex を終了します。新しい端末で元のディレクトリに移動し、`codex-hud resume` で会話を選び直してください。フッターの指定は起動したプロセスだけに適用され、通常の `codex` の既定値は変わりません。
-- `codex-hud-uninstall` は管理対象のエイリアスを解除し、所有を確認できた監視プロセスを停止します。`--kill --target SESSION` は Codex を含むセッション全体を終了します。
+- `codex-hud-uninstall --dry-run` で削除対象を確認できます。`codex-hud-uninstall` は管理対象のエイリアスを解除し、所有を確認できた監視プロセスを停止します。`--kill --target SESSION` は Codex を含むセッション全体を終了します。
 
 [設定](./docs/CONFIGURATION.md) · [トラブルシューティング](./docs/TROUBLESHOOTING.md) · [仕組み](./docs/RUNTIME.md) · [開発](./docs/DEVELOPMENT.md) · [更新履歴](./CHANGELOG.md)
 

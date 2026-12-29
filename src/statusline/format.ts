@@ -26,7 +26,7 @@ export const usedLabel = contextLabel + '已用 ';
 export const unknownPercent = (ascii: boolean) => ascii ? '-' : '—';
 const plain = footerSymbols(true, false);
 const rich = footerSymbols(false, true);
-const track = new RegExp('^[' + rich.full + footerSymbols(false, false, true).empty + plain.full + plain.empty + ']+$');
+const track = new RegExp('^[' + rich.full + rich.empty + plain.full + plain.empty + ']+$');
 const marks = [rich.model.trim(), rich.end, rich.divider];
 const percentPattern = String.raw`(?:100|\d{1,2})%`;
 const percentage = new RegExp('^' + percentPattern + '$');

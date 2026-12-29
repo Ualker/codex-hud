@@ -16,6 +16,7 @@ import { syncInputStats } from './utils/regular-file.js';
 import { loadUiState, savePreferences, saveWorkingDirectory, normalizePreferences, type PreferenceSources,
   isLiveOverviewTarget, focusSession, focusPreviousSession, recentSessions, cancelNavigation } from './ui/state.js';
 import type { HistoryEntry } from './ui/session-history.js';
+import { OverlayStack } from './ui/overlays.js';
 import { OverviewView, filterKeys } from './ui/overview.js';
 import type { InputHandlers } from './ui/input.js';
 import { LineEditor, type LineEditorAction } from './ui/line-editor.js';
@@ -71,7 +72,7 @@ import { stopNotifications } from './notify-command.js';
 import { logHudError } from './utils/hud-log.js';
 import { recordCollectorFailure } from './utils/collector-health.js';
 import { buildContextUsage } from './context-usage.js';
-import { currentBuildId } from '../scripts/build-identity.mjs';
+import { currentBuildId, installedBuild } from '../scripts/build-identity.mjs';
 import type {
   HudData,
   HudDisplayMode,
@@ -87,7 +88,7 @@ const SESSION_START = new Date();
 // for display, since a clean rebuild can emit exactly the same code.
 const HUD_ENTRY_PATH = fileURLToPath(import.meta.url);
 const HUD_BUILD_ROOT = path.dirname(path.dirname(HUD_ENTRY_PATH));
-const initialBuildId = currentBuildId(HUD_BUILD_ROOT);
+const initialBuild = installedBuild(HUD_BUILD_ROOT);
 const initialBuildMtimeMs: number | null = (() => {
   try {
     return fs.statSync(HUD_ENTRY_PATH).mtimeMs;
@@ -100,10 +101,10 @@ const BUILD_CHECK_INTERVAL_MS = 60_000;
 let lastBuildCheckMs = Date.now();
 
 function checkBuildFreshness(): void {
-  if (!initialBuildId) return;
+  if (!initialBuild.id) return;
   const id = currentBuildId(HUD_BUILD_ROOT);
   // The installer briefly moves dist away during activation.
-  if (id) hudBuildUpdated = id !== initialBuildId;
+  if (id) hudBuildUpdated = id !== initialBuild.id;
 }
 
 // Refresh intervals come from the cadence policy (utils/idle-policy.ts);
@@ -172,8 +173,7 @@ let uiPreferences = normalizePreferences({});
 let focusMode = false;
 let preferenceSources: PreferenceSources;
 let lastPreferences = uiPreferences;
-let overlay: 'help' | 'inspection' | 'agents' | 'plan' | 'history' | undefined;
-let historyList: { entries: HistoryEntry[]; selected: number; loading: boolean } | undefined;
+const overlays = new OverlayStack();
 let navigationGeneration = 0;
 function cancelFocus(): void {
   navigationGeneration++;
@@ -186,7 +186,6 @@ function inspectPreferences(): HudData['configSources'] {
     .map(key => ({ key, source: preferenceSources[key],
       ...(key === 'label' || key === 'pinned' ? {} : { value: uiPreferences[key] }) }));
 }
-let overlayPage = 0;
 let labelEditor: LineEditor | undefined;
 const overviewView = new OverviewView(() => showUiNotice(text('Read status not saved · this session only', '未能保存已读状态，仅本次有效')));
 const currentFilter = () => overviewView.peersOnly ? 'attention' : uiPreferences.filter;
@@ -221,13 +220,12 @@ function showUiNotice(message: string, short?: string): void {
 function toggleDisplayMode(): void {
   if (panel) return selectTab(displayMode === 'overview' ? 'current' : 'overview');
   cancelFocus();
-  historyList = undefined;
+  overlays.reset();
   pendingAttention = undefined;
   frames.wake();
   displayMode = displayMode === 'single' ? 'overview' : 'single';
   if (displayMode === 'single') overviewView.closePeers();
   else focusMode = false;
-  overlay = undefined;
   labelEditor = undefined;
   overviewView.editor = undefined;
   if (!focusMode) persistUi();
@@ -364,7 +362,7 @@ function onSessionChange(session: SessionFile | null) {
       (row.id !== previousId || Boolean(row.tmuxSession))),
     ...(!rolloutSession && (session || freshSession) ? [{
       id: hudBindingRowId({ sessionId: session?.sessionId ?? null, tmuxSession: hudSession ?? '' }),
-      cwd: HUD_CWD, projectName: path.basename(HUD_CWD), tmuxSession: hudSession,
+      cwd: HUD_CWD, projectName: path.basename(HUD_CWD), tmuxSession: hudSession, tmuxPane: process.env.TMUX_PANE,
       label: uiPreferences.label, neverStarted: true,
     }] : []),
   ] });
@@ -682,6 +680,7 @@ function refreshAgents(): Promise<void> {
 function collectData(binding: ReturnType<typeof sessionFinder.getDiagnostics>, fresh: boolean,
   request: ReturnType<FooterFeed['report']>): HudData {
   const slowData = panelProject.snapshot;
+  const { name: overlay, page: overlayPage, history: historyList } = overlays;
   const overviewHealth =
     displayMode === 'overview'
       ? { overview: overviewCache.getHealth() }
@@ -847,7 +846,7 @@ function sampleRuntime(data: HudData, plan: CadencePlan) {
     ...(observer ? { role: 'observer', mainPid: observer.mainPid,
       footerApi: 1, lastFooterRequest: footerFeed?.report(sessionFinder.getDiagnostics()),
       hideTitles: process.env.CODEX_HUD_HIDE_TITLES === '1' } : {}),
-    build: { root: HUD_BUILD_ROOT, id: initialBuildId, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
+    build: { root: HUD_BUILD_ROOT, ...initialBuild, mtimeMs: initialBuildMtimeMs, updated: hudBuildUpdated },
     probes: getProbeDiagnostics(), sqlite: getSqliteDiagnostics(), overview: panelOverview.collector?.getDiagnostics() ?? { parserCount: 0, parsedLastRefresh: 0, sessionCount: 0 },
     processHistory: getInProcessTuiDiagnostics(), ledgerTail: getLedgerTailDiagnostics(),
     rollout: rolloutParser.getDiagnostics(), cliVersion: data.session?.cliVersion,
@@ -990,7 +989,7 @@ function paintFrame(reason: RefreshReason) {
       (data.overviewSelfSessionId && data.overviewInspection?.row?.id === data.overviewSelfSessionId))) {
     if (!inspection || inspection.thread !== binding.sessionId || inspection.generation !== observer.settingsId ||
         Date.now() - inspection.checkedAt >= 30_000) {
-      inspection = health.checkWindow(observer, panelHost.channel, binding, initialBuildId, request,
+      inspection = health.checkWindow(observer, panelHost.channel, binding, initialBuild, request,
         recoverySteps, frames.request);
     }
     health.refreshRequest(inspection, request);
@@ -1017,7 +1016,7 @@ function paintFrame(reason: RefreshReason) {
     }
   }
   if (panel) {
-    panel.details = current && panel.tab === 'current' && !overlay && !panel.preview && !data.codexExited
+    panel.details = current && panel.tab === 'current' && !overlays.name && !panel.preview && !data.codexExited
       ? details.nativeDetails(binding.sessionId, binding.tuiPid, binding.tuiStartedAt, panel.terminal.columns) : undefined;
     renderer?.renderToStdout(panelQuota(data, request), panel);
   }
@@ -1174,14 +1173,12 @@ function cycleToolText(): void {
 }
 
 function openHistory(): void {
-  overlay = 'history';
   uiNoticeUntil = 0;
-  const list: NonNullable<typeof historyList> = { entries: [], selected: 0, loading: true };
-  historyList = list;
+  const list = overlays.openHistory();
   const id = currentOverviewRowId();
   renderNow();
   void recentSessions(id, panel?.terminal.client).then(entries => {
-    if (overlay !== 'history' || historyList !== list || isShuttingDown) return;
+    if (overlays.history !== list || isShuttingDown) return;
     list.loading = false;
     if (id === currentOverviewRowId()) list.entries = entries;
     renderNow();
@@ -1190,9 +1187,8 @@ function openHistory(): void {
 
 function returnToSession(entry?: HistoryEntry): void {
   const generation = navigationGeneration;
-  if (!panel && overlay === 'history') {
-    overlay = undefined;
-    historyList = undefined;
+  if (!panel && overlays.name === 'history') {
+    overlays.reset();
     renderNow();
   }
   void focusPreviousSession(currentOverviewRowId(), entry, panel?.terminal.client).then(ok => {
@@ -1213,6 +1209,7 @@ function waitForPanel(waiting: PendingPanel) {
   cancelFocus();
   labelEditor = undefined;
   overviewView.editor = undefined;
+  overlays.reset();
   inspection = undefined;
   view.waiting = waiting;
   view.details = view.preview = undefined;
@@ -1237,14 +1234,13 @@ function clearPanel() {
   panelThread = null;
   inspection = undefined;
   recoverySteps = false;
-  overlay = undefined;
-  historyList = undefined;
+  overlays.reset();
   labelEditor = undefined;
   focusMode = false;
   pendingAttention = undefined;
   overviewView.closePeers();
   overviewView.clearSearch();
-  overviewView.selectedId = undefined;
+  overviewView.editor = undefined;
   uiNoticeUntil = 0;
   displayMode = 'single';
   panelOverview.hide();
@@ -1255,9 +1251,8 @@ function selectTab(tab: PanelTab) {
   if (!panel) return;
   panelThread = sessionFinder.getDiagnostics().sessionId;
   cancelFocus();
-  overlay = undefined;
-  overlayPage = panel.page = 0;
-  historyList = undefined;
+  overlays.reset();
+  panel.page = 0;
   labelEditor = undefined;
   focusMode = false;
   uiNoticeUntil = 0;
@@ -1276,17 +1271,12 @@ function selectTab(tab: PanelTab) {
     panelOverview.hide();
   }
   if (tab === 'history') return openHistory();
-  if (tab === 'agents') overlay = 'agents';
+  if (tab === 'agents') overlays.open('agents');
   renderNow();
 }
 
 function dismissOverlay() {
-  // Re-enter only tabs that are themselves overlays. Reopening the ordinary
-  // overview would reset the search and start a new attention queue.
-  if (panel && (panel.tab === 'history' || panel.tab === 'agents')) return selectTab(panel.tab);
-  overlay = undefined;
-  overlayPage = 0;
-  historyList = undefined;
+  overlays.back();
   uiNoticeUntil = 0;
   renderNow();
 }
@@ -1294,6 +1284,7 @@ function dismissOverlay() {
 function inputHandlers(): InputHandlers {
   const handleKey = (input: string): void => {
     pendingAttention = undefined;
+    const { name: overlay, history: historyList } = overlays;
     // Raw mode suppresses the terminal's SIGINT; handle Ctrl+C explicitly so
     // the pane stays killable and the cursor is restored on the way out.
     if (observer && !panel) return;
@@ -1365,7 +1356,7 @@ function inputHandlers(): InputHandlers {
     }
     if (input === 'B' && (!overlay || overlay === 'history')) {
       if (!overlay) openHistory();
-      else { overlay = undefined; historyList = undefined; renderNow(); }
+      else dismissOverlay();
       return;
     }
     if (overlay === 'history' && historyList && (input === '\r' || input === '\n')) {
@@ -1374,14 +1365,14 @@ function inputHandlers(): InputHandlers {
       return;
     }
     if (panel && overlay === 'inspection' && (input === 'r' || input === 'R')) {
-      overlayPage = 0;
+      overlays.page = 0;
       if (inspection) {
         recoverySteps = input === 'R' && !recoverySteps;
         inspection.recovery = recoverySteps;
         if (input === 'r') {
           const current = inspection;
           void panelSessions?.recheck().then(() => {
-            if (inspection !== current || panel?.waiting || overlay !== 'inspection') return;
+            if (inspection !== current || panel?.waiting || overlays.name !== 'inspection') return;
             // One health sample after the new binding, even on a burst of r.
             inspection = undefined;
             if (historyFailed()) void refreshRolloutAndAgents();
@@ -1395,10 +1386,7 @@ function inputHandlers(): InputHandlers {
       return renderNow();
     }
     if (input === 'r' || input === 'R') {
-      if (!panel) {
-        overlay = undefined;
-        historyList = undefined;
-      }
+      if (!panel) overlays.reset();
       uiNoticeUntil = 0;
       labelEditor = new LineEditor(uiPreferences.label);
       renderNow();
@@ -1410,15 +1398,19 @@ function inputHandlers(): InputHandlers {
       : input === 'P' && displayMode === 'single' ? 'plan'
       : undefined;
     if (page) {
-      historyList = undefined;
       if (overlay === page) return dismissOverlay();
-      overlay = page;
-      if (overlay === 'inspection' && displayMode === 'overview') {
-        overviewView.inspect(renderer?.displayedOverviewRow() ?? null);
-        const selected = overviewView.selection(currentFilter(), currentOverviewRowId());
-        if (selected && renderer?.displayedOverviewRow()?.id === selected.id) overviewView.acknowledge(selected.id);
+      if (displayMode === 'overview') {
+        // Help hides the hit map. Capture the last visible address before
+        // covering the list, then revalidate it on i and every later frame.
+        if (overlay !== 'help' && overlay !== 'inspection') {
+          overviewView.inspect(renderer?.displayedOverviewRow() ?? null);
+        }
+        if (page === 'inspection') {
+          const row = overviewView.inspected(overviewCache.get(), currentFilter()).row;
+          if (row) overviewView.acknowledge(row.id, row.turnActivity?.turnId);
+        }
       }
-      overlayPage = 0;
+      overlays.open(page);
       uiNoticeUntil = 0;
       renderNow();
       return;
@@ -1455,7 +1447,7 @@ function inputHandlers(): InputHandlers {
         if (overlay === 'history' && historyList) {
           const size = historyList.entries.length;
           if (size) historyList.selected = (historyList.selected + direction + size) % size;
-        } else overlayPage += direction;
+        } else overlays.page += direction;
         renderNow();
       }
       return;
@@ -1506,12 +1498,13 @@ function inputHandlers(): InputHandlers {
     edited: editLine,
     key: key => {
       lastRowClick = undefined;
-      const tab = panel?.tab, mode = displayMode, cover = overlay, preview = panel?.preview;
+      const tab = panel?.tab, mode = displayMode, cover = overlays.name, preview = panel?.preview;
       handleKey(key);
-      return tab !== panel?.tab || mode !== displayMode || cover !== overlay || preview !== panel?.preview;
+      return tab !== panel?.tab || mode !== displayMode || cover !== overlays.name || preview !== panel?.preview;
     },
     mouse: ({ click, wheel }) => {
       if ((observer && !panel) || panel?.waiting) return;
+      const { name: overlay, history: historyList } = overlays;
       cancelFocus();
       const previousClick = lastRowClick;
       lastRowClick = undefined;
@@ -1604,7 +1597,7 @@ async function setupTerminal() {
   await panelHost.listen();
   if (reloadPending) {
     const { awaitReload } = await import('./observer/reload.js');
-    if (!await awaitReload(observer, panelHost.channel, sessionFinder, initialBuildId)) {
+    if (!await awaitReload(observer, panelHost.channel, sessionFinder, initialBuild.id)) {
       panelHost.close();
       process.exit(76);
     }

@@ -64,6 +64,10 @@ restore_rc_aliases() {
             continue
         fi
         rc_path=$(resolve_rc_path "$rc_path") || return 1
+        if [[ "${1:-}" == preview ]]; then
+            info "Would check legacy aliases for conflicts before restoring them to $rc_path"
+            continue
+        fi
         # A newer checkout may already own this file if its install was
         # interrupted after replacing the aliases and before claiming backups.
         if grep -Eq '^alias .*  # codex-hud alias$' "$rc_path"; then continue; fi
@@ -98,7 +102,7 @@ restore_rc_aliases() {
             info "Restored aliases to $rc_path"
         fi
     done
-    rmdir "$BACKUP_FILE.d" 2>/dev/null || true
+    if [[ "${1:-}" != preview ]]; then rmdir "$BACKUP_FILE.d" 2>/dev/null || true; fi
 }
 
 # An alias body is parsed again when invoked. Quote the command path for
@@ -128,12 +132,12 @@ managed_alias_line() {
 }
 
 write_aliases() {
-    local rc_file="$1" shell_name="$2"
+    local shell_name="$1"
     local name target owner
-    printf '%s\n' '# >>> codex-hud managed aliases >>>' >> "$rc_file" || return 1
+    printf '%s\n' '# >>> codex-hud managed aliases >>>' || return 1
     if [[ "$shell_name" == bash-login ]]; then
         printf -v owner '%q' "$WRAPPER_PATH"
-        printf 'if [ -n "${BASH_VERSION:-}" ] && ! alias codex-hud >/dev/null 2>&1; then  %s login %s\n' "$MARKER" "$owner" >> "$rc_file" || return 1
+        printf 'if [ -n "${BASH_VERSION:-}" ] && ! alias codex-hud >/dev/null 2>&1; then  %s login %s\n' "$MARKER" "$owner" || return 1
     fi
     for name in codex-hud codex cx codex-resume codex-hud-install codex-hud-sync codex-hud-upgrade codex-hud-uninstall; do
         case "$name" in
@@ -143,12 +147,12 @@ write_aliases() {
             codex-hud-uninstall) target="$UNINSTALL_CMD_PATH" ;;
             *) target="$WRAPPER_PATH" ;;
         esac
-        managed_alias_line "$name" "$target" "$shell_name" "$MARKER" >> "$rc_file" || return 1
+        managed_alias_line "$name" "$target" "$shell_name" "$MARKER" || return 1
     done
     if [[ "$shell_name" == bash-login ]]; then
-        printf 'fi  %s login %s\n' "$MARKER" "$owner" >> "$rc_file" || return 1
+        printf 'fi  %s login %s\n' "$MARKER" "$owner" || return 1
     fi
-    printf '%s\n' '# <<< codex-hud managed aliases <<<' >> "$rc_file" || return 1
+    printf '%s\n' '# <<< codex-hud managed aliases <<<'
 }
 
 # Backups follow the active installer for this RC. This transfers pre-owner
@@ -167,6 +171,42 @@ claim_alias_backups() {
 with_shell_config_lock() {
     with_file_lock "$BACKUP_FILE.lock" "$@"
 }
+
+# ZDOTDIR and XDG_CONFIG_HOME need not be present in the uninstalling shell.
+# Remember only non-default targets. Each NUL-delimited record contains the
+# checkout, shell and physical file. Never source these paths or treat the
+# record alone as ownership of an alias. Writers hold the shell config lock.
+custom_rc_paths() (
+    local operation="$1" file="$BACKUP_FILE.paths" owner shell rc temp changed=0
+    local keep=()
+    if [[ -e "$file" || -L "$file" ]]; then
+        [[ -f "$file" && ! -L "$file" && -O "$file" ]] || error "Invalid HUD shell path file: $file"
+        while IFS= read -r -d '' owner || [[ -n "$owner" ]]; do
+            IFS= read -r -d '' shell && IFS= read -r -d '' rc &&
+                [[ "$owner" == /* && "$rc" == /* && ( "$shell" == zsh || "$shell" == fish ) ]] ||
+                error "Invalid HUD shell path record in $file"
+            if [[ "$owner" == "$WRAPPER_PATH" ]]; then
+                if [[ "$operation" != record ]]; then
+                    # A replaced symlink must not redirect an old receipt.
+                    if [[ ! -L "$rc" ]]; then remove_alias "$rc" "$shell" || exit 1; fi
+                    changed=1
+                    continue
+                fi
+                if [[ "$shell" == "$2" && "$rc" == "$3" ]]; then exit 0; fi
+            fi
+            keep+=("$owner" "$shell" "$rc")
+        done < "$file" || exit 1
+    fi
+    if [[ "$operation" == record ]]; then
+        keep+=("$WRAPPER_PATH" "$2" "$3")
+    elif [[ "$operation" == preview || "$changed" == 0 ]]; then
+        exit 0
+    fi
+    if (( ${#keep[@]} == 0 )); then rm -f "$file"; exit; fi
+    temp=$(mktemp "$file.XXXXXX") || exit 1
+    trap 'rm -f "$temp"' EXIT
+    printf '%s\0' "${keep[@]}" > "$temp" && mv -f "$temp" "$file"
+)
 
 bash_login_file() {
     local path
@@ -199,6 +239,10 @@ remove_legacy_bash_loader() {
 migrate_bash_login() {
     local profile="$HOME/.bash_profile" rc preview
     [[ -f "$profile" ]] && grep -Fxq '# codex-hud: load bashrc' "$profile" || return 0
+    if [[ "${1:-}" == preview ]]; then
+        info "Would check $profile for the legacy HUD loader"
+        return
+    fi
     rc=$(resolve_rc_path "$profile") || return 1
     preview=$(prepare_rc_temp "$rc") || return 1
     remove_legacy_bash_loader "$preview" || { rm -f "$preview"; return 1; }
@@ -230,17 +274,22 @@ has_alias_backup_for() {
 # alias bodies generated for this checkout, including escaped command paths.
 rewrite_managed_aliases() (
     local rc="$1" shell_name="$2" operation="${3:-remove}" definitions temp
-    definitions=$(mktemp) || exit 1
-    trap 'rm -f "$definitions" "${temp:-}"' EXIT
-    write_aliases "$definitions" "$shell_name" || exit 1
-    temp=$(prepare_rc_temp "$rc") || exit 1
+    definitions=$(write_aliases "$shell_name") || exit 1
+    # Preview runs the same matching logic without creating an RC copy.
+    if [[ "$operation" == preview ]]; then
+        operation=remove
+        temp=/dev/null
+    else
+        temp=$(prepare_rc_temp "$rc") || exit 1
+        trap 'rm -f "$temp"' EXIT
+    fi
     local status=0 legacy=0 trailing_lf=1
     if [[ -s "$rc" && -n "$(tail -c 1 "$rc")" ]]; then trailing_lf=0; fi
     if ! grep -Eq '^# >>> codex-hud managed aliases >>>( no-final-newline)?$' "$rc" &&
         grep -Eq '(^[[:space:]]*# codex-hud alias[[:space:]]*$|[[:space:]]+# codex-hud alias$)' "$rc"; then
         legacy=1
     fi
-    awk -v operation="$operation" -v legacy="$legacy" -v trailingLF="$trailing_lf" '
+    printf '%s\n' "$definitions" | awk -v operation="$operation" -v legacy="$legacy" -v trailingLF="$trailing_lf" '
         NR == FNR {
             template[++n] = $0
             if ($0 ~ /^# [<>][<>][<>] codex-hud managed aliases/) next
@@ -288,7 +337,11 @@ rewrite_managed_aliases() (
             } else {
                 emit(noEol); matched = 1
                 if (noEol && operation != "install") removedAtEnd = NR
-                for (i = 1; i <= count; i++) if (!tagged(buffer[i])) put(buffer[i])
+                for (i = 1; i <= count; i++) {
+                    # Leave a manually edited alias intact even if other lines
+                    # in this block still point at the uninstalling checkout.
+                    if (operation == "remove" ? !(buffer[i] in owned) : !tagged(buffer[i])) put(buffer[i])
+                }
             }
             inside = 0; next
         }
@@ -318,9 +371,13 @@ rewrite_managed_aliases() (
             if (wrote && trailingLF && removedAtEnd != NR) printf "\n"
             if (operation != "install" && !matched) exit 3
         }
-    ' "$definitions" "$rc" > "$temp" || status=$?
+    ' - "$rc" > "$temp" || status=$?
     [[ "$status" != 3 ]] || exit 0
     [[ "$status" == 0 ]] || exit 1
+    if [[ "${3:-}" == preview ]]; then
+        info "Would remove this checkout's managed aliases from $rc"
+        exit 0
+    fi
     if ! cmp -s "$rc" "$temp"; then
         replace_rc_file "$rc" "$temp" || exit 1
         if [[ "$operation" == remove ]] && ! grep -Eq '^alias .*  # codex-hud alias$' "$rc"; then

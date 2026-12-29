@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { memorySample, RuntimeWatch } from './utils/runtime-samples.js';
 import { getCodexDataNamespace, getCodexHome, getSessionsDir } from './utils/codex-path.js';
 import { buildState, formatRuntime, memorySources, summarizeRuntime } from './utils/runtime-summary.js';
-import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
+import { installedBuild, matchesBuild, sourceVersion } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
 import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type Registration } from './utils/strict-doctor.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS, supervisorPid } from './utils/diagnostics-contract.js';
@@ -46,8 +46,10 @@ async function providerReport(socket?: string) {
   };
 }
 
-function providerLine(build: string | null, provider: Awaited<ReturnType<typeof providerReport>>) {
-  return 'HUD on disk ' + (build?.slice(0, 12) ?? 'unknown') + ' · shared registration ' + provider.registration +
+function providerLine({ buildId, buildVersion }: { buildId: string | null; buildVersion: string | null },
+  provider: Awaited<ReturnType<typeof providerReport>>) {
+  return 'HUD on disk ' + (buildVersion ? 'v' + buildVersion + ' ' : '') +
+    (buildId?.slice(0, 12) ?? 'unknown') + ' · shared registration ' + provider.registration +
     ' · running build not probed';
 }
 
@@ -73,7 +75,7 @@ async function printPathChecks(): Promise<void> {
     console.error(live.error);
     if (!errors.includes(live.error)) errors.push(live.error);
   } else {
-    console.log(providerLine(live.buildId, await providerReport(live.socket)));
+    console.log(providerLine(live, await providerReport(live.socket)));
     for (const line of formatRuntime(live.summary)) console.log(line);
     for (const { pane, footer, settingsStatus, buildStatus } of live.panes) {
       if (settingsStatus === 'drift') {
@@ -109,9 +111,9 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
   if (live.error) errors.push(live.error);
   const report = { schemaVersion: 1, generatedAt: new Date().toISOString(), node: process.version, namespace,
     sqlite,
-    hud: { root, buildId: live.buildId, buildPending: !matchesBuild(root),
+    hud: { root, buildId: live.buildId, buildVersion: live.buildVersion, buildPending: !matchesBuild(root),
       provider: share ? undefined : await providerReport(live.socket),
-      version: attempt(() => JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version),
+      version: attempt(() => sourceVersion(root)),
       buildModifiedAt: live.mtime === null ? null : new Date(live.mtime).toISOString() },
     codexHome, sessionsDir,
     notifyConfigured: Boolean(process.env.CODEX_HUD_NOTIFY_CMD),
@@ -124,7 +126,7 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
     const safe = {
       schemaVersion: 1, generatedAt: report.generatedAt, node: report.node,
       platform: process.platform, arch: process.arch,
-      version: /^\d+\.\d+\.\d+$/.test(report.hud.version) ? report.hud.version : undefined,
+      version: report.hud.version ?? undefined, buildVersion: live.buildVersion ?? undefined,
       build: live.buildId?.slice(0, 12), buildPending: report.hud.buildPending,
       backend: ['native', 'cli'].includes(sqlite.backend) ? sqlite.backend : 'unavailable',
       errorCount: errors.length,
@@ -152,7 +154,7 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
     return;
   }
   console.log(`Strict deployment check ${result.ok ? 'passed' : 'failed'} · ${result.checked} HUDs checked`);
-  if (report.hud.provider) console.log(providerLine(live.buildId, report.hud.provider));
+  if (report.hud.provider) console.log(providerLine(live, report.hud.provider));
   for (const { pane, footer, buildStatus } of live.panes) if (footer) {
     console.log(footerLine(pane, footer) + ' · observer ' + buildStatus);
   }
@@ -181,7 +183,7 @@ async function sampleChildren(panes: { diagnosticsFresh: boolean; runtime: Recor
 
 async function inspectRuntime(namespace: string, strict = false, children = false, checkFooters = true) {
   const mtime = attempt(() => fs.statSync(path.join(root, 'dist/index.js')).mtimeMs);
-  const buildId = currentBuildId(root);
+  const { id: buildId, version: buildVersion } = installedBuild(root);
   const panes = [];
   const sessions = new Map<string, Registration>();
   let socket: string | undefined;
@@ -280,7 +282,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
   }
   if (children) await sampleChildren(panes);
   const summary = { ...summarizeRuntime(panes, root, buildId), ...summarizeFooters(panes) };
-  return { mtime, buildId, socket, panes, sessions: registrations, inventory, summary, error: errorMessage };
+  return { mtime, buildId, buildVersion, socket, panes, sessions: registrations, inventory, summary, error: errorMessage };
 }
 
 async function watchRuntime(seconds: number) {

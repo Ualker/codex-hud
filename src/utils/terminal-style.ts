@@ -49,11 +49,11 @@ export interface Appearance {
 }
 
 // The font test and native renderer must exercise exactly the same glyphs.
-export function footerSymbols(ascii: boolean, nerd: boolean, outlinedTrack = false) {
+export function footerSymbols(ascii: boolean, nerd: boolean) {
   return {
     folder: nerd ? ' ' : '', branch: nerd ? ' ' : 'git ', divider: nerd ? '' : '', end: nerd ? '' : '',
     model: ascii ? '' : '✦ ', fast: ascii ? ' Fast' : ' ϟ', busy: ascii ? '' : '● ', ready: ascii ? '' : '✓ ',
-    wait: ascii ? '' : '! ', full: ascii ? '#' : '▮', empty: ascii ? '-' : outlinedTrack ? '▯' : '▮', reset: resetIcon(ascii),
+    wait: ascii ? '' : '! ', full: ascii ? '#' : '▮', empty: ascii ? '-' : '▯', reset: resetIcon(ascii),
     agents: ascii ? '' : '◌ ', agent: ascii ? '* ' : '● ', pipe: ascii ? '|' : '│',
     prefix: ascii ? 'C-b ' : '⌃B ', overview: ascii ? 'H' : '⇧H', details: ascii ? 'S' : '⇧S',
   };

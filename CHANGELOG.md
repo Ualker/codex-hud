@@ -1,5 +1,23 @@
 # Changelog / 更新记录
 
+## Unreleased / 待发布
+
+## v2.0.0
+
+- After `/resume`, recheck thread ownership and the current log before showing details. Keep overlapping providers and late snapshots from restoring an older selection.
+- Keep quota windows, spending decisions and observation times isolated by pool across long tool outputs. Match late events to the right turn and avoid counting a tool result twice.
+- Retire stalled agent starts, reduce idle file reads and keep active descendants visible. Improve meter contrast and separate context from quota on narrow footers.
+- Keep the selected target through search and restore the previous page after Help or inspection. Preserve pane IDs in narrow views. Preview removal with `codex-hud-uninstall --dry-run` and remember nonstandard shell paths.
+- `/resume` 切换后重新核验归属和日志路径。多个底栏进程交接或采集结果迟到时，保留新会话的详情。
+- 长工具输出后分池保留额度窗口、支出控制状态和观测时间。迟到的用量归回原回合，同一次工具回执只计一次。
+- 清理卡在启动中的子代理状态，减少空闲文件读取，保留活跃后代。提高进度条对比度，窄窗分隔上下文与额度。
+- 搜索期间固定预览目标，退出帮助和检查页时恢复之前的位置。窄窗保留窗格号。新增 `codex-hud-uninstall --dry-run` 卸载预览，记住非默认 shell 配置路径。
+
+- Codex HUD now uses a native footer and one managed tmux pane. The legacy split and its migration commands are retired. Save any draft before reopening a conversation with `codex-hud resume`.
+- `codex-hud --hud-version [--json]` distinguishes the source release, Git revision and installed build. The window inspector shows the running observer's release. The release command updates the lockfile and all current guides together.
+- Codex HUD 现使用原生底栏和单个托管窗格。旧分屏和原地迁移命令已移除。旧窗口请先保存草稿，再用 `codex-hud resume` 恢复对话。
+- `codex-hud --hud-version [--json]` 区分源码版本、Git 提交和磁盘构建。窗口检查页显示观察进程启动时的版本。升版命令同步更新锁文件和现役文档。
+
 ## 2026-12-29
 
 - Recheck the active thread on panel open and on `r`. Hide previous details in narrow splits and copy mode. Cancel delayed detail writes on a rejected binding and isolate account quotas across thread changes.

@@ -53,6 +53,7 @@ const THREAD_CANDIDATE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const THREAD_SWITCH_MARGIN_MS = 10 * 1000;
 const MAX_THREAD_CANDIDATES = 8;
 const CATCHING_UP = 'Catching up on connection history';
+const LOGS_UNAVAILABLE = 'Connection logs unavailable';
 const WAITING_FOR_TUI_BIRTH = 'Waiting for TUI start time to verify connection ownership';
 const ARCHIVED_SESSIONS_SUBDIR = 'archived_sessions';
 const LOG_SESSION_PATH_PREFIX = 'codex-log://';
@@ -480,6 +481,9 @@ export class SessionFinder {
   private readonly threadFactsCache = new ThreadFactsCache();
   private singleCandidate?: { revision: string; pids: string; sinceMs: number; row: ThreadCandidate };
   private daemonLink: DaemonLink | null = null;
+  // Retiring a database must not turn the same connected TUI into a
+  // legacy client. Only the pane or TUI changing releases this constraint.
+  private connectedTui?: string;
   private readonly pagedLedgers = new Map<string, DatabaseLedger>();
   private otherLogsRevision: string | null = null;
   private observedLogs: string[] = [];
@@ -566,7 +570,7 @@ export class SessionFinder {
   private async runCheck(force: boolean): Promise<SessionFile | null> {
     // An earlier in-flight read may have repopulated a negative fact since
     // the watcher fired. Invalidate it when the requested pass actually runs.
-    for (const id of this.appeared) this.threadFactsCache.delete(id);
+    for (const id of this.appeared) this.threadFactsCache.invalidateRollout(id);
     this.appeared.clear();
     const now = Date.now();
     const current = this.currentSession;
@@ -574,7 +578,7 @@ export class SessionFinder {
     const paneChanged = this.observePane(mainPaneId ?? null);
     // An append can accompany a historical correction. The periodic proof
     // must still run after writes stop, including in deep idle.
-    if (paneChanged || this.catchingUp || needsInProcessTuiRecheck(this.observedLogs, now)) force = true;
+    if (paneChanged || this.lastCheckError || this.catchingUp || needsInProcessTuiRecheck(this.observedLogs, now)) force = true;
     const pending = this.pendingOwnership;
     if (pending && (force || await ownershipChanged(pending))) {
       this.pendingOwnership = undefined;
@@ -592,10 +596,10 @@ export class SessionFinder {
       } catch {
         currentExists = false;
       }
-      if (currentExists && (force || this.discovery.due(now)) && rolloutConflictsWith(current)) {
-        // An atomic rewrite can keep the pathname and replace session_meta.
-        // Revoke the old binding before any possibly failing async probes.
-        this.threadFactsCache.delete(current.sessionId);
+      if (!currentExists || ((force || this.discovery.due(now)) && rolloutConflictsWith(current))) {
+        // A missing file or a conflicting session_meta revokes the old
+        // parser immediately, even if notifications or later probes fail.
+        this.threadFactsCache.invalidateRollout(current.sessionId);
         this.currentThreadId = null;
         this.resolveNextSession(null, false);
         currentExists = false;
@@ -666,7 +670,11 @@ export class SessionFinder {
           this.bindingWaitReason = CATCHING_UP;
           return this.currentSession;
         }
-      } else if (ledger && link.evidence === 'reconnect' &&
+      } else if (!ledger) {
+        // A failed incremental read is not evidence of an unchanged
+        // selection. Rediscover the writer (it may have changed schemas).
+        force = true;
+      } else if (link.evidence === 'reconnect' &&
         !ledger.connections.get(link.connectionId)?.owner) {
         // A second resume of the same root disproves this connection.
         // Do not show a subsequent /new from it while discovery catches up.
@@ -679,13 +687,13 @@ export class SessionFinder {
         // Re-resolve now, even if no replacement thread is known yet.
         currentExists = false;
         force = true;
-      } else if (ledger && link.inferred &&
+      } else if (link.inferred &&
         (ledger.revision === null || ledger.lastEvidenceRowId > (link.selection?.rowId ?? 0) ||
           (link.tuiStartedAt === undefined && link.ownershipRevision !== ledger.revision))) {
         // Fresh evidence may settle an inferred connection for another TUI.
         // Check ownership before reading this connection's next selection.
         force = true;
-      } else if (ledger && !force) {
+      } else if (!force) {
         if (this.discovery.quiet && reusable && link.tuiStartedAt !== undefined && current && currentExists &&
           link.ownershipRevision !== null && link.ownershipRevision === ledger.revision &&
           !threadWasUnloaded(ledger, current.sessionId)) {
@@ -892,6 +900,7 @@ export class SessionFinder {
     this.runtimeHookOverrides = [];
     this.runtimeHooksEnabled = null;
     this.daemonLink = null;
+    this.connectedTui = undefined;
     this.observedLogs = [];
     this.freshSessionKey = null;
     this.previousSessionId = undefined;
@@ -999,6 +1008,10 @@ export class SessionFinder {
       const file = facts?.rolloutPath && scopedRolloutPath(facts.rolloutPath, customSessionsRoot());
       const rollout = file ? buildSessionFile(file, threadId) : facts ? null : findRolloutBySessionId(threadId, 2);
       next = rollout ?? (await buildLogBackedSession(threadId, this.targetCwd, logs)) ?? current;
+    } else if (facts?.hadRollout && !facts.rolloutPath) {
+      // A move may predate its index update. Search the archive too,
+      // but never turn a removed rollout back into a first-turn prompt.
+      next = findRolloutByThreadId(threadId);
     } else {
       next = await findSessionByThreadId(threadId, this.targetCwd, facts?.rolloutPath ?? null, logs);
     }
@@ -1015,6 +1028,7 @@ export class SessionFinder {
       return this.resolveNextSession(null, previousThreadId === threadId && currentExists && !pathChanged);
     }
 
+    if (facts && !isLogBackedSession(next)) facts.hadRollout = true;
     return this.resolveNextSession(next, currentExists);
   }
 
@@ -1030,6 +1044,7 @@ export class SessionFinder {
     if (!panePid) {
       this.runtimeHookOverrides = [];
       this.runtimeHooksEnabled = null;
+      if (this.connectedTui || this.currentPaneServer) throw new Error('Pane process unavailable');
       return { threadId: null, keepCurrent: this.boundViaProcess };
     }
 
@@ -1039,21 +1054,27 @@ export class SessionFinder {
     // daemon can write a sibling's shell snapshot under this launcher pane.
     if (databases.length && !this.daemonLink) this.processTree = null;
     const processTree = await this.getProcessTree(panePid, now);
-    if (processTree) {
-      const hookState = extractCodexRuntimeHookState(processTree.commands);
-      this.runtimeHookOverrides = hookState.overrides;
-      this.runtimeHooksEnabled = hookState.enabled;
-    }
+    if (!processTree) throw new Error('Pane process tree unavailable');
+    const hookState = extractCodexRuntimeHookState(processTree.commands);
+    this.runtimeHookOverrides = hookState.overrides;
+    this.runtimeHooksEnabled = hookState.enabled;
 
+    const tui = [...processTree.processIds].reverse().find(pid => processTree.tuiPids.includes(pid));
+    if (!tui && this.connectedTui) throw new Error('Connected TUI unavailable');
+    if (tui !== this.connectedTui) this.connectedTui = undefined;
     if (!databases.length) {
-      // This Codex install has no logs database; use the legacy paths.
+      // A daemon writes sibling snapshots under its launch pane. Even
+      // before SQLite appears, the TUI's own writer can prove a connection.
+      if (tui && !this.connectedTui && (await readTuiConnectTimes(tui)).has(tui)) this.connectedTui = tui;
+      if (this.connectedTui) {
+        return { threadId: null, keepCurrent: false, daemonClient: true, waitingReason: LOGS_UNAVAILABLE };
+      }
       return { threadId: null, keepCurrent: false };
     }
 
     // The active Codex may still be writing an older schema or its WAL. File
     // modification order cannot establish which database owns this connection.
-    const tui = processTree && [...processTree.processIds].reverse().find(pid => processTree.tuiPids.includes(pid));
-    if (processTree && tui) {
+    if (tui) {
       this.observedLogs = databases;
       const connection = await this.resolvePaneConnection(processTree, tui, databases, now);
       if (connection) return connection;
@@ -1063,7 +1084,7 @@ export class SessionFinder {
       now - THREAD_CANDIDATE_WINDOW_MS,
       (this.targetStartTime?.getTime() ?? 0) - 60_000
     );
-    const processIds = processTree?.processIds ?? [panePid];
+    const processIds = processTree.processIds;
     const ownerPid = tui ?? panePid;
     let candidates = await this.recentProcessThreads(processIds, sinceMs, ownerPid, databases);
 
@@ -1189,17 +1210,24 @@ export class SessionFinder {
       if (inProcess.has(tui) && !starts.has(tui) && !checkedTuiProcesses) {
         const since = Math.min(this.targetStartTime?.getTime() ?? now, now - THREAD_CANDIDATE_WINDOW_MS);
         const conflict = await hasConflictingTuiProcesses(paths, tui, since - START_SLACK_MS);
-        if (conflict === null) return waiting('Connection logs unavailable', true);
+        if (conflict === null) return waiting(LOGS_UNAVAILABLE, true);
         if (conflict) return waiting(WAITING_FOR_TUI_BIRTH, true);
         checkedTuiProcesses = true;
       }
       if (!tree.daemonPids.length && !inProcess.has(tui)) {
         // The connect line can land after ps, before the next app-server
         // probe. A snapshot is already unsafe, even without a visible daemon.
+        if (this.connectedTui === tui) {
+          unpaired = true;
+          continue;
+        }
         const connected = await findThreadlessLogs(file, [tui], starts, 'connect');
         if (connected === null) unavailable = true;
         else if (connected.has(tui) ||
-          (await readTuiConnectTimes([{ pid: tui, startMs: starts.get(tui) ?? NaN }])).has(tui)) unpaired = true;
+          (await readTuiConnectTimes([{ pid: tui, startMs: starts.get(tui) ?? NaN }])).has(tui)) {
+          this.connectedTui = tui;
+          unpaired = true;
+        }
         continue;
       }
       const result = inProcess.has(tui)
@@ -1225,11 +1253,13 @@ export class SessionFinder {
     const index = matches.length > 1 ? await uniqueOpenDatabase(matches.map(match => match.ledger)) : 0;
     const link = matches[index];
     if (!link) {
-      if (!matches.length && unavailable && previous) return { threadId: null, keepCurrent: true, daemonClient: true };
+      // Preserve the previous selection for retry, but do not renew its
+      // verification time or let a panel present it as the new selection.
+      if (!matches.length && unavailable && previous) throw new Error(LOGS_UNAVAILABLE);
       this.daemonLink = null;
       if (matches.length || unpaired || unavailable) {
         const waitingReason = matches.length ? 'Multiple log databases match this pane'
-          : unavailable ? 'Connection logs unavailable'
+          : unavailable ? LOGS_UNAVAILABLE
           : !starts.has(tui) ? WAITING_FOR_TUI_BIRTH
           : 'Waiting for confirmed connection ownership';
         return waiting(waitingReason, unavailable);
@@ -1237,6 +1267,7 @@ export class SessionFinder {
       return null;
     }
     this.daemonLink = link;
+    this.connectedTui = tui;
     this.otherLogsRevision = otherRevision(link.ledger.dbPath);
     shareDaemonLedger(link.ledger, now, link.retainedConnections);
     const binding = await this.connectionBinding(link);
@@ -1562,7 +1593,7 @@ export class SessionFinder {
       return this.currentSession;
     }
 
-    if (this.currentSession || this.currentThreadId) {
+    if (this.currentSession || this.publishedBinding !== null) {
       this.currentSession = null;
       this.publishSessionChange();
     }

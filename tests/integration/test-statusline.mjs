@@ -80,6 +80,8 @@ try {
   assert.deepEqual(responses.map(r => r.id), [1, 2, 3, 4, null, null, 5, 6, 7, 8, 9, 10]);
   assert.ok(responses.every(r => r.jsonrpc === '2.0'));
   assert.equal(responses[0].result.protocolVersion, '2025-06-18');
+  const hudVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
+  assert.equal(responses[0].result.serverInfo.version, hudVersion);
   assert.deepEqual(responses[1].result.tools[0]._meta['openai/ui'].entrypoints, [{ type: 'statusline', resourceUri: uri }]);
   assert.equal(responses[2].result.resources[0].uri, uri);
   assert.deepEqual(responses[3].result.resourceTemplates, []);
@@ -117,6 +119,7 @@ try {
   for (const { result } of replies.slice(0, 4)) {
     assert.equal(result.resultType, 'complete');
     assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].name, 'codex-hud');
+    assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].version, hudVersion);
     assert.equal(result.cacheScope, 'private');
   }
   const discovery = replies[0].result;

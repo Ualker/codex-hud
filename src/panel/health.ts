@@ -6,6 +6,7 @@ import { describeFooter, inspectFooter, type FooterHealth } from '../statusline/
 import { listPanes } from '../statusline/panes.js';
 import { memorySample, sampleCpu } from '../utils/runtime-samples.js';
 import { frameHealth } from '../statusline/telemetry.js';
+import type { installedBuild } from '../../scripts/build-identity.mjs';
 
 const exec = promisify(execFile);
 type Owner = ReturnType<typeof startObserver>;
@@ -16,6 +17,7 @@ export interface WindowHealth {
   thread: string | null;
   generation: string;
   build: string | null;
+  version: string | null;
   recovery: boolean;
   checkedAt: number;
   cpu: ReturnType<typeof sampleCpu>;
@@ -53,13 +55,13 @@ export function refreshRequest(check: WindowHealth, request: unknown) {
   if (check.result && !check.result.footer.transitioning) Object.assign(check.result.footer, frameHealth(request, check.build));
 }
 
-export function checkWindow(owner: Owner, channel: string, binding: Binding, build: string | null, request: unknown,
+export function checkWindow(owner: Owner, channel: string, binding: Binding, { id: build, version }: ReturnType<typeof installedBuild>, request: unknown,
   recovery: boolean, repaint: () => void) {
   // A page owns its own result object. Leaving the page or rebinding drops
   // it, so a late reply cannot overwrite the next thread's health.
   const memory = memorySample(process.pid, process.memoryUsage.rss());
   const state: WindowHealth = {
-    pane: owner.main, generation: owner.settingsId, thread: binding.sessionId, build, recovery,
+    pane: owner.main, generation: owner.settingsId, thread: binding.sessionId, build, version, recovery,
     checkedAt: Date.now(), cpu: sampleCpu(), rss: memory.rssBytes!, pss: memory.pssBytes, rssSource: memory.rssSource,
   };
   void inspect(owner, channel, binding, build, request).then(

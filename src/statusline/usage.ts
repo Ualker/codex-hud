@@ -85,7 +85,9 @@ export function usage(metrics: Metrics, columns: number, style: Style, short = f
     const explainCtx = percent != null && spare >= (windows.length ? 12 : 5);
     const extra = spare - (explainCtx ? 5 : 0);
     const full = !mini && extra >= windows.length * 7;
-    const separated = full || extra >= 2 * windows.length && extra < 5;
+    // Never put "left" next to CTX's used percentage. Treat the allowances
+    // as one group until there is room to explain each one individually.
+    const sharedLabel = !full && extra >= 7;
     line.push(cell(explainCtx && zh ? usedLabel : contextLabel, muted));
     if (percent != null) meter(line, style, percent, bar, ctxColor);
     line.push(cell(ctxValue, ctxColor, percent != null));
@@ -96,12 +98,10 @@ export function usage(metrics: Metrics, columns: number, style: Style, short = f
     const ctxSlack = aligned && percent != null ? 4 - ctxValue.length + counts * (tokens - count.length) : 0;
     const beforeCount = counts && count ? Math.floor(ctxSlack / 2) : 0;
     if (counts && count) line.push(cell(' '.repeat(beforeCount) + count, muted));
-    if (!full && extra >= 5) {
-      const gap = extra >= 7 ? divider : ' ';
-      line.push(cell(gap + (zh ? '剩余' : 'left'), muted));
-    }
+    if (sharedLabel) line.push(cell(divider + (zh ? '剩余' : 'left'), muted));
     for (const q of windows) {
       const note = full ? (zh ? ' 剩余' : ' left') : '';
+      const separated = full || (!sharedLabel && extra >= 2 && q === windows[0]);
       line.push(cell(' '.repeat(ctxSlack - beforeCount) + (separated ? divider : ' '), muted), cell(q.name + note + ' ', muted));
       meter(line, style, q.left, quotaBar, q.color);
       line.push(cell(q.value, q.color, true));

@@ -4,7 +4,7 @@ import { discard, reloadProof } from './reload.js';
 import { execFileSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { buildState, currentBuildId } from '../../scripts/build-identity.mjs';
+import { buildState, currentBuildId, installedBuild, isVersion } from '../../scripts/build-identity.mjs';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { effectiveIcons, footerColors, metricOrder, stableHeight } from '../utils/terminal-style.js';
 import { isHudBindingOwnerAlive } from '../collectors/open-huds.js';
@@ -49,8 +49,9 @@ function inspect(rows = targetRows()) {
 }
 
 function requireOwner(host: Target) {
+  const uninstall = action === 'stop' || action === 'preview-stop';
   if (realpathSync(host.dir) !== root ||
-      (action !== 'stop' && host.namespace !== getCodexDataNamespace(process.env, { strict: action === 'reload' }))) {
+      (!uninstall && host.namespace !== getCodexDataNamespace(process.env, { strict: action === 'reload' }))) {
     throw new Error('HUD belongs to a different checkout or Codex home');
   }
   if (!host.live || !host.runtime) throw new Error('No fresh observer diagnostics. Check codex-hud --doctor.');
@@ -145,7 +146,7 @@ function skip(reason: string) {
   process.exitCode = 2;
 }
 
-async function reload(host: Target, id: string | null) {
+async function reload(host: Target, { id, version: release }: ReturnType<typeof installedBuild>) {
   const build = host.live ? buildState(host.runtime, root, id) : 'unknown';
   if (outdated === '1' && build !== 'outdated') return skip('build: ' + build);
   const runtime = requireOwner(host);
@@ -186,9 +187,10 @@ async function reload(host: Target, id: string | null) {
   await control(host.channel, 'check', host.main, host.owner);
   if (preview === '1') {
     const privacy = (e: NodeJS.ProcessEnv) => e.CODEX_HUD_HIDE_TITLES === '1' ? 'hidden' : 'visible';
-    const oldBuild = (runtime.build as { id: string }).id;
+    const oldBuild = runtime.build as { id: string; version?: unknown };
     console.log('Would reload ' + name + ' (build: ' + build + ') | main ' + host.main +
-      ' | running ' + oldBuild.slice(0, 12) + ' -> disk ' + id.slice(0, 12) +
+      ' | running ' + oldBuild.id.slice(0, 12) + ' -> disk ' + id.slice(0, 12) +
+      ' | HUD ' + (isVersion(oldBuild.version) ? 'v' + oldBuild.version : 'unknown') + ' -> ' + (release ? 'v' + release : 'unknown') +
       ' | icons ' + effectiveIcons(old) + ' -> ' + effectiveIcons(env) +
       ' | height ' + (old.CODEX_HUD_FOOTER_HEIGHT || 'auto') + ' -> ' + (env.CODEX_HUD_FOOTER_HEIGHT || 'auto') +
       ' | metrics ' + (metricOrder(old.CODEX_HUD_METRICS).join() || 'none') + ' -> ' +
@@ -220,7 +222,7 @@ async function reload(host: Target, id: string | null) {
     if (host.bound?.sessionId && host.bound.sessionId !== after.bound?.sessionId) throw new Error('HUD resolved a different thread');
     if (buildState(requireOwner(after), root, id) !== 'current') throw new Error('New observer has the wrong build');
     await control(after.channel, 'check', after.main, after.owner);
-    console.log('Reloaded observer ' + name + ' ' + host.main);
+    console.log('Reloaded observer ' + name + ' ' + host.main + (release ? ' · HUD v' + release : ''));
     return;
   }
   throw new Error('Timed out verifying replacement observer and original thread. Check codex-hud --doctor --strict.');
@@ -244,6 +246,8 @@ async function run() {
             await control(host.channel, 'check', host.main, host.owner);
             const build = buildState(host.runtime, root, id);
             status = build === 'outdated' ? 'observer outdated (codex-hud --reload)' : 'observer ' + build;
+            const release = (host.runtime.build as { version?: unknown } | undefined)?.version;
+            if (isVersion(release)) status += ' v' + release;
             if (host.dir === root && host.namespace === getCodexDataNamespace() &&
                 (host.provider === 'shared' || host.provider === 'embedded')) {
               const observation = await inspectFooter(pane, Number(pid), Number(parts[fields]), host.channel);
@@ -278,10 +282,12 @@ async function run() {
     if (allDirs === '1' && (realpathSync(host.dir) !== root || host.namespace !== getCodexDataNamespace())) {
       return skip('foreign checkout or Codex home');
     }
-    return reload(host, currentBuildId(root));
+    return reload(host, installedBuild(root));
   }
   requireOwner(host);
-  if (action === 'guard') {
+  // A preview has uninstall's checkout scope and guard's read-only probe.
+  // Keep it a distinct action so an older control.js cannot interpret it as stop.
+  if (action === 'guard' || action === 'preview-stop') {
     await control(host.channel, 'check', host.main, host.owner);
     console.log(host.sid, host.main, host.pid, host.supervisor, host.channel);
     return;

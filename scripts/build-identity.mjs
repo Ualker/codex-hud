@@ -4,6 +4,23 @@ import { createHash } from 'node:crypto';
 
 export const manifestName = '.codex-hud-build.json';
 
+export const isVersion = value => typeof value === 'string' && /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(value);
+
+export function sourceVersion(root) {
+  const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  if (!isVersion(version)) throw new Error('Expected a stable X.Y.Z version in package.json.');
+  return version;
+}
+
+export function lockedVersion(root) {
+  const version = sourceVersion(root);
+  const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+  if (lock.version !== version || lock.packages?.['']?.version !== version) {
+    throw new Error('package-lock.json does not match package.json version ' + version + '.');
+  }
+  return version;
+}
+
 // This module lives in the checkout (or staged candidate) being verified.
 // Load public entries once without starting the HUD, watchers or tmux probes.
 export async function verifyRuntimeImports(root) {
@@ -62,24 +79,35 @@ export function outputFiles(root) {
 
 // Check the installed JavaScript too. A partial copy, manual edit or tsc
 // --watch can change it without updating the manifest or the entry mtime.
-function runtimeId(root, dependencies, files = filesUnder(root, 'dist', executable)) {
+function runtimeId(root, dependencies, version, files = filesUnder(root, 'dist', executable)) {
   if (!files.includes('dist/index.js')) return null;
   const runtime = ['scripts/build-identity.mjs', ...files];
   for (const launcher of ['bin/codex-hud-observer', 'bin/lib/native-codex.sh']) {
     if (fs.existsSync(path.join(root, launcher))) runtime.push(launcher);
   }
-  return fingerprint(root, runtime, dependencies);
+  // Bind the displayed release to this build even when the checkout has
+  // since advanced and its lockfile can no longer be used for comparison.
+  return fingerprint(root, runtime, dependencies + (isVersion(version) ? '/v' + version + '/' : ''));
 }
 
-export function currentBuildId(root) {
+export function currentBuildId(root, manifest = readManifest(root)) {
   try {
-    const dependencies = readManifest(root)?.dependencies ?? fingerprint(root, ['package-lock.json']);
-    return runtimeId(root, dependencies);
+    const dependencies = manifest?.dependencies ?? fingerprint(root, ['package-lock.json']);
+    return runtimeId(root, dependencies, manifest?.hudVersion);
   } catch {
     // The installer swaps directories. A temporarily missing build proves
     // nothing about the renderer currently running.
     return null;
   }
+}
+
+// Never label an old dist with the version from an incoming source checkout.
+// Older manifests and modified builds still have a fingerprint, but no proven release.
+export function installedBuild(root) {
+  const manifest = readManifest(root);
+  const id = currentBuildId(root, manifest);
+  const version = id && manifest?.id === id && isVersion(manifest.hudVersion) ? manifest.hudVersion : null;
+  return { id, version };
 }
 
 export function buildState(runtime, root, id) {
@@ -99,11 +127,12 @@ export function describeBuild(root, inputs) {
     throw new Error('The build did not produce both HUD entrypoints.');
   }
   const dependencies = fingerprint(root, ['package-lock.json']);
-  const id = runtimeId(root, dependencies, files.filter(file => executable.test(file)));
+  const hudVersion = lockedVersion(root);
+  const id = runtimeId(root, dependencies, hudVersion, files.filter(file => executable.test(file)));
   // Include declarations and maps in completeness checks only. A change
   // confined to these development files need not restart an active HUD.
   const outputs = fingerprint(root, files.filter(file => !executable.test(file)), id);
-  return { version: 1, inputs, dependencies, outputs, id };
+  return { version: 1, hudVersion, inputs, dependencies, outputs, id };
 }
 
 // Source and artifacts live in different checkouts during a staged install.
@@ -112,6 +141,7 @@ export function matchesBuild(source, artifacts = source) {
     const data = readManifest(artifacts);
     if (!data || data.inputs !== buildInputs(source)) return false;
     const actual = describeBuild(artifacts, data.inputs);
-    return data.dependencies === actual.dependencies && data.id === actual.id && data.outputs === actual.outputs;
+    return data.hudVersion === actual.hudVersion && data.dependencies === actual.dependencies &&
+      data.id === actual.id && data.outputs === actual.outputs;
   } catch { return false; }
 }

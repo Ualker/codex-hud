@@ -139,8 +139,22 @@ export async function loadUiState(session?: string, sid = publisherId()): Promis
 export function savePreferences(session: string | undefined, preferences: UiPreferences): Promise<boolean> {
   return writeUiState(session, option, { version: 1, preferences, seeds: seeds() });
 }
+/** Retain known alerts while catching up, never infer ordinary work or
+ * completion from a partial read. Only pane approvals survive a log error. */
+export function overviewStatus(row: SessionOverviewItem) {
+  const ready = row.neverStarted || row.freshPrompt;
+  const readable = !ready && !row.unavailable;
+  const current = readable && !row.refreshing;
+  const questions = readable ? row.pendingQuestionCount ?? 0 : 0;
+  const attention = ready ? undefined : attentionKind(row.turnActivity?.phase, questions, row.unavailable);
+  const turn = current || attention === 'approvals' || (readable && attention === 'issues') ? row.turnActivity : undefined;
+  const phase = ready ? 'ready' : attention === 'approvals' ? 'awaiting-approval'
+    : row.unavailable ? 'unavailable' : row.refreshing && !attention ? 'updating'
+    : questions && (!turn || turn.phase === 'idle') ? 'waiting' : turn?.phase;
+  return { current, turn, questions, attention, phase } as const;
+}
 export function needsAttention(row: SessionOverviewItem): boolean {
-  return attentionKind(row.turnActivity?.phase, row.pendingQuestionCount, row.unavailable) !== undefined;
+  return overviewStatus(row).attention !== undefined;
 }
 /** Open bindings already passed the collector's owner and pane checks. */
 export function isLiveOverviewTarget(row: SessionOverviewItem): boolean {
@@ -153,15 +167,14 @@ export function matchesFilter(row: SessionOverviewItem, filter: OverviewFilter, 
   if (filter === 'attention') return needsAttention(row);
   if (filter === 'unread') return Boolean(row.unread) || row.id === selected;
   if (filter === 'live') return isLiveOverviewTarget(row);
+  const { turn, attention } = overviewStatus(row);
   if (filter === 'active') {
     // Reading a completion should not remove the row under the user's cursor.
     if (row.id === selected || row.pinned || row.unread) return true;
-    return needsAttention(row) || (!row.freshPrompt && !row.neverStarted && isWorkingPhase(row.turnActivity?.phase));
+    return !!attention || isWorkingPhase(turn?.phase);
   }
-  if (row.unavailable || row.neverStarted || row.freshPrompt) return false;
-  const phase = row.turnActivity?.phase;
-  if (phase === 'awaiting-approval' || (row.pendingQuestionCount ?? 0) > 0) return filter === 'waiting';
-  return filter === 'running' ? isWorkingPhase(phase) : filter === 'completed' && phase === 'idle';
+  if (attention) return filter === 'waiting' && attention !== 'issues';
+  return filter === 'running' ? isWorkingPhase(turn?.phase) : filter === 'completed' && turn?.phase === 'idle';
 }
 export function filteredSessions(rows: SessionOverviewItem[], filter: OverviewFilter, query = '', selected?: string): SessionOverviewItem[] {
   const needle = query.trim().normalize().toLowerCase();
