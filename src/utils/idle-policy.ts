@@ -54,7 +54,7 @@ export interface CadencePlan {
   overviewMs: number;
 }
 
-const RENDER_ACTIVE_MS = 500;
+export const RENDER_ACTIVE_MS = 500;
 const RENDER_IDLE_MS = 1500;
 const RENDER_UNBOUND_MS = 2500;
 const RENDER_DEEP_IDLE_MS = 3000;

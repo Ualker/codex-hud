@@ -12,11 +12,11 @@ const before = process.env.PATH;
 const file = join(home, 'frames'), release = join(home, 'release');
 const frames = () => !existsSync(file) ? [] : readFileSync(file, 'utf8').trim().split('\n')
   .map(line => JSON.parse(Buffer.from(line, 'base64').toString()));
-const publish = (id, settingsId, awaitingFirstTurn = false) => publishDiagnostics('fixture', {
+const publish = (id, settingsId, awaitingFirstTurn = false, deepIdle = false) => publishDiagnostics('fixture', {
   namespace: 'private', startedAt: new Date(0),
   binding: { sessionId: id, lastCheckAt: 1, reliability: 'verified', awaitingFirstTurn },
   settingsId, panelOpen: false, sample: () => ({ observed: id }),
-}, false, () => {});
+}, false, () => {}, deepIdle);
 async function expect(count) {
   for (let n = 0; n < 100 && frames().length < count; n++) await delay(20);
   assert.equal(frames().length, count);
@@ -41,6 +41,18 @@ try {
   assert.deepEqual(frames().map(d => [d.binding.sessionId, d.observed, d.settingsId, d.binding.awaitingFirstTurn]), [
     ['a', 'a', 'old', false], ['c', 'c', 'old', true], ['c', 'c', 'new', true], ['c', 'c', 'new', false],
   ]);
+  const previous = Date.parse(frames().at(-1).updatedAt);
+  const clock = Date.now;
+  try {
+    Date.now = () => previous + 19_999;
+    publish('c', 'new', false, true);
+    await delay(80);
+    assert.equal(frames().length, 4);
+    Date.now = () => previous + 20_000;
+    publish('c', 'new', false, true);
+    await expect(5);
+    assert.equal(Date.parse(frames().at(-1).updatedAt), previous + 20_000);
+  } finally { Date.now = clock; }
 } finally {
   process.env.PATH = before;
   rmSync(home, { recursive: true, force: true });

@@ -1,7 +1,9 @@
 import type { HudData, ToolActivity } from '../types.js';
+import type { HistoryPhase } from '../observer/session-state.js';
 import { settingWord, text } from './locale.js';
 import { sessionTitle } from '../utils/privacy.js';
-import { COLLECTOR_ERROR_HINTS, COLLECTOR_LABELS, formatToolDuration, toolDisplayDetail, toolDetailsMode } from './lines/activity-line.js';
+import { COLLECTOR_ERROR_HINTS, COLLECTOR_LABELS } from './lines/activity-line.js';
+import { formatToolDuration, toolDisplayDetail, toolDetailsMode } from './lines/tool-display.js';
 import { isExpiredWindow, liveWindows } from '../collectors/rate-limit-windows.js';
 import { resolveOverviewSelection, isLiveOverviewTarget } from '../ui/state.js';
 import { colors, icons, sanitizeTerminalText, terminalStyle, theme, truncate, visualLength } from './colors.js';
@@ -14,6 +16,12 @@ const phaseNames = {
 };
 
 const collectorStatus = { fresh: '正常', pending: '等待中', error: '异常', stale: '已过期' };
+
+const historyLabels: Record<HistoryPhase, string> = {
+  awaiting: text('First message', '等待消息'), scanning: text('Reading', '读取中'),
+  'catching-up': text('Catching up', '追赶历史'), appending: text('Appending', '写入中'),
+  ready: text('Ready', '就绪'), failed: text('Failed', '失败'),
+};
 
 const bindingReasons = new Map([
   ['unbound', '未绑定'], ['session-ready', '会话就绪'], ['daemon-connection', '后台服务连接'],
@@ -67,27 +75,67 @@ function windowStatus(check: NonNullable<HudData['windowHealth']>, binding: HudD
   add: (value: string, style?: (s: string) => string, inline?: boolean) => void) {
   const { result, pane, thread, recovery } = check;
   const footer = result?.footer;
+  if (footer?.transitioning) {
+    add(text('Binding in progress. Press r to recheck.', '正在确认会话归属，按 r 重新检查。'), theme.info);
+    return;
+  }
   const names = {
     native: text('native HUD', '原生 HUD'), classic: text('Codex default', '已回退到 Codex 默认底栏'),
     failed: text('incomplete', '显示不完整'), unknown: text('screen unrecognized', '当前画面无法确认'),
   };
   const state = footer ? names[footer.visible] : check.failed ? text('check failed', '核验失败') : text('checking', '核验中');
   const attention = check.failed || footer?.visible === 'classic' || footer?.visible === 'failed';
+  const phase = footer?.phase;
+  const issue = check.failed ? text('Process check failed', '进程核验失败') :
+    attention ? text('Display needs attention', '底栏显示异常') :
+    footer?.ambiguous || binding?.error || binding?.waitingReason ? text('Check thread binding', '请检查会话归属') :
+    phase === 'failed' ? text('History unavailable', '历史数据不可用') :
+    footer?.requestBuild === 'outdated' ? text('Provider version differs', '底栏版本不一致') :
+    result?.settings === 'drift' ? text('Settings differ', '设置不一致') : undefined;
+  if (issue) add(issue + icons.separator + text('r recheck   R recovery', 'r 重新检查   R 查看恢复步骤'), theme.warning);
   add(text('Footer ', '底栏 ') + state, attention ? theme.warning : footer?.visible === 'native' ? theme.success : theme.dim);
   if (footer?.ambiguous) add(text('Multiple windows on this thread. Private details hidden.',
     '多个窗口使用同一会话，已隐藏私有详情。'), theme.warning);
+  const updating = phase === 'scanning' || phase === 'appending' || phase === 'catching-up';
+  if (updating) {
+    const age = footer?.since ? formatCompactAge(Date.now() - footer.since) : '';
+    const reason = phase === 'appending' ? text('Waiting for a complete log entry', '等待当前日志记录写完') :
+      phase === 'catching-up' ? text('Catching up on history', '正在追赶历史记录') : text('Reading history', '正在读取历史');
+    add(reason + (age ? ' ' + age : '') + icons.separator + text('Live usage is available', '实时用量仍可用'), theme.info);
+  } else if (phase === 'failed') {
+    add(text('Activity read failed. Press r to recheck.', '活动读取失败，按 r 重新检查。'), theme.warning);
+  }
+  if (footer?.requestFresh === false && footer.lastRequestAt) {
+    const last = footer.lastSeenBuild === 'current' ? text('matched', '一致') :
+      footer.lastSeenBuild === 'outdated' ? text('differed', '不同') : text('unknown', '未知');
+    add(text('No recent frame. Last provider build ', '近期没有新帧，上次底栏版本') + last, theme.dim);
+  }
+  if (footer?.quota?.windows.length) {
+    const age = footer.lastRequestAt ? icons.separator + text('updated ', '更新于 ') +
+      formatCompactAge(Date.now() - footer.lastRequestAt) + text(' ago', '前') : '';
+    add(text('Native quota remaining ', '原生底栏剩余 ') +
+      footer.quota.windows.map(w => w.name + ' ' + w.left + '%').join('   ') + age, theme.value);
+  }
   if (footer?.requestBuild === 'outdated') add(text('Provider build is outdated', '底栏服务仍在使用旧构建'), theme.warning, true);
   if (result?.settings === 'drift') add(text('Saved settings differ from the running HUD', '保存的设置与运行中的 HUD 不一致'), theme.warning);
   if (recovery && (result || check.failed)) {
-    if (result?.settings === 'drift' || footer?.ambiguous || check.failed || footer?.visible === 'failed') {
+    if (result?.settings === 'drift' || footer?.ambiguous || check.failed || footer?.visible === 'failed' || phase === 'failed' ||
+        binding?.error || binding?.waitingReason) {
       add('codex-hud --doctor --strict', theme.info);
     } else if (footer?.requestBuild === 'outdated') {
       add('codex-hud --reload-native --dry-run', theme.info);
+    } else if (updating) {
+      add(text('Wait for the last log entry to finish. Press r to check again.', '等待最后一条日志写完，再按 r 检查。'), theme.info);
     } else if (footer?.visible === 'native') {
       add(text('Native footer visible. No recovery needed.', '原生底栏可见，无需恢复。'), theme.success);
     } else if (footer?.visible === 'classic') {
       add(text('Review /statusline and launch options.', '请检查 /statusline 和启动参数。'), theme.info);
     } else add(text('Close menus, wait for a verified thread and press r.', '关闭菜单，等待会话归属确认后按 r。'), theme.info);
+  }
+  if (footer?.changes && footer.changes.length > 1) {
+    const now = Date.now();
+    const steps = footer.changes.map(({ phase, at }) => historyLabels[phase] + ' ' + formatCompactAge(now - at));
+    add(text('History changes (ago)  ', '历史状态变更（距今）  ') + steps.join(' > '), theme.dim);
   }
   if (thread) add(text('Thread ', '线程 ') + (thread.length > 16 ? thread.slice(0, 8) + '..' + thread.slice(-5) : thread), theme.value);
   if (binding?.source) add([bindingLabel(binding.source), binding.reliability && bindingLabel(binding.reliability)].filter(Boolean).join(' '),
@@ -96,7 +144,8 @@ function windowStatus(check: NonNullable<HudData['windowHealth']>, binding: HudD
   add(text('Observer ', '观察进程 ') + process.pid + '  ' + pane + '  ' + style +
     '  ' + (terminalStyle.stableHeight ? text('stable', '固定高度') : text('auto', '自动高度')), theme.value);
   if (check.build) add(text('Build ', '构建 ') + check.build.slice(0, 12), theme.dim, true);
-  add('HUD RSS ' + formatSize(check.rss), theme.dim);
+  add('HUD RSS ' + formatSize(check.rss) + (check.rssSource ? ' (' + check.rssSource + ')' : ''), theme.dim);
+  if (check.pss) add('PSS ' + formatSize(check.pss), theme.dim, true);
   if (check.cpu.percentOfCore != null) add('CPU ' + check.cpu.percentOfCore + '% (' + formatCompactAge(check.cpu.windowMs) + ')', theme.dim, true);
   if (footer?.lastRequestAt) add(text('Last footer request ', '上次底栏请求距今 ') +
     formatCompactAge(Date.now() - footer.lastRequestAt), theme.dim, true);
@@ -351,6 +400,7 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     data.rateLimits?.plan_type ? text(`plan ${data.rateLimits.plan_type}`, `套餐 ${data.rateLimits.plan_type}`) : '',
     data.rateLimits?.credits?.balance ? text(`credits ${data.rateLimits.credits.balance}`, `余额 ${data.rateLimits.credits.balance}`) : '',
   ].filter(Boolean).join(icons.separator);
+  if (data.rateLimitsSource === 'native footer') add(text('No current allowance in logs', '日志中暂无有效额度窗口'), theme.dim);
   add(quotaMeta ? `${quotaFreshness(data, now)}${icons.separator}${quotaMeta}` : quotaFreshness(data, now));
   const expired = [data.rateLimits?.primary, data.rateLimits?.secondary]
     .filter(window => window != null && isExpiredWindow(window, now));

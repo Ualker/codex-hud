@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
+import { normalizeCustomToolName } from '../../dist/protocol/tool-call.js';
 import {
-  normalizeCustomToolName,
   parseRolloutFile,
   RolloutParser,
 } from '../../dist/collectors/rollout.js';

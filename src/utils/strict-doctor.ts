@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { pidOfProcessUuid, processTableStarts, readProcStartTimes, readProcessTable } from '../collectors/process-probes.js';
-import { bindingIssues } from './diagnostics-contract.js';
+import { bindingIssues, sameSession } from './diagnostics-contract.js';
 import { footerIssue, type FooterHealth } from '../statusline/health.js';
 
 const exec = promisify(execFile);
@@ -13,6 +13,7 @@ type Pane = { pid: number; dead: boolean; supervisor: number };
 type Observation = { tmuxSession: string; pane: string; diagnosticsStatus: string; buildStatus: string; settingsStatus?: string; footer?: FooterHealth };
 export interface Registration {
   session: string;
+  sid?: string;
   checkout: string;
   namespace: string;
   native: boolean;
@@ -155,7 +156,7 @@ export function publisherIssue(session: Registration, pane: Pane, inventory: Inv
   const binding = object(runtime.binding);
   if (binding.sessionId && !bound) return 'binding-owner';
   if (bound) {
-    if (bound.ownerPid !== pid || bound.tmuxSession !== session.session || bound.namespace !== session.namespace ||
+    if (bound.ownerPid !== pid || !sameSession(bound, session.session, session.sid) || bound.namespace !== session.namespace ||
         bound.sessionId !== binding.sessionId) return 'binding-owner';
     const birth = inventory.starts?.get(String(pid));
     if (!birth || bound.ownerStartedAt !== birth) return 'binding-generation';

@@ -1,3 +1,4 @@
+import { stopTmux, waitForExit } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -78,9 +79,11 @@ try {
   const stale = { ...JSON.parse(Buffer.from(saved, 'base64').toString()), ownerPid: process.pid, ownerStartedAt: 1 };
   tmux(['set-option', '-t', session, '@codex_hud_bound', Buffer.from(JSON.stringify(stale)).toString('base64')]);
   assert.deepEqual(bindings(), [], 'a reused live PID with a different birth time is not the old owner');
-  console.log('test-hud-binding-owner: PASS');
 } finally {
   for (const child of children) if (child.exitCode === null) child.kill('SIGKILL');
-  try { tmux(['kill-server']); } catch {}
+  await stopTmux(env.TMUX_TMPDIR);
+  await waitForExit(children);
   fs.rmSync(socketDir, { recursive: true, force: true });
 }
+
+console.log('test-hud-binding-owner: PASS');

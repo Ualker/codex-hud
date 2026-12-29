@@ -41,8 +41,20 @@ export async function control(channel: string, command: 'reload' | 'stop' | 'che
 
 export type ActivityEndpoint = { channel: string; main: string; pid: number; birth: number };
 
-export async function readActivity(target: ActivityEndpoint, thread: string, tui: number, build: string | null): Promise<unknown> {
+export class BindingRejected extends Error {}
+
+/** Ask the live renderer. Saved preferences and diagnostics can predate a panel edit. */
+export async function checkPrivacy(channel: string, pane: string, pid: number, titles: boolean, tools: boolean) {
+  const result = await exchange(channel, ['privacy', pane, pid, titles, tools], 32, 3500);
+  if (result === 'titles\n') throw new Error('HUD may show titles');
+  if (result === 'tools\n') throw new Error('HUD may show tool details');
+  if (result !== 'ok\n') throw new Error('HUD did not confirm privacy settings');
+}
+
+export async function readActivity(target: ActivityEndpoint, thread: string, tui: number, build: string | null,
+  quota?: import('../statusline/snapshot.js').NativeQuota): Promise<unknown> {
   const { channel, main, pid, birth } = target;
-  const reply = await exchange(channel, ['footer', main, pid, { thread, tui, birth, build }], 64 * 1024, 450);
+  const reply = await exchange(channel, ['footer', main, pid, { thread, tui, birth, build, quota }], 64 * 1024, 450);
+  if (reply === '"binding"\n') throw new BindingRejected('HUD cannot confirm this thread');
   return JSON.parse(reply);
 }

@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 
 import { hudDetailsExpanded, toggleHudDetails } from '../../dist/render/detail-level.js';
 import { renderHud } from '../../dist/render/header.js';
-import { renderTokenLine, renderToolsLine, renderTodosLine, renderTurnActivityLine, cycleToolDetailsMode, toolDetailsMode } from '../../dist/render/lines/activity-line.js';
+import {
+  renderTokenLine,
+  renderToolsLine,
+  renderTodosLine,
+  renderTurnActivityLine,
+} from '../../dist/render/lines/activity-line.js';
+import { cycleToolDetailsMode, toolDetailsMode } from '../../dist/render/lines/tool-display.js';
 import { stripAnsi, truncate, visualLength } from '../../dist/render/colors.js';
 
 const now = Date.now();

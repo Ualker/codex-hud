@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { classifyFooter } from '../../dist/statusline/health.js';
-import { renderStatusline } from '../../dist/statusline/render.js';
+import { classifyFooter, transitionVisible } from '../../dist/statusline/health.js';
+import { renderStatusline, renderUnrouted } from '../../dist/statusline/render.js';
 import { statuslineFixture } from '../fixtures/statusline.mjs';
 const prompt = '› Ask Codex to do anything';
 const screen = { cursor: true, x: 2, y: 2, lines: ['history', '───', prompt, '───', '  Ready · Fast', '  ← for agents · ? for shortcuts'] };
@@ -20,6 +20,35 @@ assert.equal(classifyFooter(footer(['  unrelated', '  second line'])), 'unknown'
 assert.equal(classifyFooter(footer(['  Some footer', '  CTX not a measurement'])), 'unknown');
 assert.equal(classifyFooter(footer(['  Some footer', '  CTX 123%'])), 'unknown');
 const fixture = statuslineFixture();
+assert.equal(transitionVisible(['  CTX 32% BindingName']), false);
+for (const suffix of ['', '…', '...']) {
+  const view = footer(['  Initializing status line' + suffix]);
+  assert.equal(transitionVisible(view.lines), true);
+  assert.equal(classifyFooter(view), 'unknown');
+}
+assert.equal(transitionVisible(['› Initializing status line…', 'shortcuts']), false);
+assert.equal(transitionVisible(['Initializing status line…', 'history', 'prompt', 'shortcuts']), false);
+const full = statuslineFixture();
+full.state.thread.usage.context.used_percentage = 100;
+full.state.account.rate_limits[0].primary_limit.used_percent = 0;
+full.state.account.rate_limits[0].secondary_limit.used_percent = 0;
+for (const bindingStatus of ['ambiguous', 'failed', 'scanning', 'unavailable']) {
+  for (const chinese of [false, true]) {
+    const compact = renderStatusline(full.state, { ...full.data, bindingStatus }, 32,
+      { ascii: true, color: false, chinese }, 15).map(line => line.map(c => c.value).join(''));
+    assert.equal(classifyFooter(footer(compact)), 'native', compact.join(' / '));
+  }
+}
+assert.equal(classifyFooter(footer(['C38% unrelated'])), 'classic');
+for (const expired of [false, true]) {
+  const row = renderUnrouted(fixture.state, fixture.data.now, expired)[0].map(c => c.value).join('');
+  assert.match(row.slice(0, 32), /CTX 38%.*5h 64%.*7d 42%.*Binding/);
+  assert.match(row, expired ? /codex-hud --doctor/ : /GPT/);
+  assert.doesNotMatch(row, /Unlinked|[^ -~]/);
+  assert.equal(classifyFooter(footer([row])), 'native');
+  assert.equal(transitionVisible([row, 'shortcuts']), true);
+  assert.equal(transitionVisible([row, '', '', '']), false);
+}
 for (const columns of [48, 72, 100, 135]) {
   for (const icons of [{ ascii: true }, { ascii: false }, { ascii: false, nerd: true }]) {
     for (const chinese of [false, true]) {
@@ -49,6 +78,5 @@ const selecting = { ...screen, cursor: false, lines: [...screen.lines.slice(0, -
 assert.equal(classifyFooter(selecting), 'unknown');
 const draft = { ...screen, lines: screen.lines.map(s => s === prompt ? '› my private draft' : s) };
 assert.equal(classifyFooter(draft), 'unknown');
-assert.equal(classifyFooter(footer(['  Initializing status line'])), 'unknown');
 
 console.log('test-footer-classification: PASS');

@@ -5,7 +5,8 @@ import path from 'node:path';
 import { RolloutParser } from '../../dist/collectors/rollout.js';
 import { renderHud } from '../../dist/render/header.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
-import { renderTokenLine, renderToolsLine, cycleToolDetailsMode } from '../../dist/render/lines/activity-line.js';
+import { renderTokenLine, renderToolsLine } from '../../dist/render/lines/activity-line.js';
+import { cycleToolDetailsMode } from '../../dist/render/lines/tool-display.js';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
 
 const now = Date.now();

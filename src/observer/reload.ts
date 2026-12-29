@@ -22,7 +22,7 @@ export async function awaitReload(observer: ReturnType<typeof startObserver>, ch
   finder: SessionFinder, build: string | null) {
   const { main, mainPid, supervisor, reload } = observer;
   if (!reload || !build) throw new Error('Missing reload identity');
-  const owned = guard({ pane_pid: mainPid, '@codex_hud_supervisor': supervisor, '@codex_hud_layout': 'native' });
+  const owned = guard({ session_id: observer.sid, pane_pid: mainPid, '@codex_hud_supervisor': supervisor, '@codex_hud_layout': 'native' });
   const pending = guard({ '@codex_hud_reload': reload });
   const deadline = Date.now() + 25_000;
   let ready = '';

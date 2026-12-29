@@ -1,3 +1,4 @@
+import { stopTmux, waitForExit } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -89,6 +90,26 @@ try {
   assert.ok(await focusSession(b.name, b.id, c.id));
   view(b);
   assert.equal(await focusPreviousSession(b.id), false, 'ambiguous sender');
+  const claim = proc => tmux('list-clients', '-F', '#{client_pid}:#{client_created}').split('\n')
+    .find(key => key.startsWith(proc.pid + ':'));
+  const mine = claim(client), theirs = claim(other);
+  assert.ok(mine && theirs && mine !== theirs);
+  assert.deepEqual(await recentSessions(b.id, '99999999:12345'), []);
+  assert.equal(await focusPreviousSession(b.id, undefined, '99999999:12345'), false);
+  // The client loop was added after tmux 3.2. Older servers must decline
+  // multi-client navigation when they cannot revalidate the caller.
+  if (tmux('display-message', '-p', '#{L:1}')) {
+    assert.equal((await recentSessions(b.id, mine))[0].tmuxSession, a.name);
+    assert.equal((await recentSessions(b.id, theirs))[0].tmuxSession, c.name);
+    assert.equal(await focusPreviousSession(b.id, undefined, theirs), true);
+    const active = tmux('list-clients', '-F', '#{client_pid}:#{session_name}').split('\n');
+    assert.ok(active.includes(client.pid + ':' + b.name));
+    assert.ok(active.includes(other.pid + ':' + c.name));
+    assert.equal(await focusPreviousSession(b.id, undefined, theirs), false,
+      'a recorded client that moved cannot authorize the remaining terminal');
+  } else {
+    assert.equal(await focusPreviousSession(b.id, undefined, theirs), false);
+  }
   other.kill();
   for (let i = 0; i < 100 && clients() !== b.name; i++) await delay(20);
   assert.equal(clients(), b.name);
@@ -151,9 +172,12 @@ exec "${real}" "$@"
   assert.equal(clients(), b.name);
   view(b);
   assert.equal(await focusPreviousSession(b.id), false, 'an unbound source clears the older return address');
-  console.log('test-previous-session: PASS');
 } finally {
   client?.kill();
   other?.kill();
-  try { tmux('kill-server'); } finally { fs.rmSync(root, { recursive: true }); }
+  await stopTmux(env.TMUX_TMPDIR);
+  await waitForExit([client, other]);
+  fs.rmSync(root, { recursive: true });
 }
+
+console.log('test-previous-session: PASS');

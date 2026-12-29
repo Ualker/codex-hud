@@ -8,6 +8,8 @@ interface Pane {
   pane?: string;
   diagnosticsFresh: boolean;
   pssBytes?: number;
+  rssBytes?: number;
+  rssSource?: string;
   childCpuMs?: number;
   runtime: Record<string, unknown> | null;
 }
@@ -169,7 +171,7 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
     cpuTotals: { rendererMs: 0, rendererSamples: 0, childrenMs: 0, childrenSamples: 0, workerMs: 0, workerSamples: 0 },
     total: panes.length, fresh: 0, bound: 0, ready: 0, bindingErrors: 0, deepIdle: 0,
     pendingBytes: 0, rssBytes: 0, memorySamples: 0, sqliteWorkers: 0, workerSamples: 0,
-    pssBytes: 0, pssSamples: 0, longestBacklogMs: 0,
+    pssBytes: 0, pssSamples: 0, kernelSamples: 0, longestBacklogMs: 0,
     recentSqlite: { samples: 0, statements: 0, failures: 0, overBudget: 0, slowQueries: {} as Record<string, number> },
     cpu: { samples: 0, percentOfCore: 0, minWindowMs: Infinity, maxWindowMs: 0 },
     builds: { current: 0, outdated: 0, unknown: 0 },
@@ -177,7 +179,7 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
     sqlite: { statements: 0, failures: 0, overBudget: 0, maxMs: 0 },
     sqliteSamples: 0, sqliteMaxSamples: 0,
   };
-  for (const { pane, runtime, diagnosticsFresh, pssBytes, childCpuMs } of panes) {
+  for (const { pane, runtime, diagnosticsFresh, pssBytes, rssBytes, rssSource, childCpuMs } of panes) {
     if (!diagnosticsFresh || !runtime) continue;
     rows.push({ runtime });
     summary.fresh++;
@@ -196,6 +198,7 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
     summary.pendingBytes += metric(object(runtime.rollout).pendingBytes);
     summary.longestBacklogMs = Math.max(summary.longestBacklogMs, metric(object(runtime.rollout).backlogMs));
     const resources = object(runtime.resources);
+    const rss = metric(rssBytes) || metric(resources.rssBytes);
     if (metric(pssBytes)) {
       summary.pssBytes += metric(pssBytes);
       summary.pssSamples++;
@@ -216,7 +219,7 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
       ? summary.groups[reason] : undefined;
     if (bucket) {
       bucket.count++;
-      if (metric(resources.rssBytes)) { bucket.rssBytes += metric(resources.rssBytes); bucket.memorySamples++; }
+      if (rss) { bucket.rssBytes += rss; bucket.memorySamples++; }
     }
     if (metric(cpu.windowMs) && measured(cpu.percentOfCore)) {
       summary.cpu.samples++;
@@ -241,9 +244,10 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
         }
       }
     }
-    if (metric(resources.rssBytes)) {
+    if (rss) {
       summary.memorySamples++;
-      summary.rssBytes += metric(resources.rssBytes);
+      summary.rssBytes += rss;
+      if (rssSource === 'smaps_rollup') summary.kernelSamples++;
     }
     const active = object(resources.sqliteWorker).active;
     if (typeof active === 'boolean') summary.workerSamples++;
@@ -265,6 +269,12 @@ export function summarizeRuntime(panes: Pane[], root: string, buildId: string | 
   return { ...summary, ...summarizeActivity(rows), ...(busiest && { busiest }) };
 }
 
+export function memorySources({ memorySamples, kernelSamples }: { memorySamples: number; kernelSamples: number }) {
+  if (!kernelSamples) return 'Node';
+  if (kernelSamples === memorySamples) return 'smaps_rollup';
+  return 'smaps_rollup ' + kernelSamples + ', Node ' + (memorySamples - kernelSamples);
+}
+
 export function formatRuntime(summary: ReturnType<typeof summarizeRuntime>): string[] {
   const { total, fresh, bound, ready, bindingErrors, deepIdle, builds, memorySamples, probes, sqlite } = summary;
   const lines = [text(`Live HUD diagnostics: ${fresh}/${total} fresh`, `HUD 实时诊断，${fresh}/${total} 个状态有效`)];
@@ -280,7 +290,7 @@ export function formatRuntime(summary: ReturnType<typeof summarizeRuntime>): str
       const parts = Object.entries(counters).sort((a, b) => b[1] - a[1]);
       return parts.length ? ` (${parts.slice(0, limit).map(([k, n]) => `${k} ${n}`).join(', ')}${parts.length > limit ? ', …' : ''})` : '';
     };
-    if (memorySamples) lines.push(text(`  RSS sum: ${(summary.rssBytes / 1048576).toFixed(1)} MiB (${memorySamples}/${fresh} sampled, includes shared pages)`, `  RSS 合计 ${(summary.rssBytes / 1048576).toFixed(1)} MiB（采样 ${memorySamples}/${fresh}，含共享页）`));
+    if (memorySamples) lines.push(text(`  RSS sum: ${(summary.rssBytes / 1048576).toFixed(1)} MiB (${memorySamples}/${fresh} sampled, ${memorySources(summary)}, includes shared pages)`, `  RSS 合计 ${(summary.rssBytes / 1048576).toFixed(1)} MiB（采样 ${memorySamples}/${fresh}，${memorySources(summary)}，含共享页）`));
     if (summary.pssSamples) lines.push(text(`  PSS sum: ${(summary.pssBytes / 1048576).toFixed(1)} MiB (${summary.pssSamples}/${fresh} sampled)`, `  PSS 合计 ${(summary.pssBytes / 1048576).toFixed(1)} MiB（采样 ${summary.pssSamples}/${fresh}）`));
     const { recentSqlite, cpu, busiest, processHistory, ledgerTail, sqliteWorker, sqliteAccess } = summary;
     if (cpu.samples) {

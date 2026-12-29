@@ -18,7 +18,7 @@ function shortcuts(data: HudData, tab: PanelTab, preview?: Preview): { keys: Sho
   const ascii = terminalStyle.ascii || !terminalStyle.color;
   if (preview) {
     const keys: Shortcut[] = [['t', text('theme', '主题')], ['i', text('icons', '图标')], ['g', text('glyphs', '字形')],
-      ['h', text('height', '高度')], ['c', text('width', '宽度')]];
+      ['h', text('height', '高度')], ['c', text('width', '宽度')], ['b', text('contrast', '对比度')]];
     if (preview.editable) keys.unshift(['Enter', text('apply', '应用')]);
     return { keys, exit: ['Esc/q', preview.editable ? text('cancel', '取消') : text('back', '返回')] };
   }
@@ -57,6 +57,7 @@ function shortcuts(data: HudData, tab: PanelTab, preview?: Preview): { keys: Sho
   if (tab === 'current') keys.push(['v', text('preview', '预览')]);
   keys.push(['Tab', text('switch tab', '切页')]);
   if (tab === 'overview') keys.push(['n/N', text('next/prev issue', '下个/上个待办')]);
+  if (tab === 'overview') keys.push(['V', text('copy style', '复制外观')]);
   const exit: Shortcut = list && data.overviewSearch
     ? ['Esc', text('clear search', '清除搜索')] : ['Esc/q', text('close', '关闭')];
   return { keys, exit };

@@ -258,6 +258,7 @@ export function quotaFreshness(data: HudData, now = Date.now()): string {
   });
   if (!ages.length && data.rateLimitsObservedAt) ages.push(`${text('observed ', '')}${formatCompactAge(now - data.rateLimitsObservedAt.getTime())}${text(' ago', '前')}`);
   const source = data.rateLimitsSource;
-  const label = source === 'session log' ? '当前会话' : source === 'account logs' ? '账号日志' : '不可用';
+  const label = source === 'session log' ? '当前会话' : source === 'account logs' ? '账号日志' :
+    source === 'native footer' ? '原生底栏快照' : '不可用';
   return [text(`Quota: ${source ?? 'unavailable'}`, `额度来源 ${label}`), ...ages].join(icons.separator);
 }

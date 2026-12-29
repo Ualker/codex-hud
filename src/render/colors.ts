@@ -4,12 +4,11 @@
  */
 
 import { isChinese } from './locale.js';
-import { type Appearance, type Metric, effectiveIcons, metricOrder, resetIcon, stableHeight } from '../utils/terminal-style.js';
+import { type Appearance, type FooterColors, type Metric, effectiveIcons, footerColors, metricOrder, resetIcon, stableHeight } from '../utils/terminal-style.js';
 
 // ANSI escape codes
 const ESC = '\x1b[';
 const RESET = `${ESC}0m`;
-const DIM = `${ESC}2m`;
 // NO_COLOR disables color only when it is present *and non-empty*; an empty
 // value is explicitly "not set" per the convention, so it must not strip color.
 const NO_COLOR = process.env.NO_COLOR;
@@ -17,7 +16,7 @@ const COLOR_ENABLED =
   (NO_COLOR === undefined || NO_COLOR === '') && process.env.TERM !== 'dumb';
 const iconMode = effectiveIcons(process.env);
 let ASCII_MODE = iconMode === 'ascii';
-const HIGH_CONTRAST = process.env.CODEX_HUD_HIGH_CONTRAST === '1';
+let HIGH_CONTRAST = process.env.CODEX_HUD_HIGH_CONTRAST === '1';
 
 function ansi(code: string, text: string): string {
   return COLOR_ENABLED ? `${ESC}${code}m${text}${RESET}` : text;
@@ -69,8 +68,8 @@ const themeName = process.env.CODEX_HUD_THEME ?? process.env.CODEX_HUD_TMUX_STYL
 let palette = basicTerminal ? undefined : palettes.get(themeName);
 const foreground = (text: string) => text;
 const accentMark = (text: string) => ansi(palette?.activity ?? '36', text);
-const accent = HIGH_CONTRAST ? foreground : accentMark;
-const secondaryAccent = HIGH_CONTRAST ? foreground : (text: string) => ansi(palette?.model ?? '36', text);
+const accent = (text: string) => HIGH_CONTRAST ? foreground(text) : accentMark(text);
+const secondaryAccent = (text: string) => HIGH_CONTRAST ? foreground(text) : ansi(palette?.model ?? '36', text);
 
 function detectTerminalTone(): 'dark' | 'light' | undefined {
   const fgbg = process.env.COLORFGBG;
@@ -93,12 +92,14 @@ export interface TerminalStyle {
   chinese?: boolean;
   stableHeight?: boolean;
   metrics?: readonly Metric[];
+  colors?: FooterColors;
 }
 export const terminalStyle: TerminalStyle = {
   color: COLOR_ENABLED, ascii: ASCII_MODE, highContrast: HIGH_CONTRAST, chinese: isChinese,
   ...(iconMode === 'nerd' && !ASCII_MODE && { nerd: true }),
   ...(stableHeight(process.env.CODEX_HUD_FOOTER_HEIGHT) && { stableHeight: true }),
   ...(process.env.CODEX_HUD_METRICS && { metrics: metricOrder(process.env.CODEX_HUD_METRICS) }),
+  ...(process.env.CODEX_HUD_COLORS && { colors: footerColors(process.env.CODEX_HUD_COLORS) }),
   light: themeName === 'blue-purple-light' || (themeName !== 'blue-purple' && terminalTone === 'light'),
 };
 
@@ -253,10 +254,11 @@ export let icons = panelSymbols(terminalStyle.ascii);
 // Keep the style object shared by diagnostics and the panel renderer.
 export function setAppearance(choice: Appearance) {
   ASCII_MODE = choice.mode === 'ascii';
+  HIGH_CONTRAST = choice.highContrast;
   palette = basicTerminal ? undefined : palettes.get(choice.theme);
   Object.assign(terminalStyle, {
     ascii: ASCII_MODE, nerd: choice.mode === 'nerd', light: choice.theme === 'blue-purple-light',
-    stableHeight: choice.height === 'stable',
+    stableHeight: choice.height === 'stable', highContrast: HIGH_CONTRAST, colors: choice.colors,
   });
   HAS_SELECTION_BACKGROUND = selectionBackground();
   progressChars = progressSymbols(ASCII_MODE);

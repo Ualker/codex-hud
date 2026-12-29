@@ -21,8 +21,6 @@
  */
 
 import { runShellCommand } from './notify-command.js';
-export { runShellCommand, stopNotifications } from './notify-command.js';
-
 import { logHudError } from './utils/hud-log.js';
 import { sanitizeTurnError } from './utils/privacy.js';
 import { alertWindow, rateLimitAlertKind } from './collectors/rate-limit-windows.js';

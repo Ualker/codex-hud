@@ -17,10 +17,11 @@ panel_command() {
     # display-popup does not expand formats in shell-command or -e. Ask
     # tmux to expand once, quote each dynamic word for its command parser,
     # then execute the popup as argv (no shell or project rc file).
-    local view=overview unset_args="" key
+    local view=overview unset_args="" key client='#{client_pid}:#{client_created}'
+    if [[ $# -gt 1 ]]; then client="$2"; fi
     [[ "$1" != S ]] || view=current
     for key in "${CMUX_ISOLATED_VARS[@]}"; do unset_args+=" -u $key"; done
-    printf '%s' "display-popup -E -w 94% -h 78% /usr/bin/env$unset_args #{q:@codex_hud_node} #{q:@codex_hud_root}/dist/panel/client.js $view #{pane_id} #{q:@codex_hud_channel}"
+    printf '%s' "display-popup -E -w 94% -h 78% /usr/bin/env$unset_args #{q:@codex_hud_node} #{q:@codex_hud_root}/dist/panel/client.js $view #{pane_id} #{q:@codex_hud_channel}${client:+ $client}"
 }
 
 hud_binding() {
@@ -35,6 +36,7 @@ hud_binding() {
         else
             case "$command" in
                 "$key:if-shell -F \"$PANEL_GUARD\" \"run-shell -C '$(panel_command "$key")'\" \"$PANEL_MISSING\"") echo hud ;;
+                "$key:if-shell -F \"$PANEL_GUARD\" \"run-shell -C '$(panel_command "$key" "")'\" \"$PANEL_MISSING\"") echo legacy ;;
                 "H:run-shell \"$HUD_TOGGLE_COMMAND\""|"N:if-shell -b \"$HUD_NATIVE_COMMAND\" \"$HUD_NATIVE_NOTICE\"") echo legacy ;;
                 "H:run-shell \"$LEGACY_TOGGLE_COMMAND\""|"H:run-shell \"$GUARDED_TOGGLE_COMMAND\""|\
                 "N:run-shell -b \"$LEGACY_NATIVE_COMMAND\"") echo legacy ;;
@@ -58,7 +60,7 @@ has_statusline_viewer() {
 
 # Show a shortcut only if this tmux server actually routes the key.
 save_panel_keys() {
-    local target="$1" keys="" rows id="" root prefix
+    local target="$1" keys="" rows id="" root prefix viewer=0
     if [[ "${2:-}" == refresh ]]; then
         # A reattach may select a legacy session or another checkout. Only
         # update this installation's live main pane, even if focus moved.
@@ -68,15 +70,21 @@ save_panel_keys() {
     else
         prefix=$(tmux display-message -p -t "$target" '#{prefix}') || return 1
     fi
-    if [[ "$prefix" == C-b ]] && rows=$(tmux -u list-keys -T prefix 2>/dev/null); then
-        if [[ "$(hud_binding H "$rows")" == hud ]]; then keys+=H; fi
-        if [[ "$(hud_binding S "$rows")" == hud ]] || has_statusline_viewer "$rows"; then keys+=S; fi
+    if rows=$(tmux -u list-keys -T prefix 2>/dev/null); then
+        if has_statusline_viewer "$rows"; then viewer=1; fi
+        if [[ "$prefix" == C-b ]]; then
+            if [[ "$(hud_binding H "$rows")" == hud ]]; then keys+=H; fi
+            if [[ "$(hud_binding S "$rows")" == hud || "$viewer" == 1 ]]; then keys+=S; fi
+        fi
+    else
+        viewer=1
     fi
     if [[ -n "$id" ]]; then
         tmux if-shell -F -t "$target" "#{&&:#{==:#{session_id},$id},#{&&:#{==:#{@codex_hud_unmanaged},},$PANEL_GUARD}}" \
-            "set-option -q -t '$target' @codex_hud_keys '${keys:--}'"
+            "set-option -q -t '$target' @codex_hud_keys '${keys:--}' ; set-option -q -t '$target' @codex_hud_external_viewer $viewer"
     else
         tmux set-option -q -t "$target" @codex_hud_keys "${keys:--}"
+        tmux set-option -q -t "$target" @codex_hud_external_viewer "$viewer"
     fi
 }
 

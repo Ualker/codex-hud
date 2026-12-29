@@ -5,58 +5,43 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { getCodexHome, getSessionsDir } from '../utils/codex-path.js';
-import { readTextSync } from '../utils/regular-file.js';
 import { tmuxServer } from '../utils/tmux-server.js';
-import { getPaneProcessId, readProcessTable } from './process-probes.js';
+import { getPaneProcessId } from './process-probes.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
-import { refreshDaemonLedger, shareDaemonLedger, readReconnectHistory, type DatabaseLedger } from './database-ledger.js';
+import {
+  refreshDaemonLedger, shareDaemonLedger, readReconnectHistory, type DatabaseLedger,
+} from './database-ledger.js';
 import {
   findInProcessTuis, findThreadlessLogs, hasConflictingTuiProcesses, logHistory, needsInProcessTuiRecheck,
 } from './in-process-tuis.js';
 import { ledgerWindow } from './ledger-tail.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { readTuiConnectTimes } from './tui-connect-logs.js';
-import {
-  extractCodexRuntimeHookState,
-  isCodexProcessCommand,
-  readCodexInvocation,
-} from './runtime-hooks.js';
+import { extractCodexRuntimeHookState } from './runtime-hooks.js';
 import { isProcessAlive } from './codex-liveness.js';
 import {
-  isInteractiveCodexCommand,
-  isManagedDaemonCommand,
-  isRecoveredOwner,
-  mapConnectionsToClients,
-  mapReconnectedClients,
-  START_SLACK_MS,
-  type DaemonClient,
+  isRecoveredOwner, mapConnectionsToClients, mapReconnectedClients, START_SLACK_MS, type DaemonClient,
   type ThreadEvent,
 } from './codex-daemon.js';
 import { DEEP_IDLE_AFTER_MS } from '../utils/idle-policy.js';
-import type { BindingHistoryEntry, SessionInfo } from '../types.js';
+import { type BindingHistoryEntry } from '../types.js';
 import {
-  DEFAULT_LOOKBACK_DAYS, customSessionsRoot, findActiveRollouts, findMostRecentRollout, findRolloutBySessionId,
-  findRolloutsInDays, isSubagentSessionSource, normalizePath, parseRolloutFilename, peekRolloutCwd,
-  peekRolloutMetadata, scopedRolloutPath, type SessionFile,
+  DEFAULT_LOOKBACK_DAYS, customSessionsRoot, findActiveRollouts, findMostRecentRollout,
+  findRolloutBySessionId, findRolloutsInDays, isSubagentSessionSource, normalizePath, parseRolloutFilename,
+  peekRolloutCwd, peekRolloutMetadata, scopedRolloutPath, type SessionFile,
 } from './rollout-discovery.js';
-export { peekRolloutMetadata, findMostRecentRollout, findActiveRollouts, findRolloutBySessionId, type SessionFile } from './rollout-discovery.js';
 import { databaseCandidates, stateColumns } from './state-databases.js';
+import { type CachedSnapshot, findSnapshotForPane } from './session-snapshot.js';
+import {
+  type ProcessTreeSnapshot, PROCESS_TREE_CACHE_MAX_MS, type CachedProcessTree, getProcessTreeSnapshot,
+  uniqueOpenDatabase,
+} from './session-processes.js';
 
 const TARGET_START_TOLERANCE_MS = 10 * 60 * 1000;
 const PANE_SNAPSHOT_STALE_TOLERANCE_MS = 30 * 1000;
 
-// Spawned probes (tmux/ps/sqlite3) can take multiple seconds on a loaded
-// machine purely from process startup overhead; a tight timeout makes binding
-// fail randomly.
-const PROBE_TIMEOUT_MS = 8000;
-
-// Probes run off the event loop; under load a spawn can take seconds and
-// must never freeze the render loop (execFileSync did exactly that).
-const execFileAsync = promisify(execFile);
 // Full pane->thread resolution is expensive (subprocess spawns); throttle it so
 // the 1s render loop reuses the cached binding.
 const FULL_RESOLVE_INTERVAL_MS = 4000;
@@ -86,114 +71,8 @@ const THREAD_FACTS_NEGATIVE_TTL_MS = 5 * 1000;
 // A resumed thread can move to a new rollout without changing its id.
 const THREAD_FACTS_TTL_MS = 30 * 1000;
 
-interface PaneSnapshot {
-  threadId: string;
-  nonce: bigint;
-  server: string | null;
-}
-
-export { getCodexHome, getSessionsDir };
-
-const SHELL_SNAPSHOTS_SUBDIR = 'shell_snapshots';
 const ARCHIVED_SESSIONS_SUBDIR = 'archived_sessions';
 const LOG_SESSION_PATH_PREFIX = 'codex-log://';
-
-function parseSnapshotFilename(filename: string): { threadId: string; nonce: bigint } | null {
-  const match = filename.match(/^([a-f0-9-]+)\.(\d+)\.[^.]+$/);
-  if (!match) {
-    return null;
-  }
-
-  try {
-    return {
-      threadId: match[1],
-      nonce: BigInt(match[2]),
-    };
-  } catch {
-    return null;
-  }
-}
-
-interface SnapshotOwner { pane: string; server: string | null }
-interface CachedSnapshot { version: string; owner: SnapshotOwner | null }
-
-function snapshotVersion(stat: fs.BigIntStats): string {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-}
-
-function readSnapshotOwner(file: string, version: string, cache: Map<string, CachedSnapshot>): SnapshotOwner | null {
-  const cached = cache.get(file);
-  if (cached?.version === version) return cached.owner;
-  const body = readTextSync(file);
-  if (snapshotVersion(fs.statSync(file, { bigint: true })) !== version) return null;
-  const assignments = /^(?:(?:export|(?:declare|typeset)\s+-[a-zA-Z]*x[a-zA-Z]*)\s+)?(TMUX|TMUX_PANE)=(?:'([^'\n]*)'|"([^"\n]*)"|([^\n]*))/gm;
-  let pane = '', serverValue: string | undefined;
-  for (const match of body.matchAll(assignments)) {
-    const value = (match[2] ?? match[3] ?? match[4]).trim();
-    if (match[1] === 'TMUX') serverValue = value;
-    else pane = value;
-  }
-  const server = tmuxServer(serverValue);
-  const owner = pane && (serverValue === undefined || server) ? { pane, server } : null;
-  cache.set(file, { version, owner });
-  return owner;
-}
-
-function snapshotTimestampFromNonce(nonce: bigint): Date | null {
-  const milliseconds = nonce / 1_000_000n;
-  const timestamp = Number(milliseconds);
-  const minReasonableTimestamp = Date.UTC(2020, 0, 1);
-  const maxReasonableTimestamp = Date.UTC(2100, 0, 1);
-
-  if (
-    !Number.isSafeInteger(timestamp) ||
-    timestamp < minReasonableTimestamp ||
-    timestamp > maxReasonableTimestamp
-  ) {
-    return null;
-  }
-
-  return new Date(timestamp);
-}
-
-function findSnapshotForPane(
-  pane: string, server: string | null, since: number, cache: Map<string, CachedSnapshot>,
-  acceptedLegacy: string | null, scopedHighWater: bigint | null, multipleServers: boolean
-): PaneSnapshot | 'ambiguous' | null {
-  const dir = path.join(getCodexHome(), SHELL_SNAPSHOTS_SUBDIR);
-  let files: Set<string>;
-  try { files = new Set(fs.readdirSync(dir).map(name => path.join(dir, name))); }
-  catch { cache.clear(); return null; }
-  for (const file of cache.keys()) if (!files.has(file)) cache.delete(file);
-
-  let exact: PaneSnapshot | null = null, legacy: PaneSnapshot | null = null;
-  let foreign = false, ambiguous = false;
-  for (const file of files) {
-    const parsed = parseSnapshotFilename(path.basename(file));
-    if (!parsed || (scopedHighWater !== null && parsed.nonce <= scopedHighWater)) continue;
-    const created = snapshotTimestampFromNonce(parsed.nonce)?.getTime();
-    if (created !== undefined && created < since) continue;
-    try {
-      const stat = fs.statSync(file, { bigint: true });
-      if (!stat.isFile() || (created === undefined && Number(stat.mtimeMs) < since)) continue;
-      const owner = readSnapshotOwner(file, snapshotVersion(stat), cache);
-      if (!owner || owner.pane !== pane) continue;
-      const candidate = { ...parsed, server: owner.server };
-      if (owner.server) {
-        if (owner.server !== server) foreign = true;
-        else if (!exact || candidate.nonce > exact.nonce) exact = candidate;
-      } else {
-        if (legacy && legacy.threadId !== candidate.threadId) ambiguous = true;
-        if (!legacy || candidate.nonce > legacy.nonce) legacy = candidate;
-      }
-    } catch { cache.delete(file); } // The writer can retire a snapshot during discovery.
-  }
-  if (exact) return exact;
-  if (foreign || (legacy && multipleServers)) return 'ambiguous';
-  // Outside a known server, older single-pane installs can advance a binding
-  // they have already witnessed. A cold reader cannot choose among threads.
-  return ambiguous && (server !== null || !acceptedLegacy) ? 'ambiguous' : legacy;
-}
 
 /**
  * Latest possible instant covered by a YYYY[/MM[/DD]] directory prefix,
@@ -335,125 +214,6 @@ function isThreadId(value: string): boolean {
 
 function escapeSqlString(value: string): string {
   return value.replace(/'/g, "''");
-}
-
-interface ProcessTreeSnapshot {
-  processIds: string[];
-  commands: string[];
-  /** Pids in the tree whose command line is a Codex invocation. */
-  codexPids: string[];
-  /**
-   * Managed app-server daemons anywhere in the process table. Their subtrees
-   * are never part of `processIds`: the daemon logs every pane's threads, so
-   * the pane whose Codex launched it would otherwise see all of them.
-   */
-  daemonPids: string[];
-  multipleTmuxServers: boolean;
-  /** Innermost interactive Codex processes anywhere in the process table. */
-  tuiPids: string[];
-  resumeIds?: Map<string, string | null>;
-}
-
-/**
- * How long a cached process tree is trusted while every Codex pid in it
- * lives. Children of Codex (tool commands) come and go without changing
- * which threads log, so only the Codex processes are checked.
- */
-const PROCESS_TREE_CACHE_MAX_MS = 5 * 60_000;
-
-interface CachedProcessTree {
-  snapshot: ProcessTreeSnapshot;
-  capturedAtMs: number;
-}
-
-async function getProcessTreeSnapshot(
-  rootPid: string
-): Promise<ProcessTreeSnapshot | null> {
-  if (!/^\d+$/.test(rootPid)) {
-    return { processIds: [], commands: [], codexPids: [], daemonPids: [], tuiPids: [], multipleTmuxServers: false };
-  }
-
-  const output = await readProcessTable();
-  if (output === null) return null;
-
-  const childrenByParent = new Map<string, string[]>();
-  const commandsByPid = new Map<string, string>();
-  for (const line of output.split('\n')) {
-    const match = line.match(/^\s*(\d+)\s+(\d+)(?:\s+(.*))?$/);
-    if (!match) {
-      continue;
-    }
-
-    const pid = match[1];
-    const parentPid = match[2];
-    commandsByPid.set(pid, match[3] ?? '');
-    const children = childrenByParent.get(parentPid) ?? [];
-    children.push(pid);
-    childrenByParent.set(parentPid, children);
-  }
-
-  const daemonPids: string[] = [];
-  const interactive = new Set<string>();
-  const excluded = new Set<string>();
-  const tmuxServers = new Set<string>();
-  for (const [pid, command] of commandsByPid) {
-    // tmux servers parent the shell in each pane. Clients such as attach and
-    // display-message do not. BSD ps commonly shows the server's original argv.
-    if (childrenByParent.has(pid) && /^(?:\S*\/)?tmux(?:\s|:\s*server\b|$)/.test(command)) tmuxServers.add(pid);
-    if (!isCodexProcessCommand(command)) continue;
-    if (isInteractiveCodexCommand(command)) interactive.add(pid);
-    else {
-      excluded.add(pid); // Nested exec/review and app-server processes have their own threads.
-      if (isManagedDaemonCommand(command)) daemonPids.push(pid);
-    }
-  }
-  // The node launcher and the native binary both look like Codex; the TUI is
-  // the innermost one (the daemon it may have spawned is not interactive).
-  const tuiPids = [...interactive].filter(
-    (pid) => !(childrenByParent.get(pid) ?? []).some((child) => interactive.has(child))
-  );
-  const resumeIds = new Map<string, string | null>();
-  for (const pid of tuiPids) {
-    const id = readCodexInvocation(commandsByPid.get(pid)!)?.resumeId;
-    if (id !== undefined) resumeIds.set(pid, id);
-  }
-
-  const result: string[] = [];
-  const codexPids: string[] = [];
-  const seen = new Set<string>();
-  const queue = [rootPid];
-
-  // Traverse generously so build jobs / parallel test workers under the shell
-  // cannot crowd out the Codex process before BFS reaches it.
-  while (queue.length > 0 && seen.size < 256) {
-    const pid = queue.shift();
-    if (!pid || seen.has(pid) || excluded.has(pid)) {
-      continue;
-    }
-
-    seen.add(pid);
-    const cmd = commandsByPid.get(pid) ?? '';
-    if (isCodexProcessCommand(cmd)) {
-      codexPids.push(pid);
-      if (!result.includes(pid)) result.push(pid);
-    } else if (result.length < 32) {
-      result.push(pid);
-    }
-    queue.push(...(childrenByParent.get(pid) ?? []));
-  }
-
-  const currentServerPid = tmuxServer(process.env.TMUX)?.match(/,(\d+)$/)?.[1];
-  return {
-    processIds: result,
-    commands: result
-      .map((pid) => commandsByPid.get(pid))
-      .filter((command): command is string => Boolean(command)),
-    codexPids,
-    daemonPids,
-    multipleTmuxServers: !!currentServerPid && tmuxServers.has(currentServerPid) && tmuxServers.size > 1,
-    tuiPids,
-    resumeIds,
-  };
 }
 
 function extractLogField(body: string, field: string): string | undefined {
@@ -815,40 +575,6 @@ function isUnpersistedFork(link: DaemonLink | null, threadId: string, rank: numb
     if (event.threadId === threadId) return event.method === 'thread/fork' || event.forked === true;
   }
   return false;
-}
-
-interface DatabaseOwner { daemonPid: string; dbPath: string; dbIdentity: string | undefined }
-
-async function processHoldsDatabase({ daemonPid, dbPath, dbIdentity }: DatabaseOwner): Promise<boolean | null> {
-  if (!dbIdentity) return null;
-  if (!isProcessAlive(daemonPid)) return false;
-  if (process.platform === 'darwin') {
-    // lsof matches the supplied pathname by device and inode. Consult it
-    // only when two databases already claim this exact live connection.
-    try {
-      const { stdout } = await execFileAsync('lsof', ['-a', '-nP', '-p', daemonPid, '-Ff', dbPath],
-        { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
-      return /^f\d+$/m.test(stdout) && readSqliteRevision(dbPath)?.identity === dbIdentity;
-    } catch (error) {
-      const failure = error as { code?: number; stderr?: string };
-      return failure.code === 1 && !failure.stderr?.trim() ? false : null;
-    }
-  }
-  try {
-    const dir = `/proc/${daemonPid}/fd`;
-    return fs.readdirSync(dir).some(fd => {
-      try {
-        const file = fs.statSync(path.join(dir, fd), { bigint: true });
-        return `${file.dev}:${file.ino}:${file.birthtimeNs}` === dbIdentity;
-      } catch { return false; }
-    });
-  } catch { return null; }
-}
-
-async function uniqueOpenDatabase(candidates: DatabaseOwner[]): Promise<number> {
-  const open = await Promise.all(candidates.map(processHoldsDatabase));
-  const index = open.indexOf(true);
-  return !open.includes(null) && index === open.lastIndexOf(true) ? index : -1;
 }
 
 export class SessionFinder {

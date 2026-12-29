@@ -1,3 +1,4 @@
+import { stopTmux, waitForExit } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -76,9 +77,10 @@ try {
     assert.equal(read('shell'), 'unset', 'the resumed shell does not inherit a token');
     tmux('kill-session', '-t', session);
   }
-  console.log('test-wrapper-remote-env: PASS');
 } finally {
-  try { tmux('kill-server'); } catch {}
   for (const client of clients) client.stdin.destroy();
-  fs.rmSync(root, { recursive: true, force: true });
+  await stopTmux(env.TMUX_TMPDIR, 'outer');
+  await waitForExit(clients);
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 }
+console.log('test-wrapper-remote-env: PASS');

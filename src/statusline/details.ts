@@ -63,7 +63,8 @@ function publication(file: string): string | undefined {
 }
 
 export const detailsDirectory = '/tmp/codex-statusline-' + process.getuid?.();
-const writeInterval = 250;
+const liveInterval = 250;
+const backgroundInterval = 1250;
 
 // Wire format consumed by the existing tmux codex-statusline --watch popup.
 // Only publish on a launcher-confirmed binding. No prompts, tool args or raw JSON.
@@ -79,6 +80,7 @@ export class Popup {
   private identity?: string;
   private timer?: NodeJS.Timeout;
   private pending?: string;
+  private live = true;
 
   constructor(private readonly dir = detailsDirectory, owner = process.ppid,
     private readonly report: (source: string) => void = () => {}) {
@@ -98,7 +100,10 @@ export class Popup {
     this.file = this.last = this.version = this.identity = undefined;
   }
 
-  publish(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle): boolean {
+  publish(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle, live = true): boolean {
+    const opening = live && !this.live;
+    this.live = live;
+    const writeInterval = live ? liveInterval : backgroundInterval;
     const uid = process.getuid?.();
     const id = state.thread.id;
     if (uid === undefined || !validThreadId(id)) {
@@ -110,7 +115,10 @@ export class Popup {
     if (file !== this.file) this.close();
     const contents = JSON.stringify(detailLines(state, reading, style));
     const { agent, name, approval, permissions, workspace } = state.thread;
-    const identity = JSON.stringify([agent.state, name, approval, permissions, workspace.cwd, style]);
+    // Coalesce counters and rates only. An identity, policy, tool or task
+    // transition must reach a viewer on the very next frame.
+    const identity = JSON.stringify([agent.state, name, approval, permissions, workspace.cwd, style, state.thread.model,
+      state.app?.cli_version, state.config?.profile, reading.branch, reading.agents, reading.plan, reading.mcps, reading.skills]);
     // Switching back within the heartbeat interval must republish immediately.
     const current = this.file === file && this.version && publication(file) === this.version;
     const age = Date.now() - this.writtenAt;
@@ -121,7 +129,7 @@ export class Popup {
       }
       // A burst of token counts needs one trailing write, even if Codex
       // stops redrawing. Never let an old timer reclaim a replacement's file.
-      if (age < writeInterval) {
+      if (!opening && age < writeInterval) {
         this.pending = contents;
         this.timer ??= setTimeout(() => {
           const latest = this.pending;

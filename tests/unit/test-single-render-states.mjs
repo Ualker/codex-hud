@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { headerControlAt, invalidateRenderedFrame, renderToStdout } from '../../dist/render/index.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
 import { setHudDetails } from '../../dist/render/detail-level.js';
-import { setToolDetailsMode } from '../../dist/render/lines/activity-line.js';
+import { setToolDetailsMode } from '../../dist/render/lines/tool-display.js';
 
 const now = Date.now();
 const ago = seconds => new Date(now - seconds * 1000);

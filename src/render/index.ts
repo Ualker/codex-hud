@@ -1,4 +1,5 @@
 import { frameStats } from '../utils/refresh-metrics.js';
+import { formatCompactAge } from '../utils/format-age.js';
 import type { Terminal } from '../panel/host.js';
 import { panelChrome, panelKeyBar, type PanelTab } from './panel-chrome.js';
 /**
@@ -340,6 +341,7 @@ export interface RenderedFrame {
 export interface PanelView {
   terminal: Terminal;
   tab: PanelTab;
+  waitingSince?: number;
   preview?: import('./preview.js').FooterPreview;
   details?: string[];
   page: number;
@@ -348,6 +350,17 @@ export interface PanelView {
 export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame {
   const width = panel?.terminal.columns ?? getTerminalWidth();
   const height = panel?.terminal.rows ?? getTerminalHeight();
+  if (panel?.waitingSince) {
+    const elapsed = Math.max(0, Date.now() - panel.waitingSince);
+    const slow = elapsed >= 10_000;
+    const lines = [
+      colors.bold(text('Syncing session', '正在同步会话') + '  ' + formatCompactAge(elapsed)),
+      text('Waiting for the current Codex thread. Previous details are hidden.', '正在确认 Codex 当前会话，已隐藏上个会话的详情。'),
+      ...(slow ? [text('Still waiting. Check codex-hud --doctor if this persists.', '等待时间较长。若持续如此，请运行 codex-hud --doctor。')] : []),
+      colors.dim(text('r  Check again    Esc  Close', 'r  重新检查    Esc  关闭')),
+    ];
+    return paintRows(truncateLines(lines.slice(0, height), width), width, height, height, lines.length, false, panel);
+  }
   pageChrome = panel && panelChrome(data, width, height, panel.tab, panel.preview);
   const top = pageChrome?.top.length ?? 0;
   const layout = createDefaultLayout(width, height);
@@ -469,10 +482,12 @@ export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame 
     if (selected) selectedRow = top + line + 1;
   }
   // Report the space required by this frame without a second render.
-  const rendered: RenderedFrame = {
-    wantedRows: options.measure?.wantedRows ?? lines.length,
-    height,
-  };
+  return paintRows(lines, width, height, maxLines, options.measure?.wantedRows ?? lines.length, clearScrollback, panel);
+}
+
+function paintRows(lines: string[], width: number, height: number, maxLines: number,
+  wantedRows: number, clearScrollback: boolean, panel?: PanelView) {
+  const rendered: RenderedFrame = { wantedRows, height };
 
   const tty = Boolean(panel || process.stdout.isTTY);
   const previous = lastStdoutFrame;

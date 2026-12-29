@@ -2,7 +2,7 @@ import { createConnection } from 'node:net';
 import { text } from '../render/locale.js';
 import { endpoint } from './endpoint.js';
 
-const [view, pane, channel] = process.argv.slice(2);
+const [view, pane, channel, client] = process.argv.slice(2);
 const input = process.stdin, output = process.stdout;
 
 function run() {
@@ -27,7 +27,7 @@ function run() {
   socket.on('error', () => finish(true));
   socket.setTimeout(4500, () => finish(true));
   socket.on('connect', () => {
-    send(view, pane, output.columns, output.rows);
+    send(view, pane, output.columns, output.rows, ...(client ? [client] : []));
     output.on('resize', () => send('resize', output.columns, output.rows));
     input.setRawMode(true);
     input.setEncoding('utf8');

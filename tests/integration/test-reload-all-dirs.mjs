@@ -159,7 +159,13 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapsho
   const inspectBinding = (changes, status = 1) => inspect(a, 'bound', { ...binding, ...changes },
     () => run([...target(a), '--dry-run'], status));
   assert.match(inspectBinding({ approvalNeeded: true, label: 'new label' }, 0), /Would reload/);
-  for (const change of [{ ownerPid: 1 }, { namespace: 'aaaaaaaaaaaaaaaa' }, { tmuxSession: b.session }]) {
+  // The ID pins the session during a rename. Only publishers from before
+  // the upgrade use the name as an ownership check.
+  assert.equal(binding.tmuxSid, pane(a.main, '#{session_id}'));
+  assert.match(inspectBinding({ tmuxSession: 'before rename' }, 0), /Would reload/);
+  assert.match(inspectBinding({ tmuxSid: undefined }, 0), /Would reload/);
+  for (const change of [{ ownerPid: 1 }, { namespace: 'aaaaaaaaaaaaaaaa' },
+    { tmuxSid: pane(b.main, '#{session_id}') }, { tmuxSid: 'not-an-id' }, { tmuxSid: undefined, tmuxSession: b.session }]) {
     assert.match(inspectBinding(change), /Stale HUD binding/);
   }
   assert.match(inspectBinding({ sessionId: 'different' }), /published binding does not match/);

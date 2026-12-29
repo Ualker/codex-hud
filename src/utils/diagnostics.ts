@@ -1,14 +1,14 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { attentionKind } from './detector-phases.js';
-import { exactSession, publisherPane } from './tmux-server.js';
+import { publisherPane } from './tmux-server.js';
+import { writeSessionOptions } from '../observer/publication.js';
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS } from './diagnostics-contract.js';
 import type { HudData, PeerSummary } from '../types.js';
 
-const exec = promisify(execFile);
 const ATTENTION_OPTION = '@codex_hud_attention';
 const PERIOD_MS = 10_000;
-const DEEP_IDLE_PERIOD_MS = 25_000;
+// Keep room for a 3s render tick and the footer's idle refresh before the
+// binding expires. Never extend the validity of a stale ownership probe.
+const DEEP_IDLE_PERIOD_MS = 20_000;
 const TMUX_TIMEOUT_MS = 8_000;
 const MAX_FAILURE_BACKOFF_MS = 30_000;
 type Attention = keyof PeerSummary;
@@ -133,17 +133,15 @@ export function publishDiagnostics(
     schemaVersion: 1, pid: process.pid, parentPid: process.ppid,
     node: process.version, updatedAt: new Date(now), ...status, ...sample(),
   });
-  const target = exactSession(session);
-  const args = ['set-option', '-t', target, DIAGNOSTICS_OPTION, payload];
+  const values: Record<string, string> = { [DIAGNOSTICS_OPTION]: payload };
   if (signal || previousSignal || !lastWrite) {
     const status = id && kind ? encode({ namespace: data.namespace, id, kind, at: now,
       pid: process.pid, parent: process.ppid } satisfies Peer) : '';
-    args.push(';', 'set-option', '-t', target, ATTENTION_OPTION, status);
+    values[ATTENTION_OPTION] = status;
   }
-  if (single) args.push(';', 'list-panes', '-a', '-F', peerFormat);
   inFlight = true;
-  void exec('tmux', args, { timeout: TMUX_TIMEOUT_MS, maxBuffer: 1024 * 1024 })
-    .then(({ stdout }) => {
+  void writeSessionOptions(session, values, TMUX_TIMEOUT_MS, single ? [';', 'list-panes', '-a', '-F', peerFormat] : [])
+    .then(stdout => {
       lastWrite = now;
       retryAfterMs = 0;
       failureBackoffMs = 0;

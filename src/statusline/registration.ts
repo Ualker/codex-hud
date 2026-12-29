@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { currentBuildId } from '../../scripts/build-identity.mjs';
 import { isRecord } from '../protocol/tool-call.js';
-import { effectiveIcons, metricOrder, stableHeight } from '../utils/terminal-style.js';
+import { effectiveIcons, footerColors, metricOrder, stableHeight } from '../utils/terminal-style.js';
 import { styleKeys } from '../observer/settings.js';
 
 // Pin the executing files at process startup. A later install must not let
@@ -58,6 +58,7 @@ if (process.argv[1]?.endsWith('/registration.js') && realpathSync(process.argv[1
   effectiveIcons(process.env);
   stableHeight(process.env.CODEX_HUD_FOOTER_HEIGHT);
   metricOrder(process.env.CODEX_HUD_METRICS);
+  footerColors(process.env.CODEX_HUD_COLORS);
   const server = registration(process.execPath, process.argv[2] === '--popup');
   const entries = Object.entries(server).map(([key, value]) => key + '=' + JSON.stringify(value));
   process.stdout.write('mcp_servers.codex-hud={' + entries.join(',') + '}');

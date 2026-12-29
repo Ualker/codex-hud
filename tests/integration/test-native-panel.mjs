@@ -153,7 +153,7 @@ setTimeout(() => process.exit(1), 90000).unref();
   keys('v');
   await see('Preview', 't theme', 'i icons', 'c width', 'CODEX_HUD_ICONS=standard');
   keys('i', 't', 'c');
-  await see('split 48c', 'CODEX_HUD_ICONS=nerd', 'Color disabled, ASCII only');
+  await see('split 48x' + inner('display-message', '-pt', option('main_pane'), '#{pane_height}'), 'CODEX_HUD_ICONS=nerd', 'Color disabled, ASCII only');
   keys('Escape');
   await see('[Current]', 'PanelFixture');
   assert.equal(option('settings'), saved, 'preview cannot overwrite launch settings');

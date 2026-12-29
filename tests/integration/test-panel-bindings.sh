@@ -23,6 +23,11 @@ install_panel_bindings reload
 install_panel_bindings auto
 [[ "$(states)" == 'hud hud free' ]]
 defaults="$(tmux list-keys -T prefix)"
+[[ "$defaults" == *'#{client_pid}:#{client_created}'* ]]
+tmux bind-key -T prefix H if-shell -F "$PANEL_GUARD" "run-shell -C '$(panel_command H "")'" "$PANEL_MISSING"
+[[ "$(states)" == 'legacy hud free' ]]
+install_panel_bindings reload
+[[ "$(tmux list-keys -T prefix)" == "$defaults" ]]
 for h in "$GUARDED_TOGGLE_COMMAND" "$LEGACY_TOGGLE_COMMAND"; do
     tmux bind-key -T prefix H run-shell "$h"
     tmux bind-key -T prefix N run-shell -b "$LEGACY_NATIVE_COMMAND"

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { RuntimeWatch, readPss, sampleCpu } from '../../dist/utils/runtime-samples.js';
-import { summarizeRuntime, formatRuntime } from '../../dist/utils/runtime-summary.js';
+import { RuntimeWatch, memorySample, parseRollup, sampleCpu } from '../../dist/utils/runtime-samples.js';
+import { summarizeRuntime, formatRuntime, memorySources } from '../../dist/utils/runtime-summary.js';
 import { getProbeDiagnostics, resetProbeLatency, startProbe } from '../../dist/utils/probe-latency.js';
 import { mergeSqliteDiagnostics, recentSqliteActivity } from '../../dist/utils/sqlite-probe.js';
 
@@ -9,8 +9,11 @@ assert.equal(cpu(0, 0).percentOfCore, null);
 assert.equal(cpu(10_000, 100_000).percentOfCore, 1);
 assert.equal(cpu(300_000, 200_000).windowMs, 300_000);
 assert.equal(cpu(310_000, 250_000).percentOfCore, 0.05, 'drop the high startup CPU outside five minutes');
-assert.equal(readPss(-1), undefined);
-if (process.platform !== 'linux') assert.equal(readPss(process.pid), undefined);
+assert.deepEqual(memorySample(-1, 42), { rssBytes: 42, rssSource: 'node', pssBytes: undefined });
+if (process.platform !== 'linux') assert.equal(memorySample(process.pid).pssBytes, undefined);
+const kernel = parseRollup('Rss:      102400 kB\nPss:       67584 kB\nPss_Dirty: 1024 kB\n');
+assert.deepEqual(kernel, { rssBytes: 100 * 1048576, pssBytes: 66 * 1048576 });
+assert.deepEqual(parseRollup('Pss_Anon: 123 kB\nRss: 8 MB\n'), { rssBytes: undefined, pssBytes: undefined });
 
 const sample = (pid, second, n, start = 1) => ({
   pane: '%17', diagnosticsFresh: true, pssBytes: 8 * 1024 * 1024,
@@ -24,6 +27,26 @@ const sample = (pid, second, n, start = 1) => ({
 });
 const watch = new RuntimeWatch();
 const a = sample(41, 1, 10), b = sample(41, 12, 14);
+const withKernel = { ...a, ...kernel, rssSource: 'smaps_rollup' };
+withKernel.runtime.resources.rssBytes = 48 * 1048576;
+const memory = summarizeRuntime([withKernel], '', null);
+assert.equal(memory.rssBytes, kernel.rssBytes);
+assert.equal(memory.pssBytes, kernel.pssBytes);
+assert.equal(memory.kernelSamples, 1);
+assert.match(formatRuntime(memory).join(' '), /smaps_rollup/);
+assert.equal(memorySources({ memorySamples: 4, kernelSamples: 3 }), 'smaps_rollup 3, Node 1');
+assert.equal(memorySources({ memorySamples: 4, kernelSamples: 0 }), 'Node');
+const trend = new RuntimeWatch();
+trend.update([withKernel]);
+assert.deepEqual(trend.update([{ ...b, rssSource: 'smaps_rollup', rssBytes: kernel.rssBytes + 5 }]).memory,
+  { samples: 1, delta: 5 });
+assert.equal(trend.update([{ ...sample(41, 14, 18), rssSource: 'node', rssBytes: 42 * 1048576 }]).memory, undefined);
+const trendSample = (second, mib, pid = 41) => ({ ...sample(pid, second, second + 10), rssSource: 'node', rssBytes: mib * 1048576 });
+assert.equal(trend.update([trendSample(25, 45)]).growth, undefined);
+assert.match(trend.describe([trendSample(75, 56)]).join(' '), /largest RSS increase %17 \+14\.0 MiB over 61s/);
+assert.equal(trend.update([trendSample(80, 130, 99)]).growth, undefined);
+assert.equal(trend.update([trendSample(139, 133, 99)]).growth, undefined);
+assert.deepEqual(trend.update([trendSample(140, 135, 99)]).growth, { pane: '%17', bytes: 5 * 1048576, windowMs: 60_000 });
 assert.equal(watch.update([a]).pairs, 0);
 assert.equal(watch.update([a]).pairs, 0, 'an unchanged publication cannot certify zero activity');
 assert.deepEqual(watch.update([b]), {

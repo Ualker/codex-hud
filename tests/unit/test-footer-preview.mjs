@@ -30,7 +30,7 @@ assert.match(body(frame()), /\uf07b codex-hud.*\ue0a0 main/);
 assert.match(body(frame()), /CODEX_HUD_ICONS=nerd/);
 assert.equal(preview.input('c'), true);
 const split = frame();
-assert.equal(visualLength(split[1]), 48);
+assert.equal(visualLength(split[1]), 44, '48 terminal columns minus the CLI margins');
 assert.match(body(split), /split 48c/);
 assert.match(body(split), /CTX .*38% used.*5h left.*7d left/);
 assert.equal(preview.input('I'), true);
@@ -64,13 +64,26 @@ assert.doesNotMatch(noColor, /[^\x20-\x7e\n]/);
 const editable = new FooterPreview(current, true);
 assert.match(body(editable.render(120, 14)), /Enter applies to this window/);
 for (const key of ['g', 'h', 'i', 't']) assert.ok(editable.input(key));
-assert.deepEqual(editable.choice, { mode: 'nerd', theme: 'blue-purple-light', height: 'stable' });
+assert.deepEqual(editable.choice, { mode: 'nerd', theme: 'blue-purple-light', height: 'stable', highContrast: false });
 assert.match(body(editable.render(110, 14)), /Glyphs.*\n.* codex-hud.* main.* .*\n.*✓ Ready/);
 assert.ok(editable.input('i'));
 assert.doesNotMatch(body(editable.render(110, 14)), /[^\x20-\x7e\n]/);
 assert.match(body(editable.render(110, 14)), /#####-----.*~ 2h/);
 assert.deepEqual(settings(), before);
-for (const view of [preview, chinese, plain, editable]) {
+const actual = new FooterPreview(current, true, { width: 114, height: 14 });
+assert.match(body(actual.render(108, 12)), /pane 114x14 clipped/);
+assert.match(stripAnsi(actual.render(108, 12)[1]), /^CTX .*38%.*5h.*7d/);
+actual.pane.height = 15;
+assert.match(body(actual.render(110, 14)), /Working.*\nCTX/);
+assert.doesNotMatch(body(actual.render(110, 14)), /Agents 2/);
+actual.pane.height = 21;
+assert.match(body(actual.render(110, 14)), /Agents 2/);
+assert.ok(actual.input('g'));
+const swatch = actual.render(110, 14)[3];
+assert.match(swatch, /38;2;100;228;224.*▮{5}.*38;2;70;79;99.*▮{5}/);
+assert.ok(actual.input('b'));
+assert.match(body(actual.render(110, 14)), /▮{5}▯{5}.*50%/);
+for (const view of [preview, chinese, plain, editable, actual]) {
   for (const columns of [1, 8, 16, 24, 32, 47, 48, 60, 80, 114, 139]) {
     for (const height of [1, 2, 4, 6, 8, 14]) {
       const lines = view.render(columns, height);

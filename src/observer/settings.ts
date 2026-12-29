@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
+import { footerColors } from '../utils/terminal-style.js';
 
 // Only these settings may also enter the embedded provider's environment.
 export const styleKeys = [
   'CODEX_HUD_LANG', 'CODEX_HUD_THEME', 'CODEX_HUD_TMUX_STYLE', 'CODEX_HUD_HIDE_TITLES',
   'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS', 'CODEX_HUD_ASCII', 'CODEX_HUD_ICONS',
-  'CODEX_HUD_HIGH_CONTRAST', 'CODEX_HUD_FOOTER_HEIGHT', 'CODEX_HUD_METRICS', 'COLORFGBG', 'NO_COLOR',
+  'CODEX_HUD_HIGH_CONTRAST', 'CODEX_HUD_FOOTER_HEIGHT', 'CODEX_HUD_METRICS', 'CODEX_HUD_COLORS', 'COLORFGBG', 'NO_COLOR',
 ];
 const inherited = new Set([
   ...styleKeys, 'CODEX_HUD_LAYOUT', 'CODEX_HUD_LABEL', 'CODEX_HUD_TOOL_DETAILS', 'CODEX_HUD_DETAILS',
@@ -44,6 +45,7 @@ export function settings(env = process.env, previous?: string): string {
     }
     if (value) entries[key] = value;
   }
+  footerColors(entries.CODEX_HUD_COLORS);
   const value = Buffer.from(JSON.stringify(entries)).toString('base64');
   if (value.length > 48 * 1024) throw new Error('HUD environment is too large');
   return value;
@@ -84,12 +86,12 @@ export function tmux(...args: string[]) {
 export function startObserver() {
   const main = process.env.TMUX_PANE;
   if (!main || !/^%\d+$/.test(main)) throw new Error('Missing observer pane');
-  const fields = ['pane_id', 'pane_pid', 'session_name', '@codex_hud_layout', '@codex_hud_main_pane',
+  const fields = ['pane_id', 'pane_pid', 'session_name', 'session_id', '@codex_hud_layout', '@codex_hud_main_pane',
     '@codex_hud_pane', '@codex_hud_supervisor', '@codex_hud_session_start', '@codex_hud_namespace',
     '@codex_hud_settings', '@codex_hud_root', '@codex_hud_reload', '@codex_hud_next_settings'];
-  const [pane, pid, session, layout, marker, companion, supervisor, start, namespace, saved, dir, token, proposed] =
+  const [pane, pid, session, sid, layout, marker, companion, supervisor, start, namespace, saved, dir, token, proposed] =
     tmux('display-message', '-p', '-t', main, fields.map(k => '#{' + k + '}').join('\t')).split('\t');
-  if (pane !== main || marker !== main || layout !== 'native' || companion || !session ||
+  if (pane !== main || marker !== main || layout !== 'native' || companion || !session || !/^\$\d+$/.test(sid) ||
       !pid || pid !== process.env.CODEX_HUD_MAIN_PID || supervisor !== String(process.ppid) || realpathSync(dir) !== root) {
     throw new Error('Observer does not own this pane');
   }
@@ -111,5 +113,5 @@ export function startObserver() {
   process.env.CODEX_HUD_CWD = process.cwd();
   delete process.env.CODEX_HUD_MODE;
   delete process.env.CODEX_HUD_TOGGLE_KEY;
-  return { main, mainPid: Number(pid), supervisor: process.ppid, settingsId: settingsId(encoded), reload };
+  return { main, sid, namespace, mainPid: Number(pid), supervisor: process.ppid, settingsId: settingsId(encoded), reload };
 }

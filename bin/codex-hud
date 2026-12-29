@@ -244,6 +244,16 @@ build_hud() {
     fi
 }
 
+private_display_requested() {
+    [[ "${CODEX_HUD_HIDE_TITLES:-}" == 1 || "${CODEX_HUD_TOOL_DETAILS:-}" == off ]]
+}
+
+verify_observer_privacy() {
+    private_display_requested || return 0
+    node "$HUD_DIR/dist/observer/control.js" check "$1" "${2:-}" ||
+        error "HUD privacy settings could not be verified. Start from a separate terminal with CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session."
+}
+
 check_observer() {
     local script
     for script in "$SCRIPT_DIR/codex-hud-observer" "$SCRIPT_DIR/lib/native-codex.sh"; do
@@ -323,12 +333,6 @@ prepare_remote_auth() {
     unset "$REMOTE_AUTH_ENV"
 }
 
-# Get the first pane ID in the session
-get_primary_pane_id() {
-    local session_name="${1:-$SESSION_NAME}"
-    tmux list-panes -s -t "$session_name" -F "#{pane_id}" 2>/dev/null | head -n1
-}
-
 # Return 0 if a pane belongs to a session
 pane_exists_in_session() {
     local session_name="$1"
@@ -356,7 +360,7 @@ get_main_pane_id_for_session() {
             [[ "$command" =~ [[:space:]]CODEX_HUD_MAIN_PANE=(%[0-9]+)[[:space:]] ]] || return 1
             stored_main="${BASH_REMATCH[1]}"
             source "$SCRIPT_DIR/lib/tmux-session.sh"
-            hud_checkout_from_command "$command" "$stored_main" "$session_name" >/dev/null || return 1
+            hud_checkout_from_command "$command" "$stored_main" "${2:-$session_name}" >/dev/null || return 1
         fi
     elif [[ -z "$stored_main" ]]; then
         # A legacy session without either registration has no pane to update.
@@ -427,7 +431,6 @@ session_data_root() {
 # without that option retain their launch-name compatibility path.
 session_matches_current_directory() {
     local name="$1" marker="${2:-}" stored="${3:-}"
-    [[ "$name" == codex-hud-* ]] || return 1
     resolve_data_namespace || return 1
     if ! [[ "$marker" =~ ^[a-f0-9]{16}$ ]]; then
         marker=$(session_data_namespace "$name") || return 1
@@ -457,7 +460,13 @@ sessions_in_current_directory() {
 # Uninstall preserves the user's session name. A previous launcher name
 # remains useful to the user, but must never make a retired session a target.
 list_managed_sessions() {
-    tmux list-sessions -F "#{?@codex_hud_unmanaged,,$1}" 2>/dev/null | sed '/^$/d'
+    local managed='#{||:#{m:codex-hud-*,#{session_name}},#{&&:#{==:#{@codex_hud_layout},native},#{?@codex_hud_main_pane,1,0}}}'
+    tmux list-sessions -F "#{?@codex_hud_unmanaged,,#{?$managed,$1,}}" 2>/dev/null | sed '/^$/d'
+}
+
+is_registered_session() {
+    [[ -n "$1" && "$1" != *$'\n'* && -n "${TMUX_PANE:-}" ]] &&
+        [[ "$(tmux display-message -pt "$TMUX_PANE" '#{@codex_hud_layout}:#{@codex_hud_unmanaged}' 2>/dev/null)" == native: ]]
 }
 
 # Claim the oldest detached session in this directory and data namespace. The synchronous tmux
@@ -491,7 +500,7 @@ claim_detached_session() {
                 "set-option -q -t '$id' @codex_hud_attach_owner '$ATTACH_OWNER'; display-message -p claimed" \
                 2>/dev/null) || claimed=""
             if [[ "$claimed" == "claimed" ]]; then
-                if ! CLAIMED_MAIN_PANE=$(get_main_pane_id_for_session "$name"); then
+                if ! CLAIMED_MAIN_PANE=$(get_main_pane_id_for_session "$id" "$name"); then
                     release_session_claim "$id" "$ATTACH_OWNER"
                     CLAIMED_SESSION=""
                     warn "Skipped $name: its registered Codex pane is unavailable."
@@ -534,7 +543,9 @@ configure_session_attachments() {
     # Release the old launcher's completed gate without removing user hooks.
     if [[ "$(tmux show-option -qv -t "$session" @codex_hud_client_attached)" == 1 ]]; then
         hooks=$(tmux show-hooks -t "$session" client-attached) || return 1
-        old_hook="client-attached[0] set-option -q -t $session @codex_hud_client_attached 1"
+        # The saved hook contains the historical display name, even when
+        # the write target above is a session ID.
+        old_hook="client-attached[0] set-option -q -t $SESSION_NAME @codex_hud_client_attached 1"
         if [[ "$hooks" == "$old_hook" ]]; then
             tmux set-hook -u -t "$session" client-attached || return 1
         elif [[ "$hooks" == "$old_hook"$'\n'* ]]; then
@@ -544,7 +555,9 @@ configure_session_attachments() {
 }
 
 attach_claimed_session() {
-    configure_session_attachments "$SESSION_NAME" || return 1
+    # Reattach by the same immutable ID we reserved. A concurrent rename
+    # cannot redirect our environment update or attach to a replacement.
+    configure_session_attachments "$CLAIMED_SESSION" || return 1
     local socket client=(tmux)
     if [[ -n "${TMUX:-}" && "${CODEX_HUD_ALLOW_NESTED_TMUX:-0}" == "1" ]]; then
         # Clearing TMUX permits nesting, but would also lose a custom -L/-S
@@ -555,7 +568,7 @@ attach_claimed_session() {
     fi
     # tmux stops this command queue if attach fails. Only a new session
     # supplies the respawn command, after layout setup has succeeded.
-    "${client[@]}" attach-session -t "$SESSION_NAME" "$@" \; \
+    "${client[@]}" attach-session -t "$CLAIMED_SESSION" "$@" \; \
         if-shell -F -t "${CLAIMED_SESSION}:" "#{==:#{@codex_hud_attach_owner},$ATTACH_OWNER}" \
         "set-option -qu -t '$CLAIMED_SESSION:' @codex_hud_attach_owner"
 }
@@ -575,7 +588,7 @@ resolve_control_session() {
         if [[ "$current" =~ ^%[0-9]+$ ]]; then
             current=$(tmux display-message -p -t "$CONTROL_TARGET" '#{session_name}' 2>/dev/null || true)
         fi
-        if [[ "$current" == codex-hud-* && "$current" != *$'\n'* ]] && printf '%s\n' "$sessions" | grep -Fxq -- "$current"; then
+        if [[ -n "$current" && "$current" != *$'\n'* ]] && printf '%s\n' "$sessions" | grep -Fxq -- "$current"; then
             printf '%s\n' "$current"
             return 0
         fi
@@ -584,7 +597,7 @@ resolve_control_session() {
     fi
     if [[ -n "${TMUX:-}" && -n "${TMUX_PANE:-}" ]]; then
         current=$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null || true)
-        if [[ "$current" == codex-hud-* ]] && printf '%s\n' "$sessions" | grep -Fxq -- "$current"; then
+        if [[ -n "$current" && "$current" != *$'\n'* ]] && printf '%s\n' "$sessions" | grep -Fxq -- "$current"; then
             printf '%s\n' "$current"
             return 0
         fi
@@ -704,27 +717,32 @@ create_session() {
     # any other launcher can see this detached, still-incomplete session.
     # Strip cmux secret/bootstrap vars before new-session so a newly booted
     # tmux server cannot absorb raw credentials into its global environment.
-    CLAIMED_SESSION="=$SESSION_NAME"
-    if [[ "${#CMUX_TMUX_ENV_ARGS[@]}" -gt 0 ]] && tmux_supports_new_session_environment; then
-        tmux_new_session_isolated new-session -d "${CMUX_TMUX_ENV_ARGS[@]}" -s "$SESSION_NAME" -x "$term_width" -y "$term_height" \; \
-            set-option -t "$CLAIMED_SESSION:" @codex_hud_attach_owner "$ATTACH_OWNER"
-    else
-        tmux_new_session_isolated new-session -d -s "$SESSION_NAME" -x "$term_width" -y "$term_height" \; \
-            set-option -t "$CLAIMED_SESSION:" @codex_hud_attach_owner "$ATTACH_OWNER"
-        if [[ "${#CMUX_TMUX_ENV_ARGS[@]}" -gt 0 ]]; then
+    local registration main_pane_id launch=(new-session -d -P -F '#{session_id} #{pane_id}')
+    if [[ "${#CMUX_TMUX_ENV_ARGS[@]}" -gt 0 ]]; then
+        if tmux_supports_new_session_environment; then
+            launch+=("${CMUX_TMUX_ENV_ARGS[@]}")
+        else
             cmux_env_needs_respawn="1"
         fi
     fi
+    # The name is user-editable as soon as this command returns. Use the
+    # server's reply for every subsequent setup, cleanup and attach operation.
+    CLAIMED_SESSION="=$SESSION_NAME"
+    registration=$(tmux_new_session_isolated "${launch[@]}" -s "$SESSION_NAME" -x "$term_width" -y "$term_height" \; \
+        set-option -t "$CLAIMED_SESSION:" @codex_hud_attach_owner "$ATTACH_OWNER")
     SESSION_CREATED="true"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_root "$HUD_DIR"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_namespace "$DATA_NAMESPACE"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_data_home "${HUD_DATA_HOME:--}"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_sessions_path "${HUD_DATA_SESSIONS:--}"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_node "$HUD_NODE"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_path "$PATH"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_layout native
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_provider "$PROVIDER_MODE"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_hide_titles "${CODEX_HUD_HIDE_TITLES:-0}"
+    [[ "$registration" =~ ^(\$[0-9]+)[[:space:]](%[0-9]+)$ ]] || error 'Missing tmux session or pane ID.'
+    CLAIMED_SESSION="${BASH_REMATCH[1]}"
+    main_pane_id="${BASH_REMATCH[2]}"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_root "$HUD_DIR"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_namespace "$DATA_NAMESPACE"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_data_home "${HUD_DATA_HOME:--}"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_sessions_path "${HUD_DATA_SESSIONS:--}"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_node "$HUD_NODE"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_path "$PATH"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_layout native
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_provider "$PROVIDER_MODE"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_hide_titles "${CODEX_HUD_HIDE_TITLES:-0}"
     local data_var
     # A server first launched inside cmux may still carry that surface's
     # identity globally. Mask stale identity vars without erasing global hook
@@ -734,19 +752,19 @@ create_session() {
             continue
         fi
         if [[ -z "${!data_var+x}" ]] || ! cmux_session_variable "$data_var"; then
-            tmux set-environment -r -t "$SESSION_NAME" "$data_var"
+            tmux set-environment -r -t "$CLAIMED_SESSION" "$data_var"
         fi
     done < <(tmux show-environment -g | sed -n 's/^\(CMUX_[A-Za-z0-9_]*\)=.*/\1/p')
-    apply_cmux_secret_environment_to_session
+    apply_cmux_secret_environment_to_session "$CLAIMED_SESSION"
     if [[ -n "$REMOTE_AUTH_ENV" ]]; then
         # Mask any stale global value for the observer and resumed shell.
-        tmux set-environment -r -t "$SESSION_NAME" "$REMOTE_AUTH_ENV"
+        tmux set-environment -r -t "$CLAIMED_SESSION" "$REMOTE_AUTH_ENV"
     fi
     for data_var in "${CODEX_DATA_ENV_VARS[@]}"; do
         if [[ -z "${!data_var:-}" ]]; then
             # -r marks the variable removed for child processes. -u would
             # merely expose the stale server-global value again.
-            tmux set-environment -r -t "$SESSION_NAME" "$data_var"
+            tmux set-environment -r -t "$CLAIMED_SESSION" "$data_var"
         fi
     done
     # Keep wheel scrolling available in Codex pane by default.
@@ -754,44 +772,39 @@ create_session() {
     mouse_setting=$(parse_boolean_setting "CODEX_HUD_MOUSE" "${CODEX_HUD_MOUSE:-}" "1") || exit 1
 
     if [[ "$mouse_setting" == "1" ]]; then
-        tmux set-option -t "$SESSION_NAME" mouse on
-        tmux set-option -t "$SESSION_NAME" wheel-scroll-lines 1 2>/dev/null || true
+        tmux set-option -t "$CLAIMED_SESSION" mouse on
+        tmux set-option -t "$CLAIMED_SESSION" wheel-scroll-lines 1 2>/dev/null || true
     else
-        tmux set-option -t "$SESSION_NAME" mouse off
+        tmux set-option -t "$CLAIMED_SESSION" mouse off
     fi
 
     # escape-time is server-wide; inherit the user's setting.
-    tmux set-option -t "$SESSION_NAME" assume-paste-time 0
-    tmux set-option -t "$SESSION_NAME" repeat-time 0
+    tmux set-option -t "$CLAIMED_SESSION" assume-paste-time 0
+    tmux set-option -t "$CLAIMED_SESSION" repeat-time 0
     local alternate_screen
     alternate_screen=$(resolve_alternate_screen_setting) || exit 1
     if [[ "$alternate_screen" == "1" ]]; then
-        tmux set-window-option -t "$SESSION_NAME" alternate-screen on
+        tmux set-window-option -t "$main_pane_id" alternate-screen on
     else
-        tmux set-window-option -t "$SESSION_NAME" alternate-screen off
-    fi
-    local main_pane_id
-    main_pane_id=$(get_primary_pane_id)
-    if [[ -z "$main_pane_id" ]]; then
-        error "Failed to detect tmux pane for session: $SESSION_NAME"
+        tmux set-window-option -t "$main_pane_id" alternate-screen off
     fi
     if [[ "$cmux_env_needs_respawn" == "1" ]]; then
-        apply_cmux_tmux_environment_to_session
+        apply_cmux_tmux_environment_to_session "$CLAIMED_SESSION"
         tmux respawn-pane -k -t "$main_pane_id"
     fi
 
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_main_pane "$main_pane_id"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_cwd "$SESSION_CWD"
-    tmux set-option -q -t "$SESSION_NAME" @codex_hud_session_start "$(date +%s)"
-    "$HUD_NODE" "$HUD_DIR/dist/observer/control.js" init "$SESSION_NAME"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_main_pane "$main_pane_id"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_cwd "$SESSION_CWD"
+    tmux set-option -q -t "$CLAIMED_SESSION" @codex_hud_session_start "$(date +%s)"
+    "$HUD_NODE" "$HUD_DIR/dist/observer/control.js" init "$CLAIMED_SESSION" "$main_pane_id"
     install_panel_bindings "$bind_toggle" || warn "Could not install HUD panel shortcuts."
-    save_panel_keys "$SESSION_NAME"
+    save_panel_keys "$CLAIMED_SESSION"
 
     if [[ -n "$REMOTE_AUTH_ENV" ]]; then
         # Transfer through stdin, never argv. A hidden value cannot enter the
         # HUD or any shell. Only the one-shot Codex launcher consumes it.
-        printf 'set-environment -h -t "=%s" _CODEX_HUD_REMOTE_AUTH %s\n' \
-            "$SESSION_NAME" "$(tmux_config_quote "$REMOTE_AUTH_VALUE")" |
+        printf 'set-environment -h -t %s _CODEX_HUD_REMOTE_AUTH %s\n' \
+            "$(tmux_config_quote "$CLAIMED_SESSION")" "$(tmux_config_quote "$REMOTE_AUTH_VALUE")" |
             tmux source-file - >/dev/null 2>&1 || error "Unable to stage remote authentication in tmux. Hidden environment support is required."
         unset REMOTE_AUTH_VALUE
     fi
@@ -929,7 +942,7 @@ main() {
     if [[ -n "${TMUX:-}" ]]; then
         local current_tmux_session
         current_tmux_session=$(tmux display-message -p ${TMUX_PANE:+-t "$TMUX_PANE"} '#{session_name}' 2>/dev/null || true)
-        if [[ "$current_tmux_session" == codex-hud-* ]]; then
+        if [[ "$current_tmux_session" == codex-hud-* ]] || is_registered_session "$current_tmux_session"; then
             resolve_codex_cli
             # On return to this pane's shell the original observer is still
             # watching. A different split or another checkout stays untouched.
@@ -938,8 +951,11 @@ main() {
                 [[ "$(tmux -u show-option -qv -t "$TMUX_PANE" @codex_hud_root)" -ef "$HUD_DIR" ]]; then
                 resolve_launch_roots
                 resolve_launch_options "${codex_args[@]}"
-                if [[ "$PROVIDER_MODE" != external ]]; then
+                if [[ "$PROVIDER_MODE" != external ]] || private_display_requested; then
                     build_hud namespace
+                fi
+                verify_observer_privacy "$current_tmux_session" "$TMUX_PANE"
+                if [[ "$PROVIDER_MODE" != external ]]; then
                     resolve_data_namespace || error "Cannot determine Codex data directory."
                     [[ "$DATA_NAMESPACE" == "$(tmux show-option -qv -t "$TMUX_PANE" @codex_hud_namespace)" ]] ||
                         error "Different Codex data directory. Start a new session in a separate terminal."
@@ -949,6 +965,13 @@ main() {
                         "$CODEX_CLI_PATH" "$HUD_NODE" "$PROVIDER_MODE" "${codex_args[@]}"
                 fi
                 tmux set-option -q -t "$TMUX_PANE" @codex_hud_provider external
+            elif [[ -n "${TMUX_PANE:-}" && "$(tmux display-message -pt "$TMUX_PANE" '#{@codex_hud_main_pane}')" == "$TMUX_PANE" ]]; then
+                # A missing channel or a different checkout must not silently
+                # bypass the caller's request for a private display.
+                if private_display_requested; then
+                    build_hud namespace
+                fi
+                verify_observer_privacy "$current_tmux_session" "$TMUX_PANE"
             fi
             exec "${CMUX_CLEAN_ENV[@]}" \
                 "$CODEX_CLI_PATH" "${codex_args[@]}"
@@ -992,10 +1015,7 @@ main() {
     # Check for existing session
     if check_existing_session "$has_codex_args"; then
         local main_pane_id="$CLAIMED_MAIN_PANE"
-        if [[ "${CODEX_HUD_HIDE_TITLES:-}" == 1 || "${CODEX_HUD_TOOL_DETAILS:-}" == off ]]; then
-            node "$HUD_DIR/dist/observer/control.js" check "$SESSION_NAME" ||
-                error "Cannot verify privacy settings. Check codex-hud --doctor before attaching."
-        fi
+        verify_observer_privacy "$SESSION_NAME" "$main_pane_id"
         info "Attaching to existing session: $SESSION_NAME"
         if [[ -n "$main_pane_id" ]]; then
             tmux select-window -t "$main_pane_id" \; select-pane -t "$main_pane_id" || return 1
@@ -1150,7 +1170,7 @@ list_sessions() {
     echo "Active codex-hud sessions:"
     rows=$(list_managed_sessions \
         "#{session_name}|#{@codex_hud_main_pane}|#{@codex_hud_pane}|#{?session_attached,attached,detached}|#{session_created}|#{session_id}|#{@codex_hud_namespace}|#{@codex_hud_cwd}" \
-        2>/dev/null | grep "^codex-hud-") || rows=""
+        2>/dev/null | awk -F'|' '$1 ~ /^codex-hud-/ || ($2 ~ /^%[0-9]+$/ && $3 == "" && $6 ~ /^[$][0-9]+$/ && length($7) == 16)') || rows=""
     if [[ -z "$rows" ]]; then
         echo "  (none)"
         return 0
@@ -1216,17 +1236,20 @@ reload_observer() {
 }
 
 open_panel() {
-    local view="$1" session main client
+    local view="$1" session main client sender
     session=$(resolve_control_session) || return 1
     main=$(get_main_pane_id_for_session "$session") || return 1
     [[ -n "$main" && "$(tmux display-message -p -t "$main" "$PANEL_GUARD")" == 1 ]] ||
         error "No native HUD observer in $session."
-    client=$(tmux list-clients -t "$main" -F '#{client_name}')
+    client=$(tmux list-clients -t "$main" -F '#{client_name}|#{client_pid}:#{client_created}')
     [[ -n "$client" && "$client" != *$'\n'* ]] || error "Use the shortcut in the desired attached terminal."
+    sender="${client##*|}"
+    client="${client%%|*}"
+    [[ "$sender" =~ ^[0-9]+:[0-9]+$ ]] || error "Could not verify the attached terminal."
     local key=H command
     [[ "$view" != current ]] || key=S
     [[ "$client" =~ ^[a-zA-Z0-9_/.:-]+$ ]] || error "Use the shortcut in the attached terminal."
-    command=$(panel_command "$key")
+    command=$(panel_command "$key" "$sender")
     tmux run-shell -C -t "$main" "display-popup -c $client -t $main ${command#display-popup }"
 }
 
@@ -1260,7 +1283,7 @@ reload_hud_all() {
     local sessions
     local reloaded=() failed=0 skipped=0
     if [[ "$CONTROL_ALL_DIRS" == 1 ]]; then
-        sessions=$(list_managed_sessions '#{session_name}' | grep '^codex-hud-' | sort)
+        sessions=$(list_managed_sessions '#{session_name}' | sort)
         [[ -n "$sessions" ]] || error "No codex-hud sessions found on this tmux server."
     else
         sessions=$(find_all_hud_sessions || true)

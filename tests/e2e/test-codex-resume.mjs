@@ -1,7 +1,8 @@
-// Opt-in regression for the real Codex 0.180 TUI. Only the two synthetic
+// Opt-in regression for the real Codex 0.180 TUI. Only the synthetic
 // threads below exist in its private home. No user settings or model calls.
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -58,11 +59,11 @@ function seed(home, cwd, title, used) {
   return id;
 }
 
-async function until(check, message, ms = 25000) {
+async function until(check, message, ms = 25000, interval = 120) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     if (check()) return;
-    await pause(120);
+    await pause(interval);
   }
   assert.fail(message);
 }
@@ -82,6 +83,8 @@ async function exercise(preference, heightMode) {
     XDG_CACHE_HOME: cwd + '/cache', XDG_DATA_HOME: cwd + '/data', XDG_STATE_HOME: cwd + '/state',
     HTTP_PROXY: proxy, HTTPS_PROXY: proxy, ALL_PROXY: proxy, NO_PROXY: '127.0.0.1',
     OPENAI_API_KEY: 'offline-fixture', CODEX_HUD_LOG_FILE: 'off', npm_config_offline: 'true' };
+  const ascii = resize && !preference;
+  if (ascii) env.CODEX_HUD_ICONS = 'ascii';
   const opts = { cwd, env, timeout: 30000, encoding: 'utf8', stdio: 'pipe' };
   const run = (...args) => execFileSync(args[0], args.slice(1), opts).trimEnd();
   const tm = (...args) => run('tmux', '-u', '-S', socket, '-f', '/dev/null', ...args);
@@ -165,7 +168,7 @@ async function exercise(preference, heightMode) {
     if (resize) {
       // A height-only resize can cut a three-row tree down to the ribbon
       // and an ellipsis. Wait for the real CLI to repaint each layout.
-      for (const [height, rows] of [[21, 3], [14, 1], [15, 2], [20, 2], [21, 3], [13, 1]]) {
+      for (const [height, rows] of [[21, 3], [14, 1], [15, 2], [20, 2], [21, 3], [13, 1], [14, 1]]) {
         tm('resize-window', '-t', pane, '-x', '114', '-y', String(height));
         await until(() => {
           const lines = screen().split('\n');
@@ -179,6 +182,48 @@ async function exercise(preference, heightMode) {
       }
       verifyFooter();
     }
+    const tail = () => screen().split('› Ask Codex to do anything').at(-1);
+    if (ascii) {
+      // A real writer may pause part way through a line, beyond any short
+      // grace period. Keep the native snapshot and the same observer.
+      const file = diagnostics().rollout?.path;
+      assert.ok(file && fs.realpathSync(file).startsWith(home + '/sessions/'));
+      // Offline resumes can omit context from the native snapshot even
+      // when the log has token_count. Assert both surfaces independently.
+      const before = await currentPanel(owner, pane, until);
+      try { await before.see(/24%/); } finally { before.close(); }
+      const usage = () => tail().match(/CTX (?:[#-]+ )?(?:\d+%|-)/)?.[0];
+      const originalUsage = usage();
+      assert.ok(originalUsage);
+      const row = JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg',
+        payload: { type: 'agent_message', message: 'fixture tail' } }) + '\n';
+      fs.appendFileSync(file, row.slice(0, 22));
+      const written = Date.now();
+      await until(() => {
+        const footer = tail();
+        assert.doesNotMatch(footer, /Unlinked/);
+        const { lastFooterRequest, rollout } = diagnostics();
+        return Date.now() - written >= 7000 && rollout.pendingBytes === 22 &&
+          lastFooterRequest?.phase === 'appending' && usage() === originalUsage && footer.includes('Syncing');
+      }, 'unfinished record should keep usage while indicating a pending write', 35000);
+      verifyFooter();
+      fs.appendFileSync(file, row.slice(22));
+      await until(() => diagnostics().lastFooterRequest?.phase === 'ready' &&
+        !/Unlinked|Syncing/.test(tail()) && usage() === originalUsage, 'completed log did not recover', 35000);
+      check();
+      console.log('partial JSONL append and recovery PASS');
+    }
+    const choose = async title => {
+      keys(title);
+      await until(() => screen().split(title).length >= 3, 'Picker did not find ' + title);
+      keys('Enter');
+      // Catch the CLI's own initialization frame, before the provider's
+      // first Binding response. Opening Current here must not leak A.
+      await until(() => {
+        const frame = screen();
+        return frame.includes('Recorded answer ' + title) && frame.includes('› Ask Codex to do anything');
+      }, 'Missing selected answer ' + title, 25000, 16);
+    };
     let selected = first;
     for (const op of ['cancel', 'select', 'new']) {
       if (op === 'select') selected = seed(home, cwd, 'FixturePicked', 53);
@@ -188,20 +233,48 @@ async function exercise(preference, heightMode) {
       if (op !== 'new') {
         await see('Resume a previous session');
         if (op === 'select') {
-          keys('FixturePicked');
-          await until(() => screen().split('FixturePicked').length >= 3, 'Picker did not find the seeded thread');
-          keys('Enter');
-          await see('Recorded answer FixturePicked');
+          await choose('FixturePicked');
+          if (ascii) {
+            // A → B → C while B may still be waiting for its log entry.
+            await until(() => /CTX .*Binding/.test(tail()) || boundThread() === selected, 'missing interim snapshot');
+            selected = seed(home, cwd, 'FixtureThird', 71);
+            keys('/resume');
+            await pause(250);
+            keys('Enter');
+            await see('Resume a previous session');
+            await choose('FixtureThird');
+          }
         } else keys('Escape');
-      } else await until(() => !screen().includes('Recorded answer FixturePicked'), 'New thread not opened');
-      await until(() => {
-        const id = boundThread();
-        return op === 'new' ? id && id !== selected && id !== first : id === selected;
-      }, 'Wrong thread after ' + op);
+      } else await until(() => !/Recorded answer Fixture(Picked|Third)/.test(screen()), 'New thread not opened');
+      const opened = op === 'select' && !preference ? await currentPanel(owner, pane, until) : undefined;
+      try {
+        await until(() => {
+          const id = boundThread();
+          if (op !== 'cancel') {
+            const footer = screen().split('› Ask Codex to do anything').at(-1);
+            assert.doesNotMatch(footer, /Unlinked/);
+            if (ascii && /Binding|Ready/.test(footer)) {
+              assert.match(footer, /CTX /, 'usage must stay on row one during a switch');
+              assert.doesNotMatch(footer, /[✦✓▮…\p{Private_Use}]/u);
+            }
+          }
+          return op === 'new' ? id && id !== selected && id !== first : id === selected;
+        }, 'Wrong thread after ' + op);
+        if (opened) {
+          await opened.see(ascii ? /FixtureThird/ : /FixturePicked/);
+          await opened.see(ascii ? /71%/ : /53%/);
+          assert.doesNotMatch(opened.transcript(), /FixtureStart|24%/);
+          if (ascii) assert.doesNotMatch(opened.transcript(), /FixturePicked|53%/);
+          assert.ok(!opened.transcript().includes(first));
+          opened.key('i');
+          await opened.see(ascii ? /Title: FixtureThird/ : /Title: FixturePicked/);
+          assert.ok(!opened.transcript().includes(first));
+        }
+      } finally { opened?.close(); }
       await until(native, 'No native footer after ' + op);
       if (op === 'new') {
         // The first frame can look healthy even with a broken activity feed.
-        // Require a real request after the provider's five-second grace period.
+        // Require a subsequent request even after several idle redraws.
         const empty = boundThread();
         const afterGrace = Date.now() + 5000;
         await pause(5000);
@@ -250,7 +323,7 @@ async function exercise(preference, heightMode) {
     }
   } finally {
     client?.stdin.destroy();
-    if (fs.existsSync(socket)) spawnSync('tmux', ['-S', socket, 'kill-server'], opts);
+    await stopTmux(cwd);
     try {
       if (client) await until(() => client.exitCode !== null || client.signalCode !== null, 'Wrapper did not exit', 5000);
     } finally {

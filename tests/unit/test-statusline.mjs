@@ -9,7 +9,7 @@ import { nativeUsageRow } from '../../dist/statusline/format.js';
 import { measurements, OutputRate } from '../../dist/statusline/snapshot.js';
 import { detailLines, Popup } from '../../dist/statusline/details.js';
 import { statuslineFixture } from '../fixtures/statusline.mjs';
-import { metricOrder } from '../../dist/utils/terminal-style.js';
+import { colorSettings, footerColors, metricOrder } from '../../dist/utils/terminal-style.js';
 
 const { state, data } = statuslineFixture();
 const plain = lines => lines.map(line => line.map(c => c.value).join(''));
@@ -43,6 +43,17 @@ const withMetrics = (columns, value) => plain(renderStatusline(state, data, colu
 assert.match(withMetrics(150, 'cache, speed,ttft')[0], /Cache 94%.*tok\/s.*TTFT/);
 assert.throws(() => metricOrder('cache,cache'), /CODEX_HUD_METRICS/);
 assert.throws(() => metricOrder('latency'), /CODEX_HUD_METRICS/);
+const colors = footerColors('ctx=#71DDFF, 5h=#84EECC, 7d=#ABCDEF');
+assert.equal(colorSettings(colors), 'ctx=#71DDFF,5h=#84EECC,7d=#ABCDEF');
+for (const bad of ['ctx=red', 'ctx=#71DDFF,ctx=#000000', 'danger=#FF0000', 'ctx=#0000000', 'ctx=#000000\x1b[30m']) {
+  assert.throws(() => footerColors(bad), /CODEX_HUD_COLORS/);
+}
+const tint = (snapshot, highContrast = false) =>
+  renderStatusline(snapshot, data, 110, { ascii: false, color: true, colors, highContrast })[1];
+assert.equal(tint(state).find(c => c.value === '38%').color, colors.ctx);
+assert.equal(tint(state).find(c => c.value === '64%').color, colors['5h']);
+assert.equal(tint(state).find(c => c.value === '42%').color, colors['7d']);
+assert.notEqual(tint(state, true).find(c => c.value === '38%').color, colors.ctx);
 for (let width = 1; width <= 160; width++) {
   assert.doesNotMatch(withMetrics(width, 'none').join(''), /tok\/s|TTFT|Cache/);
   const chosen = withMetrics(width, 'ttft,cache');
@@ -107,8 +118,22 @@ for (const cols of [48, 60, 89, 90, 114, 120, 139]) {
   assert.match(chinese[1], /CTX 已用 .*38% .*5h 剩余 .*64% .*7d 剩余 .*42%/);
   for (const text of [english, chinese]) assert.doesNotMatch(text.join(' '), privateGlyph);
 }
-assert.match(plain(renderStatusline(state, data, 32))[1], /CTX 38% used\s+left 5h 64% 7d 42%/);
-assert.match(plain(renderStatusline(state, data, 32, zh))[1], /CTX 已用 38%\s+剩余 5h 64% 7d 42%/);
+for (const cols of [28, 31, 32]) {
+  assert.equal(plain(renderStatusline(state, data, cols))[1], 'CTX 38% │ left 5h 64% 7d 42%');
+  assert.equal(plain(renderStatusline(state, data, cols, zh))[1], 'CTX 38% │ 剩余 5h 64% 7d 42%');
+}
+for (const cols of [33, 35, 36, 39]) {
+  assert.equal(plain(renderStatusline(state, data, cols))[1], 'CTX 38% used │ left 5h 64% 7d 42%');
+  assert.equal(plain(renderStatusline(state, data, cols, zh))[1], 'CTX 已用 38% │ 剩余 5h 64% 7d 42%');
+}
+assert.match(plain(renderStatusline(state, data, 38, zh, 14))[0], /7d 42%.*工作中/);
+assert.match(plain(renderStatusline(state, data, 48, undefined, 14))[0], /7d 42%.*GPT-6.2.*Working/);
+for (let cols = 62; cols <= 130; cols++) {
+  const [row] = plain(renderStatusline(state, data, cols, { color: true, ascii: false, highContrast: true }, 14));
+  assert.equal(row.match(/▮+▯+/g)?.length, 3, row);
+  assert.ok(nativeUsageRow(row));
+  assert.ok(visualLength(row) <= cols);
+}
 for (let cols = 26; cols < 32; cols++) {
   assert.match(plain(renderStatusline(state, data, cols))[1], /CTX .*38%.*left 5h 64% 7d 42%/);
   assert.match(plain(renderStatusline(state, data, cols, zh))[1], /CTX .*38%.*剩余 5h 64% 7d 42%/);
@@ -122,6 +147,7 @@ for (const style of [{ ascii: true, color: true }, { ascii: false, color: false 
 assert.doesNotMatch(plain(renderStatusline(state, data, 106, { color: false, ascii: false })).join(' '), /[^\x20-\x7e]/);
 const exhausted = structuredClone(state);
 exhausted.account.rate_limits[0].secondary_limit.used_percent = 100;
+assert.notEqual(tint(exhausted).find(c => c.value === '0%').color, colors['7d'], 'danger always wins');
 for (const cols of [8, 16, 20, 24, 44, 80, 117]) {
   const text = plain(renderStatusline(exhausted, data, cols))[1];
   assert.match(text, /7d .*?0%/, cols + ' cols: ' + text);
@@ -170,6 +196,11 @@ for (const light of [true, false]) {
   }
   const high = renderStatusline(state, progressing, 128, { ...style, highContrast: true });
   assert.equal(high[1][0].color, undefined, 'use terminal foreground for metadata');
+  const track = high[1].find(cell => cell.value.includes('▯'));
+  const ink = luminance(track.color);
+  const surface = luminance(light ? '#ffffff' : '#0d1117');
+  assert.ok((Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05) >= 4.5,
+    'high contrast must also cover empty meter segments');
 }
 const idle = structuredClone(state);
 idle.thread.agent.state = 'ready';
@@ -192,6 +223,22 @@ for (const [snapshot, status] of [[state, 'Working'], [idle, 'Ready']]) {
     assert.match(lines.join(' '), /Binding/);
     assert.match(plain(renderStatusline(snapshot, pending, columns, zh)).join(' '), /绑定中/);
   }
+}
+for (const agent of ['working', 'ready']) {
+  const narrow = structuredClone(state);
+  narrow.thread.agent.state = agent;
+  narrow.thread.usage.context.used_percentage = 8;
+  narrow.account.rate_limits[0].primary_limit.used_percent = 97;
+  narrow.account.rate_limits[0].secondary_limit.used_percent = 91;
+  const flags = ['Working', 'Ready', 'GPT-6.2', 'Multi-pane', '▮'];
+  const seen = new Set();
+  for (let width = 20; width <= 128; width++) {
+    const [row] = plain(renderStatusline(narrow, { now: data.now, bindingStatus: 'ambiguous' }, width, undefined, 14));
+    for (const flag of seen) assert.ok(row.includes(flag), width + ': ' + flag + ' disappeared');
+    for (const flag of flags) if (row.includes(flag)) seen.add(flag);
+    if (!seen.has('Multi-pane')) assert.doesNotMatch(row, /Working|Ready/);
+  }
+  assert.deepEqual([...seen].sort(), ['GPT-6.2', 'Multi-pane', agent === 'working' ? 'Working' : 'Ready', '▮'].sort());
 }
 const solo = { now: data.now, startedAt: data.now - 8000, plan: { done: 1, total: 3 } };
 assert.match(plain(renderStatusline(state, solo, 80))[2], /Plan 1\/3/);
@@ -229,6 +276,16 @@ try {
   foreground.publish(state, { ...data, tps: 99 });
   foreground.publish(idle, data);
   assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(idle, data), 'state changes are immediate');
+  foreground.publish(state, data, undefined, false);
+  const hidden = statSync(file, { bigint: true }).ctimeNs;
+  foreground.publish(state, { ...data, tps: 77 }, undefined, false);
+  await pause(340);
+  assert.equal(statSync(file, { bigint: true }).ctimeNs, hidden, 'closed panels coalesce background writes');
+  foreground.publish(state, { ...data, tps: 80 }, undefined, true);
+  assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, { ...data, tps: 80 }), 'opening a panel flushes the latest frame');
+  foreground.publish(state, { ...data, tps: 81 }, undefined, false);
+  await pause(1350);
+  assert.deepEqual(JSON.parse(readFileSync(file)), detailLines(state, { ...data, tps: 81 }), 'a closed panel still delivers the trailing frame');
   background.publish(other, data);
   assert.deepEqual(readdirSync(dir).sort(), [name(other), separate].sort());
   foreground.publish(state, data);

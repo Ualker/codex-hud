@@ -5,7 +5,7 @@ import {
   deriveAgentActivity,
   isRunningVisible,
   reduceAgentLifecycleRecord,
-} from '../../dist/collectors/agent-activity.js';
+} from '../../dist/collectors/agent-lifecycle.js';
 import {
   taskComplete,
   taskStarted,

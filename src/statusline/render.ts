@@ -3,7 +3,7 @@ import { terminalStyle, truncate, usagePressure, visualLength, type TerminalStyl
 import { isChinese } from '../render/locale.js';
 import { formatCompoundDuration } from '../utils/format-age.js';
 import { footerSymbols, metrics as defaultMetrics } from '../utils/terminal-style.js';
-import { contextLabel, unknownPercent, usedLabel } from './format.js';
+import { bindingLabels, contextLabel, linkingBadge, unknownPercent, usedLabel } from './format.js';
 import { label, measurements, statusName, validCount, type Reading, type Snapshot } from './snapshot.js';
 
 const ribbon = { ink: '#111522', model: '#C6ACFF', project: '#8BC9FF', branch: '#64E4E0',
@@ -20,9 +20,13 @@ const width = (line: Line) => line.reduce((n, c) => n + visualLength(c.value), 0
 
 function appearance(style: TerminalStyle) {
   const palette = style.light ? light : dark;
+  const custom = style.color && !style.highContrast ? style.colors : undefined;
   const ascii = style.ascii || !style.color;
   const nerd = !ascii && style.nerd === true;
-  return { ...palette, color: style.color, ascii, nerd, symbols: footerSymbols(ascii, nerd),
+  return { ...palette, color: style.color, ascii, nerd, symbols: footerSymbols(ascii, nerd, style.highContrast),
+    accent: custom?.accent ?? palette.accent, ctx: custom?.ctx ?? palette.ctx,
+    short: custom?.['5h'] ?? palette.short, week: custom?.['7d'] ?? palette.week,
+    track: style.highContrast ? palette.muted : palette.track,
     muted: style.highContrast ? undefined : palette.muted, zh: style.chinese ?? isChinese };
 }
 type Style = ReturnType<typeof appearance>;
@@ -56,7 +60,7 @@ function identity({ thread }: Snapshot, data: Reading, columns: number, style: S
     mark = '';
     const compact = short + level;
     const budget = room - visualLength(level);
-    const choice = [full + suffix, full, compact].find(v => visualLength(v) <= room) ??
+    const choice = [full + suffix, full, compact, short].find(v => visualLength(v) <= room) ??
       (budget >= 8 ? fit(short, budget) + level : undefined);
     if (!choice) {
       const space = columns - visualLength(status) - 1;
@@ -125,7 +129,22 @@ function tokenCount(breakdown: Metrics['contextBreakdown']): string {
   return '  ' + format(a) + '/' + format(b);
 }
 
-function usage({ contextBreakdown, percent, quotas }: Metrics, columns: number, style: Style): Line {
+function meter(line: Line, style: Style, pct: number, size: number, color?: string) {
+  if (!size) return;
+  const n = pct === 0 ? 0 : pct === 100 ? size : Math.max(1, Math.min(size - 1, Math.round(pct * size / 100)));
+  if (n) line.push(cell(style.symbols.full.repeat(n), color));
+  if (n < size) line.push(cell(style.symbols.empty.repeat(size - n), style.track));
+  line.push(cell(' '));
+}
+
+export function sampleMeter(terminal: TerminalStyle) {
+  const style = appearance(terminal);
+  const cells: Line = [];
+  meter(cells, style, 50, 10, style.ctx);
+  return cells;
+}
+
+function usage({ contextBreakdown, percent, quotas }: Metrics, columns: number, style: Style, short = false): Line {
   const { ascii, muted, zh } = style;
   function pressureColor(used: number, base: string) {
     const level = usagePressure(used);
@@ -139,22 +158,10 @@ function usage({ contextBreakdown, percent, quotas }: Metrics, columns: number, 
     color: pressureColor(100 - q.left, q.name === '5h' ? style.short : style.week),
   }));
   const line: Line = [];
-  function meter(pct: number, size: number, color?: string) {
-    if (!size) return;
-    const n = pct === 0 ? 0 : pct === 100 ? size : Math.max(1, Math.min(size - 1, Math.round(pct * size / 100)));
-    if (n) line.push(cell(style.symbols.full.repeat(n), color));
-    if (n < size) line.push(cell(style.symbols.empty.repeat(size - n), style.track));
-    line.push(cell(' '));
-  }
-
   // Prefer the meaning of each percentage to a longer meter. In compact
   // splits the two allowances share one "left" label.
   const base = contextLabel.length + ctxValue.length + windows.reduce((sum, q) => sum + q.name.length + 2 + q.value.length, 0);
   if (base <= columns) {
-    const explainCtx = percent != null && base + (windows.length ? 10 : 5) <= columns;
-    const spare = columns - base - (explainCtx ? 5 : 0);
-    const full = spare >= windows.length * 5;
-    const separated = full && spare >= windows.length * 7;
     const divider = ' ' + style.symbols.pipe + ' ';
 
     // Allow for 100%, reset clocks like 2h15m, and 999.9k/999.9k. A tick
@@ -162,20 +169,32 @@ function usage({ contextBreakdown, percent, quotas }: Metrics, columns: number, 
     const available = columns - (percent == null ? 5 : 13) - windows.length * 15;
     const resets = windows.reduce((sum, q) => sum + (q.reset ? Math.max(7, q.reset.length) : 0), 0);
     const tokens = count ? Math.max(15, count.length) : 0;
-    const [bar, quotaBar, reset, counts] = meterLayouts.find(([ctx, quota, clock, pair]) => {
+    // A single row has to share space with the model and status. Use
+    // three short meters and one shared allowance label before expanding.
+    const mini = short && percent != null && windows.length > 0 &&
+      columns >= 8 + windows.length * 8 + 7 + 4 + windows.length * 3 && available < 5 + windows.length * 4;
+    const [bar, quotaBar, reset, counts] = mini ? [3, 2, 0, 0] : meterLayouts.find(([ctx, quota, clock, pair]) => {
       const bars = (percent == null ? 0 : ctx + 1) + (quota ? windows.length * (quota + 1) : 0);
       return bars + clock * resets + pair * tokens <= available;
     }) ?? [0, 0, 0, 0];
+    const spare = columns - base - (mini ? 4 + windows.length * 3 : 0);
+    const explainCtx = percent != null && spare >= (windows.length ? 12 : 5);
+    const extra = spare - (explainCtx ? 5 : 0);
+    const full = !mini && extra >= windows.length * 7;
+    const separated = full || extra >= 2 * windows.length && extra < 5;
     line.push(cell(explainCtx && zh ? usedLabel : contextLabel, muted));
-    if (percent != null) meter(percent, bar, ctxColor);
+    if (percent != null) meter(line, style, percent, bar, ctxColor);
     line.push(cell(ctxValue, ctxColor, percent != null));
     if (explainCtx && !zh) line.push(cell(' used', muted));
     if (counts && count) line.push(cell(count, muted));
-    if (!full && spare >= 5) line.push(cell((spare >= 7 ? divider : ' '.repeat(spare - 4)) + (zh ? '剩余' : 'left'), muted));
+    if (!full && extra >= 5) {
+      const gap = extra >= 7 ? divider : ' ';
+      line.push(cell(gap + (zh ? '剩余' : 'left'), muted));
+    }
     for (const q of windows) {
       const note = full ? (zh ? ' 剩余' : ' left') : '';
       line.push(cell(separated ? divider : ' ', muted), cell(q.name + note + ' ', muted));
-      meter(q.left, quotaBar, q.color);
+      meter(line, style, q.left, quotaBar, q.color);
       line.push(cell(q.value, q.color, true));
       if (reset && q.reset) line.push(cell(q.reset, muted));
     }
@@ -212,6 +231,22 @@ class Row {
   }
 }
 
+// The shared provider receives a thread ID, no terminal. Put the live
+// percentages on the one row that survives even in a 14-line terminal.
+// Keep it on one row: a second row adds an ellipsis in Codex's short mode.
+export function renderUnrouted(snapshot: Snapshot, now: number, expired: boolean): Line[] {
+  const style = appearance({ ascii: true, color: false, chinese: false });
+  const row = new Row(usage(measurements(snapshot, now), 32 - linkingBadge.length - 1, style), 56);
+  row.append([cell(linkingBadge)], 'left', 1);
+  if (expired) row.append([cell('codex-hud --doctor')]);
+  else {
+    const { model } = snapshot.thread;
+    const name = (label(model.display_name) || label(model.id)).replace(/[^ -~]/g, '').trim() || 'Codex';
+    row.append([cell(truncate(name, row.room - 2, '.'))]);
+  }
+  return [row.cells.map(({ value }) => ({ value }))];
+}
+
 export function renderStatusline(snapshot: Snapshot, data: Reading, columns: number,
   terminal: TerminalStyle = terminalStyle, height = Infinity): Line[] {
   const style = appearance(terminal);
@@ -220,9 +255,7 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
   const metrics = measurements(snapshot, data.now);
   const { thread } = snapshot;
   const busy = thread.agent.state !== 'ready' || !!data.agents?.length;
-  const pending = data.bindingStatus === 'ambiguous' ? (zh ? '多窗口' : 'Multi-pane')
-    : data.bindingStatus === 'unavailable' ? (zh ? '未连接' : 'Unlinked')
-    : data.bindingStatus === 'pending' ? (zh ? '绑定中' : 'Binding') : '';
+  const pending = data.bindingStatus ? bindingLabels[data.bindingStatus][zh ? 1 : 0] : '';
   function finish(...lines: Line[]) {
     return style.color ? lines : lines.map(line => line.map(({ value }) => ({ value })));
   }
@@ -233,10 +266,21 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
     // Leave room for the model and state only after all three percentages.
     const badge = pending ? visualLength(pending) + 2 : 0;
     const room = available - badge;
-    const budget = room >= 64 ? room - 32 : Math.max(24, room);
-    const row = new Row(usage(metrics, Math.min(available, budget), style), available);
-    if (pending) row.append([cell(pending, style.accent)]);
-    if (row.room >= 14) row.append(identity(snapshot, data, row.room - 2, style), 'right');
+    // First the percentages, then the state and a short model. Grow the
+    // meters before expanding the ribbon. No all-or-nothing width cutoff.
+    const reserved = Math.min(28, Math.max(17, room - 60));
+    const budget = Math.min(available, Math.max(24, Math.min(room, Math.max(28, room - reserved))));
+    const row = new Row(usage(metrics, budget, style, true), available);
+    if (available < 24) return finish(row.cells);
+    // Never let a shorter, reassuring "Ready" displace a health warning.
+    if (pending && !row.append([cell(pending, style.accent)], 'left', row.room === badge - 1 ? 1 : 2)) {
+      return finish(row.cells);
+    }
+    if (row.room >= visualLength(statusName(thread.agent.state, zh)) + 2) {
+      const space = metrics.quotas.length === 2 && metrics.percent != null && budget < 60
+        ? Math.min(reserved, row.room) : row.room;
+      row.append(identity(snapshot, data, space - 2, style), 'right');
+    }
     return finish(row.cells);
   }
 
@@ -305,7 +349,9 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
     if (validCount(out)) third.append([cell(zh ? '累计输出 ' : 'Total out ', muted), cell(String(out))]);
     if (!third.cells.length) third.append([cell(truncate(statusName('ready', zh), available, ascii ? '.' : '…'), muted)]);
   } else if (pending) {
-    second.append([cell(pending, style.accent)], 'right', 1);
+    // A compact row may still be missing a whole quota. Don't fill its
+    // future space with a badge that would disappear as the split grows.
+    if (available >= 8 + 8 * metrics.quotas.length) second.append([cell(pending, style.accent)], 'right', 1);
   } else if (permission && (available >= 60 || metrics.percent == null)) second.append([cell(permission, muted)]);
   const last = expanded ? third : second;
   const keys = pending ? '' : data.keys ?? 'S';

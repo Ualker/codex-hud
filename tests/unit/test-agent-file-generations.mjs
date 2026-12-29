@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { AgentActivityCollector, deriveAgentActivity } from '../../dist/collectors/agent-activity.js';
+import { AgentActivityCollector } from '../../dist/collectors/agent-activity.js';
+import { deriveAgentActivity } from '../../dist/collectors/agent-lifecycle.js';
 import { makeAgentTestRoot, cleanupAgentTestRoot, canonicalSessionMeta, taskStarted, taskComplete,
   legacyAgentStart, rolloutSessionFile } from '../helpers/agent-rollout-fixture.mjs';
 import path from 'node:path';

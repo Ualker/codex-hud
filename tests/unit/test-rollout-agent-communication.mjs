@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { RolloutParser } from '../../dist/collectors/rollout.js';
 import { normalizeRolloutRecord, KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES } from '../../dist/protocol/rollout-record.js';
-import { normalizeAgentSpawnSeed } from '../../dist/collectors/agent-activity.js';
+import { normalizeAgentSpawnSeed } from '../../dist/collectors/agent-lifecycle.js';
 for (const line of fs.readFileSync(new URL('../fixtures/protocol/0.157.1-communication.jsonl',import.meta.url),'utf8').trim().split('\n')) {
   const record=normalizeRolloutRecord(JSON.parse(line));
   assert.ok(record);assert.ok(KNOWN_TOP_LEVEL_TYPES.has(record.type));

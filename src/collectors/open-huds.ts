@@ -18,6 +18,8 @@ import { execFile } from 'child_process';
 import { startProbe } from '../utils/probe-latency.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { exactSession, publisherPane } from '../utils/tmux-server.js';
+import { publisherId, writeSessionOptions } from '../observer/publication.js';
+import { sameSession } from '../utils/diagnostics-contract.js';
 import { getProcessStartTimesMs } from './process-start-times.js';
 import { isProcessAlive } from './codex-liveness.js';
 
@@ -52,6 +54,7 @@ const BOUND_OPTION = '@codex_hud_bound';
 
 interface BoundPayload {
   namespace: string;
+  tmuxSid?: string;
   label?: string;
   tmuxSession: string;
   sessionId: string | null;
@@ -154,7 +157,7 @@ interface OwnerIdentity {
   ownerPid?: number;
   ownerStartedAt?: number;
 }
-type DecodedBinding = OpenHudBinding & OwnerIdentity & { namespace?: string };
+type DecodedBinding = OpenHudBinding & OwnerIdentity & { namespace?: string; tmuxSid?: string };
 
 async function liveOwners(
   bindings: readonly OwnerIdentity[], { keepUnverified = false } = {}
@@ -207,6 +210,7 @@ export async function publishHudBinding(
   const payload: BoundPayload | null = sessionId || freshPrompt
     ? {
         tmuxSession,
+        tmuxSid: publisherId(),
         namespace: getCodexDataNamespace(),
         sessionId,
         ...(previousSessionId ? { previousSessionId } : {}),
@@ -229,13 +233,17 @@ export async function publishHudBinding(
       // The publisher retries from current state. Never advertise a PID alone.
       if (payload.ownerStartedAt === undefined) return false;
       const value = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
-      if (await tmux(['set-option', '-t', exactSession(tmuxSession), BOUND_OPTION, value]) !== null) {
-        publishedValues.set(tmuxSession, value);
+      const done = startProbe('tmux');
+      const published = await writeSessionOptions(tmuxSession, { [BOUND_OPTION]: value }, TMUX_TIMEOUT_MS)
+        .then(() => true, () => false).finally(done);
+      const key = publisherId() ?? tmuxSession;
+      if (published) {
+        publishedValues.set(key, value);
         return true;
       }
       // The old thread must not stay clickable while the new write retries.
       // Never clear an option another renderer installed in the meantime.
-      if (publishedValues.has(tmuxSession)) await clearPublishedBinding(tmuxSession);
+      if (publishedValues.has(key)) await clearPublishedBinding(tmuxSession);
       return false;
     }
     return clearPublishedBinding(tmuxSession);
@@ -246,11 +254,12 @@ export async function publishHudBinding(
 }
 
 async function clearPublishedBinding(tmuxSession: string): Promise<boolean> {
-  let expected = publishedValues.get(tmuxSession);
+  const key = publisherId() ?? tmuxSession;
+  let expected = publishedValues.get(key);
   if (!expected) {
     // A killed predecessor cannot run its shutdown handler. A fresh,
     // unbound HUD may remove that advertisement, but never a live owner's.
-    const stored = await tmux(['show-option', '-qv', '-t', exactSession(tmuxSession), BOUND_OPTION]);
+    const stored = await tmux(['show-option', '-qv', '-t', exactSession(key), BOUND_OPTION]);
     if (stored === null) return false;
     expected = stored.trim();
     if (!expected) return true;
@@ -258,12 +267,11 @@ async function clearPublishedBinding(tmuxSession: string): Promise<boolean> {
     if (!old?.ownerPid || (old.ownerPid !== process.pid &&
         (await liveOwners([old], { keepUnverified: true })).has(old))) return true;
   }
-  const target = exactSession(tmuxSession).replace(/'/g, "'\\''");
-  const result = await tmux(['if-shell', '-F', '-t', exactSession(tmuxSession),
-    `#{==:#{${BOUND_OPTION}},${expected}}`,
-    `set-option -t '${target}' ${BOUND_OPTION} ''`]);
-  if (result === null) return false;
-  publishedValues.delete(tmuxSession);
+  const done = startProbe('tmux');
+  const cleared = await writeSessionOptions(tmuxSession, { [BOUND_OPTION]: '' }, TMUX_TIMEOUT_MS, [], { [BOUND_OPTION]: expected })
+    .then(() => true, () => false).finally(done);
+  if (!cleared) return false;
+  publishedValues.delete(key);
   return true;
 }
 
@@ -277,6 +285,7 @@ function decodeBinding(encoded: string): DecodedBinding | null {
     }
     const {
       tmuxSession,
+      tmuxSid,
       sessionId,
       previousSessionId,
       rolloutPath,
@@ -295,11 +304,12 @@ function decodeBinding(encoded: string): DecodedBinding | null {
       !(typeof sessionId === 'string' || (sessionId === null && freshPrompt === true))) {
       return null;
     }
-    if (!tmuxSession || sessionId === '') {
+    if (!tmuxSession || sessionId === '' || (tmuxSid !== undefined && (typeof tmuxSid !== 'string' || !/^\$\d+$/.test(tmuxSid)))) {
       return null;
     }
     return {
       tmuxSession,
+      tmuxSid,
       sessionId,
       ...(typeof previousSessionId === 'string' && previousSessionId ? { previousSessionId } : {}),
       ...(typeof namespace === 'string' ? { namespace } : {}),
@@ -333,7 +343,7 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
   // A retained session option is not evidence that the owning HUD still
   // runs. Query identity and pane liveness in the same tmux snapshot.
   // Use tab delimiters so tmux session names containing spaces survive parsing.
-  const stdout = await tmux(['list-panes', '-a', '-F', `#{session_name}\t#{pane_id}\t#{pane_dead}\t${publisherPane}\t#{${BOUND_OPTION}}`]);
+  const stdout = await tmux(['list-panes', '-a', '-F', `#{session_name}\t#{pane_id}\t#{pane_dead}\t${publisherPane}\t#{${BOUND_OPTION}}\t#{session_id}`]);
   if (stdout === null) {
     if (options.strict) throw new Error('Unable to refresh open HUD panes');
     return [];
@@ -350,10 +360,11 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
     let paneDead: string;
     let hudPane: string;
     let encoded: string;
+    let sid: string | undefined;
     if (line.includes('\t')) {
       const parts = line.split('\t');
-      if (parts.length !== 5) continue;
-      [sessionName, paneId, paneDead, hudPane, encoded] = parts;
+      if (parts.length !== 5 && parts.length !== 6) continue;
+      [sessionName, paneId, paneDead, hudPane, encoded, sid] = parts;
       if (!/^%\d+$/.test(paneId) || !/^[01]$/.test(paneDead) || !/^%\d+$/.test(hudPane) || !/^\S+$/.test(encoded)) continue;
     } else {
       const match = /^(.+?) (%\d+) ([01]) (%\d+) (\S+)$/.exec(line);
@@ -369,15 +380,15 @@ export async function listOpenHudBindings(options: { strict?: boolean; namespace
     if (!decoded || decoded.namespace !== expectedNamespace) {
       continue;
     }
-    if (decoded.tmuxSession !== sessionName) continue;
-    candidates.push({ ...decoded, tmuxPane: paneId });
+    if (!sameSession(decoded, sessionName, sid)) continue;
+    candidates.push({ ...decoded, tmuxSession: sessionName, tmuxPane: paneId });
   }
   const owners = await liveOwners(candidates);
   for (const decoded of candidates) {
     // Older publishers without ownership metadata remain readable during a
     // rolling upgrade. New payloads must match a live process incarnation.
     if (decoded.ownerPid && !owners.has(decoded)) continue;
-    const { namespace: _namespace, ownerPid: _pid, ownerStartedAt: _started, ...binding } = decoded;
+    const { namespace: _namespace, ownerPid: _pid, ownerStartedAt: _started, tmuxSid: _sid, ...binding } = decoded;
     bindings.push(binding);
   }
   return bindings;

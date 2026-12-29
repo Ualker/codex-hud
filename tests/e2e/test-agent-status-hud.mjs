@@ -1,3 +1,4 @@
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -838,7 +839,7 @@ async function main() {
       await stopHud(processState);
       stoppedProcesses++;
     }
-    try { privateTmux(['kill-server']); } catch { /* Already exited. */ }
+    await stopTmux(socketDir);
     fs.rmSync(socketDir, { recursive: true, force: true });
     cleanupAgentTestRoot(testRoot);
     assert.equal(fs.existsSync(testRoot), false, 'Test-owned temp root must be removed');

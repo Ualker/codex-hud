@@ -1,3 +1,4 @@
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -171,9 +172,9 @@ try {
   fs.copyFileSync(path.join(repo, 'dist/doctor.js'), doctor);
   fs.unlinkSync(path.join(checkout, 'dist/utils/strict-doctor.js'));
   strict(['doctor-unavailable']);
-  console.log('test-doctor-strict: PASS');
 } finally {
-  spawnSync('tmux', ['-L', 'sibling', 'kill-server'], opts);
-  spawnSync('tmux', ['kill-server'], opts);
+  await stopTmux(env.TMUX_TMPDIR, 'sibling');
+  await stopTmux(env.TMUX_TMPDIR);
   fs.rmSync(root, { recursive: true, force: true });
 }
+console.log('test-doctor-strict: PASS');

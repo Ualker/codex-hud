@@ -3,9 +3,8 @@ import { renderHud } from '../../dist/render/header.js';
 import { fitLinesToViewport } from '../../dist/render/index.js';
 import { stripAnsi, visualLength } from '../../dist/render/colors.js';
 import { rateLimitAlertKind } from '../../dist/collectors/rate-limit-windows.js';
-import {
-  renderToolsLine, renderTurnActivityLine, setToolDetailsMode, visibleToolActivity,
-} from '../../dist/render/lines/activity-line.js';
+import { renderToolsLine, renderTurnActivityLine, visibleToolActivity } from '../../dist/render/lines/activity-line.js';
+import { setToolDetailsMode } from '../../dist/render/lines/tool-display.js';
 
 const now = Date.now();
 const ago = seconds => new Date(now - seconds * 1000);

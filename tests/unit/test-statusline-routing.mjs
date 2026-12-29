@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parsePanes, routeForFrame, routesForPanes } from '../../dist/statusline/panes.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { FooterViews } from '../../dist/statusline/views.js';
+import { parsePanes, routeForFrame, routeTtlMs, routesForPanes } from '../../dist/statusline/panes.js';
 import { AsyncSnapshotCache } from '../../dist/utils/async-snapshot-cache.js';
 import { Popup } from '../../dist/statusline/details.js';
 import { registration } from '../../dist/statusline/registration.js';
@@ -105,6 +107,38 @@ assert.equal(calls, 2, 'a new thread need not wait for the regular pane poll');
 assert.equal(parsePanes(row('%1', {}, { terminalStyle: { ...lightStyle, nerd: true } }))[0].style.nerd, true);
 assert(registration(process.execPath, true).env_vars.includes('CODEX_HUD_ICONS'));
 assert(!registration(process.execPath, true, '/socket').env_vars.includes('CODEX_HUD_ICONS'));
+
+// An active provider prepares at most one next inventory. An idle frame
+// or an already closed provider must not start a periodic tmux poll.
+{
+  const now = Date.now;
+  let reads = 0, time = now();
+  const map = new AsyncSnapshotCache([], async () => {
+    reads++;
+    return [{ ...mixed, thread: state.thread.id }];
+  }, { now: () => time, ttlMs: 225, staleAfterMs: 3500 });
+  const views = new FooterViews({ routes: map, report: assert.fail, terminalSize: assert.fail });
+  try {
+    Date.now = () => time;
+    await map.refresh();
+    time += routeTtlMs - 50;
+    await views.render({ ...state, thread: { ...state.thread, agent: { state: 'ready' } } });
+    await delay(55);
+    assert.equal(reads, 1, 'idle frame did no extra work');
+    await views.render(state);
+    await views.render(state);
+    await delay(55);
+    assert.equal(reads, 2, 'interleaved activity shares the same read');
+    time += routeTtlMs - 50;
+    await views.render(state);
+    views.close();
+    await delay(55);
+    assert.equal(reads, 2, 'closing cancels a scheduled inventory');
+  } finally {
+    Date.now = now;
+    views.close();
+  }
+}
 
 const dir = mkdtempSync(join(tmpdir(), 'hud-split-'));
 try {

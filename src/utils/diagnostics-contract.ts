@@ -21,9 +21,16 @@ export function observerMatches(runtime: Data, pid: string, supervisor: string):
     /^[1-9]\d*$/.test(pid) && runtime.mainPid === Number(pid);
 }
 
+/** During rolling upgrades old publishers only supply the session name.
+ * A binding with a stable ID must never fall back to a recycled name. */
+export function sameSession(bound: { tmuxSid?: unknown; tmuxSession?: unknown }, session: string, sid?: string) {
+  return bound.tmuxSid === undefined ? bound.tmuxSession === session :
+    !!sid && /^\$\d+$/.test(sid) && bound.tmuxSid === sid;
+}
+
 /** Both a deployment and a just-restarted HUD must own a verified publication. */
 export function bindingIssues(
-  session: { session: string; main: string; namespace: string },
+  session: { session: string; sid?: string; main: string; namespace: string },
   runtime: Data, bound: Data | null
 ): { code: string; message: string }[] {
   const issues: { code: string; message: string }[] = [];
@@ -44,7 +51,7 @@ export function bindingIssues(
     (binding.awaitingSessionId === true || binding.source === 'session-ready');
   const thread = typeof binding.sessionId === 'string' && binding.sessionId.trim();
   if (!thread && !(binding.sessionId === null && ready)) issue('unbound', 'No verified thread or ready prompt.');
-  if (!bound || bound.ownerPid !== runtime.pid || bound.tmuxSession !== session.session ||
+  if (!bound || bound.ownerPid !== runtime.pid || !sameSession(bound, session.session, session.sid) ||
       bound.namespace !== session.namespace || bound.sessionId !== binding.sessionId ||
       (!binding.sessionId && bound.freshPrompt !== true)) {
     issue('binding-owner', 'The published binding does not match this renderer and thread.');

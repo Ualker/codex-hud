@@ -133,6 +133,8 @@ export class OverviewView {
     this.editor = undefined;
   }
 
+  rename(session: string): void { this.viewer = session; }
+
   restore(session: string | undefined, receipts: unknown): void {
     this.viewer = session;
     this.namespace = getCodexDataNamespace();

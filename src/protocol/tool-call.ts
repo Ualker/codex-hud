@@ -1,6 +1,6 @@
 import type { ResponseItemPayload, ToolResult } from '../types.js';
 import { extractCommandHead } from '../utils/command-head.js';
-import { isExecutionTool, runsShellCommand } from '../utils/tool-names.js';
+import { isExecutionTool } from '../utils/tool-names.js';
 import { findJsStringContaining, parseJsLiteral } from '../utils/js-literal.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 

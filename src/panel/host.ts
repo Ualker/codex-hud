@@ -10,13 +10,15 @@ export type StartView = 'overview' | 'current';
 export interface Terminal {
   columns: number;
   rows: number;
+  client?: string;
   write(output: string): void;
 }
 
 interface Events {
-  prepare?(): Promise<void>;
-  footer?(request: unknown): Activity | null | undefined;
-  open(view: StartView, terminal: Terminal): void;
+  privacy?(): { hideTitles: boolean; hideTools: boolean };
+  prepare?(): Promise<void | boolean>;
+  footer?(request: unknown): Activity | 'failed' | null | undefined;
+  open(view: StartView, terminal: Terminal, waiting?: boolean): void;
   input(chunk: string): void;
   resize(): void;
   close(): void;
@@ -87,11 +89,19 @@ export class PanelHost {
       if (first) {
         first = false;
         if (a !== this.pane) return socket.destroy();
+        if (op === 'privacy') {
+          if (b !== process.pid || msg.length !== 5 || typeof c !== 'boolean' ||
+              typeof msg[4] !== 'boolean' || !this.events.privacy) return socket.destroy();
+          const { hideTitles, hideTools } = this.events.privacy();
+          socket.end(c && !hideTitles ? 'titles\n' : msg[4] && !hideTools ? 'tools\n' : 'ok\n');
+          return;
+        }
         if (op === 'footer') {
           if (b !== process.pid || msg.length !== 4) return socket.destroy();
           const activity = this.events.footer?.(c);
-          if (activity === undefined) return socket.destroy();
-          socket.end(JSON.stringify(activity) + '\n');
+          // Refusing an unverified thread conveys no private data. Keep
+          // this distinct from a missing listener or timed-out exchange.
+          socket.end(JSON.stringify(activity === undefined ? 'binding' : activity) + '\n');
           return;
         }
         if (op === 'check' || op === 'reload' || op === 'stop') {
@@ -100,7 +110,11 @@ export class PanelHost {
           socket.end('ok\n', () => { if (op !== 'check') this.events.stop(op === 'reload'); });
           return;
         }
-        if (msg.length !== 4 || (op !== 'overview' && op !== 'current') || !validSize(b, c)) return socket.destroy();
+        if (msg.length === 5) {
+          if (typeof msg[4] !== 'string' || !/^[1-9]\d{0,14}:[1-9]\d{0,14}$/.test(msg[4])) return socket.destroy();
+          terminal.client = msg[4];
+        } else if (msg.length !== 4) return socket.destroy();
+        if ((op !== 'overview' && op !== 'current') || !validSize(b, c)) return socket.destroy();
         if (this.current) {
           // A popup with -E disappears on EOF. Give the second client time
           // to read the notice without acquiring the first client's view.
@@ -117,9 +131,9 @@ export class PanelHost {
         // in order and never open a view for a client that has gone away.
         socket.pause();
         loading = true;
-        void this.events.prepare().then(() => {
+        void this.events.prepare().then(waiting => {
           if (this.current !== socket || socket.destroyed) return;
-          this.events.open(op, terminal);
+          this.events.open(op, terminal, waiting === true);
           loading = false;
           drain();
           socket.resume();

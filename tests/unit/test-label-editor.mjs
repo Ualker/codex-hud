@@ -82,6 +82,25 @@ for (const prefix of ['\x1b[I', '\x1b[A', '\x1b[1;5D']) {
     assert.deepEqual(actions, ['\x14', '\r'], 'a later intentional Enter still works');
   }
 }
+for (const packet of ['rq', 'Rj', 'rRjq', 'rrrq', 'r/查找']) {
+  for (let split = 0; split <= packet.length; split++) {
+    const events = [];
+    let draft;
+    const reader = createHudInput({
+      editor: () => draft,
+      key(key) {
+        if (key === '/') draft = new LineEditor('');
+        else events.push(key);
+      },
+      edited() {},
+    });
+    reader.write(packet.slice(0, split));
+    reader.write(packet.slice(split));
+    reader.flush();
+    assert.equal(events.join(''), packet.split('/')[0]);
+    assert.equal(draft?.value, packet.split('/')[1]);
+  }
+}
 function play(chunks) {
   const events = [];
   let draft;

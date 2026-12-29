@@ -62,12 +62,19 @@ export function createHudInput(handlers: InputHandlers) {
     if (trailingEnter) return;
     // The opener and its first text can share a read. Validate just the
     // command prefix. Once an editor opens it owns the remaining text.
-    const opener = token.search(/[rR/]/);
-    const commands = opener < 0 ? token : token.slice(0, opener + 1);
-    if (!/^[?abcdfghijkmnpqrtuvz/0-5 \r\n\t\u0003\u0014]+$/i.test(commands)) return;
-    for (const key of commands) dispatch(key);
-    const opened = handlers.editor();
-    if (opened && commands.length < token.length) edit(opened, token.slice(commands.length));
+    // r refreshes Inspect but edits a label in Overview. Only consume
+    // the rest as text if dispatch actually created an editor.
+    let start = 0;
+    for (const match of token.matchAll(/[rR/]|$/g)) {
+      const end = match.index + match[0].length;
+      if (end === start) break;
+      const commands = token.slice(start, end);
+      if (!/^[?abcdfghijkmnopqrstuvz/0-5 \r\n\t\u0003\u0014]+$/i.test(commands)) return;
+      for (const key of commands) dispatch(key);
+      const opened = handlers.editor();
+      if (opened && end < token.length) return edit(opened, token.slice(end));
+      start = end;
+    }
   }, text => {
     const editor = handlers.editor();
     if (editor) {

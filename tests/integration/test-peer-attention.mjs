@@ -1,3 +1,4 @@
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -97,8 +98,8 @@ try {
   tmux('send-keys', '-t', hud, 'Escape');
   await waitFor(() => saved().filter === 'all' && saved().mode === 'overview', 'second Esc clears that filter');
   assert.equal(tmux('display-message', '-p', '-t', main, '#{pane_id}'), main);
-  console.log('test-peer-attention: PASS');
 } finally {
-  try { tmux('kill-server'); } catch { /* Already stopped. */ }
-  fs.rmSync(root, { recursive: true, force: true });
+  await stopTmux(env.TMUX_TMPDIR);
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 }
+console.log('test-peer-attention: PASS');

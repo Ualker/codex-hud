@@ -4,11 +4,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
-import {
-  SessionFinder,
-  findActiveRollouts,
-  findRolloutBySessionId,
-} from '../../dist/collectors/session-finder.js';
+import { findRolloutBySessionId, findActiveRollouts } from '../../dist/collectors/rollout-discovery.js';
+import { SessionFinder } from '../../dist/collectors/session-finder.js';
 
 function makeTempCodexHome() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-scan-cache-'));

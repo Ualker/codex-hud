@@ -2,6 +2,7 @@ import { calculateContextUsage, type ContextUsageBreakdown } from '../context-us
 import { quotaRemaining, sanitizeTerminalText } from '../render/colors.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
 import { formatCompoundDuration } from '../utils/format-age.js';
+import type { bindingLabels } from './format.js';
 import type { Activity } from './activity.js';
 
 // Subset of Codex's create-statusline/references/statusline.d.ts (0.180).
@@ -44,7 +45,7 @@ export interface Reading extends Activity {
   branch?: string;
   details?: boolean;
   keys?: string;
-  bindingStatus?: 'pending' | 'ambiguous' | 'unavailable';
+  bindingStatus?: keyof typeof bindingLabels;
   now: number;
 }
 
@@ -85,11 +86,25 @@ export function measurements({ account, thread }: Snapshot, now: number) {
     validCount(total.cache_read_input_tokens) && total.cache_read_input_tokens <= total.total_input_tokens
     ? Math.round(100 * total.cache_read_input_tokens / total.total_input_tokens) : undefined;
 
+  const quotas = quotaSnapshot(account, now).windows.map(({ name, left, resetAt }) => ({
+    name, left, reset: resetAt ? formatCompoundDuration(resetAt - now) : undefined,
+  }));
+  return { used, capacity, percent, contextBreakdown, cache, quotas };
+}
+
+// A single, minimal projection feeds both the display and the observer.
+// Never send account identifiers or the complete MCP snapshot over IPC.
+export interface NativeQuota {
+  pool: 'codex' | 'single' | 'unknown';
+  windows: { name: '5h' | '7d'; left: number; resetAt?: number }[];
+}
+
+export function quotaSnapshot(account: Snapshot['account'], now: number): NativeQuota {
   const pools = account?.rate_limits ?? [];
   // Do not combine a weekly value from one pool with a 5h value from another.
   const pool = pools.find(p => p.limit_id === 'codex') ?? (pools.length === 1 ? pools[0] : undefined);
   const windows = [pool?.primary_limit, pool?.secondary_limit];
-  const quotas = [300, 10080].flatMap(minutes => {
+  const quotas = [300, 10080].flatMap<NativeQuota['windows'][number]>(minutes => {
     const window = windows.find(w => w?.window_minutes === minutes);
     if (!window || !validCount(window.used_percent)) return [];
     const reset = window.resets_at;
@@ -97,10 +112,10 @@ export function measurements({ account, thread }: Snapshot, now: number) {
     return [{
       name: minutes === 300 ? '5h' : '7d',
       left: quotaRemaining(window.used_percent),
-      reset: validCount(reset) ? formatCompoundDuration(reset * 1000 - now) : undefined,
+      resetAt: validCount(reset) ? reset * 1000 : undefined,
     }];
   });
-  return { used, capacity, percent, contextBreakdown, cache, quotas };
+  return { pool: !pool ? 'unknown' : pool.limit_id === 'codex' ? 'codex' : 'single', windows: quotas };
 }
 
 // Some providers publish output tokens only at completion. Include that last

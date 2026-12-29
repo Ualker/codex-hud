@@ -13,7 +13,7 @@ while IFS= read -r name; do
   case "$name" in CMUX_*|CODEX_HUD_*) unset "$name" ;; esac
 done < <(compgen -e)
 cleanup() {
-  tmux kill-server >/dev/null 2>&1 || true
+  "${HUD_TEST_REAL_NODE:-node}" "$ROOT_DIR/tests/helpers/stop-tmux.mjs" "$TMUX_DIR"
   rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT
@@ -63,4 +63,6 @@ done
 tmux detach-client -s "=$hud_session"
 tmux has-session -t "=$hud_session"
 [[ "$(tmux display-message -pt "$hud_session" '#{session_attached}')" == 0 ]]
+trap - EXIT
+cleanup
 echo 'test-wrapper-client-attach-gate: PASS'

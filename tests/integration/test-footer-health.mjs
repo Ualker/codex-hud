@@ -2,17 +2,39 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { until, withNativeWrapper } from '../helpers/native-wrapper-fixture.mjs';
-import { describeFooter, footerIssue } from '../../dist/statusline/health.js';
+import { currentPanel } from '../helpers/panel-lease.mjs';
+import { describeFooter, footerIssue, footerLine } from '../../dist/statusline/health.js';
+import { refreshRequest } from '../../dist/panel/health.js';
 
 const now = Date.now();
 const build = 'a'.repeat(64);
-const current = describeFooter('shared', 'override', 'native', { at: now, build }, build);
+const current = describeFooter('shared', 'override', { visible: 'native' }, { at: now, build }, build);
 assert.equal(current.requestBuild, 'current');
 assert.equal(footerIssue(current), undefined);
 assert.match(footerIssue({ ...current, visible: 'classic' }).message, /\/statusline and your launch options/);
 assert.equal(footerIssue({ ...current, visible: 'failed' }).code, 'footer-failed');
-assert.equal(describeFooter('shared', 'override', 'unknown', { at: 1, build }, build).requestBuild, 'unknown');
-assert.equal(footerIssue(describeFooter('shared', 'override', 'native',
+assert.equal(describeFooter('shared', 'override', { visible: 'unknown' }, { at: 1, build }, build).requestBuild, 'unknown');
+const stale = describeFooter('shared', 'override', { visible: 'native' }, { at: 1, build, phase: 'ready',
+  quota: { pool: 'codex', windows: [{ name: '7d', left: 23 }] } }, build);
+assert.equal(stale.lastSeenBuild, 'current');
+assert.equal(stale.requestFresh, false);
+assert.equal(stale.phase, undefined);
+assert.equal(stale.quota, undefined);
+assert.equal(footerIssue(stale), undefined);
+const previous = { at: now, build, phase: 'ready', quota: { pool: 'codex', windows: [{ name: '7d', left: 23 }] } };
+const switching = describeFooter('shared', 'override', { visible: 'native', transitioning: true }, previous, build);
+const initializing = describeFooter('shared', 'override', { visible: 'unknown', transitioning: true }, previous, build);
+refreshRequest({ result: { footer: initializing }, build }, previous);
+assert.equal(initializing.visible, 'unknown');
+assert.equal(initializing.quota, undefined);
+assert.equal(initializing.requestFresh, false);
+refreshRequest({ result: { footer: switching }, build }, previous);
+assert.equal(switching.visible, 'native');
+assert.equal(switching.phase, undefined);
+assert.equal(switching.quota, undefined);
+assert.equal(switching.requestFresh, false);
+assert.match(footerLine('%1', switching), /binding pending/);
+assert.equal(footerIssue(describeFooter('shared', 'override', { visible: 'native' },
   { at: now, build: 'b'.repeat(64) }, build)).code, 'footer-outdated');
 
 await withNativeWrapper(async ({ root, launch, tmux, control, env }) => {
@@ -60,7 +82,20 @@ setInterval(() => {
     assert.match(control(['--list']), new RegExp('footer ' + expected));
     assert.equal(tmux('display-message', '-pt', a.main, '#{status-right}'), personal);
     a.assertIntact();
+    return report.panes[0].footer;
   };
+  // A new transcript can appear before the first provider request. Open
+  // Current while Codex itself is still painting its initialization line.
+  const pending = await check(['  Initializing status line…'], 'unknown');
+  assert.equal(pending.transitioning, true);
+  const channel = tmux('display-message', '-pt', a.main, '#{@codex_hud_channel}');
+  const panel = await currentPanel(channel, a.main, until);
+  try {
+    await panel.see(/Syncing session/);
+    panel.key('ir');
+    await panel.see(/Syncing session\s+[1-9]\d*s/);
+    assert.doesNotMatch(panel.transcript(), /\[Current\]|Title:|CTX /);
+  } finally { panel.close(); }
   await check(['  GPT · Ready SECRET'], 'classic', 'footer-default');
   await check(['  ✦ GPT Ready', '  CTX 已用 ▮▮▮ 23%'], 'native');
   await check(['  Status line unavailable · /statusline'], 'failed', 'footer-failed');

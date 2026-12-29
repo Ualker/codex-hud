@@ -14,7 +14,7 @@ CAPABILITY_VALUE="capability-fixture-do-not-log"
 PASSWORD_VALUE="password-fixture-do-not-log"
 
 cleanup() {
-  env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux kill-server >/dev/null 2>&1 || true
+  "${HUD_TEST_REAL_NODE:-node}" "$ROOT_DIR/tests/helpers/stop-tmux.mjs" "$TMUX_DIR"
   rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT
@@ -185,4 +185,6 @@ if [[ "$inherited_optouts" != "1|1" ]]; then
   exit 1
 fi
 
+trap - EXIT
+cleanup
 echo "test-wrapper-cmux-capability-delivery: PASS"

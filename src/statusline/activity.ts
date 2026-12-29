@@ -4,8 +4,9 @@ import {
 import { RolloutIdentityError, RolloutParser, type RolloutParseResult } from '../collectors/rollout.js';
 import type { AgentActivity } from '../types.js';
 import { sanitizeDisplayText } from '../utils/display-text.js';
-import { findDisplayedRollout, getSessionsDir, type SessionFile } from '../collectors/session-finder.js';
-import { scopedRolloutPath } from '../collectors/rollout-discovery.js';
+import { getSessionsDir } from '../utils/codex-path.js';
+import { findDisplayedRollout } from '../collectors/session-finder.js';
+import { scopedRolloutPath, type SessionFile } from '../collectors/rollout-discovery.js';
 import { createParseQueue } from '../utils/parse-queue.js';
 import { isWorkingPhase } from '../utils/detector-phases.js';
 import { validThreadId } from './snapshot.js';

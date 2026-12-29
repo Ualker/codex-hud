@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RolloutParser } from '../../dist/collectors/rollout.js';
-import { peekRolloutMetadata } from '../../dist/collectors/session-finder.js';
+import { peekRolloutMetadata } from '../../dist/collectors/rollout-discovery.js';
 import { buildContextUsage } from '../../dist/context-usage.js';
 import { normalizeRolloutRecord } from '../../dist/protocol/rollout-record.js';
 import { freezeFileRevision } from '../helpers/frozen-file-revision.mjs';

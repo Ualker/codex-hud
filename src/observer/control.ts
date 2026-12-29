@@ -6,13 +6,13 @@ import { realpathSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildState, currentBuildId } from '../../scripts/build-identity.mjs';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { effectiveIcons, metricOrder, stableHeight } from '../utils/terminal-style.js';
+import { effectiveIcons, footerColors, metricOrder, stableHeight } from '../utils/terminal-style.js';
 import { isHudBindingOwnerAlive } from '../collectors/open-huds.js';
-import { bindingIssues, observerMatches, recentDiagnostic } from '../utils/diagnostics-contract.js';
+import { bindingIssues, observerMatches, recentDiagnostic, sameSession } from '../utils/diagnostics-contract.js';
 import { exactSession, guard } from '../utils/tmux-server.js';
 import { decodeOption } from '../utils/strict-doctor.js';
-import { control } from '../panel/endpoint.js';
-import { inspectFooter } from '../statusline/health.js';
+import { checkPrivacy, control } from '../panel/endpoint.js';
+import { footerStatus, inspectFooter } from '../statusline/health.js';
 import { decodeSettings, root, settings, settingsId, tmux } from './settings.js';
 
 const [action, name, preview, outdated, allDirs] = process.argv.slice(2);
@@ -41,7 +41,9 @@ function targetRows() {
 }
 
 function inspect(rows = targetRows()) {
-  const host = rows.map(parse).find(p => p?.session === name);
+  const host = rows.map(parse).find(p => action === 'init'
+    ? p?.sid === name && p.main === preview
+    : p?.session === name);
   if (!host) throw new Error('No registered single-pane observer. Resume the conversation in a new managed session.');
   return host;
 }
@@ -54,7 +56,7 @@ function requireOwner(host: Target) {
   if (!host.live || !host.runtime) throw new Error('No fresh observer diagnostics. Check codex-hud --doctor.');
   const build = host.runtime.build as { root?: string } | undefined;
   if (!build?.root || realpathSync(build.root) !== root) throw new Error('Observer checkout mismatch');
-  if (host.bound && (host.bound.ownerPid !== host.owner || host.bound.tmuxSession !== name ||
+  if (host.bound && (host.bound.ownerPid !== host.owner || !sameSession(host.bound, host.session, host.sid) ||
       host.bound.namespace !== host.namespace)) throw new Error('Stale HUD binding');
   return host.runtime;
 }
@@ -69,6 +71,7 @@ async function validate(encoded: string, namespace: string) {
   effectiveIcons(env);
   stableHeight(env.CODEX_HUD_FOOTER_HEIGHT);
   metricOrder(env.CODEX_HUD_METRICS);
+  footerColors(env.CODEX_HUD_COLORS);
   if (env.CODEX_HUD_LANG && !['en', 'zh'].includes(env.CODEX_HUD_LANG)) throw new Error('CODEX_HUD_LANG must be en or zh');
   if (env.CODEX_HUD_HIDE_TITLES && !['0', '1'].includes(env.CODEX_HUD_HIDE_TITLES)) {
     throw new Error('CODEX_HUD_HIDE_TITLES must be 0 or 1');
@@ -243,8 +246,8 @@ async function run() {
             status = build === 'outdated' ? 'observer outdated (codex-hud --reload)' : 'observer ' + build;
             if (host.dir === root && host.namespace === getCodexDataNamespace() &&
                 (host.provider === 'shared' || host.provider === 'embedded')) {
-              const visible = await inspectFooter(pane, Number(pid), Number(parts[fields]), host.channel);
-              status += ' · footer ' + visible;
+              const observation = await inspectFooter(pane, Number(pid), Number(parts[fields]), host.channel);
+              status += ' · ' + footerStatus(observation);
             }
           } catch { /* Stale marker, failed restart or owner stopped. */ }
         }
@@ -277,16 +280,25 @@ async function run() {
     }
     return reload(host, currentBuildId(root));
   }
-  const runtime = requireOwner(host);
+  requireOwner(host);
   if (action === 'guard') {
     await control(host.channel, 'check', host.main, host.owner);
     console.log(host.sid, host.main, host.pid, host.supervisor, host.channel);
     return;
   }
   if (action === 'check') {
-    if (process.env.CODEX_HUD_HIDE_TITLES === '1' && runtime.hideTitles !== true) throw new Error('HUD may show titles');
-    if (process.env.CODEX_HUD_TOOL_DETAILS === 'off' && (runtime.preferences as { tools?: string })?.tools !== 'off') {
-      throw new Error('HUD may show tool details');
+    if (preview && preview !== host.main) throw new Error('HUD main pane changed');
+    const titles = process.env.CODEX_HUD_HIDE_TITLES === '1';
+    const tools = process.env.CODEX_HUD_TOOL_DETAILS === 'off';
+    if (titles || tools) {
+      await checkPrivacy(host.channel, host.main, host.owner, titles, tools);
+      const after = inspect();
+      requireOwner(after);
+      if (after.sid !== host.sid || after.main !== host.main || after.pid !== host.pid || after.owner !== host.owner ||
+          after.channel !== host.channel || after.supervisor !== host.supervisor || after.provider !== host.provider ||
+          tmux('show-option', '-pqv', '-t', host.main, '@codex_hud_reload')) throw new Error('HUD changed during privacy check');
+      if (titles && tmux('show-option', '-qv', '-t', host.main, '@codex_hud_hide_titles') !== '1') throw new Error('HUD may show titles');
+      return;
     }
   } else if (action !== 'stop') throw new Error('Invalid observer action');
   await control(host.channel, action, host.main, host.owner);

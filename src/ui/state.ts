@@ -11,13 +11,14 @@ import { compactSessionTitle } from '../render/session-title.js';
 import { editorGraphemes } from './line-editor.js';
 import { attentionKind, isWorkingPhase } from '../utils/detector-phases.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
-import { bindingIssues, observerMatches, DIAGNOSTICS_OPTION, recentDiagnostic } from '../utils/diagnostics-contract.js';
+import { bindingIssues, observerMatches, DIAGNOSTICS_OPTION, recentDiagnostic, sameSession } from '../utils/diagnostics-contract.js';
+import { publisherId, writeSessionOptions } from '../observer/publication.js';
 import { hudBindingRowId, isHudBindingOwnerAlive, listOpenHudBindings } from '../collectors/open-huds.js';
 import { historyKey, historyOption, readHistory, recordVisit, type HistoryAddress, type HistoryEntry } from './session-history.js';
 const exec = promisify(execFile);
 export async function saveWorkingDirectory(session: string | undefined, cwd: string): Promise<void> {
   if (!session) return;
-  await exec('tmux', ['set-option', '-t', exactSession(session), '@codex_hud_cwd', cwd], { timeout: 1500 });
+  await writeSessionOptions(session, { '@codex_hud_cwd': cwd }, 1500);
 }
 export interface UiPreferences {
   mode: HudDisplayMode;
@@ -70,7 +71,7 @@ function decodeOption(encoded?: string): unknown {
 const uiWrites = new Map<string, { value: string; result: Promise<boolean> }>();
 export function writeUiState(session: string | undefined, name: UiOption, state: unknown): Promise<boolean> {
   if (!session) return Promise.resolve(false);
-  const key = name + ':' + session;
+  const key = name + ':' + (publisherId() ?? session);
   const value = Buffer.from(JSON.stringify(state)).toString('base64');
   const previous = uiWrites.get(key);
   if (previous?.value === value) return previous.result;
@@ -78,7 +79,7 @@ export function writeUiState(session: string | undefined, name: UiOption, state:
     for (let attempt = 0; uiWrites.get(key)?.result === result; attempt++) {
       try {
         // tmux -q reports success even if the target disappeared.
-        await exec('tmux', ['set-option', '-t', exactSession(session), name, value], { timeout: 1500, maxBuffer: 16384 });
+        await writeSessionOptions(session, { [name]: value }, 1500);
         return uiWrites.get(key)?.result === result;
       } catch (error) {
         if (uiWrites.get(key)?.result !== result) return false;
@@ -97,19 +98,19 @@ export function writeUiState(session: string | undefined, name: UiOption, state:
 }
 
 /** A single startup snapshot. Both options are base64 so an empty field stays unambiguous. */
-export async function loadUiState(session?: string): Promise<{ preferences: UiPreferences; receipts: unknown; sources: PreferenceSources }> {
+export async function loadUiState(session?: string, sid = publisherId()): Promise<{ preferences: UiPreferences; receipts: unknown; sources: PreferenceSources }> {
   let preferences: unknown;
   let receipts: unknown;
   if (session) {
     const format = `#{${option}}\t#{${receiptsOption}}`;
     try {
-      const { stdout } = await exec('tmux', ['display-message', '-p', '-t', exactSession(session), format],
+      const { stdout } = await exec('tmux', ['display-message', '-p', '-t', exactSession(sid ?? session), format],
         { timeout: 1500, maxBuffer: 2 * 16384 + 2 });
       const [ui, read] = stdout.trimEnd().split('\t');
       preferences = decodeOption(ui);
       receipts = decodeOption(read);
-      if (preferences) uiWrites.set(option + ':' + session, { value: ui, result: Promise.resolve(true) });
-      else uiWrites.delete(option + ':' + session);
+      if (preferences) uiWrites.set(option + ':' + (sid ?? session), { value: ui, result: Promise.resolve(true) });
+      else uiWrites.delete(option + ':' + (sid ?? session));
     } catch { /* An unavailable tmux session uses the launch defaults. */ }
   }
   const env = seeds();
@@ -436,7 +437,7 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
   if (expected) {
     if (!/^[A-Za-z0-9+/]+=*$/.test(encoded)) return null;
     const value = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
-    if (value.tmuxSession !== tmuxSession || value.namespace !== getCodexDataNamespace() || value.codexExited === true ||
+    if (!sameSession(value, tmuxSession, session) || value.namespace !== getCodexDataNamespace() || value.codexExited === true ||
       !(typeof value.sessionId === 'string' || (value.sessionId === null && value.freshPrompt === true)) ||
       hudBindingRowId(value) !== expected || !await isHudBindingOwnerAlive(value)) return null;
     ownerPid = value.ownerPid;
@@ -450,7 +451,7 @@ async function readFocusTarget(pane: string, tmuxSession: string, expected?: str
       const runtime = JSON.parse(Buffer.from(diagnostics, 'base64').toString('utf8'));
       if (hud === pane && !observerMatches(runtime, panePid, supervisor)) return null;
       if (runtime.namespace !== value.namespace || !recentDiagnostic(Date.parse(runtime.updatedAt)) ||
-          bindingIssues({ session: tmuxSession, main: pane, namespace: value.namespace }, runtime, value).length) return null;
+          bindingIssues({ session: tmuxSession, sid: session, main: pane, namespace: value.namespace }, runtime, value).length) return null;
     }
   }
   return { session, active, workspace, surface, terminal, ownerPid, ownerStartedAt, hud, history, encoded: expected ? encoded : '',
@@ -465,36 +466,47 @@ function every(checks: string[]): string {
   return checks.reduce((a, b) => `#{&&:${a},${b}}`);
 }
 
-/** Capture the sender afresh for every command. A session with two clients
- * gives the renderer no reliable way to identify which one sent the key. */
-async function readSender() {
+/** A panel lease carries the client that actually opened it. Re-read the
+ * client list before every navigation. A missing claim is single-client only. */
+async function readSender(expected?: string) {
   const source = process.env.TMUX_PANE || process.env.CODEX_HUD_TMUX_SESSION;
   const format = ['#{client_name}', '#{CMUX_SURFACE_ID}', '#{CMUX_WORKSPACE_ID}', '#{client_pid}',
     '#{client_created}', '#{session_id}', '#{session_name}', '#{@codex_hud_main_pane}', publisherPane,
     `#{${historyOption}}`, '#{session_attached_list}', '#{L:1}', '#{@codex_hud_bound}', '#{CMUX_TUI_TERMINAL_ID}'].join('\t');
   const { stdout } = await exec('tmux', ['-u', 'list-clients', ...(source ? ['-t', source] : []), '-F', format], { timeout: 1500 });
   const clients = stdout.trimEnd().split('\n');
-  if (clients.length !== 1 || !clients[0]) return;
+  const matching = expected ? clients.filter(line => {
+    const [, , , pid, created] = line.split('\t');
+    return clientKey(pid, created) === expected;
+  }) : clients;
+  if (matching.length !== 1 || !matching[0]) return;
   const [client, surface, workspace, pid, created, session, name, main, hud, history = '', attached, loop, bound = '', terminal] =
-    clients[0].split('\t');
+    matching[0].split('\t');
   const key = clientKey(pid, created);
-  if (!key || !/^[\w./-]+$/.test(client) || !/^\$\d+$/.test(session) ||
-      (process.env.CODEX_HUD_TMUX_SESSION && name !== process.env.CODEX_HUD_TMUX_SESSION) ||
+  if (!key || (clients.length > 1 && !loop) || !/^[\w./-]+$/.test(client) || !/^\$\d+$/.test(session) ||
+      (publisherId() ? session !== publisherId() : process.env.CODEX_HUD_TMUX_SESSION && name !== process.env.CODEX_HUD_TMUX_SESSION) ||
       (process.env.CODEX_HUD_MAIN_PANE && main !== process.env.CODEX_HUD_MAIN_PANE) ||
       (process.env.TMUX_PANE && hud && hud !== process.env.TMUX_PANE)) return;
   // Re-evaluate the sender inside the same tmux command that activates the
   // destination. A preflight alone leaves a race with a manual switch-client.
-  const sessionChecks = [`#{==:#{session_id},${session}}`, '#{==:#{session_attached},1}'];
-  if (attached) sessionChecks.push(`#{==:#{session_attached_list},${client}}`);
+  const sessionChecks = [`#{==:#{session_id},${session}}`];
+  if (!expected || !loop) {
+    sessionChecks.push('#{==:#{session_attached},1}');
+    if (attached) sessionChecks.push(`#{==:#{session_attached_list},${client}}`);
+  }
   if (/^%\d+$/.test(hud)) sessionChecks.push(`#{==:${publisherPane},${hud}}`);
   if (/^%\d+$/.test(main)) sessionChecks.push(`#{==:#{@codex_hud_main_pane},${main}}`);
   if (/^[A-Za-z0-9+/]+=*$/.test(bound)) sessionChecks.push(`#{==:#{@codex_hud_bound},${bound}}`);
-  const checks = [`#{m:*1*,#{S:${every(sessionChecks)}}}`];
-  if (loop) checks.push(`#{m:*1*,#{L:${every([
+  // Within a client loop tmux's session_id still refers to the format
+  // target. Nest the loop inside the source session and compare the
+  // client's *own* session so a manual switch always wins.
+  if (loop) sessionChecks.push(`#{m:*1*,#{L:${every([
     `#{==:#{client_name},${client}}`, `#{==:#{client_pid},${pid}}`, `#{==:#{client_created},${created}}`,
+    '#{==:#{client_session},#{session_name}}',
   ])}}}`);
+  const checks = [`#{m:*1*,#{S:${every(sessionChecks)}}}`];
   const binding = decodeOption(bound) as { namespace: string; tmuxSession: string; sessionId: string | null } | undefined;
-  const address = (id?: string): HistoryAddress | undefined => id && binding?.tmuxSession === name &&
+  const address = (id?: string): HistoryAddress | undefined => id && binding && sameSession(binding, name, session) &&
     binding.namespace === getCodexDataNamespace() && hudBindingRowId(binding) === id && main === process.env.CODEX_HUD_MAIN_PANE &&
     hud === process.env.TMUX_PANE && /^%\d+$/.test(main) && /^%\d+$/.test(hud)
     ? { id, tmuxSession: name, tmuxPane: hud, main } : undefined;
@@ -506,10 +518,10 @@ function trail(sender: NonNullable<Awaited<ReturnType<typeof readSender>>>, id?:
   return from ? readHistory(sender.history, historyKey(getCodexDataNamespace(), sender.key, from)) : [];
 }
 
-export async function recentSessions(currentId?: string): Promise<HistoryEntry[]> {
+export async function recentSessions(currentId?: string, client?: string): Promise<HistoryEntry[]> {
   if (!currentId) return [];
   try {
-    const sender = await readSender();
+    const sender = await readSender(client);
     const entries = sender ? trail(sender, currentId) : [];
     if (!entries.length) return [];
     // One inventory for the entire list. Activation checks the exact
@@ -536,10 +548,10 @@ function beginNavigation(): AbortSignal {
 
 /** A displayed history item may expire, or the client may have changed
  * between opening the list and pressing Enter. Validate its exact trail. */
-export async function focusPreviousSession(currentId: string | undefined, selected?: HistoryEntry): Promise<boolean> {
+export async function focusPreviousSession(currentId: string | undefined, selected?: HistoryEntry, client?: string): Promise<boolean> {
   const signal = beginNavigation();
   if (!currentId) return false;
-  const sender = await readSender().catch(() => undefined);
+  const sender = await readSender(client).catch(() => undefined);
   if (!sender || signal.aborted) return false;
   // Quick return must never silently skip a stale entry and open the next
   // one. Only the picker lets the user explicitly choose an older target.
@@ -548,13 +560,13 @@ export async function focusPreviousSession(currentId: string | undefined, select
     item.tmuxSession === selected.tmuxSession && item.id === selected.id && item.tmuxPane === selected.tmuxPane &&
     item.main === selected.main) : entries[0];
   if (!row || signal.aborted) return false;
-  return focusSession(row.tmuxSession, row.id, currentId, row.tmuxPane, row);
+  return focusSession(row.tmuxSession, row.id, currentId, row.tmuxPane, { previous: row, client });
 }
 
 /** Validate the advertised binding again at activation time; never jump on a stale row. */
 export async function focusSession(
   tmuxSession: string | undefined, expectedSessionId?: string, fromId?: string, expectedHud?: string,
-  previous?: HistoryEntry
+  { previous, client }: { previous?: HistoryEntry; client?: string } = {}
 ): Promise<boolean> {
   const signal = beginNavigation();
   if (!tmuxSession) return false;
@@ -571,7 +583,7 @@ export async function focusSession(
     let destinationClient: string | undefined;
     let sender: Awaited<ReturnType<typeof readSender>>;
     if (tmuxSession !== process.env.CODEX_HUD_TMUX_SESSION) {
-      const source = await readSender();
+      const source = await readSender(client);
       if (!source || signal.aborted || (fromId && process.env.CODEX_HUD_MAIN_PANE && !source.address(fromId)) ||
           (previous && !trail(source, fromId).some(row =>
         row.origin === previous.origin && row.at === previous.at && row.id === previous.id &&
@@ -579,7 +591,7 @@ export async function focusSession(
       sender = source;
       checks.push(...source.checks);
       const verify = async () => {
-        const [current, live] = await Promise.all([readFocusTarget(pane, tmuxSession, expectedSessionId), readSender()]);
+        const [current, live] = await Promise.all([readFocusTarget(pane, tmuxSession, expectedSessionId), readSender(client)]);
         if (signal.aborted || !current || !live || live.session !== source.session || live.key !== source.key ||
             live.client !== source.client || live.surface !== source.surface || live.workspace !== source.workspace ||
             live.terminal !== source.terminal || current.terminal !== initial.terminal ||

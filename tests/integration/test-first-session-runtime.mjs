@@ -1,3 +1,4 @@
+import { stopTmux, waitForExit } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -123,13 +124,15 @@ try {
   assert.equal(report.strict.checked, 1);
   assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), mainPid);
   assert.doesNotMatch(fs.existsSync(path.join(root, 'hud.log')) ? fs.readFileSync(path.join(root, 'hud.log'), 'utf8') : '', /sessions directory not found/);
-  console.log('test-first-session-runtime: PASS (missing root, watcher, real binding, main pane preserved)');
 } finally {
   client?.stdin.destroy();
   await watcher?.stop();
-  try { tmux(['kill-server']); } catch {}
+  await stopTmux(env.TMUX_TMPDIR);
+  await waitForExit([client]);
   if (oldHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldHome;
   if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome;
   if (oldSessions === undefined) delete process.env.CODEX_SESSIONS_PATH; else process.env.CODEX_SESSIONS_PATH = oldSessions;
   fs.rmSync(root, { recursive: true, force: true });
 }
+
+console.log('test-first-session-runtime: PASS (missing root, watcher, real binding, main pane preserved)');

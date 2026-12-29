@@ -57,7 +57,7 @@ function activeAges(codexHome, windowSeconds) {
       '--input-type=module',
       '-e',
       `const { findActiveRollouts } = await import(${JSON.stringify(
-        path.join(repoRoot, 'dist', 'collectors', 'session-finder.js')
+        path.join(repoRoot, 'dist', 'collectors', 'rollout-discovery.js')
       )});
        const found = findActiveRollouts(${windowSeconds}, undefined, 1);
        process.stdout.write(JSON.stringify(found.map((f) => f.sessionId)));`,

@@ -96,13 +96,13 @@ fi
 
 # CLI access is available when the two prefix keys are already in use.
 export TMUX_SESSION_LIST=codex-hud-fixture TMUX_SESSION_NAME=codex-hud-fixture
-export TMUX_PANEL_READY=1 TMUX_CLIENTS=/dev/ttys123
+export TMUX_PANEL_READY=1 TMUX_CLIENTS='/dev/ttys123|123:45678'
 for command in --panel --details; do
   : > "$TMUX_LOG_FILE"
   "$ROOT_DIR/bin/codex-hud" "$command" --target %1
   view=overview
   [[ "$command" != --details ]] || view=current
-  grep -Eq "^run-shell -C -t %1 display-popup -c /dev/ttys123 -t %1 .*client.js $view " "$TMUX_LOG_FILE" ||
+  grep -Eq "^run-shell -C -t %1 display-popup -c /dev/ttys123 -t %1 .*client.js $view .* 123:45678$" "$TMUX_LOG_FILE" ||
     fail "$command must open $view on the selected client"
 done
 
@@ -115,8 +115,10 @@ reject_panel() {
 }
 TMUX_PANEL_READY=0 reject_panel --details
 TMUX_CLIENTS='' reject_panel --panel
-TMUX_CLIENTS=$'/dev/ttys123\n/dev/ttys456' reject_panel --details
-TMUX_CLIENTS='client; kill-server' reject_panel --panel
+TMUX_CLIENTS=$'/dev/ttys123|123:45678\n/dev/ttys456|456:45678' reject_panel --details
+TMUX_CLIENTS='client; kill-server|123:45678' reject_panel --panel
+TMUX_CLIENTS='/dev/ttys123' reject_panel --details
+TMUX_CLIENTS='/dev/ttys123|123:not-a-time' reject_panel --panel
 for command in --toggle-mode --cycle-details --switch; do
   reject_panel "$command"
   grep -Fq 'Use --panel or --details' "$TEST_ROOT/wrapper.log" || fail "missing migration hint for $command"

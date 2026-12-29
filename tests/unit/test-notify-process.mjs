@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { runShellCommand } from '../../dist/notify.js';
+import { runShellCommand } from '../../dist/notify-command.js';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-notify-process-'));
 const payload = JSON.stringify({ event: 'turn-failed' });
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
@@ -43,7 +43,7 @@ try {
   }
   const command = `${quote(process.execPath)} ${quote(helper)} & wait`;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import { runShellCommand } from ${JSON.stringify(new URL('../../dist/notify.js', import.meta.url).href)};
+    import { runShellCommand } from ${JSON.stringify(new URL('../../dist/notify-command.js', import.meta.url).href)};
     void runShellCommand(${JSON.stringify(command)}, ${JSON.stringify(payload)}).catch(() => {});
     setTimeout(() => process.exit(0), 150);
   `], { encoding: 'utf8', timeout: 3000 });

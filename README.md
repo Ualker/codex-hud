@@ -9,7 +9,7 @@
 
 See the model, reasoning level, context and remaining quotas below the Codex prompt. The footer uses up to three lines while working and two at rest with no active agents. Open the session panel when you need more, then close it to continue your draft.
 
-![Native footer on wide and narrow terminals using sample data](./doc/fig/native.svg)
+![Sample native footer in wide, split and high-contrast single-row layouts](./doc/fig/native.svg)
 
 ## Install and start
 
@@ -53,7 +53,9 @@ Click the `[me]` row or select it and press `Enter` to see the current session. 
 | `j/k`, arrows, wheel | Select a row or page through long content |
 | `/` | Search titles, labels, projects, session IDs and tmux targets. Preview with arrows, confirm with `Enter`, press again to open |
 | `?` / `i` | Help or inspect a target. On this window, `r` refreshes the footer, binding, build, CPU and memory checks. `R` shows recovery instructions without sending keys to Codex. |
-| `v` | Preview the footer. Use `i` for icons, `g` for a glyph test, `t` for theme, `h` for height and `c` for a 48-column split. `Enter` applies to this window when offered. `Esc` cancels. |
+| `o` / `s` / `a` / `f` / `B` | Jump to Overview, Current, Agents, Attention or History. |
+| `v` | Preview the main pane’s width and height with sample data. Use `i` for icons, `g` for glyphs, `t` for theme, `b` for high contrast, `h` for height and `c` for a simulated 48-column split. |
+| `V` | In Overview, preview the appearance of another selected live HUD. When offered, `Enter` applies it to this window only. Press `Esc` to cancel. |
 | `a` / `P` | Browse agents or the current task plan |
 | `f` / `n` / `N` | `f` shows issues in other live sessions. `n` / `N` select the next or previous issue in the current list, including log-only entries in Overview |
 | `b` / `B` | Return to the previous destination or browse this client's recent live targets |
@@ -62,6 +64,10 @@ Click the `[me]` row or select it and press `Enter` to see the current session. 
 | `r` | Rename this session. `Ctrl+U` clears the field and `Enter` saves |
 | `z` / `t` / `d` / `c` | Focus mode, tool text, detail density or compact layout |
 | `Esc` / `q` | Go back one layer or close the panel. Use `Esc` to cancel editing |
+
+During `/resume` the shared footer keeps one ASCII usage row while it verifies the new thread. `Binding` means ownership is pending. `Syncing` means the history is still loading or a log entry is incomplete. Press `i` in Current to check the timeline and quota sources.
+
+To customize the native footer, try `CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'`. High contrast uses the built-in colors and distinct meter shapes. See [Configuration](docs/CONFIGURATION.md).
 
 From another shell, use `codex-hud --panel --target %15` or `codex-hud --details --target %15` with the actual pane ID or exact session name. If multiple clients are attached, use the shortcut in the intended terminal. Only one client can interact with a session panel at a time.
 

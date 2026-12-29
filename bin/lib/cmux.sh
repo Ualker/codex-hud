@@ -74,7 +74,7 @@ apply_cmux_secret_environment_to_session() {
                 warn "Skipping multiline $name value; single-line credentials are required."
                 continue
             fi
-            config+="set-environment -t $(tmux_config_quote "=$SESSION_NAME") ${name} $(tmux_config_quote "$value")"$'\n'
+            config+="set-environment -t $(tmux_config_quote "$1") ${name} $(tmux_config_quote "$value")"$'\n'
         fi
     done
     if [[ -n "$config" ]]; then
@@ -112,7 +112,7 @@ apply_cmux_tmux_environment_to_session() {
     for ((index = 1; index < ${#CMUX_TMUX_ENV_ARGS[@]}; index += 2)); do
         entry="${CMUX_TMUX_ENV_ARGS[$index]}"
         name="${entry%%=*}"
-        tmux set-environment -t "=$SESSION_NAME" "$name" "${entry#*=}"
+        tmux set-environment -t "$1" "$name" "${entry#*=}"
     done
 }
 

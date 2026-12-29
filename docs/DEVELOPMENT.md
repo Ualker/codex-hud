@@ -66,10 +66,11 @@ Use the same fixture, Node version and host load for both builds. Report wall ti
 | Boot, management, installation | `bin/codex-hud`, `bin/lib/`, `install.sh`, `uninstall.sh` |
 | Observer lifecycle and popup | `bin/codex-hud-observer`, `src/observer/`, `src/panel/`, `src/render/panel-chrome.ts` |
 | Native MCP footer, measurements, activity and details | `src/statusline/`, `tests/fixtures/statusline.mjs`, `tests/unit/test-statusline*.mjs`, `tests/integration/test-statusline.mjs` |
-| Ownership and history | `src/collectors/session-finder.ts`, `codex-daemon.ts`, `database-ledger.ts` |
-| Log records and agents | `src/protocol/`, `src/collectors/rollout.ts`, `agent-activity.ts`, `agent-jsonl-worker.ts` |
-| Scheduling and file changes | `src/index.ts`, `src/utils/idle-policy.ts`, `src/collectors/file-watcher.ts` |
-| Input, views and language | `src/ui/`, `src/render/`, `src/render/locale.ts` |
+| Ownership and history | `src/collectors/session-finder.ts`, `session-snapshot.ts`, `session-processes.ts`, `codex-daemon.ts`, `database-ledger.ts` |
+| Log records and agents | `src/protocol/`, `src/collectors/rollout.ts`, `rollout-events.ts`, `rollout-history.ts`, `agent-activity.ts`, `agent-lifecycle.ts`, `agent-jsonl-worker.ts` |
+| Scheduling and file changes | `src/index.ts`, `src/utils/frame-scheduler.ts`, `src/utils/idle-policy.ts`, `src/collectors/file-watcher.ts` |
+| Input, views and language | `src/ui/`, `src/render/`, `src/render/lines/tool-display.ts`, `src/render/locale.ts` |
+| Binding state and guarded updates | `src/observer/session-state.ts`, `src/observer/publication.ts`, `src/panel/transition.ts`, `src/statusline/telemetry.ts` |
 | Verification | `src/doctor.ts`, `src/utils/diagnostics-contract.ts`, `src/utils/strict-doctor.ts` |
 
 [Runtime / 运行机制](RUNTIME.md) · [Configuration / 配置](CONFIGURATION.md) · [Troubleshooting / 排障](TROUBLESHOOTING.md)

@@ -1,3 +1,4 @@
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import { getCodexDataNamespace } from '../../dist/utils/codex-path.js';
 import { visualLength } from '../../dist/render/colors.js';
 import assert from 'node:assert/strict';
@@ -301,8 +302,8 @@ try {
  assert.ok('offset' in diagnostic.runtime.rollout);assert.ok('source' in diagnostic.runtime.binding);
  assert.deepEqual(diagnostic.runtime.quota,{source:'unavailable'},'no quota observation has no provenance or age');
  assert.equal(tmux(['display-message','-p','-t',main,'#{pane_pid}']),mainPid);
- console.log('test-review-interaction-runtime: PASS (labels, keys, filters, grouping, unread across reload, doctor, main panes preserved)');
 }finally{
- client?.kill();try{tmux(['kill-server']);}catch{}
- fs.rmSync(root,{recursive:true,force:true});
+ client?.kill();await stopTmux(env.TMUX_TMPDIR);
+ fs.rmSync(root,{recursive:true,force:true, maxRetries: 3, retryDelay: 50 });
 }
+console.log('test-review-interaction-runtime: PASS (labels, keys, filters, grouping, unread across reload, doctor, main panes preserved)');

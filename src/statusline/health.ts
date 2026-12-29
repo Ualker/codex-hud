@@ -1,10 +1,17 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { hasRibbon, nativeUsageRow } from './format.js';
-import { recentDiagnostic } from '../utils/diagnostics-contract.js';
+import { hasRibbon, nativeUsageRow, provisionalUsage } from './format.js';
+import { frameHealth, type FrameHealth } from './telemetry.js';
 
 const exec = promisify(execFile);
 export type VisibleFooter = 'native' | 'classic' | 'failed' | 'unknown';
+type FooterObservation = { visible: VisibleFooter; transitioning?: boolean };
+
+// Codex paints the new transcript before asking the provider for its
+// first frame. The old observer can still be perfectly healthy here.
+function initializing(line: string) {
+  return /^Initializing status line(?:…|\.\.\.)?$/.test(line.trim());
+}
 
 // Classify only the footer below the active, empty composer. A quoted
 // prompt in the transcript, a selection or an unfamiliar menu is inconclusive.
@@ -18,9 +25,9 @@ export function classifyFooter({ lines, x, y, cursor }: {
   if (/^Status line (?:failed|unavailable)/.test(footer[0].trim())) return 'failed';
   // A short terminal puts usage first. A clipped model ribbon on its own
   // is still a failure, never evidence that the user chose the default.
-  if (nativeUsageRow(footer[footer.length === 2 ? 0 : 1] ?? '')) return 'native';
+  if (provisionalUsage(footer[0]) || nativeUsageRow(footer[footer.length === 2 ? 0 : 1] ?? '')) return 'native';
   if (hasRibbon(footer[0])) return 'failed';
-  if (footer.length === 2 && !/Initializing status line/.test(footer[0])) return 'classic';
+  if (footer.length === 2 && !initializing(footer[0])) return 'classic';
   // A long directory wraps across two or three lines in the default footer.
   const rows = footer.slice(0, -1);
   if (rows.length >= 2 && rows.length <= 3 && rows.every(s => /^  \S/.test(s)) &&
@@ -28,44 +35,58 @@ export function classifyFooter({ lines, x, y, cursor }: {
   return 'unknown';
 }
 
-// Screen contents stay local. Only the classification enters diagnostics.
-export async function inspectFooter(main: string, pid: number, height: number, channel: string): Promise<VisibleFooter> {
-  if (!/^%\d+$/.test(main) || !Number.isSafeInteger(pid) || pid <= 0 ||
-      !Number.isSafeInteger(height) || height < 7 || !/^[a-f0-9]{32}$/.test(channel)) return 'unknown';
-  const start = Math.max(0, height - 10);
-  try {
-    // -S is relative to the top of the visible pane. Read a maximum of
-    // ten rows on a stable screen and reject a resize in either direction.
-    const meta = ['pane_pid', 'pane_height', 'pane_in_mode', 'pane_dead', '@codex_hud_channel',
-      '@codex_hud_main_pane', 'cursor_flag', 'cursor_x', 'cursor_y'].map(k => '#{' + k + '}').join(' ');
-    const { stdout } = await exec('tmux', ['-u', 'display-message', '-pt', main, meta,
-      ';', 'capture-pane', '-pt', main, '-S', String(start)], { timeout: 1500, maxBuffer: 128 * 1024 });
-    const lines = stdout.split('\n');
-    const [owner, rows, mode, dead, claim, pane, cursor, x, y] = lines.shift()!.split(' ');
-    if (owner !== String(pid) || dead !== '0' || claim !== channel || pane !== main || rows !== String(height) ||
-        mode !== '0' || lines.length !== height - start + 1) return 'unknown';
-    while (lines.at(-1) === '') lines.pop();
-    return classifyFooter({ lines, x: Number(x), y: Number(y) - start, cursor: cursor === '1' });
-  } catch { /* Interrupted capture: no evidence of a regression. */ }
-  return 'unknown';
+// Only a negative hint. Never identify the owner from visible text. A
+// draft may move the cursor, but cannot restore a stale session's actions.
+export function transitionVisible(lines: string[]) {
+  return lines.slice(-3).some(line => initializing(line) || provisionalUsage(line));
 }
 
-export type FooterHealth = {
+// Screen contents stay local. A single call samples at most ten visible
+// rows even when a popup opens while its main terminal is being resized.
+async function sample(main: string, pid: number, channel: string, height?: number, supervisor?: number) {
+  if (!/^%\d+$/.test(main) || !Number.isSafeInteger(pid) || pid <= 0 ||
+      (height !== undefined && (!Number.isSafeInteger(height) || height < 7)) || !/^[a-f0-9]{32}$/.test(channel)) return;
+  const start = height === undefined ? '#{?#{>:#{pane_height},10},#{e|-:#{pane_height},10},0}' : String(Math.max(0, height - 10));
+  try {
+    const meta = ['pane_pid', 'pane_height', 'pane_in_mode', 'pane_dead', '@codex_hud_channel',
+      '@codex_hud_main_pane', 'cursor_flag', 'cursor_x', 'cursor_y', '@codex_hud_supervisor'].map(k => '#{' + k + '}').join(' ');
+    const { stdout } = await exec('tmux', ['-u', 'display-message', '-pt', main, meta,
+      ';', 'capture-pane', '-pt', main, '-S', start], { timeout: height ? 1500 : 450, maxBuffer: 128 * 1024 });
+    const lines = stdout.split('\n');
+    const [owner, rows, mode, dead, claim, pane, cursor, x, y, parent] = lines.shift()!.split(' ');
+    if (owner !== String(pid) || dead !== '0' || claim !== channel || pane !== main || mode !== '0' ||
+        (height !== undefined && rows !== String(height)) || (supervisor !== undefined && parent !== String(supervisor)) ||
+        lines.length !== Math.min(Number(rows), 10) + 1) return;
+    while (lines.at(-1) === '') lines.pop();
+    return { lines, x: Number(x), y: Number(y) - Math.max(0, Number(rows) - 10), cursor: cursor === '1' };
+  } catch { /* Interrupted capture: no evidence of a regression. */ }
+}
+
+export async function inspectFooter(main: string, pid: number, height: number, channel: string): Promise<FooterObservation> {
+  const screen = await sample(main, pid, channel, height);
+  if (!screen) return { visible: 'unknown' };
+  return { visible: classifyFooter(screen), ...(transitionVisible(screen.lines) ? { transitioning: true } : {}) };
+}
+
+export async function panelTransition(owner: { main: string; mainPid: number; supervisor: number }, channel: string) {
+  const screen = await sample(owner.main, owner.mainPid, channel, undefined, owner.supervisor);
+  return screen && transitionVisible(screen.lines);
+}
+
+export type FooterHealth = FrameHealth & FooterObservation & {
   provider: 'shared' | 'embedded';
   launch: 'override' | 'unknown';
-  visible: VisibleFooter;
   ambiguous?: boolean;
-  lastRequestAt?: number;
-  requestBuild: 'current' | 'outdated' | 'unknown';
 };
 
 export function describeFooter(provider: FooterHealth['provider'], launch: FooterHealth['launch'],
-  visible: VisibleFooter, request: unknown, build: string | null): FooterHealth {
-  const r = request as { at?: number; build?: string } | undefined;
-  const at = typeof r?.at === 'number' && r.at > 0 && r.at <= Date.now() ? r.at : undefined;
-  const comparable = recentDiagnostic(at) && typeof r?.build === 'string' && /^[a-f0-9]{64}$/.test(r.build) && build;
-  return { provider, launch, visible, lastRequestAt: at,
-    requestBuild: comparable ? r!.build === build ? 'current' : 'outdated' : 'unknown' };
+  observation: FooterObservation, request: unknown, build: string | null): FooterHealth {
+  // A recent request may still belong to the previous thread.
+  return { provider, launch, ...observation, ...frameHealth(observation.transitioning ? undefined : request, build) };
+}
+
+export function footerStatus({ visible, transitioning }: FooterObservation) {
+  return 'footer ' + visible + (transitioning ? ' · binding pending' : '');
 }
 
 export function footerIssue(footer: FooterHealth) {
@@ -80,10 +101,14 @@ export function footerIssue(footer: FooterHealth) {
 
 export function footerLine(pane: string, footer: FooterHealth): string {
   const seen = footer.lastRequestAt ? Math.floor((Date.now() - footer.lastRequestAt) / 1000) + 's ago' : 'not observed';
+  const build = !footer.requestFresh && footer.lastSeenBuild !== 'unknown'
+    ? 'last seen ' + footer.lastSeenBuild + ' (stale)' : footer.requestBuild;
+  const phase = footer.phase ? ' · activity ' + footer.phase : '';
+  const quota = footer.quota?.windows.map(w => w.name + ' ' + w.left + '%').join(', ');
   return '  ' + pane + ' · ' + footer.provider + ' · ' + footer.launch +
-    ' · footer ' + footer.visible +
+    ' · ' + footerStatus(footer) +
     (footer.ambiguous ? ' · multiple windows, private details disabled' : '') +
-    ' · last request ' + seen + ' · provider build ' + footer.requestBuild;
+    ' · last request ' + seen + ' · provider build ' + build + phase + (quota ? ' · native left ' + quota : '');
 }
 
 export function summarizeFooters(panes: { diagnosticsFresh: boolean; runtime: Record<string, unknown> | null; footer?: FooterHealth }[]) {

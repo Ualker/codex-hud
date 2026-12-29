@@ -30,10 +30,10 @@ const originalCodexHome = process.env.CODEX_HOME;
 const originalSessionsPath = process.env.CODEX_SESSIONS_PATH;
 
 try {
-  const agentActivity = async () => import('../../dist/collectors/agent-activity.js');
+  const agentLifecycle = async () => import('../../dist/collectors/agent-lifecycle.js');
 
   await check('normalizes the official Legacy started record', async () => {
-    const { normalizeAgentSpawnSeed } = await agentActivity();
+    const { normalizeAgentSpawnSeed } = await agentLifecycle();
     const record = legacyAgentStart({
       eventId: 'call_legacy_123',
       occurredAtMs: 1_720_742_400_123,
@@ -50,7 +50,7 @@ try {
   });
 
   await check('normalizes the official Paginated started record', async () => {
-    const { normalizeAgentSpawnSeed } = await agentActivity();
+    const { normalizeAgentSpawnSeed } = await agentLifecycle();
     const record = paginatedAgentStart({
       eventId: 'call_paginated_123',
       occurredAtMs: 1_720_742_400_456,
@@ -67,7 +67,7 @@ try {
   });
 
   await check('ignores non-start activity and unrelated item shapes', async () => {
-    const { normalizeAgentSpawnSeed } = await agentActivity();
+    const { normalizeAgentSpawnSeed } = await agentLifecycle();
     const ignored = [
       legacyAgentStart({ kind: 'interacted' }),
       legacyAgentStart({ kind: 'interrupted' }),
@@ -94,7 +94,7 @@ try {
   });
 
   await check('rejects malformed activity kinds in recognized records', async () => {
-    const { normalizeAgentSpawnSeed } = await agentActivity();
+    const { normalizeAgentSpawnSeed } = await agentLifecycle();
     const missingLegacyKind = legacyAgentStart();
     delete missingLegacyKind.payload.kind;
     const missingPaginatedKind = paginatedAgentStart();
@@ -117,7 +117,7 @@ try {
   });
 
   await check('rejects invalid Legacy and Paginated started identities', async () => {
-    const { normalizeAgentSpawnSeed } = await agentActivity();
+    const { normalizeAgentSpawnSeed } = await agentLifecycle();
     const missingLegacyTimestamp = legacyAgentStart();
     delete missingLegacyTimestamp.payload.occurred_at_ms;
     const missingPaginatedTimestamp = paginatedAgentStart();

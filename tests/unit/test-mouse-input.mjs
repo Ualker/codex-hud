@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHudInput } from '../../dist/ui/input.js';
 import { displayedOverviewRowAt, headerControlAt, renderToStdout } from '../../dist/render/index.js';
-import { cycleToolDetailsMode } from '../../dist/render/lines/activity-line.js';
+import { cycleToolDetailsMode } from '../../dist/render/lines/tool-display.js';
 
 const press = (button, x = 10, y = 3) => '\x1b[<' + [button, x, y].join(';') + 'M';
 const release = (button, x, y) => press(button, x, y).slice(0, -1) + 'm';

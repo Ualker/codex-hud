@@ -1,3 +1,4 @@
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -56,5 +57,9 @@ try {
     'the launch scan filters unrelated sessions from a single list-sessions snapshot');
   assert.equal(tmux('display-message', '-p', '-t', main, '#{pane_pid}'), pid);
   assert.equal(tmux('display-message', '-p', '-t', main, '#{pane_dead}'), '0');
-  console.log('test-session-current-cwd-scope: PASS');
-} finally { try { tmux('kill-server'); } catch {} fs.rmSync(root, { recursive: true, force: true }); }
+} finally {
+  await stopTmux(env.TMUX_TMPDIR);
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('test-session-current-cwd-scope: PASS');

@@ -112,9 +112,11 @@ export class OverviewCollector {
 
   /** Keep compact rows and revision checks. A changed file can recreate its
    * parser on demand, as it would after normal LRU eviction. */
-  releaseIdleParsers(): boolean {
+  releaseIdleParsers(completedOnly = false): boolean {
     if (this.inFlight) return false;
-    this.parsers.clear();
+    if (completedOnly) {
+      for (const file of this.parsers.keys()) if (this.fileChecks.get(file)?.complete) this.parsers.delete(file);
+    } else this.parsers.clear();
     return true;
   }
 

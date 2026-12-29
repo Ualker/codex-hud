@@ -1,3 +1,4 @@
+import { stopTmux, waitForExit } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -201,10 +202,11 @@ try {
     assert.equal(tmux(['show-option', '-qv', '-t', linked, '@codex_hud_attach_owner']), '');
   }
   assert.equal(starts().length, 5, 'one foreground launch per newly created session');
-  console.log('test-session-reattach-runtime: PASS (oldest first, no duplicates, directory scope, concurrent launches, retry after failure, process preservation)');
 } finally {
   for (const child of children) child.stdin.destroy();
-  try { tmux(['kill-server']); } catch {}
-  await Promise.all(children.map((child) => child.exitCode !== null ? undefined : new Promise((resolve) => child.once('exit', resolve))));
+  await stopTmux(env.TMUX_TMPDIR);
+  await waitForExit(children);
   fs.rmSync(root, { recursive: true, force: true });
 }
+
+console.log('test-session-reattach-runtime: PASS (oldest first, no duplicates, directory scope, concurrent launches, retry after failure, process preservation)');

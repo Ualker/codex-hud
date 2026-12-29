@@ -47,11 +47,15 @@ Press the tmux prefix, then `Shift+H` for Overview or `Shift+S` for Current. The
 
 按前缀键后用 `Shift+H` 打开总览，`Shift+S` 打开当前页。已有的个人绑定会保留，包括独立的 `codex-statusline --watch`。前缀为默认 `Ctrl+b` 且宽度足够时，底栏会提示可用键位。`codex-hud --panel` 和 `--details` 可用 `--target` 指定完整会话名或窗格 ID，命令等到弹窗关闭才返回。多个客户端连接时请直接在目标终端按键，同一会话一次只接受一个面板的操作。
 
-In the panel press `v` for a synthetic footer. Cycle `i` for icons, `t` for theme, `h` for height, `g` for actual glyphs and `c` for a 48-column split. `Esc`, `q` or `v` cancels. With a shared provider and color enabled, `Enter` saves icons, theme and height to this window. The simulated width stays in the preview. Embedded providers and color-disabled terminals show settings to use at launch. For simultaneous windows on the same thread the shared footer uses their common display options.
+Use `o`, `s`, `a`, `f` and `B` for Overview, Current, Agents, Attention and History. When several terminals share a session, the shortcut identifies the client by PID and creation time. Navigation checks the client again immediately before switching. If this cannot be verified, use the shortcut on the intended terminal.
+
+Press `v` to preview sample data at the main pane’s real width and height. The popup may crop the right side. Use `i` for icons, `t` for theme, `h` for height, `b` for high contrast, `g` for glyphs and `c` for a simulated 48-column split. In Overview, `V` previews another selected live HUD’s icons, theme, height, contrast and footer colors. `Enter` saves only these display settings to the current window when a shared provider and color are active. `Esc`, `q` or `v` cancels. Embedded providers and color-disabled terminals show settings for the next launch. Privacy, locale, paths, commands and the source window stay unchanged.
 
 Outside the preview, `i` inspects the selected target. In Current press `r` to refresh or `R` to see recovery instructions. Neither sends input to Codex. In Overview `*` marks a pin and `+` an unread item. `f` opens live peers needing attention. `n` and `N` move through matching items, including log-only sessions.
 
-在面板内按 `v` 用示例数据预览底栏。按 `i` 切换图标，`t` 切换主题，`h` 切换高度，`g` 查看实际字形，`c` 模拟 48 列。`Esc`、`q` 或 `v` 取消。在启用颜色的共享底栏上，`Enter` 把图标、主题和高度保存到当前窗口。模拟宽度仅供预览。内嵌底栏或禁用颜色时，请按预览给出的设置启动新窗口。多个窗口打开同一会话时，共享底栏取各窗口都能显示的设置。
+用 `o`、`s`、`a`、`f`、`B` 直达总览、当前、子代理、待办和历史。多个终端同时连接时，快捷键会记录发起客户端的 PID 和创建时间，跳转前再核验一次。无法确认时请在目标终端直接按快捷键。
+
+按 `v` 用示例数据预览主窗格实际宽高下的底栏，弹窗较窄时可能裁掉右侧。按 `i` 切换图标，`t` 切换主题，`h` 切换高度，`b` 切换高对比度，`g` 检查真实字形和进度条，`c` 模拟 48 列分屏。总览中按 `V` 预览选中在线 HUD 的图标、主题、高度、对比度和底栏配色。共享底栏启用颜色时，`Enter` 只把这几项应用到当前窗口。不会复制语言、隐私、目录或命令，也不会改动来源窗口。`Esc`、`q` 或 `v` 取消。内嵌底栏或禁用颜色时，可按预览给出的设置启动新窗口。
 
 平时按 `i` 查看选中目标。在当前窗口的检查页按 `r` 刷新，`R` 查看恢复步骤，两者均不会向 Codex 发送输入。总览中 `*` 表示置顶，`+` 表示未读。按 `f` 查看其他在线会话的待办，`n` 和 `N` 在匹配的待处理项之间跳转，包含纯日志会话。
 
@@ -63,9 +67,9 @@ The local panel uses a private Unix socket under `/tmp/codex-hud-panels-UID`. De
 
 面板经 `/tmp/codex-hud-panels-UID` 下的私有套接字连接本机观察进程。详情以格式化文字写入 `/tmp/codex-statusline-UID/线程ID.TUI进程号.json`，可能含工作目录、线程标识和标题，不写入原始快照、提示词或工具参数。过期、身份不符或权限过宽的文件不会显示。独立详情查看器可读取同一份数据。
 
-With [MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning), the Codex daemon can reuse one provider process for compatible sessions in the same directory. No extra setting is needed. Usage and quotas come from each request. Each thread has separate history, output speed and Details. A provider retains up to 64 views and releases a view after two minutes without reads. Legacy clients can still use `initialize`.
+With [MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning), the Codex daemon can reuse one provider process for compatible sessions in the same directory. No extra setting is needed. Usage and quotas come from each request. Each thread has separate history, output speed and Details. A provider retains up to 64 views and releases a view after 45 seconds without reads or when another verified thread replaces it on the same TUI generation. Legacy clients can still use `initialize`.
 
-支持 MCP 服务发现的 Codex 可以让同目录、启动配置匹配的会话共用底栏进程，无需额外设置。用量和额度取自当次请求，历史、输出速度和详情按线程隔离。每个进程最多保留 64 个视图，两分钟未收到读取请求就释放对应视图。旧版客户端仍可用 `initialize`。
+支持 MCP 服务发现的 Codex 可以让同目录、启动配置匹配的会话共用底栏进程，无需额外设置。用量和额度取自当次请求，历史、输出速度和详情按线程隔离。每个进程最多保留 64 个视图，45 秒未收到读取请求，或同一终端进程已确认切换线程时，释放原视图。旧版客户端仍可用 `initialize`。
 
 Managed providers share a 750 ms pane map for the same checkout, Codex data root and tmux socket. Queued frames share a single 30 ms wait for a slow refresh. A Git status for the same real directory is reusable for 3.5 seconds. Otherwise one reader checks HEAD without scanning the worktree. The embedded provider queries its own branch.
 
@@ -104,9 +108,9 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 
 新建会话时会保存实际数据目录，重载时会检查它与主进程使用的范围是否一致。要换账号，请在新目录配置下新开会话。自动标题、工具详情可分别隐藏，手动标签、项目名、路径与终端内的其他输出仍可能包含私人内容。请勿把凭据直接写入 `CODEX_HUD_NOTIFY_CMD`，建议调用独立脚本。
 
-`CODEX_HUD_TOOL_DETAILS=off` overrides saved tool text on launch and targeted reload. A private attach checks live observer preferences. Set `CODEX_HUD_HIDE_TITLES=1` before launching an embedded provider. Its inherited privacy settings cannot be tightened in place. Keep credentials out of `CODEX_HUD_NOTIFY_CMD`. Session settings are visible to the owner of the tmux server.
+`CODEX_HUD_TOOL_DETAILS=off` overrides saved tool text on launch and targeted reload. Private reattachment and relaunching inside the managed pane check the live observer. If its privacy settings cannot be confirmed, the launcher stops. Use the same privacy options with `--new-session` in a separate terminal. Set `CODEX_HUD_HIDE_TITLES=1` before launching an embedded provider. Its inherited privacy settings cannot be tightened in place. Keep credentials out of `CODEX_HUD_NOTIFY_CMD`. Session settings are visible to the owner of the tmux server.
 
-启动和定向重载时 `CODEX_HUD_TOOL_DETAILS=off` 优先于已保存的工具偏好。带隐私要求复连时会核验实际观察进程。内嵌底栏继承启动环境，需要隐藏标题时请在新建会话前设置 `CODEX_HUD_HIDE_TITLES=1`。tmux 服务的拥有者可以读取会话设置。
+启动和定向重载时 `CODEX_HUD_TOOL_DETAILS=off` 优先于已保存的工具偏好。带隐私要求复连或在原主窗格重新启动时，都会核验正在运行的观察进程。无法确认时停止复用。请在独立终端用相同隐私选项和 `--new-session` 启动。内嵌底栏继承启动环境，需要隐藏标题时请在新建会话前设置 `CODEX_HUD_HIDE_TITLES=1`。tmux 服务的拥有者可以读取会话设置。
 
 ## Environment / 环境变量
 
@@ -131,7 +135,7 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 | `CODEX_HUD_ANIMATION` | `1` | Set `0` for static activity glyphs. text status still updates | 设为 `0` 固定活动图标，保留文字状态变化 |
 | `CODEX_HUD_THEME` | follows `CODEX_HUD_TMUX_STYLE` | `default`, `blue-purple` for dark terminals, or `blue-purple-light` for light terminals. Honors `NO_COLOR` | HUD 强调色可选 `default`、深色终端用的 `blue-purple` 和浅色终端用的 `blue-purple-light`，支持 `NO_COLOR` |
 | `COLORFGBG` | terminal setting | The last color index hints at the terminal background. Explicit dark or light themes take precedence. | 默认按终端报告的背景色序号选择明暗，显式选择的深浅主题优先 |
-| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` uses the terminal foreground for activity, model and auxiliary text. selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` | `1` 用终端前景色显示活动、模型和辅助文字，取消淡化。概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
+| `CODEX_HUD_HIGH_CONTRAST` | `0` | `1` gives empty meter cells a distinct shape and uses the terminal foreground for activity, model and auxiliary text. selected overview rows use reverse video and retain a `>` marker with `NO_COLOR` | `1` 用不同形状区分进度条实心和空心部分，用终端前景色显示活动、模型和辅助文字，取消淡化。概览选中行使用反显，`NO_COLOR` 下仍保留 `>` 选择标记 |
 | `CODEX_HUD_HIDE_TITLES` | `0` | `1` hides prompt-derived session titles and uses separate overview snapshots without those titles. explicit `--label` values remain visible. Persists on reload. set `0` explicitly to disable | `1` 隐藏提示词生成的会话标题，使用不含这些标题的独立总览缓存。手动 `--label` 保留。重载沿用，显式设为 `0` 关闭 |
 | `CODEX_HUD_LOG_FILE` | per-user default | Append HUD diagnostics (watcher/render/tracking errors) to this file. Defaults to `~/Library/Logs/codex-hud/hud.log` on macOS, `$XDG_STATE_HOME/codex-hud/hud.log` elsewhere. set `off` to discard them | 将 HUD 诊断信息（watcher/渲染/追踪错误）追加写入该文件。macOS 默认 `~/Library/Logs/codex-hud/hud.log`，其他平台为 `$XDG_STATE_HOME/codex-hud/hud.log`。设为 `off` 则丢弃 |
 | `CODEX_HUD_NO_ATTACH` | `0` | Deprecated: force a new session instead of attaching | 已废弃：强制新建会话而不复用 |
@@ -140,6 +144,7 @@ The wrapper resolves the data roots for new sessions and checks their identity o
 | `CODEX_HUD_ICONS` | `standard` | Portable Unicode and color blocks. Use `nerd` for a terminal with a patched font, or `ascii` for plain symbols. | 默认保留彩色色块和 Unicode 进度条。终端已配置 Nerd Font 时可用 `nerd`，需要简单符号时用 `ascii`。 |
 | `CODEX_HUD_DEFAULT_ICONS` | unset | Sets a launch default when `CODEX_HUD_ICONS` is absent. Reload keeps each window's selection. | 只为未指定图标的新窗口设置默认值，重载时保留各窗口的选择。 |
 | `CODEX_HUD_FOOTER_HEIGHT` | `auto` | Use `stable` for three rows when space permits. Codex 0.180 allows one row below 15 pane rows, two at 15–20 and three at 21 or more. | `stable` 在工作和空闲时都尽量保留三行。Codex 0.180 的窗格不足 15 行时，底栏用一行优先显示用量，15～20 行时显示两行，达到 21 行后恢复三行。 |
+| `CODEX_HUD_COLORS` | unset | Optional native footer colors, for example `'accent=#8BC9FF,ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'`. Use a unique subset of these keys and six hex digits per color. Warnings, high contrast and `NO_COLOR` take priority. | 可选的原生底栏配色。四个键分别控制强调色、上下文、5 小时和 7 天额度。可只填部分键，不能重复。使用 `#RRGGBB`，告警、高对比度和禁色优先。 |
 | `CODEX_HUD_METRICS` | `speed,ttft,cache` | Order or omit optional telemetry. Use `cache,speed` for two metrics or `none` to hide all three. | 按顺序显示可选指标。可用 `cache,speed` 只显示缓存与速度，或用 `none` 隐藏三项。 |
 | `CODEX_HUD_ASCII` | `0` | `1` overrides the icon mode. Explicitly reloading with only `CODEX_HUD_ICONS` clears a previous ASCII override. | `1` 优先使用 ASCII 进度条和状态符号。重载时单独指定 `CODEX_HUD_ICONS` 会清除继承的 ASCII 开关。 |
 | `CODEX_HUD_HYPERLINKS` | `1` | Set `0` at launch or reload to disable OSC 8 links. Basic terminals and `TERM=dumb` disable links automatically | 启动或重载时设为 `0` 可禁用 OSC 8 终端超链接。基础终端与 `TERM=dumb` 下自动禁用 |

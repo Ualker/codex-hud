@@ -18,6 +18,7 @@ process.env.CODEX_HUD_ASCII = '0';
 process.env.CODEX_HUD_ICONS = 'standard';
 delete process.env.CODEX_HUD_FOOTER_HEIGHT;
 delete process.env.CODEX_HUD_METRICS;
+delete process.env.CODEX_HUD_COLORS;
 delete process.env.COLORFGBG;
 // Locale strings are resolved when the renderer loads. Render the Chinese
 // README examples in their own process with the same dimensions and palette.
@@ -111,7 +112,7 @@ function writePreview(name, title, raw, columns, rows, light = false) {
   };
   for (const [row, line] of raw.split('\n').entries()) {
     let x = 20, color = foreground, bgColor = '', opacity = 1, weight = 400, underline = false, inverse = false;
-    const parts = name.startsWith('native') ? /(\x1b\[[\d;]*m|[]|▮+)/ : /(\x1b\[[\d;]*m)/;
+    const parts = name.startsWith('native') ? /(\x1b\[[\d;]*m|[]|▮+|▯+)/ : /(\x1b\[[\d;]*m)/;
     for (const segment of line.split(parts)) {
       if (segment.startsWith('\x1b[')) {
         const codes = segment.slice(2, -1).split(';').map(Number);
@@ -228,6 +229,8 @@ function nativeGlyph(segment, cell) {
   if (segment === '') return `M0 0L${cell} 11.5 0 23Z`;
   if (segment === '') return 'M-1 7h4l2 2h5v8H-1Z';
   if (segment === '') return 'M1 6h2v7l4-3V7h2v4l-6 4v3H1ZM0 5h4v4H0ZM6 5h4v4H6ZM0 15h4v4H0Z';
+  if (/^▯+$/.test(segment)) return Array.from(segment, (_, i) =>
+    `M${i * cell + 0.6} 7h${cell - 1.2}v10h-${cell - 1.2}Zm1 1v8h${cell - 3.2}v-8Z`).join('');
   if (/^▮+$/.test(segment)) return Array.from(segment, (_, i) => `M${i * cell + 0.6} 7h${cell - 1.2}v10h-${cell - 1.2}Z`).join('');
 }
 
@@ -244,9 +247,11 @@ const split = left.map((line, i) => {
   const size = line.reduce((n, c) => n + visualLength(c.value), 0);
   return [...line, { value: ' '.repeat(47 - size) + '│   ', color: '#495163' }, ...(right[i] ?? [])];
 });
-const frame = [...wide, [{ value: '─'.repeat(96), color: '#30363D' }], ...split];
-writePreview(chinese ? 'native-zh' : 'native', chinese ? 'Codex HUD / 原生状态栏 / 宽屏与分屏示例' :
-  'Codex HUD / native status line / wide and split examples', frame.map(row => row.map(paint).join('')).join('\n'), 96, frame.length);
+const short = renderStatusline(state, active, 96, { color: true, ascii: false, highContrast: true, chinese }, 14);
+const rule = [{ value: '─'.repeat(96), color: '#30363D' }];
+const frame = [...wide, rule, ...split, rule, ...short];
+writePreview(chinese ? 'native-zh' : 'native', chinese ? 'Codex HUD / 原生状态栏 / 宽屏、分屏与高对比度单行示例' :
+  'Codex HUD / native status line / wide, split and high-contrast single row', frame.map(row => row.map(paint).join('')).join('\n'), 96, frame.length);
 
 if (!chinese) {
   const pale = renderStatusline(state, active, 110, { color: true, ascii: false, light: true });

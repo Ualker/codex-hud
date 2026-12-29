@@ -1,3 +1,4 @@
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -126,8 +127,8 @@ try {
   supervisor(other.parentPid);
   publish(other);
   strict('renderer-owner');
-  console.log('test-doctor-observer: PASS');
 } finally {
-  spawnSync('tmux', ['kill-server'], opts);
-  fs.rmSync(root, { recursive: true, force: true });
+  await stopTmux(env.TMUX_TMPDIR);
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 }
+console.log('test-doctor-observer: PASS');

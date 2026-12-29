@@ -1,3 +1,4 @@
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -63,6 +64,7 @@ async function until(check, label, timeout = 12000) {
   while (Date.now() - started < timeout) { if (check()) return Date.now() - started; await delay(50); }
   assert.fail(`${label}\n${capture()}\n${fs.existsSync(path.join(root, 'hud.log')) ? fs.readFileSync(path.join(root, 'hud.log'), 'utf8') : ''}`);
 }
+let latency;
 try {
   // Ubuntu's uutils sleep exits when invoked under the name "codex".
   const fakeCodex = `${quote(process.execPath)} --title=codex -e 'setTimeout(() => {}, 120_000)'`;
@@ -91,7 +93,7 @@ exec ${quote(realTmux)} "$@"
   await until(() => binding().sessionId === oldId && /Idle/.test(capture()), 'initial completed task must bind');
   assert.match(capture(), /PREVIOUS TASK TITLE/);
   log(41, null, true);
-  const latency = await until(() => binding().sessionId === null && binding().freshPrompt &&
+  latency = await until(() => binding().sessionId === null && binding().freshPrompt &&
     capture().includes('Session ready'), '/clear must reset without Context in the footer', 5000);
   assert.doesNotMatch(capture(), /PREVIOUS TASK TITLE|Turn:|Waiting for a Codex session/);
   log(26, oldId);
@@ -143,8 +145,8 @@ exec ${quote(realTmux)} "$@"
   const logPath = path.join(root, 'hud.log');
   if (fs.existsSync(logPath)) assert.doesNotMatch(fs.readFileSync(logPath, 'utf8'), /uncaught-exception/);
   assert.equal(tmux(['display-message', '-p', '-t', main, '#{pane_pid}']), nativePid);
-  console.log(`test-clear-session-runtime: PASS (custom footer, pending ID, old append, overview, first message; reset ${latency}ms)`);
 } finally {
-  try { tmux(['kill-server']); } catch {}
-  fs.rmSync(root, { recursive: true, force: true });
+  await stopTmux(env.TMUX_TMPDIR);
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 }
+console.log(`test-clear-session-runtime: PASS (custom footer, pending ID, old append, overview, first message; reset ${latency}ms)`);

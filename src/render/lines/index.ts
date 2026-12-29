@@ -21,5 +21,5 @@ export {
   renderAgentLines,
   renderAgentSummaryLine,
   renderBindingHintLine,
-  toolDetailsMode,
 } from './activity-line.js';
+export { toolDetailsMode } from './tool-display.js';

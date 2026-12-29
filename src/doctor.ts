@@ -4,9 +4,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { readPss, RuntimeWatch } from './utils/runtime-samples.js';
+import { memorySample, RuntimeWatch } from './utils/runtime-samples.js';
 import { getCodexDataNamespace, getCodexHome, getSessionsDir } from './utils/codex-path.js';
-import { buildState, formatRuntime, summarizeRuntime } from './utils/runtime-summary.js';
+import { buildState, formatRuntime, memorySources, summarizeRuntime } from './utils/runtime-summary.js';
 import { currentBuildId, matchesBuild } from '../scripts/build-identity.mjs';
 import { readHudLogTail } from './utils/hud-log.js';
 import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type Registration } from './utils/strict-doctor.js';
@@ -117,6 +117,7 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
         observers: live.summary.observers, footers: live.summary.footers },
       collectors: live.summary.collectors,
       resources: { memorySamples, rssBytes, cpu, pendingBytes, longestBacklogMs,
+        pssBytes: live.summary.pssBytes, pssSamples: live.summary.pssSamples, kernelSamples: live.summary.kernelSamples,
         groups: live.summary.groups, cpuTotals: live.summary.cpuTotals,
         sqliteWorkers: live.summary.sqliteWorkers, workerSamples: live.summary.workerSamples,
         refresh: live.summary.refresh, tickDelay: live.summary.tickDelay },
@@ -195,7 +196,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       // publisher's own row is authoritative for its binding and diagnostics.
       let session = sessions.get(id);
       if (!session || pane === publisher) {
-        session = { session: name, checkout, namespace: marker, native, main, companion, publisher, provider, channel, height: Number(height),
+        session = { session: name, sid: id, checkout, namespace: marker, native, main, companion, publisher, provider, channel, height: Number(height),
           settingsId: saved ? settingsId(saved) : undefined, hidden: privacy !== '0',
           bound: decodeOption(bound), runtime: decodeOption(diagnostic), panes: session?.panes ?? new Map() };
         sessions.set(id, session);
@@ -230,19 +231,20 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       : !runtime ? 'missing' : !scopeVerified ? 'unverified-scope'
       : !alive ? 'renderer-exited' : publisherIssue(session, pane, inventory) ??
         (age >= 0 && age < DIAGNOSTICS_TTL_MS ? 'fresh' : 'stale');
-    const pssBytes = diagnosticsStatus === 'fresh' && typeof runtime?.pid === 'number' ? readPss(runtime.pid) : undefined;
+    const memory = diagnosticsStatus === 'fresh' && typeof runtime?.pid === 'number' ?
+      memorySample(runtime.pid, (runtime.resources as { rssBytes?: number } | undefined)?.rssBytes) : undefined;
     let footer: FooterHealth | undefined;
     if (checkFooters && diagnosticsStatus === 'fresh' && session.native && session.namespace === namespace &&
         session.checkout === root && (session.provider === 'shared' || session.provider === 'embedded')) {
       const binding = runtime?.binding as { tuiPid?: number } | undefined;
       const overridden = !!binding?.tuiPid && inventory.overrides.has(binding.tuiPid);
       const launch = overridden ? 'override' : 'unknown';
-      const visible = await inspectFooter(publisher, pane.pid, session.height ?? 0, session.channel ?? '');
-      footer = describeFooter(session.provider, launch, visible, runtime?.lastFooterRequest, buildId);
+      const observation = await inspectFooter(publisher, pane.pid, session.height ?? 0, session.channel ?? '');
+      footer = describeFooter(session.provider, launch, observation, runtime?.lastFooterRequest, buildId);
     }
     const settingsStatus = diagnosticsStatus !== 'fresh' || !session.native ? 'unknown'
       : compareSettings(runtime?.settingsId, runtime?.hideTitles, session.settingsId, session.hidden);
-    panes.push({ pssBytes, footer, settingsStatus, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
+    panes.push({ ...memory, footer, settingsStatus, buildStatus: diagnosticsStatus === 'fresh' ? buildState(runtime, root, buildId) : 'unknown',
       tmuxSession: session.session, pane: publisher, dead: pane.dead, scopeVerified,
       diagnosticsFresh: diagnosticsStatus === 'fresh', diagnosticsStatus,
       diagnosticsAgeMs: scopeVerified && Number.isFinite(age) ? age : null,
@@ -279,7 +281,7 @@ async function watchRuntime(seconds: number) {
       `${summary.bound} bound`, `${summary.deepIdle} idle`,
       `${summary.pendingBytes} B backlog`];
     if (summary.workerSamples) lines.push(`workers ${summary.sqliteWorkers}`);
-    if (summary.memorySamples) lines.push(`RSS ${(summary.rssBytes / 1048576).toFixed(1)} MiB`);
+    if (summary.memorySamples) lines.push(`RSS ${(summary.rssBytes / 1048576).toFixed(1)} MiB (${memorySources(summary)})`);
     if (summary.pssSamples) lines.push(`PSS ${(summary.pssBytes / 1048576).toFixed(1)} MiB (${summary.pssSamples})`);
     if (delta.length) lines.push(...delta);
     else lines.push(first ? 'baseline' : 'no comparable new samples');

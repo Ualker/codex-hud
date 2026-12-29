@@ -16,25 +16,44 @@ export function sampleCpu(at = performance.now(), usage = process.cpuUsage()) {
     ? Number(((ms - first.ms) * 100 / windowMs).toFixed(2)) : null };
 }
 
-/** Linux PSS can require walking the whole process's page table. Only
- * doctor samples it, after verifying the live renderer. */
-export function readPss(pid: number): number | undefined {
+export function parseRollup(text: string) {
+  const bytes = (match: RegExpExecArray | null) => {
+    const n = Number(match?.[1]) * 1024;
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  };
+  return { rssBytes: bytes(/^Rss:[ \t]+(\d+)[ \t]+kB$/m.exec(text)),
+    pssBytes: bytes(/^Pss:[ \t]+(\d+)[ \t]+kB$/m.exec(text)) };
+}
+
+/** Read both numbers from the same kernel snapshot. Walking page tables
+ * belongs on the diagnostic path, never on a frame or heartbeat. */
+function readRollup(pid: number) {
   if (process.platform !== 'linux' || !Number.isSafeInteger(pid) || pid < 1) return;
   try {
-    const text = fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8');
-    const kb = /^Pss:\s+(\d+)\s+kB$/m.exec(text);
-    if (kb) return Number(kb[1]) * 1024;
+    return parseRollup(fs.readFileSync('/proc/' + pid + '/smaps_rollup', 'utf8'));
   } catch { /* Some kernels hide per-process accounting. */ }
+}
+
+export function memorySample(pid: number, nodeRss?: unknown) {
+  const sample = readRollup(pid);
+  const rssBytes = sample?.rssBytes ?? (measured(nodeRss) && nodeRss > 0 ? nodeRss : undefined);
+  return { rssBytes, pssBytes: sample?.pssBytes,
+    rssSource: sample?.rssBytes ? 'smaps_rollup' : rssBytes ? 'node' : undefined };
 }
 
 interface WatchPane {
   pane: string;
+  rssBytes?: number;
+  rssSource?: string;
   childCpuMs?: number;
   diagnosticsFresh: boolean;
   runtime: Record<string, unknown> | null;
 }
 
 interface WatchSample {
+  baseline?: { rss: number; at: number };
+  rssBytes?: number;
+  rssSource?: string;
   pid: number;
   at: number;
   started: number;
@@ -45,7 +64,8 @@ interface WatchSample {
 }
 
 /** Differences are meaningful only within one renderer lifetime. Keep
- * the previous fresh sample per pane, never sum disappearing processes. */
+ * the previous fresh sample and the first comparable RSS per pane. Never
+ * sum disappearing processes or compare measurements across sources. */
 export class RuntimeWatch {
   private previous = new Map<string, WatchSample>();
 
@@ -53,6 +73,13 @@ export class RuntimeWatch {
     const change = this.update(panes);
     const { pairs, sqlPairs, busiest, sqliteAccess, sqliteWorker, processHistory, ledgerTail } = change;
     const parts: string[] = [];
+    if (change.memory) parts.push('RSS ' + (change.memory.delta >= 0 ? '+' : '') +
+      (change.memory.delta / 1048576).toFixed(1) + ' MiB (' + change.memory.samples + ')');
+    if (change.growth) {
+      const { pane, bytes, windowMs } = change.growth;
+      parts.push('largest RSS increase ' + pane + ' +' + (bytes / 1048576).toFixed(1) +
+        ' MiB over ' + Math.round(windowMs / 1000) + 's');
+    }
     if (sqlPairs) parts.push(`${change.statements} native SQL, ${change.slow} slow, ${change.failures} failed` +
       (sqlPairs < pairs ? ` (${sqlPairs}/${pairs} sampled)` : ''));
     if (change.cpuPairs) parts.push(`${change.cpuMs.toFixed(1)} ms CPU (${change.cpuPairs})` +
@@ -87,8 +114,10 @@ export class RuntimeWatch {
     const rows = [];
     let sqlPairs = 0, statements = 0, failures = 0, slow = 0, cpuMs = 0, cpuPairs = 0;
     let busiest: BusyPane | undefined;
+    let growth: { pane: string; bytes: number; windowMs: number } | undefined;
     const children = { samples: 0, ms: 0 };
-    for (const { pane, diagnosticsFresh, runtime, childCpuMs } of panes) {
+    const memory = { samples: 0, delta: 0 };
+    for (const { pane, diagnosticsFresh, runtime, childCpuMs, rssBytes, rssSource } of panes) {
       if (!diagnosticsFresh || !runtime) continue;
       const { pid, updatedAt, startedAt } = runtime;
       const at = typeof updatedAt === 'string' ? Date.parse(updatedAt) : NaN;
@@ -103,7 +132,8 @@ export class RuntimeWatch {
         current.set(pane, old);
         continue;
       }
-      current.set(pane, { pid, at, started, runtime, sql, cpuMs: cpu, childCpuMs });
+      const sample: WatchSample = { pid, at, started, runtime, sql, cpuMs: cpu, childCpuMs, rssBytes, rssSource };
+      current.set(pane, sample);
       if (!old || old.pid !== pid || old.started !== started) continue;
       if (measured(cpu) && measured(old.cpuMs) && cpu < old.cpuMs) continue;
       if (sql && old.sql) {
@@ -114,6 +144,16 @@ export class RuntimeWatch {
         slow += sql.overBudget - old.sql.overBudget;
       }
       rows.push({ runtime, previous: old.runtime });
+      if (rssSource && old.rssSource === rssSource && measured(rssBytes) && measured(old.rssBytes)) {
+        memory.delta += rssBytes - old.rssBytes;
+        memory.samples++;
+        const baseline = sample.baseline = old.baseline ?? { rss: old.rssBytes, at: old.at };
+        const bytes = rssBytes - baseline.rss;
+        const windowMs = at - baseline.at;
+        if (windowMs >= 60_000 && bytes >= 1048576 && bytes > (growth?.bytes ?? 0) && /^%\d+$/.test(pane)) {
+          growth = { pane, bytes, windowMs };
+        }
+      }
       if (measured(childCpuMs) && measured(old.childCpuMs) && childCpuMs >= old.childCpuMs) {
         children.ms += childCpuMs - old.childCpuMs;
         children.samples++;
@@ -130,7 +170,7 @@ export class RuntimeWatch {
       }
     }
     this.previous = current;
-    return { pairs: rows.length, sqlPairs, statements, failures, slow, cpuPairs, cpuMs,
+    return { pairs: rows.length, sqlPairs, statements, failures, slow, cpuPairs, cpuMs, ...(memory.samples && { memory }), ...(growth && { growth }),
       ...summarizeActivity(rows), ...(children.samples && { children }), ...(busiest && { busiest }) };
   }
 }

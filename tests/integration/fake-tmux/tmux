@@ -44,15 +44,17 @@ case "$cmd" in
         # Reconstruct the option values the wrapper actually registered
         # before calling observer/control.js init. No observer is running yet.
         session=$(target "$@")
-        session="${session#=}"
-        awk -v session="${session%:}" -v pane="$TMUX_MAIN_PANE_ID" '
+        awk -v sid="${session%:}" -v pane="$TMUX_MAIN_PANE_ID" '
+          /^new-session / {
+            for (i=1; i<NF; i++) if ($i == "-s") { session = $(i+1); break }
+          }
           /^@codex_hud_/ {
             eq = index($0, "=")
             options[substr($0, 1, eq-1)] = substr($0, eq+1)
           }
           END {
             OFS = "\t"
-            print session, "$0", pane, 100, 0, options["@codex_hud_main_pane"],
+            print session, sid, pane, 100, 0, options["@codex_hud_main_pane"],
               options["@codex_hud_layout"], options["@codex_hud_pane"], options["@codex_hud_root"],
               options["@codex_hud_namespace"], "", "", "", "", "", options["@codex_hud_provider"],
               options["@codex_hud_session_start"]
@@ -124,6 +126,15 @@ case "$cmd" in
       done
     fi
     ;;
-  new-session|show-options|set-environment|respawn-pane|select-window|unbind-key|run-shell) ;;
+  new-session)
+    [[ " $* " == *' -P -F #{session_id} #{pane_id} '* ]] || exit 1
+    # The listed sessions already own IDs $0 through $(n-1).
+    index=0
+    if [[ -n "${TMUX_SESSION_LIST:-}" ]]; then
+      while IFS= read -r name; do index=$((index + 1)); done <<< "$TMUX_SESSION_LIST"
+    fi
+    printf '$%s %s\n' "$index" "$TMUX_MAIN_PANE_ID"
+    ;;
+  show-options|set-environment|respawn-pane|select-window|unbind-key|run-shell) ;;
   *) echo "Unexpected tmux command: $cmd" >&2; exit 1 ;;
 esac

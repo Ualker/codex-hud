@@ -1,3 +1,4 @@
+import { stopTmux, waitForExit } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -268,10 +269,11 @@ try {
   assert.equal(format(main, '#{pane_active}'), '1');
   assert.equal(format(main, '#{pane_pid}'), originalPid);
   assert.equal(fs.readFileSync(env.FOCUS_LOG, 'utf8'), focused);
-  console.log('test-cmux-reattach-navigation: PASS');
 } finally {
-  try { tmux('kill-server'); } finally {
-    for (const child of children) child.kill();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+  for (const child of children) child.kill();
+  await stopTmux(env.TMUX_TMPDIR);
+  await waitForExit(children);
+  fs.rmSync(root, { recursive: true, force: true });
 }
+
+console.log('test-cmux-reattach-navigation: PASS');

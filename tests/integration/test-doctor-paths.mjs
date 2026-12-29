@@ -161,15 +161,26 @@ esac
     rollout: '/private/PRIVATE_PATH',
   });
   assert.equal(runtime.buildStatus, 'outdated');
-  const live = JSON.parse(doctor(['--json']).stdout).summary;
+  const measured = JSON.parse(doctor(['--json']).stdout);
+  const live = measured.summary;
   assert.equal(live.builds.outdated, 1);
   assert.equal(live.bound, 1);
-  assert.equal(live.rssBytes, 1024 * 1024);
+  const memory = measured.panes.find(p => p.pane === pane);
+  assert.equal(live.rssBytes, memory.rssBytes);
+  if (memory.rssSource === 'smaps_rollup') {
+    assert.equal(process.platform, 'linux');
+    assert.equal(live.kernelSamples, 1);
+    assert.ok(live.rssBytes > 0);
+  } else {
+    assert.equal(memory.rssSource, 'node');
+    assert.equal(live.rssBytes, 1024 * 1024);
+  }
   const shared = doctor(['--share']);
   assert.equal(shared.status, 0, shared.text);
   const compact = JSON.parse(shared.stdout);
   assert.equal(compact.sessions.bound, 1);
-  assert.equal(compact.resources.rssBytes, 1024 * 1024);
+  if (compact.resources.kernelSamples) assert.ok(compact.resources.rssBytes > 0);
+  else assert.equal(compact.resources.rssBytes, 1024 * 1024);
   assert.equal(compact.resources.sqliteWorkers, 1);
   assert.equal(compact.resources.cpuTotals.workerMs, 18);
   assert.equal(compact.resources.groups['deep-idle'].count, 1);

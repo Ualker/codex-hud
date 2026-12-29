@@ -33,11 +33,11 @@ run_and_assert_new_session() {
     cat "$log_file" >&2
     exit 1
   fi
-  if ! grep -q '^attach-session .*; respawn-pane -k -t %1 ' "$log_file"; then
-    echo "[$label] expected a foreground launch after attach" >&2
+  if ! grep -Fq 'attach-session -t $1 ; respawn-pane -k -t %1 ' "$log_file"; then
+    echo "[$label] expected a foreground launch on the newly allocated session ID" >&2
     exit 1
   fi
-  if grep -q "attach-session -t $existing_session" "$log_file"; then
+  if grep -q "attach-session -t $existing_session" "$log_file" || grep -Fq 'attach-session -t $0 ' "$log_file"; then
     echo "[$label] should not attach existing session" >&2
     cat "$log_file" >&2
     exit 1
@@ -78,7 +78,7 @@ run_and_assert_attach_existing() {
     echo "[$label] must restore the registered Codex pane even after a user split" >&2
     exit 1
   fi
-  if ! grep -q "attach-session -t $existing_session" "$log_file"; then
+  if ! grep -Fq 'attach-session -t $0 ' "$log_file"; then
     echo "[$label] expected attach to existing session" >&2
     cat "$log_file" >&2
     exit 1

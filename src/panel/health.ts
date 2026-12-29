@@ -4,7 +4,8 @@ import type { SessionFinder } from '../collectors/session-finder.js';
 import { settingsId, settingsStatus, type startObserver } from '../observer/settings.js';
 import { describeFooter, inspectFooter, type FooterHealth } from '../statusline/health.js';
 import { listPanes } from '../statusline/panes.js';
-import { sampleCpu } from '../utils/runtime-samples.js';
+import { memorySample, sampleCpu } from '../utils/runtime-samples.js';
+import { frameHealth } from '../statusline/telemetry.js';
 
 const exec = promisify(execFile);
 type Owner = ReturnType<typeof startObserver>;
@@ -19,6 +20,8 @@ export interface WindowHealth {
   checkedAt: number;
   cpu: ReturnType<typeof sampleCpu>;
   rss: number;
+  pss?: number;
+  rssSource?: string;
   result?: { footer: FooterHealth; settings: ReturnType<typeof settingsStatus> };
   failed?: boolean;
 }
@@ -35,24 +38,29 @@ async function inspect(owner: Owner, channel: string, binding: Binding, build: s
       (provider !== 'shared' && provider !== 'embedded')) {
     throw new Error('Window changed');
   }
-  const [visible, panes] = await Promise.all([
+  const [observation, panes] = await Promise.all([
     inspectFooter(owner.main, owner.mainPid, Number(height), channel), listPanes(socket),
   ]);
   const row = panes.find(p => p.main === owner.main);
   if (!row) throw new Error('No active window');
-  const footer = describeFooter(provider, 'unknown', visible, request, build);
+  const footer = describeFooter(provider, 'unknown', observation, request, build);
   if (row.problem === 'ambiguous thread' && row.thread === binding.sessionId) footer.ambiguous = true;
   const settings = settingsStatus(owner.settingsId, process.env.CODEX_HUD_HIDE_TITLES === '1', settingsId(saved), hidden !== '0');
   return { footer, settings } as const;
+}
+
+export function refreshRequest(check: WindowHealth, request: unknown) {
+  if (check.result && !check.result.footer.transitioning) Object.assign(check.result.footer, frameHealth(request, check.build));
 }
 
 export function checkWindow(owner: Owner, channel: string, binding: Binding, build: string | null, request: unknown,
   recovery: boolean, repaint: () => void) {
   // A page owns its own result object. Leaving the page or rebinding drops
   // it, so a late reply cannot overwrite the next thread's health.
+  const memory = memorySample(process.pid, process.memoryUsage.rss());
   const state: WindowHealth = {
     pane: owner.main, generation: owner.settingsId, thread: binding.sessionId, build, recovery,
-    checkedAt: Date.now(), cpu: sampleCpu(), rss: process.memoryUsage.rss(),
+    checkedAt: Date.now(), cpu: sampleCpu(), rss: memory.rssBytes!, pss: memory.pssBytes, rssSource: memory.rssSource,
   };
   void inspect(owner, channel, binding, build, request).then(
     result => { state.result = result; },

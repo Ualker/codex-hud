@@ -1,3 +1,4 @@
+import { stopTmux } from './stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -158,7 +159,7 @@ export async function withNativeWrapper(run) {
     await run({ root, dir, checkout, env, tmux, option, snapshot, pane, sessions, control, start, launch });
   } finally {
     for (const child of children) child.stdin.destroy();
-    spawnSync('tmux', ['kill-server'], opts);
+    await stopTmux(env.TMUX_TMPDIR);
     // kill-server returns before observers flush Node's compile cache and
     // supervisors finish their tmux exit traps. Include retired generations
     // from reloads and respawns, even after their pane metadata is gone.

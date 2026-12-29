@@ -9,7 +9,7 @@ FAKE_BIN_DIR="$(mktemp -d)"
 TMUX_DIR="$(mktemp -d)"
 
 cleanup() {
-  env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux kill-server >/dev/null 2>&1 || true
+  "${HUD_TEST_REAL_NODE:-node}" "$ROOT_DIR/tests/helpers/stop-tmux.mjs" "$TMUX_DIR"
   rm -rf "$FAKE_BIN_DIR" "$TMUX_DIR"
 }
 trap cleanup EXIT
@@ -140,4 +140,6 @@ if ! env -u TMUX TMUX_TMPDIR="$TMUX_DIR" tmux has-session -t "$hud_session" 2>/d
   exit 1
 fi
 
+trap - EXIT
+cleanup
 echo "test-wrapper-base-index-smoke: PASS"

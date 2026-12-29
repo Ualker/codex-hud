@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 
-import {
-  renderToolsLine,
-  cycleToolDetailsMode,
-} from '../../dist/render/lines/activity-line.js';
+import { renderToolsLine } from '../../dist/render/lines/activity-line.js';
+import { cycleToolDetailsMode } from '../../dist/render/lines/tool-display.js';
 import { renderToStdout, invalidateRenderedFrame } from '../../dist/render/index.js';
 import { stripAnsi } from '../../dist/render/colors.js';
 

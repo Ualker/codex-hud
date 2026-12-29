@@ -1,14 +1,15 @@
 import { BRANCH_TTL_MS, footerBranch } from '../collectors/git.js';
-import { readActivity } from '../panel/endpoint.js';
+import { BindingRejected, readActivity } from '../panel/endpoint.js';
 import { isRecord } from '../protocol/tool-call.js';
 import { terminalStyle } from '../render/colors.js';
+import { recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
 import { createActivityReader, type Activity } from './activity.js';
 import type { Popup } from './details.js';
-import { routeForFrame, type Route } from './panes.js';
+import { resizeGraceMs, routeForFrame, routeTtlMs, type Route } from './panes.js';
 import { providerBuild } from './registration.js';
-import { renderStatusline, toUiTree } from './render.js';
-import { OutputRate, type Reading, type Snapshot } from './snapshot.js';
+import { renderStatusline, renderUnrouted, toUiTree } from './render.js';
+import { OutputRate, quotaSnapshot, type NativeQuota, type Reading, type Snapshot } from './snapshot.js';
 
 interface Display {
   routes?: AsyncSnapshotCache<Route[]>;
@@ -16,10 +17,6 @@ interface Display {
   popup?: (owner: number) => Popup;
   report: (source: string) => void;
 }
-
-// A cold observer first resolves the daemon and the tmux client. Even on
-// local sessions this can take several seconds. Never delay Codex's frame.
-const bindingGraceMs = 5000;
 
 function validActivity(value: unknown): value is Activity {
   const count = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
@@ -37,10 +34,14 @@ class ThreadView {
   private readonly rate = new OutputRate();
   private readonly activity: AsyncSnapshotCache<Activity>;
   private readonly git: AsyncSnapshotCache<string | undefined>;
-  private fallback?: () => Promise<Activity>;
+  private fallback?: { controller: AbortController; cache: AsyncSnapshotCache<Activity> };
+  private standalone?: () => Promise<Activity>;
   readonly started = Date.now();
-  private pending = false;
-  private unavailable = false;
+  private status?: Reading['bindingStatus'];
+  private quota?: NativeQuota;
+  private verified?: { at: number; activity: Activity };
+  private failures = 0;
+  private pendingSince = 0;
 
   constructor(readonly id: string, readonly cwd: string, private readonly display: Display,
     readonly owner: string, route?: Route) {
@@ -50,44 +51,78 @@ class ThreadView {
       { ttlMs: BRANCH_TTL_MS });
   }
 
+  private releaseFallback() {
+    this.fallback?.controller.abort();
+    this.fallback = undefined;
+  }
+
+  private unavailable(status: 'failed' | 'pending'): Activity {
+    if (status === 'pending' && this.status !== 'pending') this.pendingSince = Date.now();
+    this.status = status;
+    this.verified = undefined;
+    this.failures = 0;
+    this.releaseFallback();
+    return {};
+  }
+
   private async read(route?: Route): Promise<Activity> {
-    // During /resume give the new route and the observer's cold scan a
-    // chance to settle. The first frame already has Codex's own live data.
-    const settling = this.display.routes && Date.now() - this.started < bindingGraceMs;
-    this.pending = false;
-    if (!route && settling) {
-      this.pending = true;
-      return {};
-    }
     if (route?.observer) {
       try {
-        const value = await readActivity(route.observer, this.id, route.tui, providerBuild);
+        const value = await readActivity(route.observer, this.id, route.tui, providerBuild, this.quota);
         if (this.lifetime.signal.aborted) return {};
+        if (value === 'failed') return this.unavailable('failed');
         if (validActivity(value)) {
-          this.unavailable = false;
-          this.fallback = undefined;
+          this.status = undefined;
+          this.failures = 0;
+          this.verified = { at: Date.now(), activity: value };
+          this.releaseFallback();
           return value;
         }
-        if (value === null && settling) {
-          this.unavailable = false;
-          this.pending = true;
+        if (value === null) {
+          // A verified scan or a partial JSONL line can take arbitrarily
+          // long. Never spawn a second reader while the observer is healthy.
+          this.status = 'scanning';
+          this.failures = 0;
+          this.releaseFallback();
+          const last = this.verified;
+          if (last && Date.now() >= last.at && Date.now() - last.at < 6000) return last.activity;
+          this.verified = undefined;
           return {};
         }
-        if (value !== null) this.display.report('observer activity');
-      } catch {
+        this.display.report('observer activity');
+        return this.unavailable('failed');
+      } catch (error) {
         if (this.lifetime.signal.aborted) return {};
+        if (error instanceof BindingRejected) return this.unavailable('pending');
         this.display.report('observer activity');
       }
-      this.unavailable = true;
+      this.status = 'unavailable';
+      this.verified = undefined;
+      // Don't start another history scan for a single transport failure.
+      if (++this.failures === 1) return {};
+      // Let observer probes continue while a large fallback log loads.
+      // Its separate cache cannot publish a late result after recovery.
+      if (!this.fallback) {
+        const controller = new AbortController();
+        this.fallback = { controller, cache: new AsyncSnapshotCache<Activity>({},
+          createActivityReader(this.id, controller.signal), { ttlMs: 500, staleAfterMs: 6000 }) };
+      }
+      const { cache, controller } = this.fallback;
+      void cache.refresh().catch(() => { if (!controller.signal.aborted) this.display.report('thread history'); });
+      return cache.getHealth().status === 'fresh' ? cache.get() : {};
     }
-    // Embedded, older and temporarily unavailable observers keep an
-    // independent cursor. Never resolve a different session by directory.
-    this.fallback ??= createActivityReader(this.id, this.lifetime.signal);
-    return this.fallback();
+    // Embedded providers and observers without an IPC feed own one cursor.
+    this.standalone ??= createActivityReader(this.id, this.lifetime.signal);
+    return this.standalone();
   }
 
   close() {
     this.lifetime.abort();
+    this.releaseFallback();
+    this.withdraw();
+  }
+
+  private withdraw() {
     try { this.popup?.close(); }
     catch { this.display.report('details popup'); }
     this.popup = undefined;
@@ -98,17 +133,24 @@ class ThreadView {
     // the MCP request open or populate another thread's cache.
     const { routes, terminalSize, popup, report } = this.display;
     const now = Date.now();
+    if (routes && !route) return toUiTree(renderUnrouted(snapshot, now, !recentDiagnostic(this.started, now)));
+    if (route?.ambiguous) {
+      // No per-pane Git, rate or history when the sender is ambiguous.
+      return toUiTree(renderStatusline(snapshot, { now, keys: '-', bindingStatus: 'ambiguous' },
+        Math.max(1, route.width - 4), route.style, route.height));
+    }
+    if (route?.observer) this.quota = quotaSnapshot(snapshot.account, now);
     const idle = snapshot.thread.agent.state === 'ready';
     const health = this.activity.getHealth();
-    let bindingStatus: Reading['bindingStatus'];
-    if (route?.ambiguous) bindingStatus = 'ambiguous';
-    else if (routes && !route) bindingStatus = now - this.started < bindingGraceMs ? 'pending' : 'unavailable';
-    else if (this.unavailable) bindingStatus = 'unavailable';
-    else if (this.pending) bindingStatus = 'pending';
+    const bindingStatus = this.status;
     const transition = idle !== this.wasIdle;
     this.wasIdle = idle;
-    if (transition || !idle || this.pending || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || this.activity.get().agents?.length) {
+    if (transition || !idle || this.status || !health.lastSuccessAt || now - health.lastSuccessAt.getTime() > 4000 || this.activity.get().agents?.length) {
       void this.activity.refresh(transition).catch(() => { if (!this.lifetime.signal.aborted) report('thread history'); });
+    }
+    if (bindingStatus === 'pending') {
+      this.withdraw();
+      return toUiTree(renderUnrouted(snapshot, now, !recentDiagnostic(this.pendingSince, now)));
     }
     void this.git.refresh().catch(() => { if (!this.lifetime.signal.aborted) report('Git branch'); });
     const current = health.status === 'fresh' ? this.activity.get() : {};
@@ -123,7 +165,7 @@ class ThreadView {
         // The view lifetime already includes the owner and pane generation.
         if (owner) this.popup ??= popup(owner);
         const visible = route?.hideTitles ? { ...snapshot, thread: { ...snapshot.thread, name: undefined } } : snapshot;
-        data.details = this.popup?.publish(visible, data, route?.style);
+        data.details = this.popup?.publish(visible, data, route?.style, route?.liveDetails);
       } catch { report('details popup'); }
     }
     const size = routes ? route : terminalSize();
@@ -135,11 +177,28 @@ class ThreadView {
 // Shared stdio can interleave frames from unrelated chats. Keep bounded
 // per-thread collectors, never a previous caller's request or pane settings.
 const maxViews = 64;
-const idleMs = 120_000;
+const idleMs = 45_000;
 export class FooterViews {
   private readonly views = new Map<string, { thread: ThreadView; expiry: NodeJS.Timeout }>();
 
+  private prefetch?: NodeJS.Timeout;
+
   constructor(private readonly display: Display) {}
+
+  // A stream of working frames can prepare the next inventory before the
+  // resize deadline. At most one trailing read per provider, no idle poll.
+  private prepareRoutes(routes: AsyncSnapshotCache<Route[]>) {
+    if (this.prefetch) return;
+    const at = routes.getHealth().lastSuccessAt?.getTime();
+    if (!at) return;
+    const age = Date.now() - at;
+    if (age < routeTtlMs / 2 || age >= routeTtlMs) return;
+    this.prefetch = setTimeout(() => {
+      this.prefetch = undefined;
+      if (routes.getHealth().lastSuccessAt?.getTime() !== at) return;
+      void routes.refresh().catch(() => this.display.report('tmux pane map'));
+    }, Math.max(0, routeTtlMs - resizeGraceMs - age)).unref();
+  }
 
   private retire(key: string) {
     const view = this.views.get(key);
@@ -150,6 +209,8 @@ export class FooterViews {
   }
 
   close() {
+    clearTimeout(this.prefetch);
+    this.prefetch = undefined;
     for (const key of this.views.keys()) this.retire(key);
   }
 
@@ -158,11 +219,15 @@ export class FooterViews {
     const { routes, report } = this.display;
     const key = routes ? id : '';
     const started = this.views.get(key)?.thread.started;
-    const settling = !started || Date.now() - started < bindingGraceMs;
+    const settling = !started || recentDiagnostic(started);
     const route = routes && await routeForFrame(routes, id, settling).catch(() => {
       report('tmux pane map');
       return undefined;
     });
+
+    if (routes && route && (state.thread.agent.state === 'working' || state.thread.agent.state === 'thinking')) {
+      this.prepareRoutes(routes);
+    }
 
     // Embedded Codex owns one terminal, including after /new.
     // Transfer neither the rate window nor in-flight history reads to a
@@ -175,6 +240,13 @@ export class FooterViews {
       view.expiry.refresh();
     } else {
       this.retire(key);
+      if (route?.observer) {
+        // A verified TUI generation can own only one foreground thread.
+        // Reclaim its previous cursor and popup without waiting for expiry.
+        for (const [other, entry] of this.views) {
+          if (entry.thread.owner === owner) this.retire(other);
+        }
+      }
       if (this.views.size >= maxViews) this.retire(this.views.keys().next().value!);
       const thread = new ThreadView(id, workspace.cwd, this.display, owner, route);
       view = { thread, expiry: setTimeout(() => this.retire(key), idleMs).unref() };

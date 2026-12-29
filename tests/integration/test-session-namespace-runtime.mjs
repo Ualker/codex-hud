@@ -1,3 +1,4 @@
+import { stopTmux, waitForExit } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -93,11 +94,12 @@ try {
   launch({CODEX_HOME:linked,CODEX_SESSIONS_PATH:path.join(linked,'sessions')});
   await waitFor(()=>attached(own) === 1, 'a symlink alias of the same namespace reattaches');
   assert.equal(here().length, 2);
-  console.log('test-session-namespace-runtime: PASS (foreign account isolated, canonical alias reattached, main process preserved)');
 
 } finally {
-  try {tmux(['kill-server']);} catch {}
-  for(const child of children){if(child.exitCode===null)child.kill('SIGTERM');}
-  await delay(200);
+  await stopTmux(env.TMUX_TMPDIR);
+  for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill();
+  await waitForExit(children);
   fs.rmSync(root,{recursive:true,force:true});
 }
+
+console.log('test-session-namespace-runtime: PASS (foreign account isolated, canonical alias reattached, main process preserved)');

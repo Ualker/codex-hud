@@ -2,7 +2,7 @@ import type { HudData } from '../types.js';
 import { settingWord, text } from './locale.js';
 import { colors, icons, padEnd, sanitizeTerminalText, visualLength } from './colors.js';
 import { hudDetailsExpanded } from './detail-level.js';
-import { toolDetailsMode } from './lines/activity-line.js';
+import { toolDetailsMode } from './lines/tool-display.js';
 import { renderPagedRows, wrapOverlayText } from './viewport.js';
 
 type KeyGroup = [string, string, string, string];
@@ -99,10 +99,16 @@ export function renderHelp(data: HudData, width: number, maxLines = 5, panel = f
     panel ? text('Esc/q: close · z: focus', 'Esc/q: 关闭 · z: 专注') : text('Esc: close · z: focus', 'Esc: 关闭 · z: 专注'),
   ];
   const groups = overview ? [browse, sessions, filters, hud, display, edit] : [hud, display, browse, sessions, filters, edit];
-  if (panel) groups.push([text('Window', '窗口'),
+  if (panel) groups.push([text('Tabs', '页签'),
+    text('o Overview · s Current', 'o 总览 · s 当前'), text('a Agents · f Attention', 'a 子代理 · f 待办'), text('B History', 'B 历史')],
+    [text('Window', '窗口'),
     text('Inspect: r refresh · R recovery', '检查页按 r 刷新 · R 查看恢复步骤'),
-    text('Preview: g glyphs · h height', '预览页按 g 检查字形 · h 切换高度'),
-    text('t theme · i icons · c width', 't 主题 · i 图标 · c 宽度')]);
+    text('V copy style from selection', '总览按 V 预览选中窗口的外观'),
+    text('Enter applies here only', 'Enter 只应用到当前窗口')],
+    [text('Preview', '预览'),
+      text('g glyphs · h height', 'g 检查字形 · h 切换高度'),
+      text('t theme · i icons · c width', 't 主题 · i 图标 · c 宽度'),
+      text('b high contrast', 'b 切换高对比度')]);
   return renderPagedRows(text('HUD help', 'HUD 帮助'), '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
     panel, inlineNavigation: true, shortTitle: text('Help', '帮助'),
     context: data.overviewPeersOnly ? text('Live peers', '其他在线会话') : overview ? text('Overview', '总览')

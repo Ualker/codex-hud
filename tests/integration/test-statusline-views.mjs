@@ -115,7 +115,10 @@ try {
   assert(existsSync(file(a, 201)), 'resume private details once the owner is verified again');
   panes.shift();
   await routes.refresh(true);
-  await shared.render(a);
+  const pending = await shared.render(a);
+  assert.equal(pending.children.length, 1);
+  assert.match(JSON.stringify(pending), /CTX .*5h .*7d .*Binding.*model-alpha/);
+  assert.doesNotMatch(JSON.stringify(pending), /[^\x20-\x7e]|title-|branch-|Overview|Details/);
   assert(!existsSync(file(a, 201)), 'withdraw Details on an unverified route');
   assert.equal(details(b, 102), right);
   shared.close();
