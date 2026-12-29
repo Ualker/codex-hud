@@ -6,14 +6,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { publishDiagnostics } from '../../dist/utils/diagnostics.js';
 
 // Hold a real child process in the first write. A second /resume and a
-// style change must converge without waiting for the 10s heartbeat.
+// style change and the first turn must publish without waiting for the 10s heartbeat.
 const home = mkdtempSync(join(tmpdir(), 'hud-diagnostic-'));
 const before = process.env.PATH;
 const file = join(home, 'frames'), release = join(home, 'release');
 const frames = () => !existsSync(file) ? [] : readFileSync(file, 'utf8').trim().split('\n')
   .map(line => JSON.parse(Buffer.from(line, 'base64').toString()));
-const publish = (id, settingsId) => publishDiagnostics('fixture', {
-  namespace: 'private', startedAt: new Date(0), binding: { sessionId: id, lastCheckAt: 1, reliability: 'verified' },
+const publish = (id, settingsId, awaitingFirstTurn = false) => publishDiagnostics('fixture', {
+  namespace: 'private', startedAt: new Date(0),
+  binding: { sessionId: id, lastCheckAt: 1, reliability: 'verified', awaitingFirstTurn },
   settingsId, panelOpen: false, sample: () => ({ observed: id }),
 }, false, () => {});
 async function expect(count) {
@@ -28,15 +29,17 @@ try {
   publish('a', 'old');
   await expect(1);
   publish('b', 'old');
-  publish('c', 'old');
+  publish('c', 'old', true);
   writeFileSync(release, 'ok');
   await expect(2);
-  publish('c', 'new');
+  publish('c', 'new', true);
   await expect(3);
   publish('c', 'new');
+  await expect(4);
+  publish('c', 'new');
   await delay(120);
-  assert.deepEqual(frames().map(d => [d.binding.sessionId, d.observed, d.settingsId]), [
-    ['a', 'a', 'old'], ['c', 'c', 'old'], ['c', 'c', 'new'],
+  assert.deepEqual(frames().map(d => [d.binding.sessionId, d.observed, d.settingsId, d.binding.awaitingFirstTurn]), [
+    ['a', 'a', 'old', false], ['c', 'c', 'old', true], ['c', 'c', 'new', true], ['c', 'c', 'new', false],
   ]);
 } finally {
   process.env.PATH = before;

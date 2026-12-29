@@ -20,9 +20,10 @@ export class FooterFeed {
         !(request.build === null || (typeof request.build === 'string' && /^[a-f0-9]{64}$/.test(request.build)))) return;
     this.last = { thread: binding.sessionId, tui: binding.tuiPid, birth: binding.tuiStartedAt,
       at: Date.now(), build: request.build };
-    // Null asks the provider to wait for the initial scan. A failed read
-    // instead allows it to use its own independent, exact-thread fallback.
+    // A verified thread before its first turn has no activity to report.
+    // Keep null for an unfinished scan and reject failed reads for fallback.
     if (failed) return;
+    if (data === null && binding.awaitingFirstTurn) return {};
     if (data?.session?.id !== binding.sessionId || data.hasMore || data.pendingBytes) return null;
     return summarizeActivity(data, agents);
   }

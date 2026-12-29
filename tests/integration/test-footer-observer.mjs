@@ -41,7 +41,12 @@ try {
   await control(host.channel, 'check', main, process.pid);
   assert.equal(feed.report(binding), undefined, 'control traffic is not a footer request');
   pending = true;
-  assert.equal(await read(), null);
+  assert.equal(await read(), null, 'a missing parse alone does not prove a new session');
+  binding.awaitingFirstTurn = true;
+  assert.deepEqual(await read(), {}, 'a verified empty thread is connected and must not inherit agents');
+  assert.equal(feed.report(binding).build, providerBuild);
+  await assert.rejects(read({}, 'other'), 'an empty thread still requires the exact owner');
+  binding.awaitingFirstTurn = false;
   pending = false;
   assert.deepEqual(await read(), { ttftMs: 5200, agents: ['读代码'], plan: { done: 1, total: 2 },
     mcps: 3, skills: 1, startedAt: rollout.turnActivity.turnStartedAtMs });
@@ -49,7 +54,12 @@ try {
   assert.equal(feed.report({ ...binding, tuiStartedAt: 2000 }), undefined);
   assert.equal(feed.report({ ...binding, sessionId: 'other' }), undefined);
   const request = { thread: id, tui: binding.tuiPid, birth: binding.tuiStartedAt, build: providerBuild };
-  for (const update of [{ reliability: 'pending' }, { error: 'busy' }, { lastCheckAt: 1 }]) {
+  const empty = { ...binding, awaitingFirstTurn: true };
+  assert.equal(feed.read(request, empty, null, agents, true), undefined, 'a failed collection is not healthy');
+  assert.equal(feed.read(request, empty, { ...rollout, hasMore: true }, agents, false), null);
+  assert.equal(feed.read(request, empty, { ...rollout, session: { id: 'previous' } }, agents, false), null);
+  for (const update of [{ reliability: 'pending' }, { reliability: 'inferred' }, { error: 'busy' }, { lastCheckAt: 1 }]) {
+    assert.equal(feed.read(request, { ...empty, ...update }, null, agents, false), undefined);
     assert.equal(feed.read(request, { ...binding, ...update }, rollout, agents, false), undefined);
   }
   assert.equal(feed.read(request, binding, { ...rollout, session: { id: 'other' } }, agents, false), null);

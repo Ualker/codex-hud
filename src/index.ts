@@ -19,7 +19,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { PanelProject } from './observer/project.js';
-import { SessionFinder, type SessionFile } from './collectors/session-finder.js';
+import { availableRollout, SessionFinder, type SessionFile } from './collectors/session-finder.js';
 import { getInProcessTuiDiagnostics } from './collectors/in-process-tuis.js';
 import { getLedgerTailDiagnostics } from './collectors/ledger-tail.js';
 import {
@@ -349,7 +349,7 @@ function onSessionChange(session: SessionFile | null) {
   finishRolloutPaint = undefined;
   notificationBaselineReady = false;
   initialDetectorsSettled = false;
-  const rolloutSession = session && fs.existsSync(session.path) ? session : null;
+  const rolloutSession = availableRollout(session);
   const freshSession = sessionFinder.isAwaitingSessionId();
   lastBindingChange = { at: new Date(), reason: freshSession ? 'session-ready' :
     session ? sessionFinder.getDiagnostics().source : 'unbound' };
@@ -506,8 +506,7 @@ async function publishCurrentHudBinding(retryMs = 300): Promise<void> {
   if (publicationRetry) clearTimeout(publicationRetry);
   publicationRetry = undefined;
   const session = sessionFinder.getCurrentSession();
-  const rolloutSession =
-    session && fs.existsSync(session.path) ? session : null;
+  const rolloutSession = availableRollout(session);
   const published = await publishHudBinding(
     HUD_TMUX_SESSION,
     session?.sessionId ?? null,
@@ -614,8 +613,8 @@ async function refreshPaneDetectors(deepIdle: boolean = false): Promise<void> {
  */
 async function refreshRolloutOnly(watcherSample?: () => void): Promise<boolean> {
   const generation = bindingGeneration;
-  const session = sessionFinder.getCurrentSession();
-  if (!session || !fs.existsSync(session.path)) {
+  const session = availableRollout(sessionFinder.getCurrentSession());
+  if (!session) {
     cachedAgentActivity = undefined;
     return false;
   }
@@ -693,8 +692,7 @@ function refreshAgents(): Promise<void> {
 
   const generation = bindingGeneration;
   const request = (async () => {
-    const session = sessionFinder.getCurrentSession();
-    if (!session || !fs.existsSync(session.path)) {
+    if (!availableRollout(sessionFinder.getCurrentSession())) {
       cachedAgentActivity = undefined;
       return;
     }

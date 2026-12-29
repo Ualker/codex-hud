@@ -2,6 +2,8 @@
 
 ## 2026-12-29
 
+- Keep verified new threads connected before the first message. Empty sessions no longer show `Unlinked` after five seconds or trigger a fallback history scan.
+- 修复新会话空闲 5 秒后误报 `Unlinked` 的问题。已核实归属的空会话保持就绪，首条消息前省去底栏的额外历史扫描。
 - Retire in-place split migration, temporary provider changes and the tmux usage fallback. Reopen saved conversations with `codex-hud resume`. Footer reports now count only visible states and provider builds.
 - 移除旧分屏原地迁移、临时修改底栏偏好和 tmux 用量回退。已保存的对话可通过 `codex-hud resume` 重新打开。底栏汇总只统计显示状态和服务构建。
 

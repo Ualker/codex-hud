@@ -5,7 +5,7 @@ import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { SessionFinder } from '../../dist/collectors/session-finder.js';
+import { availableRollout, SessionFinder } from '../../dist/collectors/session-finder.js';
 import { getInProcessTuiDiagnostics, needsInProcessTuiRecheck } from '../../dist/collectors/in-process-tuis.js';
 import { getSqliteWorkerResources, releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
@@ -133,7 +133,13 @@ try {
   log(26, oldId);
   assert.equal((await live.check(true))?.sessionId, newId,
     'a successful /clear selects the new log-backed thread over the old persisted rollout');
+  assert.equal(live.getDiagnostics().awaitingFirstTurn, true);
   const readDir = fs.readdirSync;
+  const exists = fs.existsSync;
+  fs.existsSync = file => {
+    assert.ok(!String(file).startsWith('codex-log://'), 'a log-only binding has no filesystem path to check');
+    return exists(file);
+  };
   let repeatedScans = 0;
   fs.readdirSync = (dir, ...args) => {
     if (dir === path.dirname(oldPath)) repeatedScans++;
@@ -143,8 +149,10 @@ try {
   try {
     live.threadFactsCache.get(newId).fetchedAt = Date.now();
     assert.equal((await live.check(true))?.sessionId, newId);
+    assert.equal(availableRollout(live.getCurrentSession()), null);
     assert.equal(repeatedScans, 0, 'a pending log-only thread reuses a recent negative file lookup');
   } finally {
+    fs.existsSync = exists;
     fs.readdirSync = readDir;
     syncBuiltinESMExports();
   }
@@ -226,6 +234,31 @@ try {
   turnOutput(sideId, pendingAt + 1);
   assert.equal(await live.check(), null,
     'after another clear, late old output and newer /side output both leave the fresh prompt intact');
+
+  // A missing JSONL does not prove the thread is new. Resumed threads
+  // and started turns can also have unavailable or delayed history.
+  const freshId = '01a10000-0000-7000-8000-000000000006';
+  const firstTurnFinder = finder();
+  log(52, newId, { method: 'thread/resume' });
+  assert.equal((await firstTurnFinder.check(true))?.sessionId, newId);
+  assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, false);
+  log(53, freshId);
+  assert.equal((await firstTurnFinder.check(true))?.sessionId, freshId);
+  assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, true);
+  log(54, freshId, { method: 'turn/start' });
+  assert.equal((await firstTurnFinder.check(true))?.sessionId, freshId);
+  assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, false);
+  const firstPath = rollout(freshId);
+  await firstTurnFinder.noteRolloutAppeared(firstPath);
+  assert.equal(availableRollout(await firstTurnFinder.check(true))?.path, firstPath);
+  assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, false);
+
+  const prunedId = '01a10000-0000-7000-8000-000000000007';
+  const prunedAt = log(55, prunedId);
+  turnOutput(prunedId, prunedAt + 1);
+  assert.equal((await firstTurnFinder.check(true))?.path, 'codex-log://' + prunedId);
+  assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, false,
+    'user turn evidence survives a missing turn/start request and a missing file');
 
   // After a repair the database name, daemon PID, log UUID and connection
   // number can all match the previous epoch. A cold HUD sees its shared cache.

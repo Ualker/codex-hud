@@ -199,6 +199,21 @@ async function exercise(preference, heightMode) {
         return op === 'new' ? id && id !== selected && id !== first : id === selected;
       }, 'Wrong thread after ' + op);
       await until(native, 'No native footer after ' + op);
+      if (op === 'new') {
+        // The first frame can look healthy even with a broken activity feed.
+        // Require a real request after the provider's five-second grace period.
+        const empty = boundThread();
+        const afterGrace = Date.now() + 5000;
+        await pause(5000);
+        await until(() => diagnostics().lastFooterRequest?.at >= afterGrace,
+          'No live request for the empty thread after startup', 35000);
+        const footer = screen().split('› Ask Codex to do anything').at(-1);
+        assert.match(footer, /Ready/);
+        assert.doesNotMatch(footer, /Binding|Unlinked|Multi-pane/);
+        assert.equal(boundThread(), empty);
+        assert.equal(diagnostics().binding.awaitingFirstTurn, true);
+        assert.ok(!diagnostics().rollout?.path);
+      }
       check();
       verifyFooter();
       if (resize && op === 'select') {

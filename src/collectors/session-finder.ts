@@ -710,6 +710,11 @@ function isLogBackedSession(session: SessionFile | null): boolean {
   return Boolean(session?.metadata && session.path.startsWith(LOG_SESSION_PATH_PREFIX));
 }
 
+// Log-backed sessions carry a synthetic URI. Never stat it as a local path.
+export function availableRollout(session: SessionFile | null): SessionFile | null {
+  return session && !isLogBackedSession(session) && fs.existsSync(session.path) ? session : null;
+}
+
 /** Only positive evidence should evict a binding during a partial write. */
 function rolloutConflictsWith(session: SessionFile): boolean {
   const root = customSessionsRoot();
@@ -781,7 +786,7 @@ interface DaemonLink {
   evidence?: 'connect-line' | 'reconnect' | 'startup-timing' | 'unverified-start';
   connectionId: number;
   threadId: string | null;
-  selection?: { rowId: number; threadId: string | null; freshKey?: string };
+  selection?: { rowId: number; threadId: string | null; freshKey?: string; method?: string };
   processUuid: string | null;
   sinceMs: number;
 }
@@ -1809,7 +1814,7 @@ export class SessionFinder {
       return { threadId: null, keepCurrent: false, daemonClient: true, waitingReason: 'Waiting for a loaded session on this connection' };
     }
     link.threadId = threadId;
-    link.selection = { rowId, threadId };
+    link.selection = { rowId, threadId, method: selection?.method };
     return { threadId, keepCurrent: Boolean(threadId), daemonClient: true };
   }
 
@@ -1993,6 +1998,10 @@ export class SessionFinder {
     return {
       sessionId, paneId: this.currentPaneId, reliability, history: this.bindingHistory,
       awaitingSessionId: this.isAwaitingSessionId(),
+      // Lifecycle and ownership are independent. Only a thread/start can
+      // explain a log-only session before its first turn.
+      awaitingFirstTurn: sessionId !== null && link?.selection?.method === 'thread/start' &&
+        isLogBackedSession(this.currentSession) && !link.ledger.turns.has(sessionId),
       waitingReason: this.catchingUp ? CATCHING_UP : sessionId || this.freshSessionKey ? undefined : this.bindingWaitReason,
       source: this.freshSessionKey ? 'session-ready' : !sessionId ? 'unbound' : link
         ? (link.ledger.scope === 'daemon' ? 'daemon-connection' : 'in-process-connection') :

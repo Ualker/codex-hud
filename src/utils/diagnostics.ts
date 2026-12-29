@@ -15,7 +15,8 @@ type Attention = keyof PeerSummary;
 type DiagnosticData = {
   startedAt: Date;
   binding: { lastCheckAt: number | null; sessionId: string | null; lastChange?: { at: Date; reason: string };
-    source?: string; awaitingSessionId?: boolean; publicationPending?: boolean; reliability?: string; waitingReason?: string };
+    source?: string; awaitingSessionId?: boolean; awaitingFirstTurn?: boolean; publicationPending?: boolean;
+    reliability?: string; waitingReason?: string };
   namespace: string;
   attention?: Attention;
   panelOpen?: boolean;
@@ -122,7 +123,7 @@ export function publishDiagnostics(
   const signal = kind && id ? kind + ':' + id : '';
   const bindingKey = JSON.stringify([id, data.binding.lastChange?.at, data.binding.publicationPending,
     data.binding.reliability, data.binding.waitingReason, data.binding.source, data.binding.awaitingSessionId,
-    data.panelOpen, data.settingsId]);
+    data.binding.awaitingFirstTurn, data.panelOpen, data.settingsId]);
   const period = deepIdle ? DEEP_IDLE_PERIOD_MS : PERIOD_MS;
   if (!firstCheck && bindingKey === previousBinding && single === previousSingle && signal === previousSignal &&
       now >= lastWrite && now - lastWrite < period) return;

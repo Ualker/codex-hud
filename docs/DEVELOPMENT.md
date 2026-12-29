@@ -35,9 +35,9 @@ CI 按文件记录耗时、退出码和时序敏感分组。重载预检失败�
 
 ### Real CLI compatibility / 真实 CLI 兼容性
 
-Use Codex CLI 0.180.0 on PATH or set `CODEX_CLI_BIN` to its native executable. The manual [compatibility workflow](../.github/workflows/codex-compatibility.yml) pins that version. The test runs the real launcher with private homes, a private daemon, tmux, synthetic threads and an offline endpoint. It checks cancelling and selecting in `/resume` and starting `/new` with both `auto` and `stable` footer height and with the provider unset or set to `default`. It also verifies height changes at 15 and 21 rows, reloads through a Node symlink with a draft present, and checks the original Codex process, tmux status line and user preferences.
+Use Codex CLI 0.180.0 on PATH or set `CODEX_CLI_BIN` to its native executable. The manual [compatibility workflow](../.github/workflows/codex-compatibility.yml) pins that version. The test runs the real launcher with private homes, a private daemon, tmux, synthetic threads and an offline endpoint. It checks cancelling and selecting in `/resume` and starting `/new` with both `auto` and `stable` footer height and with the provider unset or set to `default`. After `/new`, it waits for a live request past the five-second startup period and checks that the empty thread stays `Ready` without an `Unlinked` warning. It also verifies height changes at 15 and 21 rows, reloads through a Node symlink with a draft present, and checks the original Codex process, tmux status line and user preferences.
 
-在独立副本中使用 Codex CLI 0.180.0，或用 `CODEX_CLI_BIN` 指定原生可执行文件。测试通过实际启动器、独立目录、私有 daemon、tmux、合成会话和离线端点驱动真实 CLI。两种高度策略（`auto`、`stable`）、两种用户底栏设置（未设置、`default`）和三种操作（取消选择、切换会话、新建会话）共 12 种组合。另检查 15 行和 21 行附近的布局变化，带草稿经 Node 符号链接重载观察进程，确认 Codex 进程、草稿、tmux 状态栏和用户偏好均保留。
+在独立副本中使用 Codex CLI 0.180.0，或用 `CODEX_CLI_BIN` 指定原生可执行文件。测试通过实际启动器、独立目录、私有 daemon、tmux、合成会话和离线端点驱动真实 CLI。两种高度策略（`auto`、`stable`）、两种用户底栏设置（未设置、`default`）和三种操作（取消选择、切换会话、新建会话）共 12 种组合。执行 `/new` 后等待 5 秒启动期结束后的真实底栏请求，检查空会话显示 `Ready` 且没有 `Unlinked` 警告。另检查 15 行和 21 行附近的布局变化，带草稿经 Node 符号链接重载观察进程，确认 Codex 进程、草稿、tmux 状态栏和用户偏好均保留。
 
 ## Benchmarks / 性能测量
 

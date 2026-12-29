@@ -757,6 +757,8 @@ try {
       " and an in-process TUI connecting alongside takes no part in the pairing"
   );
 
+  assert.equal(c.finder.getDiagnostics().awaitingFirstTurn, true);
+
   const e = await resolve('%5');
   assert.equal(e.session?.path, rolloutD, 'an in-process TUI binds by its own rows');
 
@@ -838,19 +840,23 @@ try {
   log(Date.now() - 5_000, 103, span('thread/start', 2), THREAD_A2);
   const again = await resolve('%1', a.finder);
   assert.equal(again.session?.path, `codex-log://${THREAD_A2}`, 'the pane follows its /new session');
+  assert.equal(a.finder.getDiagnostics().awaitingFirstTurn, true);
   log(Date.now() - 4_000, 103, span('thread/resume', 2), THREAD_A);
   assert.equal((await resolve('%1', a.finder)).session?.path, rolloutA,
     'an explicit /resume still selects the requested persisted conversation');
+  assert.equal(a.finder.getDiagnostics().awaitingFirstTurn, false);
 
   const clearRequest = span('thread/start', 2, 'codex-tui', 41);
   log(Date.now(), 103, clearRequest.replace(/: handled$/, ': app-server event: thread/started targeted_connections=0'),
     null, 'codex_app_server::outgoing_message');
   assert.equal((await resolve('%1', a.finder)).session, null, 'a successful daemon start can be Ready before its ID');
   assert.equal(a.finder.isAwaitingSessionId(), true);
+  assert.equal(a.finder.getDiagnostics().awaitingFirstTurn, false, 'still waiting for a thread ID');
   assert.equal((await resolve('%2', b.finder)).session?.path, rolloutB, 'another connection on the same daemon is unaffected');
   log(Date.now(), 103, clearRequest, THREAD_A2);
   assert.equal((await resolve('%1', a.finder)).session?.sessionId, THREAD_A2);
   assert.equal(a.finder.isAwaitingSessionId(), false);
+  assert.equal(a.finder.getDiagnostics().awaitingFirstTurn, true);
 
   // A HUD reloaded hours later. B and C grew into long sessions, and Codex
   // keeps 1000 rows per thread and 1000 thread-less rows per process: the
@@ -860,6 +866,10 @@ try {
   assert.ok(sharedFile && fs.existsSync(sharedFile), 'the HUDs shared their ledger');
   const record = fs.readFileSync(sharedFile);
   const rolloutC = writeRollout(THREAD_C, new Date());
+  process.env.CODEX_HUD_MAIN_PANE = '%3';
+  assert.equal(await c.finder.noteRolloutAppeared(rolloutC), true);
+  assert.equal(c.finder.getCurrentSession()?.path, rolloutC);
+  assert.equal(c.finder.getDiagnostics().awaitingFirstTurn, false, 'the first file can arrive before turn/start');
   executeSql(
     dbPath,
     `DELETE FROM logs WHERE thread_id IN ('${THREAD_B}', '${THREAD_C}')
