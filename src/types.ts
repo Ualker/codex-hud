@@ -230,6 +230,8 @@ export type RolloutPayload =
   | EventMsgPayload
   | TurnContextPayload;
 
+export type AuxiliaryThread = 'subagent' | 'tui_side_chat';
+
 export type SessionSource =
   | 'cli'
   | 'vscode'
@@ -263,6 +265,7 @@ export interface SessionMetaPayload {
   cli_version: string;
   instructions?: string;
   source?: SessionSource;
+  thread_source?: string;
   forked_from_id?: string;
   parent_thread_id?: string;
   agent_path?: string;
@@ -693,6 +696,7 @@ export interface SessionInfo {
   serviceTier?: string | null;
   modelProvider?: string;
   source?: SessionSource;
+  auxiliary?: AuxiliaryThread;
   forkedFromId?: string;
   parentThreadId?: string;
   agentPath?: string;

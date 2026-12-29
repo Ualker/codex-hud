@@ -1,6 +1,7 @@
 // Exercise interleaved requests to one provider with real popup files and
 // independent rollout cursors. Keep every path, including Details, private.
 import assert from 'node:assert/strict';
+import { executeSql } from '../helpers/sqlite.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -120,6 +121,26 @@ try {
   assert.match(JSON.stringify(pending), /CTX .*5h .*7d .*Binding.*model-alpha/);
   assert.doesNotMatch(JSON.stringify(pending), /[^\x20-\x7e]|title-|branch-|Overview|Details/);
   assert(!existsSync(file(a, 201)), 'withdraw Details on an unverified route');
+  // A second column sends requests for its own thread on the same MCP
+  // connection. Keep its native usage without exposing either pane's data.
+  const side = structuredClone(b);
+  side.thread.id = b.thread.id.slice(0, -1) + '3';
+  side.thread.model.display_name = 'side-model';
+  side.thread.usage.context.used_percentage = 13;
+  executeSql(join(home, 'state_5.sqlite'), `CREATE TABLE threads(id TEXT PRIMARY KEY, thread_source TEXT);
+    INSERT INTO threads VALUES ('${side.thread.id}', 'tui_side_chat');`);
+  let sideFrame = await shared.render(side);
+  assert.match(JSON.stringify(sideFrame), /Binding/, 'the first frame never waits for a metadata query');
+  for (let i = 0; i < 120; i++) {
+    sideFrame = await shared.render(side);
+    if (JSON.stringify(sideFrame).includes('Side')) break;
+    await delay(25);
+  }
+  assert.equal(sideFrame.children.length, 1);
+  assert.match(JSON.stringify(sideFrame), /CTX .*13%.*5h .*5%.*Side.*side-model/);
+  assert.doesNotMatch(JSON.stringify(sideFrame), /Binding|doctor|title-|branch-|Overview|Details/);
+  assert.ok(!readdirSync(dir).some(name => name.startsWith(side.thread.id)));
+  assert.match(JSON.stringify(await shared.render(a)), /Binding/, 'a real route miss still needs binding');
   assert.equal(details(b, 102), right);
   shared.close();
   assert.deepEqual(readdirSync(dir), []);

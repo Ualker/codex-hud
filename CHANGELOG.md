@@ -2,6 +2,15 @@
 
 ## Unreleased / 待发布
 
+## v2.0.1
+
+- Keep the main HUD visible when Codex archives a persisted `/side` chat. Follow normal `/fork` branches, including after a nested side chat, observer reload or daemon reconnect.
+- Show the side chat’s own usage with a `Side` marker when its type is confirmed. Keep side chats out of the project overview.
+- Allow an explicit `--reload --target` upgrade to recover a missing binding when the foreground thread and process can be independently verified.
+- 修复 `/side` 归档后主会话 HUD 消失的问题。普通 `/fork` 会切换到新分支，在分支里开关 `/side`、重载观察进程或重连 daemon 后仍能跟随该分支。
+- 已确认的旁路会话显示 `Side` 和自身用量，项目总览只列主任务。
+- 旧版丢失绑定时，可用 `--reload --target` 定向升级。新版须独立核实前台会话和进程才能恢复绑定。
+
 ## v2.0.0
 
 - After `/resume`, recheck thread ownership and the current log before showing details. Keep overlapping providers and late snapshots from restoring an older selection.

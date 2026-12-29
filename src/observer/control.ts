@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { apply, preferences, quote } from './options.js';
 import { discard, reloadProof } from './reload.js';
+import { verifiedThread } from './session-state.js';
 import { execFileSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,7 +16,7 @@ import { checkPrivacy, control } from '../panel/endpoint.js';
 import { footerStatus, inspectFooter } from '../statusline/health.js';
 import { decodeSettings, root, settings, settingsId, tmux } from './settings.js';
 
-const [action, name, preview, outdated, allDirs] = process.argv.slice(2);
+const [action, name, preview, outdated, allDirs, target] = process.argv.slice(2);
 const format = ['session_name', 'session_id', 'pane_id', 'pane_pid', 'pane_dead', '@codex_hud_main_pane',
   '@codex_hud_layout', '@codex_hud_pane', '@codex_hud_root', '@codex_hud_namespace', '@codex_hud_supervisor',
   '@codex_hud_channel', '@codex_hud_diagnostics', '@codex_hud_bound', '@codex_hud_unmanaged',
@@ -92,8 +93,47 @@ function identity(host: Target) {
 
 type Proposal = { previous: string; next: string; node: string; path: string; env: NodeJS.ProcessEnv };
 
-async function replace(host: Target, id: string, proposal: Proposal) {
-  const { main, owner, channel, runtime } = host;
+// An old observer can lose its binding after a side chat is archived.
+// Only an explicit upgrade may re-establish an entirely absent publication.
+// A stale, conflicting or incomplete publication is never repair evidence.
+async function reloadIdentity(host: Target, runtime: NonNullable<Target['runtime']>, cwd: string, id: string, next: string) {
+  const issues = bindingIssues(host, runtime, host.bound);
+  const binding = runtime.binding as Record<string, unknown> | undefined;
+  const proof = (selection: Record<string, unknown>) => reloadProof(selection, id, settingsId(next));
+  if (!issues.length && binding) {
+    if (!host.bound?.ownerStartedAt || !await isHudBindingOwnerAlive(host.bound)) {
+      throw new Error('Observer process generation changed');
+    }
+    return { proof: proof(binding), ownerStartedAt: host.bound.ownerStartedAt, sessionId: binding.sessionId, recovery: false };
+  }
+  if ((target !== host.main && target !== host.session) || host.provider !== 'shared' ||
+      buildState(runtime, root, id) !== 'outdated' || host.encodedBinding ||
+      binding?.sessionId !== null || binding.reliability !== 'pending' || binding.source !== 'unbound' ||
+      !binding.waitingReason || binding.awaitingSessionId || issues.some(i => i.code !== 'unbound' && i.code !== 'binding-owner')) {
+    throw new Error(issues[0].message + ' No observer replaced. Check codex-hud --doctor --strict.');
+  }
+  const { getProcessStartTimesMs } = await import('../collectors/process-start-times.js');
+  const pid = String(host.owner);
+  const ownerStartedAt = (await getProcessStartTimesMs([pid])).get(pid);
+  if (!ownerStartedAt || !(ownerStartedAt <= Date.parse(String(runtime.startedAt)))) {
+    throw new Error('Observer process generation changed');
+  }
+  const { SessionFinder, availableRollout } = await import('../collectors/session-finder.js');
+  const finder = new SessionFinder(cwd, undefined, new Date(Number(host.start) * 1000), host.main);
+  try {
+    const file = availableRollout(await finder.check(true));
+    const found = finder.getDiagnostics();
+    if (!file || file.sessionId !== found.sessionId || !verifiedThread(found) || found.paneId !== host.main ||
+        found.source !== 'daemon-connection' || !found.tuiPid || !found.tuiStartedAt ||
+        !found.daemonProcessUuid || found.daemonConnectionId === undefined) {
+      throw new Error('Cannot verify the foreground thread on this connection. No observer replaced.');
+    }
+    return { proof: proof(found), ownerStartedAt, sessionId: found.sessionId, recovery: true };
+  } finally { finder.stop(); }
+}
+
+async function replace(host: Target, id: string, proposal: Proposal, expected: string) {
+  const { main, owner, channel } = host;
   const { previous, next, env, node, path } = proposal;
   const checks = { ...identity(host), '@codex_hud_settings': previous, '@codex_hud_provider': host.provider };
   const token = (Math.floor(Date.now() / 1000) + 35) + '-' + randomBytes(16).toString('hex');
@@ -101,7 +141,6 @@ async function replace(host: Target, id: string, proposal: Proposal) {
   if (pending && (!/^\d+-[a-f0-9]{32}$/.test(pending) || Number(pending.split('-')[0]) * 1000 > Date.now())) {
     throw new Error('HUD reload already in progress');
   }
-  const expected = reloadProof(runtime!.binding as Record<string, unknown>, id, settingsId(next));
   let activated = false;
   try {
     apply(main, { ...checks, '@codex_hud_channel': channel, '@codex_hud_bound': host.encodedBinding,
@@ -151,11 +190,6 @@ async function reload(host: Target, { id, version: release }: ReturnType<typeof 
   if (outdated === '1' && build !== 'outdated') return skip('build: ' + build);
   const runtime = requireOwner(host);
   if (!id || build === 'unknown') throw new Error('Cannot verify observer build');
-  const issues = bindingIssues(host, runtime, host.bound);
-  if (issues.length) throw new Error(issues[0].message + ' No observer replaced. Check codex-hud --doctor --strict.');
-  if (!host.bound?.ownerStartedAt || !await isHudBindingOwnerAlive(host.bound)) {
-    throw new Error('Observer process generation changed');
-  }
   const saved = (key: string) => tmux('show-option', '-qv', '-t', host.main, '@codex_hud_' + key);
   const cwd = saved('cwd');
   if (!cwd.startsWith('/') || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
@@ -166,6 +200,7 @@ async function reload(host: Target, { id, version: release }: ReturnType<typeof 
   const old = decodeSettings(previous);
   const batch = allDirs === '1';
   const next = batch ? previous : settings(process.env, previous);
+  const expected = await reloadIdentity(host, runtime, cwd, id, next);
   const env = await validate(next, host.namespace);
   if (host.provider === 'embedded' && old.CODEX_HUD_HIDE_TITLES !== '1' && env.CODEX_HUD_HIDE_TITLES === '1') {
     throw new Error('Cannot change title privacy for a running embedded provider. Start a new session.');
@@ -200,17 +235,19 @@ async function reload(host: Target, { id, version: release }: ReturnType<typeof 
       ' | notifications ' + (env.CODEX_HUD_NOTIFY_CMD ? 'on' : 'off') +
       ' | Node ' + version + ' (preflight, ' + (node === savedNode ? 'unchanged' : 'changed') +
       ') | PATH ' + (batch ? 'saved' : 'caller') + ' (saved ' + (savedPath === process.env.PATH ? 'matches' : 'differs from') +
-      ' caller) | settings ' + (previous === next ? 'unchanged' : 'changed'));
+      ' caller) | settings ' + (previous === next ? 'unchanged' : 'changed') +
+      (expected.recovery ? ' | foreground thread reverified' : ''));
     return;
   }
   const before = inspect();
   if (before.channel !== host.channel || before.sid !== host.sid || before.pid !== host.pid ||
-      before.owner !== host.owner || before.bound?.sessionId !== host.bound.sessionId ||
-      before.bound?.ownerStartedAt !== host.bound.ownerStartedAt ||
+      before.main !== host.main || before.owner !== host.owner || before.start !== host.start ||
       before.supervisor !== host.supervisor || before.provider !== host.provider || saved('cwd') !== cwd ||
       saved('node') !== savedNode || saved('path') !== savedPath) throw new Error('HUD changed before reload');
-  if (bindingIssues(before, requireOwner(before), before.bound).length) throw new Error('Binding changed before reload');
-  const confirmed = await replace(before, id, { previous, next, node, path, env });
+  const current = await reloadIdentity(before, requireOwner(before), cwd, id, next);
+  if (current.proof !== expected.proof || current.ownerStartedAt !== expected.ownerStartedAt ||
+      current.recovery !== expected.recovery) throw new Error('Binding changed before reload');
+  const confirmed = await replace(before, id, { previous, next, node, path, env }, expected.proof);
   const end = Date.now() + 20_000;
   for (let n = 1; Date.now() < end; n++) {
     await delay(Math.min(100 * n, 500));
@@ -219,7 +256,7 @@ async function reload(host: Target, { id, version: release }: ReturnType<typeof 
         after.supervisor !== host.supervisor) throw new Error('Main pane or supervisor changed');
     if (!after.live || after.owner === host.owner || after.channel !== confirmed || !after.runtime ||
         bindingIssues(after, after.runtime, after.bound).length) continue;
-    if (host.bound?.sessionId && host.bound.sessionId !== after.bound?.sessionId) throw new Error('HUD resolved a different thread');
+    if (expected.sessionId && expected.sessionId !== after.bound?.sessionId) throw new Error('HUD resolved a different thread');
     if (buildState(requireOwner(after), root, id) !== 'current') throw new Error('New observer has the wrong build');
     await control(after.channel, 'check', after.main, after.owner);
     console.log('Reloaded observer ' + name + ' ' + host.main + (release ? ' · HUD v' + release : ''));

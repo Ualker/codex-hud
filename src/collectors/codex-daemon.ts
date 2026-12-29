@@ -851,7 +851,7 @@ export async function mapReconnectedClients(
     const threads = new Set<string | null>();
     for (const connection of previous) {
       if (connection.lastMs < latestBirth) continue;
-      // The latest request may belong to an unpersisted /side conversation.
+      // The latest request may belong to /side even after it was archived.
       // Use the same selection as the live HUD before matching a resume.
       threads.add((await selectEvent(connection.events))?.threadId ?? null);
     }

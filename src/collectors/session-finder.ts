@@ -29,7 +29,7 @@ import { DiscoveryCadence } from './discovery-cadence.js';
 import { type BindingHistoryEntry } from '../types.js';
 import {
   DEFAULT_LOOKBACK_DAYS, customSessionsRoot, findActiveRollouts, findMostRecentRollout,
-  findRolloutBySessionId, findRolloutsInDays, isSubagentSessionSource, normalizePath, parseRolloutFilename,
+  findRolloutBySessionId, findRolloutsInDays, normalizePath, parseRolloutFilename,
   peekRolloutCwd, peekRolloutMetadata, scopedRolloutPath, type SessionFile,
 } from './rollout-discovery.js';
 import { databaseCandidates } from './state-databases.js';
@@ -149,7 +149,7 @@ function buildSessionFile(filePath: string, expectedThreadId?: string): SessionF
     return {
       path: filePath,
       sessionId: expectedThreadId ?? parsed.sessionId,
-      source: metadata.source,
+      auxiliary: metadata.auxiliary,
       timestamp: parsed.timestamp,
       size: stats.size,
       modifiedAt: stats.mtime,
@@ -359,7 +359,7 @@ function rolloutConflictsWith(session: SessionFile): boolean {
   if (root && !scopedRolloutPath(session.path, root)) return true;
   const metadata = peekRolloutMetadata(session.path);
   return !!metadata?.sessionId &&
-    (metadata.sessionId !== session.sessionId || isSubagentSessionSource(metadata.source));
+    (metadata.sessionId !== session.sessionId || !!metadata.auxiliary);
 }
 
 interface PendingOwnership {
@@ -437,14 +437,18 @@ function threadWasUnloaded(ledger: DatabaseLedger, threadId: string): boolean {
   return !fs.existsSync(path.join(locks, threadId + '.lock')) && fs.existsSync(path.join(locks, '.coordination.lock'));
 }
 
+function isFork(event: ThreadEvent): boolean {
+  return event.method === 'thread/fork' || event.forked === true;
+}
+
 /** A /side fork can survive pruning of the main selection, including in
- * process and shell-snapshot fallback paths. A persisted fork is selectable. */
+ * process and shell-snapshot fallback paths. Persisted side chats have a typed role. */
 function isUnpersistedFork(link: DaemonLink | null, threadId: string, rank: number): boolean {
   if (!link || rank >= THREAD_RANK_ROLLOUT) return false;
   const events = link.ledger.connections.get(link.connectionId)?.events ?? [];
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.threadId === threadId) return event.method === 'thread/fork' || event.forked === true;
+    if (event.threadId === threadId) return isFork(event);
   }
   return false;
 }
@@ -496,7 +500,8 @@ export class SessionFinder {
   constructor(
     targetCwd?: string,
     private onSessionChange?: (session: SessionFile | null) => void,
-    targetStartTime?: Date | null
+    targetStartTime?: Date | null,
+    private readonly targetPane?: string
   ) {
     this.targetCwd = normalizePath(targetCwd) ?? null;
     this.targetStartTime = targetStartTime ?? null;
@@ -574,7 +579,7 @@ export class SessionFinder {
     this.appeared.clear();
     const now = Date.now();
     const current = this.currentSession;
-    const mainPaneId = process.env.CODEX_HUD_MAIN_PANE;
+    const mainPaneId = this.targetPane ?? process.env.CODEX_HUD_MAIN_PANE;
     const paneChanged = this.observePane(mainPaneId ?? null);
     // An append can accompany a historical correction. The periodic proof
     // must still run after writes stop, including in deep idle.
@@ -713,7 +718,7 @@ export class SessionFinder {
           return this.enterFreshSession(binding.freshKey);
         }
         const facts = current && this.threadFactsCache.get(current.sessionId);
-        if (facts?.isSubagent && !binding.threadId) return this.clearSelection();
+        if (facts?.auxiliary && !binding.threadId) return this.clearSelection();
         const firstRollout = isLogBackedSession(current) && facts?.rolloutPath && fs.existsSync(facts.rolloutPath);
         if (binding.threadId && (binding.threadId !== this.currentThreadId || firstRollout)) {
           this.boundViaProcess = true;
@@ -768,7 +773,7 @@ export class SessionFinder {
       if (binding.waitingReason || (binding.daemonClient && !binding.keepCurrent)) return this.clearSelection();
       return null;
     }
-    if (current && this.threadFactsCache.get(current.sessionId)?.isSubagent) currentExists = false;
+    if (current && this.threadFactsCache.get(current.sessionId)?.auxiliary) currentExists = false;
 
     // The pane process is known to be bound but this probe failed or came back
     // empty (sqlite hiccup, codex exited, idle beyond the log window): keep the
@@ -819,7 +824,7 @@ export class SessionFinder {
     const eligible = stable && (!isLogBackedSession(current) ||
       (awaitingFirstTurn(link, current) && link.ledger.ownerStartedAt !== undefined &&
         link.ownershipRevision !== null && link.ledger.revision !== null &&
-        facts?.stateVersion && !facts.rolloutPath && !facts.isSubagent));
+        facts?.stateVersion && !facts.rolloutPath && !facts.auxiliary));
     this.discovery.setIdleFor(eligible ? ms : 0);
   }
 
@@ -852,7 +857,7 @@ export class SessionFinder {
       // creates its rollout. Keep that thread eligible alongside the bound ID.
       const known = parsed.sessionId === this.acceptedSnapshotThreadId || parsed.sessionId === this.currentThreadId;
       const facts = this.threadFactsCache.get(parsed.sessionId);
-      if (!known && (!facts || facts.rank >= THREAD_RANK_ROLLOUT || facts.isSubagent)) return false;
+      if (!known && (!facts || facts.rank >= THREAD_RANK_ROLLOUT || facts.auxiliary)) return false;
       this.appeared.add(parsed.sessionId);
     }
     await this.check(true);
@@ -983,7 +988,7 @@ export class SessionFinder {
       if (this.currentThreadId === threadId) this.currentThreadId = null;
       return this.resolveNextSession(null, currentExists && current?.sessionId !== threadId);
     };
-    if (facts?.isSubagent || isUnpersistedFork(this.daemonLink, threadId, facts?.rank ?? THREAD_RANK_LOG_ONLY)) {
+    if (facts?.auxiliary || isUnpersistedFork(this.daemonLink, threadId, facts?.rank ?? THREAD_RANK_LOG_ONLY)) {
       return rejectSelection();
     }
     this.freshSessionKey = null;
@@ -1017,8 +1022,8 @@ export class SessionFinder {
     }
 
     // A snapshot or an older archived rollout can bypass recent-file ranking.
-    if (isSubagentSessionSource(next?.source)) {
-      if (facts) facts.isSubagent = true;
+    if (next?.auxiliary) {
+      if (facts) facts.auxiliary = next.auxiliary;
       return rejectSelection();
     }
     if (current && current.sessionId !== threadId) this.previousSessionId = current.sessionId;
@@ -1390,20 +1395,27 @@ export class SessionFinder {
   }
 
   // A /side fork can be the last request on both live and retired connections.
-  // Only a persisted fork can replace the main task. An empty /new is a real
-  // selection and must stop the walk even before its ID arrives.
+  // Skip typed auxiliary threads even when they have a rollout, and transient
+  // forks without one. An empty /new still stops the walk before its ID arrives.
   private async selectConnectionEvent(events: readonly ThreadEvent[]): Promise<ThreadEvent | undefined> {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const event = events[i];
-      if (!event.threadId) return event;
-      const [candidate] = await this.threadFactsCache.annotate(this.currentThreadId, [
-        { threadId: event.threadId, lastTs: event.atMs },
-      ]);
-      if (candidate.isSubagent ||
-        ((event.method === 'thread/fork' || event.forked) && candidate.rank < THREAD_RANK_ROLLOUT)) {
-        continue;
+    for (let i = events.length - 1; i >= 0;) {
+      if (!events[i].threadId) return events[i];
+      // Usually only the newest request matters. After the first exclusion,
+      // batch adjacent forks without reading past a start, resume or known root.
+      const candidates: ThreadCandidate[] = [];
+      const limit = i === events.length - 1 ? 1 : 32;
+      for (let j = i; j >= 0 && candidates.length < limit; j--) {
+        const event = events[j];
+        if (!event.threadId) break;
+        candidates.push({ threadId: event.threadId, lastTs: event.atMs });
+        if (!isFork(event) || event.threadId === this.currentThreadId) break;
       }
-      return event;
+      const facts = await this.threadFactsCache.annotate(this.currentThreadId, candidates);
+      for (const candidate of facts) {
+        const event = events[i--];
+        if (candidate.auxiliary || (isFork(event) && candidate.rank < THREAD_RANK_ROLLOUT)) continue;
+        return event;
+      }
     }
   }
 
@@ -1426,7 +1438,7 @@ export class SessionFinder {
         .sort((a, b) => b[1] - a[1]);
       for (const [threadId, at] of turns) {
         const [candidate] = await this.threadFactsCache.annotate(this.currentThreadId, [{ threadId, lastTs: at }]);
-        if (candidate.isSubagent || candidate.rank < THREAD_RANK_ROLLOUT) continue;
+        if (candidate.auxiliary || candidate.rank < THREAD_RANK_ROLLOUT) continue;
         link.threadId = threadId;
         link.selection = { rowId, threadId };
         return { threadId, keepCurrent: true, daemonClient: true };
@@ -1441,7 +1453,7 @@ export class SessionFinder {
     }
     // Rows of a long-idle connection may have rotated out of the logs.
     let threadId = selection?.threadId ?? (events.length === 0 ? link.threadId : null);
-    if (threadId && (isTemporaryThread(link, threadId) || this.threadFactsCache.get(threadId)?.isSubagent)) threadId = null;
+    if (threadId && (isTemporaryThread(link, threadId) || this.threadFactsCache.get(threadId)?.auxiliary)) threadId = null;
     if (threadId && threadWasUnloaded(ledger, threadId)) {
       link.threadId = null;
       link.selection = { rowId, threadId: null };
@@ -1478,7 +1490,7 @@ export class SessionFinder {
    * (a real /new or /resume, not interleaved concurrent logging).
    */
   private chooseThread(threads: AnnotatedThread[]): string | null {
-    const usable = threads.filter((thread) => !thread.isSubagent);
+    const usable = threads.filter((thread) => !thread.auxiliary);
     if (usable.length === 0) {
       return null;
     }

@@ -220,7 +220,8 @@ function recoverHistoryStateRecord(record: RolloutLine, history: BatchRecord[], 
     return { ...record, payload: {
       id: meta.id, timestamp: meta.timestamp, cwd: meta.cwd,
       originator: meta.originator, cli_version: meta.cli_version, model_provider: meta.model_provider,
-      source: meta.source, forked_from_id: meta.forked_from_id, parent_thread_id: meta.parent_thread_id,
+      source: meta.source, thread_source: meta.thread_source,
+      forked_from_id: meta.forked_from_id, parent_thread_id: meta.parent_thread_id,
       agent_path: meta.agent_path, git: meta.git,
     } };
   }

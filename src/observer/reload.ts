@@ -7,7 +7,7 @@ import { tmux, type startObserver } from './settings.js';
 // The controller and the replacement must agree on the same Codex
 // connection, observer build and window settings before publication.
 export function reloadProof(binding: Record<string, unknown>, build: string, settingsId: string) {
-  return createHash('sha256').update(JSON.stringify([build, settingsId, binding.paneId, binding.sessionId,
+  return createHash('sha256').update(JSON.stringify([build, settingsId, binding.paneId, binding.sessionId, binding.reliability,
     binding.tuiPid, binding.tuiStartedAt, binding.daemonProcessUuid, binding.daemonConnectionId])).digest('hex');
 }
 

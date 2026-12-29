@@ -36,9 +36,10 @@ selection(current, order[2], next + 50_000, 'thread/start', 'new-root', 8);
 
 const witness = new Map([[clients[0].pid, new Set([roots[0]])]]);
 const selector = new SessionFinder();
-selector.threadFactsCache.annotate = async (_, [{ threadId }]) => [{
-  isSubagent: threadId === 'child', rank: threadId === 'side' ? 0 : 2,
-}];
+selector.threadFactsCache.annotate = async (_, candidates) => candidates.map(({ threadId }) => ({
+  auxiliary: threadId === 'child' ? 'subagent' : threadId === 'attached' ? 'tui_side_chat' : undefined,
+  rank: threadId === 'side' ? 0 : 2,
+}));
 const pair = (previous, book = current, items = clients, at = next, evidence = witness) =>
   mapReconnectedClients(items, book.connections, previous, at, events => selector.selectConnectionEvent(events), evidence);
 const expected = new Map(clients.map((client, i) => [client.pid, order[i]]));
@@ -49,6 +50,8 @@ const withSide = cold(first);
 selection(withSide, 80, start + 10_000, 'thread/fork', 'side', 2);
 selection(withSide, 80, start + 11_000, 'turn/start', 'side', 3);
 selection(withSide, 81, start + 15_000, 'thread/fork', 'child', 2);
+selection(withSide, 82, start + 15_000, 'thread/fork', 'attached', 2);
+selection(withSide, 82, start + 16_000, 'turn/start', 'attached', 3);
 assert.deepEqual(await pair([cold(withSide)]), expected,
   'both transcript and exact reconnects follow the same root after a transient side turn or child');
 selection(withSide, 80, start + 12_000, 'thread/fork', 'saved-fork', 4);
@@ -84,7 +87,7 @@ const link = { ledger: current, processUuid: current.processUuid, connectionId: 
 let resume;
 finder.threadFactsCache.annotate = async () => {
   await new Promise(resolve => { resume = resolve; });
-  return [{ isSubagent: false, rank: 2 }];
+  return [{ rank: 2 }];
 };
 const rowId = current.lastRowId;
 const pending = finder.connectionBinding(link);
@@ -110,7 +113,7 @@ assert.equal(finder.getDiagnostics().daemonLogRowId, undefined, 'a new display c
     book.scope = 'daemon';
     selection(book, 4, next, 'thread/resume', thread, 5);
     const owner = { ledger: book, processUuid: book.processUuid, connectionId: 4 };
-    finder.threadFactsCache.annotate = async () => [{ isSubagent: false, rank: 2 }];
+    finder.threadFactsCache.annotate = async () => [{ rank: 2 }];
     assert.equal((await finder.connectionBinding(owner)).threadId, null,
       'a pruned /new cannot restore an unloaded old resume, even without a daemon restart');
     fs.writeFileSync(path.join(locks, thread + '.lock'), '');

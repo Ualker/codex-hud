@@ -157,6 +157,17 @@ await withNativeWrapper(async ({ env, checkout, dir, tmux, option, pane, snapsho
   delete unknown.build.id;
   assert.match(inspect(c, 'diagnostics', unknown, () => run([...target(c), '--outdated'])), /build: unknown/);
   assert.equal(owner(c), unknown.pid);
+  // An outdated observer with a conflicting publication is never eligible
+  // for recovery, even when its last lookup reported a completely empty ID.
+  const lost = a.diagnostics();
+  lost.build.id = '0'.repeat(64);
+  lost.binding = { paneId: a.main, source: 'unbound', sessionId: null, awaitingSessionId: false,
+    waitingReason: 'waiting for the main thread', reliability: 'pending', lastCheckAt: Date.now() };
+  const refuse = () => run([...target(a), '--outdated', '--dry-run'], 1);
+  assert.match(inspect(a, 'diagnostics', lost, refuse), /No verified thread or ready prompt/);
+  lost.binding.publicationPending = true;
+  assert.match(inspect(a, 'diagnostics', lost, refuse), /retrying publication/);
+  assert.equal(owner(a), lost.pid);
   const binding = snapshot(a.session, 'bound');
   const inspectBinding = (changes, status = 1) => inspect(a, 'bound', { ...binding, ...changes },
     () => run([...target(a), '--dry-run'], status));

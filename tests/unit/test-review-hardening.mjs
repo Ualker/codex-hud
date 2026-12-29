@@ -135,7 +135,8 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
     assert.equal(observerMatches(observer, '100', invalid), false);
   }
   assert.throws(() => guard({ pane_pid: '12},#{pane_id}' }));
-  const identity = { paneId: '%1', sessionId: 'a', tuiPid: 12, tuiStartedAt: 123, daemonProcessUuid: 'b', daemonConnectionId: 9 };
+  const identity = { paneId: '%1', sessionId: 'a', reliability: 'verified', tuiPid: 12, tuiStartedAt: 123,
+    daemonProcessUuid: 'b', daemonConnectionId: 9 };
   const proof = reloadProof(identity, 'build', 'settings');
   for (const k of Object.keys(identity)) {
     assert.notEqual(proof, reloadProof({ ...identity, [k]: 'changed' }, 'build', 'settings'));

@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD [v2.0.0](./CHANGELOG.md)
+# Codex HUD [v2.0.1](./CHANGELOG.md)
 
 Codex 입력창 아래에서 모델, 추론 수준, 컨텍스트 사용량과 남은 한도를 확인할 수 있습니다. 작업 중에는 최대 세 줄, 실행 중인 하위 에이전트가 없는 대기 상태에서는 두 줄로 표시합니다. 자세한 정보는 패널을 열어 확인하고, 닫은 뒤에는 작성하던 내용을 이어서 입력할 수 있습니다.
 

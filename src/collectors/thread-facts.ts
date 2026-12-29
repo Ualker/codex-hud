@@ -1,10 +1,12 @@
 /** State-index and file evidence for a thread ID. No process or pane
  * ownership is inferred from a timestamp, a path or a database hit here. */
 import * as fs from 'node:fs';
+import { auxiliaryThread } from '../protocol/rollout-record.js';
+import type { AuxiliaryThread } from '../types.js';
 import { querySqlite, readSqliteRevision } from './sqlite.js';
 import { databaseCandidates, stateColumns } from './state-databases.js';
 import {
-  customSessionsRoot, findRolloutBySessionId, isSubagentSessionSource, peekRolloutMetadata,
+  customSessionsRoot, findRolloutBySessionId, peekRolloutMetadata,
   scopedRolloutPath,
 } from './rollout-discovery.js';
 
@@ -22,7 +24,7 @@ export interface ThreadCandidate {
 
 export interface AnnotatedThread extends ThreadCandidate {
   rank: number;
-  isSubagent: boolean;
+  auxiliary?: AuxiliaryThread;
 }
 
 export function escapeSqlString(value: string): string {
@@ -42,21 +44,23 @@ interface ThreadFacts {
   /** After seeing a real file this thread can no longer be a pristine prompt. */
   hadRollout?: boolean;
   rank: number;
-  isSubagent: boolean;
+  auxiliary?: AuxiliaryThread;
   rolloutPath: string | null;
   fetchedAt: number;
 }
 
 /** A rollout may exist before the index row or its child edge commits. */
 function addRolloutEvidence(threadId: string, facts: ThreadFacts): void {
+  // An excluded index row needs neither file discovery nor a header read.
+  if (facts.auxiliary) return;
   if (facts.rolloutPath) {
     const metadata = peekRolloutMetadata(facts.rolloutPath);
-    if (metadata?.sessionId === threadId && isSubagentSessionSource(metadata.source)) facts.isSubagent = true;
-  } else if (!facts.isSubagent) {
+    if (metadata?.sessionId === threadId && metadata.auxiliary) facts.auxiliary = metadata.auxiliary;
+  } else {
     const rollout = findRolloutBySessionId(threadId, 2);
     if (rollout) {
       facts.rank = Math.max(facts.rank, THREAD_RANK_ROLLOUT);
-      facts.isSubagent = isSubagentSessionSource(rollout.source);
+      facts.auxiliary = rollout.auxiliary;
       facts.rolloutPath = rollout.path;
     }
   }
@@ -109,18 +113,17 @@ export async function queryThreadFactsFromState(
       if (!threadId) {
         continue;
       }
-      const existing = facts.get(threadId) ?? {
+      const existing: ThreadFacts = facts.get(threadId) ?? {
         rank: THREAD_RANK_CONFIRMED,
-        isSubagent: false,
         rolloutPath: null,
         fetchedAt: now,
       };
       // A newer schema can be empty or only partially populated. Keep the
-      // first in-scope path, but a spawn edge in any schema rules out a root.
-      if (kind === 'edge' || source === 'subagent') existing.isSubagent = true;
+      // first in-scope path, but an auxiliary role in any schema rules out a root.
+      existing.auxiliary ??= kind === 'edge' ? 'subagent' : auxiliaryThread(source);
       if (kind === 'thread' && !existing.rolloutPath) {
         const file = scopedRolloutPath(rolloutPath, root);
-        if (!file && root && rolloutPath && !existing.isSubagent) continue;
+        if (!file && root && rolloutPath && !existing.auxiliary) continue;
         existing.rolloutPath = file;
       }
       facts.set(threadId, existing);
@@ -165,11 +168,11 @@ export class ThreadFactsCache extends Map<string, ThreadFacts> {
       addRolloutEvidence(id, facts);
       facts.fetchedAt = now;
     }
-    return !active && !facts.rolloutPath && !facts.isSubagent;
+    return !active && !facts.rolloutPath && !facts.auxiliary;
   }
 
   /**
-   * Attach rank/subagent facts to candidates, refreshing the cache as needed.
+   * Attach rank and role facts to candidates, refreshing the cache as needed.
    */
   async annotate(bound: string | null, candidates: ThreadCandidate[]): Promise<AnnotatedThread[]> {
     const now = Date.now();
@@ -196,7 +199,7 @@ export class ThreadFactsCache extends Map<string, ThreadFacts> {
         needsFetch.push(candidate.threadId);
         continue;
       }
-      const isFinal = cached.rolloutPath || cached.isSubagent;
+      const isFinal = cached.rolloutPath || cached.auxiliary;
       if (now - cached.fetchedAt > (isFinal ? THREAD_FACTS_TTL_MS : THREAD_FACTS_NEGATIVE_TTL_MS)) {
         // The facts TTL and the worker retirement delay are both 30 s.
         // A periodic lookup of an unchanged row would recreate the worker
@@ -215,18 +218,18 @@ export class ThreadFactsCache extends Map<string, ThreadFacts> {
         // Preserve known facts on transient SQL failure. A new thread can
         // still have a typed child source before its state or edge is visible.
         const prior = this.get(threadId);
-        if (!complete && prior && (!fetched.has(threadId) || prior.isSubagent)) {
+        if (!complete && prior && (!fetched.has(threadId) || prior.auxiliary)) {
           prior.stateVersion = undefined;
           continue;
         }
         const facts = fetched.get(threadId) ?? {
-          rank: THREAD_RANK_LOG_ONLY, isSubagent: false, rolloutPath: null, fetchedAt: now,
+          rank: THREAD_RANK_LOG_ONLY, rolloutPath: null, fetchedAt: now,
         };
         // A lookup for a different thread cannot renew this binding's proof.
         facts.stateVersion = stateVersion;
         facts.hadRollout = prior?.hadRollout;
         addRolloutEvidence(threadId, facts);
-        if (!facts.rolloutPath && !facts.isSubagent && prior?.stateVersion && stateVersion && prior.stateVersion !== stateVersion) {
+        if (!facts.rolloutPath && !facts.auxiliary && prior?.stateVersion && stateVersion && prior.stateVersion !== stateVersion) {
           facts.indexMissAt = now;
         }
         this.set(threadId, facts);
@@ -248,7 +251,7 @@ export class ThreadFactsCache extends Map<string, ThreadFacts> {
         threadId: candidate.threadId,
         lastTs: candidate.lastTs,
         rank: facts?.rank ?? THREAD_RANK_LOG_ONLY,
-        isSubagent: facts?.isSubagent ?? false,
+        auxiliary: facts?.auxiliary,
       };
     });
   }

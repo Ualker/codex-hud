@@ -62,7 +62,7 @@ try {
   assert.deepEqual((await candidates(8000)).map(row => row.threadId), [second]);
 
   for (let i = 0; i < 200; i++) {
-    finder.threadFactsCache.set(String(i), { rank: 2, fetchedAt: Date.now(), isSubagent: false });
+    finder.threadFactsCache.set(String(i), { rank: 2, fetchedAt: Date.now() });
   }
   finder.currentThreadId = '1';
   await finder.threadFactsCache.annotate(finder.currentThreadId, [{ threadId: '0', lastTs: 1 }]);

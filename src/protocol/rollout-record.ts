@@ -1,5 +1,12 @@
-import type { ResponseItemPayload, RolloutLine } from '../types.js';
+import type { AuxiliaryThread, ResponseItemPayload, RolloutLine } from '../types.js';
 export type JsonRecord = Record<string, unknown>;
+
+// Codex can persist both /fork and /side. A forked_from_id alone does
+// not tell us whether this thread can own the foreground pane.
+export function auxiliaryThread(threadSource: unknown, source?: unknown): AuxiliaryThread | undefined {
+  if (threadSource === 'subagent' || (source && typeof source === 'object' && 'subagent' in source)) return 'subagent';
+  if (threadSource === 'tui_side_chat') return threadSource;
+}
 
 export function isTurnStart(type: unknown): type is 'task_started' | 'turn_started' {
   return type === 'task_started' || type === 'turn_started';

@@ -279,6 +279,92 @@ try {
     await releaseIdleSqliteWorker();
   }
 
+  // Codex 0.180 persists /side in paginated histories. The connection and
+  // the fork's parent stay loaded even when the side writer disappears.
+  for (const managed of [false, true]) {
+    for (const evidence of ['index', 'header']) {
+      const { home, request, connect, finder, rollout, changes } = fixture('attached-' + managed + evidence, managed);
+      const state = path.join(home, 'state_5.sqlite');
+      const locks = path.join(home, 'thread-writer-locks');
+      fs.mkdirSync(locks);
+      for (const id of ['.coordination', main, side, child]) fs.writeFileSync(path.join(locks, id + '.lock'), '');
+      if (managed) connect(1, stamp);
+      const original = rollout(main);
+      request(2, 'thread/resume', main);
+      const warm = finder();
+      assert.equal((await warm.check(true))?.path, original);
+      const fork = rollout(child, '01');
+      const writeFork = (file, id, from, source) => {
+        const payload = { id, cwd: root, source: 'vscode', forked_from_id: from, thread_source: source };
+        if (source === 'tui_side_chat') payload.attached_thread = true;
+        fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload }) + '\n');
+      };
+      writeFork(fork, child, main, 'user');
+      request(3, 'thread/fork', child);
+      assert.equal((await warm.check())?.path, fork, 'an ordinary /fork really changes the current thread');
+      const attached = rollout(side, '02');
+      if (evidence === 'header') writeFork(attached, side, child, 'tui_side_chat');
+      else executeSql(state, `CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, thread_source TEXT,
+        attached_thread_parent_id TEXT, archived INTEGER);
+        INSERT INTO threads VALUES ('${side}',${quote(attached)},'tui_side_chat','${child}',0);`);
+      request(4, 'thread/fork', side);
+      request(5, 'turn/start', side);
+      assert.equal((await warm.check())?.path, fork, 'an attached chat cannot replace its parent');
+      assert.equal((await finder().check(true))?.path, fork, 'cold selection skips the persisted side turn');
+      request(6, 'thread/archive', side);
+      fs.unlinkSync(path.join(locks, side + '.lock'));
+      const archived = path.join(home, 'archived_sessions', path.basename(attached));
+      fs.mkdirSync(path.dirname(archived));
+      fs.renameSync(attached, archived);
+      if (evidence === 'index') executeSql(state, `UPDATE threads SET rollout_path=${quote(archived)}, archived=1;`);
+      for (const instance of [warm, finder()]) {
+        assert.equal((await instance.check(true))?.sessionId, child, 'archive returns to the fork, not its ancestor');
+        assert.equal(verifiedSelection(instance.getDiagnostics()), true);
+      }
+      assert.ok(!changes.includes(side), 'no transient publication of a side chat');
+      request(7, 'thread/resume', main);
+      assert.equal((await warm.check(true))?.path, original, 'explicit resume still supersedes the fork');
+    }
+  }
+
+  {
+    // A quiet root can sit behind a long run of archived /side requests.
+    // One unrelated commit must not trigger one SQLite round trip per chat.
+    const { home, finder } = fixture('side-burst');
+    const state = path.join(home, 'state_5.sqlite');
+    const chats = Array.from({ length: 64 }, (_, i) =>
+      '019fffff-0000-7000-8000-' + String(100 + i).padStart(12, '0'));
+    executeSql(state, `CREATE TABLE threads(id TEXT PRIMARY KEY, thread_source TEXT);
+      INSERT INTO threads VALUES ('${main}', 'user'), ${chats.map(id => "('" + id + "', 'tui_side_chat')").join(', ')};`);
+    const events = [main, ...chats].map((threadId, i) => ({ threadId, atMs: stamp * 1000 + i, method: 'thread/fork' }));
+    const client = finder();
+    for (const phase of ['cold', 'unchanged', 'unrelated write']) {
+      if (phase === 'unrelated write') executeSql(state, `INSERT INTO threads VALUES ('${child}', 'user');`);
+      const start = getProbeDiagnostics().sqlite?.count ?? 0;
+      assert.equal((await client.selectConnectionEvent(events))?.threadId, main);
+      const reads = getProbeDiagnostics().sqlite.count - start;
+      assert.ok(reads <= (phase === 'unchanged' ? 0 : 5), phase + ': ' + reads + ' queries for 64 side chats');
+    }
+    const fresh = { threadId: null, method: 'thread/start', atMs: events[0].atMs + 1 };
+    assert.equal(await client.selectConnectionEvent([events[0], fresh, ...events.slice(1)]), fresh,
+      'batched lookups cannot cross a new empty prompt');
+    const resumed = { threadId: child, method: 'thread/resume', atMs: fresh.atMs };
+    assert.equal(await client.selectConnectionEvent([events[0], resumed, ...events.slice(1)]), resumed);
+  }
+
+  {
+    const { request, finder, rollout, changes } = fixture('persisted-side-only');
+    const attached = rollout(side);
+    fs.writeFileSync(attached, JSON.stringify({ type: 'session_meta', payload: {
+      id: side, cwd: root, source: 'vscode', thread_source: 'tui_side_chat', forked_from_id: main,
+    } }) + '\n');
+    rollout(main);
+    request(1, 'thread/fork', side);
+    request(2, 'turn/start', side);
+    assert.equal(await finder().check(true), null, 'a side chat cannot prove ownership of its pruned parent');
+    assert.ok(!changes.includes(side) && !changes.includes(main));
+  }
+
   {
     const { request, finder, rollout } = fixture('side-only');
     request(1, 'thread/fork', side);
@@ -288,7 +374,7 @@ try {
     assert.equal(cold.getDiagnostics().error, null);
     const file = rollout(side);
     assert.equal(await cold.noteRolloutAppeared(file), true);
-    assert.equal(cold.getCurrentSession()?.path, file, 'a persisted fork becomes selectable');
+    assert.equal(cold.getCurrentSession()?.path, file, 'an ordinary fork becomes selectable when its rollout appears');
   }
 
   {
@@ -660,7 +746,7 @@ try {
     executeSql(state, `UPDATE threads SET rollout_path=${quote(moved)};`);
     request(2, 'thread/start', child);
     assert.equal((await warm.check(true))?.sessionId, main);
-    assert.equal(warm.threadFactsCache.get(child).isSubagent, true, 'an edge-only schema still protects the parent');
+    assert.equal(warm.threadFactsCache.get(child).auxiliary, 'subagent', 'an edge-only schema still protects the parent');
     warm.setIdleFor(600_000);
     warm.discovery.lastAt = 0;
     assert.equal((await warm.check())?.path, moved, 'looking up a child cannot renew the parent state revision');

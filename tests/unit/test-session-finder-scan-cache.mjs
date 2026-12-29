@@ -291,7 +291,7 @@ for (const outcome of ['resolve', 'reject', 'stop']) {
   finder.resolvePaneThreadBinding = async () => {
     if (!finish) {
       await new Promise(resolve => { finish = resolve; });
-      finder.threadFactsCache.set(id, { rank: 0, rolloutPath: null, isSubagent: false, fetchedAt: Date.now() });
+      finder.threadFactsCache.set(id, { rank: 0, rolloutPath: null, fetchedAt: Date.now() });
     }
     return { threadId: null, keepCurrent: false, daemonClient: true };
   };

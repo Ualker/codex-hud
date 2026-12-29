@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD [v2.0.0](./CHANGELOG.md)
+# Codex HUD [v2.0.1](./CHANGELOG.md)
 
 Codex の入力欄の下に、モデル、推論レベル、コンテキスト使用量、残りの利用枠を表示します。処理中は最大 3 行、サブエージェントも停止している待機中は 2 行です。詳しい情報は必要なときにパネルで開けます。閉じると入力中の下書きに戻ります。
 

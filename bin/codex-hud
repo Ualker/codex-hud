@@ -1014,7 +1014,7 @@ find_all_hud_sessions() {
 
 reload_observer() {
     "$HUD_NODE" "$HUD_DIR/dist/observer/control.js" reload "$1" \
-        "$RELOAD_DRY_RUN" "$RELOAD_OUTDATED" "$CONTROL_ALL_DIRS"
+        "$RELOAD_DRY_RUN" "$RELOAD_OUTDATED" "$CONTROL_ALL_DIRS" "$CONTROL_TARGET"
 }
 
 open_panel() {

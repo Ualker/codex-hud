@@ -57,12 +57,22 @@ try {
   assert.equal(snapshot.sessions[0].unavailable, true, 'missing live rollout cannot resurrect an old state');
   fs.unlinkSync(newer); fs.writeFileSync(bindings, '');
   for (let i = 0; i < 25; i++) create(`019f2222-2222-7222-8222-${String(i).padStart(12, '0')}`, '00', { subagent: 'review' });
+  const attached = '019f3333-3333-7333-8333-333333333333';
+  const meta = canonicalSessionMeta({ id: attached, source: 'vscode' });
+  Object.assign(meta.payload, { thread_source: 'tui_side_chat', forked_from_id: id, attached_thread: true });
+  const attachedFile = writeRolloutFile(root, { sessionId: attached, relativeDir: date.join('/'),
+    timestampLabel: `${date.join('-')}T00-00-00`, records: [meta, taskStarted()] });
   let now = Date.now();
   const collector = new OverviewCollector({ shared: false, now: () => now });
   for (let i = 0; i < 10; i++) {
     now += 5001;
-    assert.equal((await collector.refresh()).sessions.length, 0, 'subagents never become deferred or evicted ghost rows');
+    assert.equal((await collector.refresh()).sessions.length, 0, 'side chats and subagents never become deferred or evicted ghost rows');
   }
+  // A stale pre-upgrade pane binding must not resurrect the side as a root.
+  Object.assign(binding, { sessionId: attached, rolloutPath: attachedFile });
+  publish();
+  assert.deepEqual((await new OverviewCollector({ shared: false }).refresh()).sessions, []);
+  fs.writeFileSync(bindings, '');
   const privateFile = create(id, '02');
   const failed = taskComplete();
   failed.payload.error = { codex_error_info: 'other', message: 'API_KEY：SYNTH_ERROR 无效' };

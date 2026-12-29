@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD [v2.0.0](./CHANGELOG.md)
+# Codex HUD [v2.0.1](./CHANGELOG.md)
 
 See the model, reasoning level, context and remaining quotas below the Codex prompt. The footer uses up to three lines while working and two at rest with no active agents. Open the session panel when you need more, then close it to continue your draft.
 

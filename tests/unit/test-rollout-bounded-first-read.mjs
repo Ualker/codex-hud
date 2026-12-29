@@ -152,6 +152,7 @@ try {
   const quotaWindow = { used_percent: 100, window_minutes: 300, resets_at: start / 1000 + 18000 };
   latestUsage.payload.rate_limits = { limit_id: 'codex', primary: quotaWindow, secondary: null };
   const sparseMeta = sessionMeta('quota-only-tail');
+  sparseMeta.payload.thread_source = 'tui_side_chat';
   delete sparseMeta.payload.timestamp;
   write(quotaOnly, [sparseMeta, tokenCount(10), filler(0), filler(1), latestUsage,
     at(2, 'event_msg', { type: 'task_started', model_context_window: 100000, turn_id: 'new' })]);
@@ -167,6 +168,8 @@ try {
   reopened.setRolloutPath(quotaOnly);
   const reopenedUsage = await reopened.parse();
   assert.equal(reopenedUsage.partialHistory, true);
+  assert.equal(liveUsage.session.auxiliary, 'tui_side_chat');
+  assert.equal(reopenedUsage.session.auxiliary, 'tui_side_chat', 'a bounded replay preserves the first thread role');
   assert.deepEqual(reopenedUsage.session.startTime, new Date(sparseMeta.timestamp));
   assert.deepEqual(reopenedUsage.session.startTime, liveUsage.session.startTime);
   assert.equal(reopenedUsage.tokenUsage?.last_token_usage?.total_tokens, 25000);

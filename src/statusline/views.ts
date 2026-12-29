@@ -1,4 +1,6 @@
 import { BRANCH_TTL_MS, footerBranch } from '../collectors/git.js';
+import { databaseCandidates } from '../collectors/state-databases.js';
+import { queryThreadFactsFromState } from '../collectors/thread-facts.js';
 import { BindingRejected, readActivity } from '../panel/endpoint.js';
 import { isRecord } from '../protocol/tool-call.js';
 import { terminalStyle } from '../render/colors.js';
@@ -9,7 +11,7 @@ import type { Popup } from './details.js';
 import { resizeGraceMs, routeForFrame, routeTtlMs, type Route } from './panes.js';
 import { providerBuild } from './registration.js';
 import { renderStatusline, renderUnrouted, toUiTree } from './render.js';
-import { OutputRate, quotaSnapshot, type NativeQuota, type Reading, type Snapshot } from './snapshot.js';
+import { OutputRate, quotaSnapshot, validThreadId, type NativeQuota, type Reading, type Snapshot } from './snapshot.js';
 
 interface Display {
   routes?: AsyncSnapshotCache<Route[]>;
@@ -36,12 +38,13 @@ class ThreadView {
   private readonly git: AsyncSnapshotCache<string | undefined>;
   private fallback?: { controller: AbortController; cache: AsyncSnapshotCache<Activity> };
   private standalone?: () => Promise<Activity>;
-  readonly started = Date.now();
+  private readonly started = Date.now();
   private status?: Reading['bindingStatus'];
   private quota?: NativeQuota;
   private verified?: { at: number; activity: Activity };
   private failures = 0;
   private statusSince?: number;
+  private sideChat?: AsyncSnapshotCache<boolean>;
 
   constructor(readonly id: string, readonly cwd: string, private readonly display: Display,
     readonly owner: string, route?: Route) {
@@ -49,6 +52,10 @@ class ThreadView {
       { ttlMs: 200, staleAfterMs: 6000, errorRetryMs: 3000 });
     this.git = new AsyncSnapshotCache<string | undefined>(undefined, () => footerBranch(cwd, !!display.routes, this.lifetime.signal),
       { ttlMs: BRANCH_TTL_MS });
+  }
+
+  get settling() {
+    return !this.sideChat?.get() && recentDiagnostic(this.started);
   }
 
   private releaseFallback() {
@@ -156,7 +163,22 @@ class ThreadView {
     // the MCP request open or populate another thread's cache.
     const { routes, terminalSize, popup, report } = this.display;
     const now = Date.now();
-    if (routes && !route) return toUiTree(renderUnrouted(snapshot, now, !recentDiagnostic(this.started, now)));
+    if (routes && !route) {
+      // Both columns ask the shared server for a frame. A side chat has
+      // no independent pane. Its type can change the badge only, never
+      // grant access to a parent's activity, preferences or details.
+      const settling = this.settling;
+      // Give the normal route cache a full refresh before probing SQLite.
+      if (settling && now - this.started >= routeTtlMs && validThreadId(this.id)) {
+        this.sideChat ??= new AsyncSnapshotCache(false, async () => {
+          const { facts } = await queryThreadFactsFromState([this.id], databaseCandidates('state'));
+          return facts.get(this.id)?.auxiliary === 'tui_side_chat';
+        }, { ttlMs: 3000 });
+        void this.sideChat.refresh().catch(() => report('side chat metadata'));
+      }
+      const state = this.sideChat?.get() ? 'side' : settling ? 'binding' : 'expired';
+      return toUiTree(renderUnrouted(snapshot, now, state));
+    }
     if (route?.ambiguous) {
       // No per-pane Git, rate or history when the sender is ambiguous.
       return toUiTree(renderStatusline(snapshot, { now, keys: '-', bindingStatus: 'ambiguous' },
@@ -195,7 +217,7 @@ class ThreadView {
     // Losing our publication to another provider also invalidates the
     // cached activity for this frame. Keep native usage while reconfirming.
     if (pending || (claim && health.lastSuccessAt)) {
-      return toUiTree(renderUnrouted(snapshot, now, pending && !recentDiagnostic(this.statusSince, now)));
+      return toUiTree(renderUnrouted(snapshot, now, pending && !recentDiagnostic(this.statusSince, now) ? 'expired' : 'binding'));
     }
     const size = routes ? route : terminalSize();
     const columns = size ? Math.max(1, size.width - 4) : routes ? 32 : 56;
@@ -247,8 +269,7 @@ export class FooterViews {
     const { id, workspace } = state.thread;
     const { routes, report } = this.display;
     const key = routes ? id : '';
-    const started = this.views.get(key)?.thread.started;
-    const settling = !started || recentDiagnostic(started);
+    const settling = this.views.get(key)?.thread.settling ?? true;
     const route = routes && await routeForFrame(routes, id, settling).catch(() => {
       report('tmux pane map');
       return undefined;

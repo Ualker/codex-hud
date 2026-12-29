@@ -94,11 +94,12 @@ function identity({ thread }: Snapshot, data: Reading, columns: number, style: S
 // The shared provider receives a thread ID, no terminal. Put the live
 // percentages on the one row that survives even in a 14-line terminal.
 // Keep it on one row: a second row adds an ellipsis in Codex's short mode.
-export function renderUnrouted(snapshot: Snapshot, now: number, expired: boolean): Line[] {
+export function renderUnrouted(snapshot: Snapshot, now: number, state: 'binding' | 'expired' | 'side'): Line[] {
   const style = appearance({ ascii: true, color: false, chinese: false });
-  const row = new Row(usage(measurements(snapshot, now), 32 - linkingBadge.length - 1, style), 56);
-  row.append([cell(linkingBadge)], 'left', 1);
-  if (expired) row.append([cell('codex-hud --doctor')]);
+  const badge = state === 'side' ? 'Side' : linkingBadge;
+  const row = new Row(usage(measurements(snapshot, now), 32 - badge.length - 1, style), 56);
+  row.append([cell(badge)], 'left', 1);
+  if (state === 'expired') row.append([cell('codex-hud --doctor')]);
   else {
     const name = modelName(snapshot.thread.model).replace(/[^ -~]/g, '').trim() || 'Codex';
     row.append([cell(truncate(name, row.room - 2, '.'))]);

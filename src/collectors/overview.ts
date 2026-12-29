@@ -9,7 +9,7 @@ import { sessionBranch, sessionTitle } from '../utils/privacy.js';
 import { fleetQuestionRevisions } from './fleet-question-closures.js';
 import { OverviewRollouts, type OverviewFile } from './overview-rollouts.js';
 import { overviewKey, overviewRevision, readOverview, type SharedOverview } from './overview-snapshot.js';
-import { customSessionsRoot, isSubagentSessionSource, parseRolloutFilename, peekRolloutMetadata,
+import { customSessionsRoot, parseRolloutFilename, peekRolloutMetadata,
   scopedRolloutPath } from './rollout-discovery.js';
 import { hudBindingRowId, listOpenHudBindings, type OpenHudBinding } from './open-huds.js';
 import { compareOverviewSessions } from './overview-order.js';
@@ -37,7 +37,7 @@ function boundRollout(file: string, id: string): OverviewFile | undefined {
     try { version = fs.statSync(file); } catch { return; }
   }
   const modifiedAt = new Date(version.mtimeMs);
-  return { path: file, sessionId: id, source: metadata?.source, size: version.size, modifiedAt, version,
+  return { path: file, sessionId: id, auxiliary: metadata?.auxiliary, size: version.size, modifiedAt, version,
     timestamp: parseRolloutFilename(path.basename(file))?.timestamp ?? modifiedAt };
 }
 
@@ -266,9 +266,8 @@ export class OverviewCollector {
       if (!filesById.has(id)) withoutRollout.push(group);
     }
     // Identity/type metadata outlives the much smaller parser LRU. Filtering
-    // before scheduling also keeps deferred subagents out of placeholder rows.
-    const files = [...filesById.values()].filter(file =>
-      !isSubagentSessionSource(file.source));
+    // before scheduling also keeps side chats and subagents out of placeholder rows.
+    const files = [...filesById.values()].filter(file => !file.auxiliary);
 
     const revisions = new Map(files.map(file => [file.path, overviewRevision(file.version)]));
     const previousById = new Map(this.previous.sessions.map(row => [row.id, row]));
@@ -346,7 +345,7 @@ export class OverviewCollector {
         }, group, now));
         continue;
       }
-      if (isSubagentSessionSource(result.session.source)) continue;
+      if (result.session.auxiliary) continue;
       const usage = result.tokenUsage;
       const context = usage ? buildContextUsage(usage, result.compactCount, result.lastCompactTime ?? undefined) : undefined;
       sessions.push(applyPaneState({

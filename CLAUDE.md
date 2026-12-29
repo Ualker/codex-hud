@@ -1,6 +1,6 @@
 # Repository guidance
 
-[Codex HUD v2.0.0](./CHANGELOG.md)
+[Codex HUD v2.0.1](./CHANGELOG.md)
 
 The Bash launcher starts a single managed tmux pane. The native footer consumes Codex status line snapshots through the MCP provider in `src/statusline/`. A supervised TypeScript observer maintains session state and feeds the optional tmux popup. SQLite and TUI logs establish ownership. The panel reads session activity from JSONL.
 

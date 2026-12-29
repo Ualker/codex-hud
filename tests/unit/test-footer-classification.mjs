@@ -51,8 +51,12 @@ for (const bindingStatus of ['ambiguous', 'failed', 'scanning', 'unavailable']) 
   }
 }
 assert.equal(classifyFooter(footer(['C38% unrelated'])), 'classic');
+const sideRow = renderUnrouted(fixture.state, fixture.data.now, 'side')[0].map(c => c.value).join('');
+assert.match(sideRow, /CTX 38%.*5h 64%.*7d 42%.*Side.*GPT/);
+assert.doesNotMatch(sideRow, /Binding|--doctor/);
+assert.equal(transitionVisible([sideRow, 'shortcuts']), false);
 for (const expired of [false, true]) {
-  const row = renderUnrouted(fixture.state, fixture.data.now, expired)[0].map(c => c.value).join('');
+  const row = renderUnrouted(fixture.state, fixture.data.now, expired ? 'expired' : 'binding')[0].map(c => c.value).join('');
   assert.match(row.slice(0, 32), /CTX 38%.*5h 64%.*7d 42%.*Binding/);
   assert.match(row, expired ? /codex-hud --doctor/ : /GPT/);
   assert.doesNotMatch(row, /Unlinked|[^ -~]/);

@@ -10,7 +10,7 @@ import * as fs from 'fs';
 import * as path from 'node:path';
 import {
   KNOWN_TOP_LEVEL_TYPES, KNOWN_RESPONSE_TYPES, KNOWN_EVENT_TYPES, isReplayedEnd, isTurnStart, messageTexts,
-  normalizeRolloutRecord, parseRfc3339Ms, responseTurnId, turnTimestampMs,
+  auxiliaryThread, normalizeRolloutRecord, parseRfc3339Ms, responseTurnId, turnTimestampMs,
 } from '../protocol/rollout-record.js';
 import { readApprovalPolicy } from '../protocol/approval-policy.js';
 import { readFileVersion, fileWasReplaced, sameFileVersion, type FileVersion } from '../utils/file-version.js';
@@ -437,6 +437,7 @@ export async function parseRolloutFile(
         serviceTier: sessionServiceTier,
         modelProvider: meta.model_provider,
         source: meta.source,
+        auxiliary: auxiliaryThread(meta.thread_source, meta.source),
         forkedFromId: meta.forked_from_id,
         parentThreadId: meta.parent_thread_id,
         agentPath: meta.agent_path,

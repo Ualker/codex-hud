@@ -1,6 +1,6 @@
 # Configuration / 配置
 
-[Codex HUD v2.0.0](../CHANGELOG.md)
+[Codex HUD v2.0.1](../CHANGELOG.md)
 
 [English](../README.md) · [中文](../README.zh.md) · [Runtime / 运行机制](RUNTIME.md)
 
@@ -37,6 +37,7 @@ When two absolute Node paths resolve to the same running executable, the HUD kee
 | --- | --- | --- |
 | `CTX` | Used context. Counts appear beside the percentage only when the two agree, accounting for reserved tokens where applicable. Details retain the raw counts. | 已用上下文。只有在扣除预留空间后或按原始数值计算的比例和百分比一致时，才并列显示分子分母。原始用量可在详情查看 |
 | `5h`, `7d` | Remaining allowance, followed by time to reset when known | 同一额度池中各窗口的剩余比例和重置倒计时。已过期或来源不明确的值会隐藏 |
+| `Side` | The side chat’s own usage. Closing `/side` keeps the main HUD on the active thread, including a `/fork` branch. | 旁路会话自身的用量。关闭 `/side` 后，主窗格仍跟随原会话或当前 `/fork` 分支。 |
 | `Cache` | Cached input divided by total thread input | 本会话累计缓存读取占累计输入的比例 |
 | `tok/s`, `TTFT` | Estimated output per elapsed second between observed counts, and the last reported time to first token | 按工作期间累计输出量的变化估算速度，包含等待工具的时间。完成时可保留末次估算。首字延迟取最近一次完成事件的实测值 |
 | `Agents`, `Plan`, `MCP`, `Skills` | Active children, plan progress, distinct MCP servers and skills observed in the current turn | 活跃子代理、计划进度和本轮记录中识别出的服务、技能去重数。日志不全时可能少计，未观察到就省略 |

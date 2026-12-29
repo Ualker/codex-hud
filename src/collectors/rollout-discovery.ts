@@ -6,7 +6,8 @@ import { fileWasReplaced, sameFileVersion, readFileVersion, type FileVersion } f
 import { MAX_JSONL_RECORD_BYTES, JsonlReadError } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
 import { openRegularFileSync, readInputSync } from '../utils/regular-file.js';
-import type { SessionInfo } from '../types.js';
+import { auxiliaryThread } from '../protocol/rollout-record.js';
+import type { AuxiliaryThread, SessionInfo } from '../types.js';
 export const DEFAULT_LOOKBACK_DAYS = 30;
 
 export interface SessionFile {
@@ -16,11 +17,7 @@ export interface SessionFile {
   size: number;
   modifiedAt: Date;
   metadata?: SessionInfo;
-  source?: SessionInfo['source'];
-}
-
-export function isSubagentSessionSource(source: SessionInfo['source']): boolean {
-  return typeof source === 'object' && source !== null && 'subagent' in source;
+  auxiliary?: AuxiliaryThread;
 }
 
 /** A different sessions root must not inherit the default index or archive. */
@@ -84,7 +81,7 @@ function readFirstLine(filePath: string): string | null {
 interface RolloutCwdCacheEntry {
   cwd: string | null;
   sessionId: string | null;
-  source?: SessionInfo['source'];
+  auxiliary?: AuxiliaryThread;
   version: FileVersion;
   checkedAt: number;
   readLimitExceeded?: boolean;
@@ -124,7 +121,7 @@ export function peekRolloutMetadata(filePath: string, inactiveStat?: FileVersion
 
   let cwd: string | null = null;
   let sessionId: string | null = null;
-  let source: SessionInfo['source'];
+  let auxiliary: AuxiliaryThread | undefined;
   let readLimitExceeded = false;
   try {
     const firstLine = readFirstLine(filePath);
@@ -132,7 +129,7 @@ export function peekRolloutMetadata(filePath: string, inactiveStat?: FileVersion
       const entry = JSON.parse(firstLine.trim());
       if (entry.type === 'session_meta' && entry.payload) {
         cwd = normalizePath(entry.payload.cwd);
-        source = entry.payload.source;
+        auxiliary = auxiliaryThread(entry.payload.thread_source, entry.payload.source);
         if (typeof entry.payload.id === 'string' && entry.payload.id.length > 0 && entry.payload.id.length <= 512) {
           sessionId = entry.payload.id;
         }
@@ -149,7 +146,7 @@ export function peekRolloutMetadata(filePath: string, inactiveStat?: FileVersion
     }
   }
 
-  const metadata = { cwd, sessionId, source, version, checkedAt: now, readLimitExceeded };
+  const metadata = { cwd, sessionId, auxiliary, version, checkedAt: now, readLimitExceeded };
   if (!cached && rolloutCwdCache.size >= ROLLOUT_CWD_CACHE_LIMIT) {
     const oldest = rolloutCwdCache.entries().next();
     if (!oldest.done) {
@@ -257,16 +254,16 @@ function findRolloutsInDir(dirPath: string, options: {
         if (!stats.isFile() || stats.mtimeMs < sinceMs) continue;
         const metadata = peekRolloutMetadata(fullPath);
         if (metadata?.sessionId !== parsed.sessionId) continue;
-        // Exact lookups return the source so the caller can reject a child
+        // Exact lookups return the role so the caller can reject an auxiliary thread
         // even if SQLite has not committed the corresponding edge yet.
-        if (!sessionId && isSubagentSessionSource(metadata.source)) continue;
+        if (!sessionId && metadata.auxiliary) continue;
         results.push({
           path: fullPath,
           sessionId: parsed.sessionId,
           timestamp: parsed.timestamp,
           size: stats.size,
           modifiedAt: stats.mtime,
-          source: metadata.source,
+          auxiliary: metadata.auxiliary,
         });
       } catch (error) {
         if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

@@ -387,6 +387,72 @@ async function exercise(preference, heightMode) {
       }
       console.log(heightMode, preference || 'unset', op, 'PASS');
     }
+    if (boundaries) {
+      // A legacy seed opens in-memory side chats. A local shell turn on
+      // /new creates paginated history with real persisted side chats.
+      // No request goes to a model and no real account is involved.
+      const command = async text => {
+        keys(text);
+        await pause(250);
+        keys('Enter');
+      };
+      const restored = async (id, since) => {
+        await until(() => boundThread() === id && diagnostics().lastFooterRequest?.at >= since &&
+          screen().includes('› Ask Codex to do anything') && native() && !/Binding|Unlinked/.test(tail()),
+          'No fresh native footer for the selected thread');
+        check();
+        verifyFooter();
+      };
+      const archiveSide = async parent => {
+        await command('/side');
+        await see('Ask a follow-up question');
+        await until(() => {
+          assert.equal(boundThread(), parent, 'the side column must not claim its parent pane');
+          return /CTX .* Side\b/.test(screen());
+        }, 'Persisted side chat did not receive its own compact usage row');
+        await command('!echo hud-side-turn');
+        await see('You ran echo hud-side-turn');
+        keys('C-c');
+        await see('Archive this session?');
+        keys('Enter');
+        await until(() => !screen().includes('Archive this session?') && screen().includes('Side chat'),
+          'Cancel must leave the side column open');
+        assert.equal(boundThread(), parent, 'a local side turn must not change the main selection');
+        keys('C-c');
+        await see('Archive this session?');
+        keys('Down', 'Enter');
+        await until(() => !screen().includes('Side chat') && screen().includes('› Ask Codex to do anything'),
+          'Archive did not return to the main prompt');
+        await restored(parent, Date.now());
+      };
+
+      const originalThread = boundThread();
+      await command('!echo hud-local-turn');
+      await see('You ran echo hud-local-turn');
+      await until(() => !!diagnostics().rollout?.path && !diagnostics().binding.awaitingFirstTurn,
+        'Local turn did not reach the original rollout');
+      await archiveSide(originalThread);
+      console.log('persisted /side archive and return PASS');
+
+      await command('/fork');
+      await see('Fork created');
+      await until(() => boundThread() && boundThread() !== originalThread, '/fork did not select the new thread');
+      const fork = boundThread();
+      await restored(fork, Date.now());
+      await archiveSide(fork);
+      // A cold observer must skip the archived side conversation too.
+      assert.match(run(hud, '--reload', '--target', pane), /Reloaded observer/);
+      assert.notEqual(field('@codex_hud_channel'), owner);
+      owner = field('@codex_hud_channel');
+      await restored(fork, Date.now());
+      console.log('normal /fork with nested /side and observer reload PASS');
+
+      await command('/resume');
+      await see('Resume a previous session');
+      await choose('FixtureStart');
+      await restored(first, Date.now());
+      console.log('/resume after /fork PASS');
+    }
   } finally {
     client?.stdin.destroy();
     await stopTmux(cwd);

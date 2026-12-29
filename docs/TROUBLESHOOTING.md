@@ -1,6 +1,6 @@
 # Troubleshooting / 排障
 
-[Codex HUD v2.0.0](../CHANGELOG.md)
+[Codex HUD v2.0.1](../CHANGELOG.md)
 
 [English](../README.md) · [中文](../README.zh.md) · [Configuration / 配置](CONFIGURATION.md)
 
@@ -48,7 +48,9 @@ Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json
 | Default footer after `/resume` or `/new` | Check `--doctor`, `/statusline` and the launch options. If the original CLI lacks the provider argument, [reopen the conversation](CONFIGURATION.md#reopen-a-saved-conversation--重新打开已保存的对话). | 先用 `--doctor` 检查底栏，再核对 `/statusline` 和启动参数。原进程缺少底栏参数时，按[会话恢复步骤](CONFIGURATION.md#reopen-a-saved-conversation--重新打开已保存的对话)重新打开。 |
 | Panel says Copy mode | Close the panel, exit tmux copy mode and reopen. The HUD leaves your selection intact. If the screen check times out, press `r`. | 关面板后先退出 tmux 复制模式，再重新打开。HUD 会保留原有选区。若窗格核验超时，按 `r` 重试。 |
 | `!`, `~` or `M` in a narrow pane | A failure, a pending sync or multiple windows share the same thread. Widen the pane or inspect with `i` for details. | 分别代表异常、正在同步和多窗口共享。加宽窗格或在当前页按 `i` 查看详情。 |
-| `Binding` after `/resume` | The new snapshot appears in one ASCII usage row. When that marker is visible, the panel hides old details and waits for confirmation. If it persists, press `r` or run `codex-hud --doctor --strict`. | 正在确认新会话。底栏先用一行 ASCII 显示实时快照。面板检测到切换标记时隐藏上一会话的详情，确认后自动恢复。若持续等待，按 `r` 或运行严格诊断。 |
+| `Side` in the second column | A confirmed `/side` chat shows its own usage. Closing it keeps the main HUD on the original thread or the active `/fork` branch. | 旁路会话只显示自身用量。关闭 `/side` 后主窗格仍跟随原会话或当前 `/fork` 分支。 |
+| `Binding` persists after closing `/side` | After upgrading, run `codex-hud --reload --target PANE --outdated --dry-run` in the original environment. Check the pane and settings. If it reports `foreground thread reverified`, repeat without `--dry-run`, then update the shared provider below. If ownership cannot be verified, run `codex-hud --doctor --strict`. | 升级后在原环境中把 `PANE` 换成窗格号（如 `%5`）并执行左侧预览命令。确认窗格、设置和 `foreground thread reverified` 提示后去掉 `--dry-run` 再执行，随后按下文更新共享底栏。无法确认归属时运行 `codex-hud --doctor --strict`。 |
+| `Binding` after `/resume` or `/fork` | The new snapshot appears in one ASCII usage row. After `/fork` the file may appear several seconds before the connection log identifies the foreground branch. When that marker is visible, the panel hides old details and waits for confirmation. If it persists, press `r` or run `codex-hud --doctor --strict`. | 正在确认新会话。底栏先用一行 ASCII 显示实时快照。`/fork` 的分支文件可能比可确认归属的连接日志早几秒出现。面板检测到切换标记时隐藏上一会话的详情，确认后自动恢复。若持续等待，按 `r` 或运行严格诊断。 |
 | `Syncing` or `Ready` with `CTX -` | A verified session can be reading history, waiting for a complete log entry or waiting for its first turn. Inspect the history timeline with `i`. | 归属已确认，可能正在读历史、等待一条日志写完，或还没有首轮消息。快照未提供上下文时显示占位符。按 `i` 查看状态变化。 |
 | `Log error` | The observer confirmed the thread but could not read its history. Check the collector error in `i` and verify that the current log is readable. | 观察进程已确认会话，但读取历史失败。按 `i` 查看采集错误，检查当前日志能否读取。 |
 | `Unlinked` | The activity endpoint did not respond successfully. In Current use `i`, then `r` to recheck or `R` for recovery steps. Check `codex-hud --doctor --strict` before reloading. | 实时活动通道无法正常通信。在当前页按 `i`，再用 `r` 重新检查或 `R` 查看恢复步骤。重载前先检查严格诊断。 |

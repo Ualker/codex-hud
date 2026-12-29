@@ -1,11 +1,11 @@
 import { realpath } from 'node:fs/promises';
 import { openRegularFile } from './regular-file.js';
-import { asRecord } from '../protocol/rollout-record.js';
+import { asRecord, auxiliaryThread } from '../protocol/rollout-record.js';
 
 const INITIAL_READ_BYTES = 64 * 1024;
 const MAX_META_LINE_BYTES = 2 * 1024 * 1024;
 
-/** A newly created root in this cwd can be /new; unrelated roots/children do not wake a single view. */
+/** A new root here can be /new or /fork. Skip unrelated roots and auxiliary threads. */
 export async function isRootRolloutForCwd(filePath: string, cwd: string): Promise<boolean> {
   if (!filePath.endsWith('.jsonl'))
     return false;
@@ -35,7 +35,7 @@ export async function isRootRolloutForCwd(filePath: string, cwd: string): Promis
     if (newlineAt < 0 && total >= MAX_META_LINE_BYTES) return false;
     const first = (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)).toString('utf8');
     const entry = asRecord(JSON.parse(first)), meta = asRecord(entry?.payload);
-    if (entry?.type !== 'session_meta' || typeof meta?.cwd !== 'string' || asRecord(meta.source)?.subagent)
+    if (entry?.type !== 'session_meta' || typeof meta?.cwd !== 'string' || auxiliaryThread(meta.thread_source, meta.source))
       return false;
     return (await realpath(meta.cwd)) === cwd;
   }

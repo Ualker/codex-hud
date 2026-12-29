@@ -5,7 +5,7 @@
   <a href="./README.ko.md"><img src="https://img.shields.io/badge/lang-한국어-orange.svg" alt="한국어"></a>
 </p>
 
-# Codex HUD [v2.0.0](./CHANGELOG.md)
+# Codex HUD [v2.0.1](./CHANGELOG.md)
 
 在 Codex 输入框下看模型、推理档位、上下文和额度。工作时最多三行，空闲且没有活跃子代理时收成两行。总览和详情按需弹出，关闭后可以继续编辑原来的草稿。
 

@@ -1,6 +1,6 @@
 # HUD 性能基准
 
-[Codex HUD v2.0.0](../CHANGELOG.md)
+[Codex HUD v2.0.1](../CHANGELOG.md)
 
 Linux 上的 `--doctor` 和面板检查页按需读取同一份 `/proc/<pid>/smaps_rollup` 中的 RSS、PSS，并标记 `rssSource`。没有读取权限时回退到 Node 自报 RSS。常规心跳仍使用轻量采样。比较不同时间的内存时，先确认采样来源和进程代次一致。RSS 包含共享页，不能直接相加作为独占内存。`--doctor --watch` 会报告相邻采样的 RSS 变化。连续观测满一分钟后，如果某个窗口的 RSS 比首次可比采样至少增加 1 MiB，还会指出增幅最大的窗格和观测时长。进程重启、采样来源改变或诊断过期都会重置基线。增长本身不能证明内存泄漏。
 

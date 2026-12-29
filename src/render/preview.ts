@@ -42,7 +42,7 @@ const examples: Example[] = [
 ];
 
 function exampleRows({ snapshot, status }: Example, columns: number, style: TerminalStyle, height?: number) {
-  if (status === 'pending') return { active: renderUnrouted(snapshot, common.now, false) };
+  if (status === 'pending') return { active: renderUnrouted(snapshot, common.now, 'binding') };
   const ready: Snapshot = { ...snapshot, thread: { ...snapshot.thread, agent: { state: 'ready' } } };
   if (status) return { active: renderStatusline(ready, { ...common, bindingStatus: status }, columns, style, height) };
   return {

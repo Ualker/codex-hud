@@ -145,29 +145,23 @@ try {
     }
   });
 
-  await check('classifies only structured subagent session sources', async () => {
-    const { isSubagentSessionSource } = await import('../../dist/collectors/rollout-discovery.js');
-    assert.equal(isSubagentSessionSource({ subagent: 'review' }), true);
-    assert.equal(isSubagentSessionSource({ subagent: 'compact' }), true);
-    assert.equal(isSubagentSessionSource({ subagent: 'memory_consolidation' }), true);
-    assert.equal(isSubagentSessionSource({ subagent: { other: 'fixture' } }), true);
-    assert.equal(
-      isSubagentSessionSource({
-        subagent: {
-          thread_spawn: {
-            parent_thread_id: '019d7291-a135-7fe1-b46f-8f3eca4fa451',
-            depth: 1,
-            agent_path: '/root/protocol_test',
-          },
-        },
-      }),
-      true
-    );
-    assert.equal(isSubagentSessionSource(undefined), false);
-    assert.equal(isSubagentSessionSource('cli'), false);
-    assert.equal(isSubagentSessionSource('vscode'), false);
-    assert.equal(isSubagentSessionSource({ custom: 'fixture' }), false);
-    assert.equal(isSubagentSessionSource({ internal: 'memory_consolidation' }), false);
+  await check('classifies subagents and attached side chats without excluding user forks', async () => {
+    const { auxiliaryThread } = await import('../../dist/protocol/rollout-record.js');
+    for (const subagent of ['review', 'compact', 'memory_consolidation', { other: 'fixture' }, {
+      thread_spawn: {
+        parent_thread_id: '019d7291-a135-7fe1-b46f-8f3eca4fa451',
+        depth: 1,
+        agent_path: '/root/protocol_test',
+      },
+    }]) {
+      assert.equal(auxiliaryThread(undefined, { subagent }), 'subagent');
+    }
+    for (const source of [undefined, 'cli', 'vscode', { custom: 'fixture' }, { internal: 'memory_consolidation' }]) {
+      assert.equal(auxiliaryThread(undefined, source), undefined);
+    }
+    assert.equal(auxiliaryThread('user', 'vscode'), undefined);
+    assert.equal(auxiliaryThread('tui_side_chat', 'vscode'), 'tui_side_chat');
+    assert.equal(auxiliaryThread('subagent', 'cli'), 'subagent');
   });
 
   await check('finds exact old active and archived rollout paths', async () => {
@@ -274,6 +268,7 @@ try {
 
     assert.equal(result.session?.id, currentThread);
     assert.deepEqual(result.session?.source, currentSource);
+    assert.equal(result.session?.auxiliary, 'subagent');
     assert.equal(
       result.session?.forkedFromId,
       '019a6666-f666-7ff6-8666-666666666666'

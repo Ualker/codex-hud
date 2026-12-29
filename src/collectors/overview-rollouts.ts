@@ -79,7 +79,8 @@ async function readRecentFile(file: string, sinceMs: number): Promise<OverviewFi
     if (!stat.isFile() || stat.mtimeMs < sinceMs) return null;
     const metadata = peekRolloutMetadata(file);
     if (metadata?.sessionId !== parsed.sessionId) return null;
-    return { ...parsed, path: file, source: metadata.source, size: stat.size, modifiedAt: stat.mtime, version: metadata.version };
+    return { ...parsed, path: file, auxiliary: metadata.auxiliary,
+      size: stat.size, modifiedAt: stat.mtime, version: metadata.version };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
