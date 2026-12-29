@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SessionFinder } from '../../dist/collectors/session-finder.js';
-import { readSqliteRevision, releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
+import { readSqliteRevision, releaseIdleSqliteWorker, getSqliteWorkerResources } from '../../dist/collectors/sqlite.js';
 import { DatabaseLedger } from '../../dist/collectors/database-ledger.js';
 import { getSqliteDiagnostics } from '../../dist/utils/sqlite-probe.js';
 import { getProbeDiagnostics } from '../../dist/utils/probe-latency.js';
@@ -66,6 +66,101 @@ try {
   process.env.XDG_STATE_HOME = path.join(root, 'state');
   process.env.CODEX_HUD_MAIN_PANE = '%3';
   delete process.env.CODEX_SESSIONS_PATH;
+
+  // A verified empty thread has a real owner but no JSONL. Replaying 30
+  // two-second polls must keep SQL asleep and still consume new evidence.
+  for (const managed of [false, true]) {
+    const { home, request, connect, finder, rollout } = fixture('empty-idle-' + managed, managed);
+    const state = path.join(home, 'state_5.sqlite');
+    executeSql(state, 'CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT); CREATE TABLE thread_spawn_edges(child_thread_id TEXT);');
+    if (managed) connect(1, stamp);
+    request(2, 'thread/start', main);
+    const owner = finder();
+    const probe = owner.getProcessTree;
+    let scans = 0;
+    owner.getProcessTree = async () => { scans++; return probe(); };
+    for (let i = 0; i < 4; i++) assert.equal((await owner.check(true))?.path, 'codex-log://' + main);
+    assert.equal(owner.getDiagnostics().reliability, 'verified');
+    assert.equal(owner.getDiagnostics().awaitingFirstTurn, true);
+    owner.setIdleFor(600_000);
+    await releaseIdleSqliteWorker();
+    const sql = getSqliteDiagnostics().access.attempts;
+    const realNow = Date.now;
+    const start = realNow();
+    scans = 0;
+    try {
+      for (let tick = 1; tick <= 30; tick++) {
+        Date.now = () => start + tick * 2000;
+        assert.equal((await owner.check())?.sessionId, main);
+        assert.equal(owner.getDiagnostics().lastCheckAt, Date.now());
+      }
+      const queries = getSqliteDiagnostics().access.attempts - sql;
+      console.log('waiting for first turn', { managed, polls: 30, scans, queries });
+      assert.equal(scans, 1, 'keep a one-minute process check on a verified idle start');
+      assert.equal(queries, 0, 'a missing file alone must not wake SQLite');
+      assert.equal(getSqliteWorkerResources().active, false);
+      // Pick up the first file when the watcher is absent. The state row
+      // can also point outside the calendar window used by rollout discovery.
+      const file = rollout(main);
+      if (managed) {
+        const indexed = path.join(home, path.basename(file));
+        fs.renameSync(file, indexed);
+        executeSql(state, 'INSERT INTO threads VALUES (' + quote(main) + ',' + quote(indexed) + ');');
+        assert.equal((await owner.check())?.path, indexed, 'a new state row bypasses the missing-file TTL');
+      } else {
+        Date.now = () => start + 66_000;
+        assert.equal((await owner.check())?.path, file, 'a missed add event cannot cost a full minute');
+      }
+      assert.equal(owner.getDiagnostics().awaitingFirstTurn, false);
+    } finally { Date.now = realNow; }
+    await releaseIdleSqliteWorker();
+  }
+
+  // A committed child edge invalidates a verified empty selection on
+  // the next incremental check, including a newly created state database.
+  {
+    const { home, request, finder } = fixture('empty-child');
+    request(1, 'thread/start', main);
+    const owner = finder();
+    assert.equal((await owner.check(true))?.sessionId, main);
+    owner.setIdleFor(600_000);
+    assert.equal(owner.discovery.quiet, true);
+    executeSql(path.join(home, 'state_5.sqlite'), `CREATE TABLE thread_spawn_edges(child_thread_id TEXT);
+      INSERT INTO thread_spawn_edges VALUES (${quote(main)});`);
+    assert.equal(await owner.check(), null);
+    assert.equal(owner.discovery.quiet, false);
+    assert.equal(owner.getDiagnostics().error, null);
+  }
+
+  // Other panes commit to the same state DB. The first turn must bypass
+  // any negative cache even if no watcher or index row announces the file.
+  {
+    const { home, request, connect, finder, rollout } = fixture('empty-burst', true);
+    const state = path.join(home, 'state_5.sqlite');
+    executeSql(state, 'CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);');
+    connect(1, stamp);
+    request(2, 'thread/start', main);
+    const owner = finder();
+    for (let i = 0; i < 4; i++) assert.equal((await owner.check(true))?.sessionId, main);
+    owner.setIdleFor(600_000);
+    const realNow = Date.now;
+    const start = realNow();
+    const sql = getSqliteDiagnostics().access.attempts;
+    try {
+      for (let tick = 1; tick <= 8; tick++) {
+        Date.now = () => start + tick * 2000;
+        executeSql(state, `INSERT INTO threads VALUES ('peer-${tick}', '');`);
+        assert.equal((await owner.check())?.sessionId, main);
+      }
+      assert.ok(getSqliteDiagnostics().access.attempts - sql <= 6, 'coalesce repeated unrelated state writes');
+      const file = rollout(main);
+      request(3, 'turn/start', main);
+      assert.equal((await owner.check())?.path, file);
+      assert.equal(owner.getDiagnostics().awaitingFirstTurn, false);
+      assert.equal(owner.discovery.quiet, false);
+    } finally { Date.now = realNow; }
+    await releaseIdleSqliteWorker();
+  }
 
   {
     const { request, finder, rollout } = fixture('side-only');
@@ -227,7 +322,7 @@ try {
     // starts another task. A previously published owner cannot decide it.
     request(4, 'thread/resume', main, 3, restart + 2);
     request(5, 'thread/start', side, 2, restart + 3);
-    client.lastFullResolveAt = Date.now();
+    client.discovery.lastAt = Date.now();
     assert.equal(await client.check(), null, 'a late competing resume invalidates the owner before the full check');
     assert.deepEqual(changes, [main, null], 'the ambiguous /new must not reach the renderer');
     assert.equal(client.getDiagnostics().reliability, 'pending');
@@ -393,7 +488,7 @@ try {
     fs.unlinkSync(writer);
     assert.equal(await owner.check(), null, 'native unload takes effect before the idle backoff expires');
     assert.match(owner.getDiagnostics().waitingReason, /loaded session/);
-    owner.lastFullResolveAt = 0;
+    owner.discovery.lastAt = 0;
     assert.equal(await owner.check(), null, 'a full idle check must not resurrect the unloaded session');
     assert.deepEqual(changes, [main, null]);
     fs.writeFileSync(writer, '');
@@ -442,7 +537,7 @@ try {
     assert.equal((await warm.check(true))?.path, oldPath);
     assert.equal(warm.threadFactsCache.get(main).rank, 2, 'a path does not require the thread_source column');
     const queries = getProbeDiagnostics().sqlite.count;
-    await warm.annotateCandidates([{ threadId: side, lastTs: Date.now() }]);
+    await warm.threadFactsCache.annotate(warm.currentThreadId, [{ threadId: side, lastTs: Date.now() }]);
     assert.equal(getProbeDiagnostics().sqlite.count - queries, 2, 'the next lookup uses one query per unchanged database');
     const moved = rollout(main, '01');
     executeSql(state, `UPDATE threads SET rollout_path=${quote(moved)};`);
@@ -450,7 +545,7 @@ try {
     assert.equal((await warm.check(true))?.sessionId, main);
     assert.equal(warm.threadFactsCache.get(child).isSubagent, true, 'an edge-only schema still protects the parent');
     warm.setIdleFor(600_000);
-    warm.lastFullResolveAt = 0;
+    warm.discovery.lastAt = 0;
     assert.equal((await warm.check())?.path, moved, 'looking up a child cannot renew the parent state revision');
     assert.equal(getSqliteDiagnostics().access.failures, before, 'missing optional state fields are not failed reads');
   }

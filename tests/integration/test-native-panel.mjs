@@ -152,6 +152,16 @@ setTimeout(() => process.exit(1), 90000).unref();
   const saved = option('settings');
   keys('v');
   await see('Preview', 't theme', 'i icons', 'c width', 'CODEX_HUD_ICONS=standard');
+  for (const scene of ['7d only', 'No quota', 'Exhausted', 'Binding', 'Log error', 'Unlinked', 'Syncing', 'Agents']) {
+    keys('s');
+    await see('[s] ' + scene);
+  }
+  keys('g', 'i');
+  await see('Glyphs', 'CODEX_HUD_ICONS=nerd');
+  keys('u');
+  await see('Glyphs', 'CODEX_HUD_ICONS=standard');
+  keys('g');
+  await see('Preview', '[s] Agents');
   keys('i', 't', 'c');
   await see('split 48x' + inner('display-message', '-pt', option('main_pane'), '#{pane_height}'), 'CODEX_HUD_ICONS=nerd', 'Color disabled, ASCII only');
   keys('Escape');

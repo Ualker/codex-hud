@@ -1,6 +1,6 @@
 /** Overview rows, column budgets and selection visibility. */
 import type { HudData, LayoutConfig, RenderOptions, SessionOverviewItem } from '../types.js';
-import { matchesFilter, needsAttention, resolveOverviewSelection } from '../ui/state.js';
+import { needsAttention, resolveOverviewSelection } from '../ui/state.js';
 import { isChinese, settingWord, text } from './locale.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
 import { colors, theme, terminalStyle, contextBar, padEnd, HAS_SELECTION_BACKGROUND,
@@ -14,47 +14,38 @@ import { sessionTitle } from '../utils/privacy.js';
 import { formatCompactAge } from '../utils/format-age.js';
 import { attentionKind } from '../utils/detector-phases.js';
 import { attentionLabels } from './lines/peer-summary.js';
+import { canUseTurn, fleetLabels, phaseLabel } from './overview-status.js';
 import { fitNotice, renderBuildNotice } from './viewport.js';
 
-// Keep a stable scroll offset across upward/downward navigation so pressing `k`
-// moves the highlight smoothly instead of shifting the whole list every keypress.
-let lastViewportScrollTop = 0;
-let lastViewportScope = '';
+// Keep only positions and identity. A re-ordered scan must never revive an
+// old row or use a different thread as a substitute for a missing target.
+let viewport: { scope: string; top: number; cursor?: string; offset: number } | undefined;
 
-/** Scroll a contiguous slice of the same ordered sessions used by j/k. If
- * the current HUD is outside it, show it separately as a pinned footer. */
+/** Scroll through the same ordered sessions used by j/k. When the viewer
+ * is outside the contiguous slice, keep it as an extra pinned footer. */
 function overviewViewport(
   sessions: readonly SessionOverviewItem[],
   focusId: string | undefined,
   selfSessionId: string | undefined,
   capacity: number,
-  scopeKey: string = ''
+  scope: string
 ): readonly SessionOverviewItem[] {
-  if (sessions.length <= capacity) {
-    lastViewportScrollTop = 0;
-    lastViewportScope = scopeKey;
-    return sessions;
-  }
-  const focus = Math.max(0, sessions.findIndex(row => row.id === focusId));
-  if (scopeKey !== lastViewportScope) {
-    lastViewportScope = scopeKey;
-    lastViewportScrollTop = Math.max(0, focus - capacity + 1);
-  }
+  const focus = focusId === undefined ? 0 : sessions.findIndex(row => row.id === focusId);
+  const before = viewport?.scope === scope ? viewport : undefined;
+  // When another row enters or leaves above this cursor, follow the
+  // selected row, not its old index. Actual j/k movement scrolls at edges.
+  const preferred = before && focusId && before.cursor === focusId && focus >= 0
+    ? focus - before.offset : before?.top ?? 0;
   const window = (size: number) => {
-    const maxStart = Math.max(0, sessions.length - size);
-    let start = Math.max(0, Math.min(lastViewportScrollTop, maxStart));
-    if (focus < start) start = focus;
-    else if (focus >= start + size) start = focus - size + 1;
-    start = Math.max(0, Math.min(start, maxStart));
-    lastViewportScrollTop = start;
-    return sessions.slice(start, start + size);
+    let top = preferred;
+    if (focus >= 0) top = Math.max(focus - size + 1, Math.min(top, focus));
+    top = Math.max(0, Math.min(top, sessions.length - size));
+    viewport = { scope, top, cursor: focus >= 0 ? focusId : undefined, offset: focus - top };
+    return size >= sessions.length ? sessions : sessions.slice(top, top + size);
   };
   const visible = window(capacity);
   const self = sessions.find(row => row.id === selfSessionId);
-  if (capacity > 1 && self && !visible.includes(self)) {
-    return [...window(capacity - 1), self];
-  }
-  return visible;
+  return capacity > 1 && self && !visible.includes(self) ? [...window(capacity - 1), self] : visible;
 }
 
 /** The summary owns the overflow count. It never consumes a target's cells. */
@@ -101,11 +92,12 @@ function overviewHeading(
   const room = width - visualLength(heading) - 3;
   const project = sessions.length > 1 && room >= 4 && first.cwd && first.projectName &&
     sessions.every(row => row.cwd === first.cwd && row.projectName === first.projectName) &&
-    sessions.some(row => row.title || row.label)
+    sessions.some(row => sessionTitle(row.title, row.label))
     ? truncate(sanitizeTerminalText(first.projectName), Math.min(compact ? 18 : 24, room)) : '';
   if (project) heading = project + ' · ' + heading;
-  const append = (text: string) => {
-    if (visualLength(heading + ' · ' + text) <= width) heading += ' · ' + text;
+  heading = colors.dim(heading);
+  const append = (value: string, style = colors.dim) => {
+    if (visualLength(heading) + 3 + visualLength(value) <= width) heading += colors.dim(' · ') + style(value);
   };
   if (filter === 'attention') {
     const queue = { approvals: 0, questions: 0, issues: 0 };
@@ -116,27 +108,18 @@ function overviewHeading(
     for (const label of attentionLabels(queue)) append(label);
     if (!panel) append(text('n/N next/prev', 'n/N 下个/上个'));
   }
+  if (panel && filter === 'all' && sessions.length > 1) {
+    for (const [label, style] of fleetLabels(sessions, width - visualLength(heading))) append(label, style);
+  } else if (filter === 'all') {
+    const attention = sessions.filter(needsAttention).length;
+    if (attention) append(text(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`, `${attention} 项待处理`), theme.warning);
+  }
   if (unread && filter !== 'unread') append(text(`${unread} unread`, `${unread} 条未读`));
-  const attention = filter === 'all' && all.filter(needsAttention).length;
-  if (attention) append(text(`${attention} ${attention === 1 ? 'needs' : 'need'} attention`, `${attention} 项待处理`));
   if (panel) {
-    if (filter === 'all' && sessions.length > 1) {
-      let done = 0, failed = 0, stopped = 0;
-      for (const row of sessions) {
-        if (row.unavailable || row.freshPrompt || row.neverStarted) continue;
-        const phase = row.turnActivity?.phase;
-        if (phase === 'failed') failed++;
-        else if (phase === 'interrupted' || phase === 'aborted') stopped++;
-        else if (matchesFilter(row, 'completed')) done++;
-      }
-      if (failed) append(text(`${failed} failed`, `${failed} 项失败`));
-      if (stopped) append(text(`${stopped} stopped`, `${stopped} 项中止`));
-      if (done) append(text(`${done} completed`, `${done} 项完成`));
-    }
     if (!data.overviewPeersOnly && filter !== 'all') append(text('0 show all', '0 显示全部'));
   } else append(data.overviewPeersOnly ? text('Esc return', 'Esc 返回') : filter === 'all' ? text('f filter', 'f 筛选') :
     filter === 'attention' ? text('f show all', 'f 显示全部') : filter === 'unread' ? text('u show all', 'u 显示全部') : text('0 show all', '0 显示全部'));
-  return { line: colors.dim(truncateAnsi(heading, width)), sharedProject: Boolean(project) };
+  return { line: truncateAnsi(heading, width), sharedProject: Boolean(project) };
 }
 
 function indicators(session: SessionOverviewItem): string {
@@ -153,6 +136,10 @@ const OVERVIEW_ADDRESS_WIDTH = 22;
 const OVERVIEW_ADDRESS_MIN_WIDTH = 12;
 /** First pass reserves room for state, model and age. Use spare cells below. */
 const OVERVIEW_TITLE_WIDTH = 48;
+
+function paneAddress(row: SessionOverviewItem): string {
+  return row.tmuxPane && /^%\d+$/.test(row.tmuxPane) ? row.tmuxPane : '';
+}
 
 /** Keep familiar thread prefixes unless they collide. UUIDs created close
  * together often share the entire timestamp prefix. Never use the abbreviated
@@ -192,20 +179,31 @@ function overviewAddress(
   maxWidth: number = OVERVIEW_ADDRESS_WIDTH,
   logId?: string
 ): string {
-  if (session.tmuxPane && /^%\d+$/.test(session.tmuxPane) && (!hudDetailsExpanded() ||
-      (maxWidth < OVERVIEW_ADDRESS_MIN_WIDTH && (session.tmuxSession?.length ?? 0) > maxWidth))) {
-    return truncateStart(session.tmuxPane, maxWidth);
+  const pane = paneAddress(session);
+  const name = session.tmuxSession && (!pane || hudDetailsExpanded()) && sanitizeTerminalText(session.tmuxSession);
+  if (pane && (!name || (maxWidth < OVERVIEW_ADDRESS_MIN_WIDTH && visualLength(name) > maxWidth))) {
+    return truncateStart(pane, maxWidth);
   }
-  if (session.tmuxSession) {
-    return truncateStart(
-      sanitizeTerminalText(session.tmuxSession),
-      Math.min(OVERVIEW_ADDRESS_WIDTH, maxWidth)
-    );
-  }
+  if (name) return truncateStart(name, Math.min(OVERVIEW_ADDRESS_WIDTH, maxWidth));
   const id = sanitizeTerminalText(logId ?? session.id.slice(0, 8));
   const prefix = text('log', '日志');
   const room = maxWidth - visualLength(prefix) - 1;
   return room >= 3 ? prefix + ' ' + truncateStart(id, room) : truncate(prefix, maxWidth);
+}
+
+/** Expanded names can share their entire visible suffix. Check the list
+ * outside the viewport too, so scrolling never changes a row's identity. */
+function duplicateTails(sessions: readonly SessionOverviewItem[], width: number): Set<string> {
+  const duplicates = new Set<string>();
+  if (!hudDetailsExpanded() || width < OVERVIEW_ADDRESS_MIN_WIDTH) return duplicates;
+  const seen = new Set<string>();
+  for (const row of sessions) {
+    if (!row.tmuxSession) continue;
+    const name = overviewAddress(row, width);
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+  }
+  return duplicates;
 }
 
 function rowTitle(row: SessionOverviewItem): string {
@@ -217,11 +215,19 @@ function compactSelectedRow(session: SessionOverviewItem, width: number, details
   protectFirst = false): string {
   const title = rowTitle(session) || overviewAddress(session);
   const room = Math.max(0, width - 2);
-  const pane = session.tmuxPane && /^%\d+$/.test(session.tmuxPane) ? session.tmuxPane : '';
+  const pane = paneAddress(session);
   const address = pane && title !== pane && room >= pane.length + 10 ? ' ' + pane : '';
   const available = room - address.length;
-  const urgent = protectFirst || (needsAttention(session) && !session.unavailable);
-  const detailSpace = urgent ? Math.min(visualLength(details[0] ?? ''), Math.max(0, available - 4)) : 0;
+  const urgent = protectFirst || (canUseTurn(session) && needsAttention(session));
+  const first = urgent ? visualLength(details[0] ?? '') : 0;
+  // When only a clipped title fragment would fit, let the complete pane
+  // stand for the task instead of clipping the pending question count too.
+  const spare = room - pane.length - 1 - first;
+  if (pane && first && spare >= 0 && spare < 4) {
+    const row = (selected ? '> ' : '  ') + details[0] + colors.dim(' ' + pane);
+    return selected ? theme.selection(row) : row;
+  }
+  const detailSpace = Math.min(first, Math.max(0, available - 4));
   const minimumTitle = Math.min(visualLength(title), 14, Math.ceil(available / 2), Math.max(0, available - detailSpace - 2));
   const budget = available - minimumTitle - 2;
   let tail = '';
@@ -333,7 +339,8 @@ export function renderOverviewLayout(
   const reserved = warnings + Number(showScanning) + Number(showSummary) + Number(showBuild);
   const capacity = maxLines <= 2 ? 1 : Math.max(0, maxLines - reserved);
   const focus = selectionId ?? (capacity === 1 || selected?.id !== data.overviewSelfSessionId ? selected?.id : undefined);
-  const viewportScope = `${filter}|${data.overviewGroup ?? 'status'}|${data.overviewSearch ?? ''}|${Boolean(data.overviewPeersOnly)}`;
+  const viewportScope = JSON.stringify([data.overview?.namespace, data.overviewSelfSessionId, filter,
+    data.overviewGroup, data.overviewSearch, data.overviewPeersOnly]);
   const visible = overviewViewport(allSessions, focus, data.overviewSelfSessionId, capacity, viewportScope);
   const hidden = allSessions.length - visible.length;
   const heading = wantsSummary ? overviewHeading(data, allSessions, hidden, summaryWidth, compactColumns, panel) : null;
@@ -347,47 +354,6 @@ export function renderOverviewLayout(
     }
     return row.lastActivityAt ? formatCompactAge(now - row.lastActivityAt.getTime()) + text(' ago', ' 前') : '--';
   };
-  const phaseLabel = (
-    session: SessionOverviewItem
-  ): string => {
-    if (session.unavailable) {
-      return theme.warning(text('Unknown', '未知'));
-    }
-    // An open session that has never run a turn is not unknown; Codex simply
-    // has not written a rollout for it yet.
-    if (session.neverStarted) {
-      return colors.dim(text('Ready', '就绪'));
-    }
-    // A confirmed new session outranks the previous task's phase.
-    if (session.freshPrompt) {
-      return colors.dim(text('Ready', '就绪'));
-    }
-    if (session.refreshing && !needsAttention(session)) return colors.dim(text('Updating', '刷新中'));
-    const phase = session.turnActivity?.phase;
-    switch (phase) {
-      case 'awaiting-approval':
-        return theme.warning(text('Approval', '审批'));
-      case 'running-tool':
-        return theme.toolRunning(text('Tool', '执行中'));
-      case 'thinking':
-        return theme.toolRunning(text(width < 36 ? 'Think' : 'Thinking', '思考中'));
-      case 'responding':
-        return theme.info(text(width < 36 ? 'Reply' : 'Responding', '回复中'));
-      case 'aborted':
-        return theme.error(text('Aborted', '已取消'));
-      case 'failed':
-        return theme.error(text('Failed', '失败'));
-      case 'interrupted':
-        return theme.error(text('Interrupted', '已中断'));
-      case 'exited':
-        return colors.dim(text('Exited', '已退出'));
-      case 'idle':
-        return colors.dim(text('Idle', '空闲'));
-      default:
-        return colors.dim(text('Unknown', '未知'));
-    }
-  };
-
   if (maxLines <= 2) {
     if (measure) measure.overviewNoticeHandled = true;
     const stopped = hasQuotaStop(data.rateLimits, now);
@@ -413,8 +379,8 @@ export function renderOverviewLayout(
     const includeQuota = stopped && (!separateBanner || searching);
     const feedback = !separateBanner && notice;
     if (selected) {
-      const phase = phaseLabel(selected);
-      const urgent = needsAttention(selected) && !selected.unavailable && !selected.freshPrompt;
+      const phase = phaseLabel(selected, width);
+      const urgent = canUseTurn(selected) && needsAttention(selected);
       const budget = Math.max(1, rowWidth - 6 - (selected.tmuxPane ? selected.tmuxPane.length + 1 : 0));
       const position = allSessions.length > 1 ? colors.dim(`${allSessions.indexOf(selected) + 1}/${allSessions.length}`) : '';
       if (includeQuota) {
@@ -480,13 +446,14 @@ export function renderOverviewLayout(
   });
   const desiredProjectWidth = Math.min(24, Math.max(...projectNames.map(visualLength)));
   const phaseLabels = visible.map(session => {
-    const phase = (terminalStyle.highContrast && !session.freshPrompt && needsAttention(session) ? '! ' : '') +
-      phaseLabel(session);
-    const count = session.pendingQuestionCount ?? 0;
-    const agents = !session.freshPrompt && (session.activeAgentCount ?? 0) > 0
+    const usable = canUseTurn(session);
+    const phase = (terminalStyle.highContrast && (session.unavailable || (usable && needsAttention(session))) ? '! ' : '') +
+      phaseLabel(session, width);
+    const count = usable ? session.pendingQuestionCount : 0;
+    const agents = usable && (session.activeAgentCount ?? 0) > 0
       ? colors.dim(compactColumns ? ` · ${session.activeAgentCount}a` : text(` · ${session.activeAgentCount} ${session.activeAgentCount === 1 ? 'agent' : 'agents'}`, ` · ${session.activeAgentCount} 个子代理`))
       : '';
-    if (!count || session.freshPrompt) return phase + agents;
+    if (!count) return phase + agents;
     return phase + theme.warning(compactColumns ? ` Q${count}` : text(` · ${count} to answer`, ` · ${count} 项待答`)) + agents;
   });
   let phaseColumnWidth = Math.max(
@@ -496,7 +463,7 @@ export function renderOverviewLayout(
   // Sessions without context data (never started, or a rollout that could not
   // be parsed) must still occupy the gauge column, or every column after them
   // shifts left and the table stops scanning as a table.
-  const contexts = visible.map(row => row.freshPrompt || row.neverStarted || row.unavailable ? undefined : row.contextUsage);
+  const contexts = visible.map(row => canUseTurn(row) ? row.contextUsage : undefined);
   const contextText = (compact: boolean) => contexts.map(ctx => ctx ? renderContextUsed(ctx.percent, compact) : colors.dim('--'));
   let ctxDisplays = contextText(compactColumns);
   let ctxColumnWidth = Math.max(...ctxDisplays.map(visualLength));
@@ -574,6 +541,21 @@ export function renderOverviewLayout(
   const phasePadding = Math.max(0, Math.min(spare, visualLength(text('Interrupted', '已中断')) - phaseColumnWidth));
   phaseColumnWidth += phasePadding;
   spare -= phasePadding;
+  // The rollout only records the branch at launch. Show that hint when
+  // otherwise identical project names need it, without running Git per row.
+  const branches = new Map<string, Set<string>>();
+  if (spare >= 6 + separatorWidth && process.env.CODEX_HUD_HIDE_TITLES !== '1') {
+    for (const { projectName, initialBranch } of sessions) {
+      if (!projectName || !initialBranch) continue;
+      const names = branches.get(projectName) ?? new Set<string>();
+      names.add(initialBranch);
+      branches.set(projectName, names);
+    }
+  }
+  const branchNames = visible.map(row => row.projectName && row.initialBranch &&
+    (branches.get(row.projectName)?.size ?? 0) > 1 ? '@' + sanitizeTerminalText(row.initialBranch) : '');
+  const branchWidth = Math.min(20, Math.max(0, spare - separatorWidth), Math.max(...branchNames.map(visualLength)));
+  if (branchWidth) spare -= branchWidth + separatorWidth;
   if (models.size > 1 && spare >= separatorWidth + modelColumnWidth) {
     showModel = true;
     spare -= separatorWidth + modelColumnWidth;
@@ -597,21 +579,28 @@ export function renderOverviewLayout(
   }
 
   const fittedTitles = titleColumnWidth ? fitOverviewTitles(titles, titleColumnWidth) : [];
+  const duplicates = duplicateTails(sessions, addressBudget);
+  // A clipped pane number can identify another task. Use compact rows
+  // rather than truncating a destination like %1410 to …410.
+  const paneWidth = Math.max(0, ...visible.map(row => paneAddress(row).length));
+  const compactRows = addressBudget < Math.max(paneWidth, Math.min(addressWidth, 3)) || nameRoom < nameMinimum;
   const rows = visible.map((session, index) => {
     const isSelected = session === selected;
     const line = top.length + index;
     if (tableWidth >= 5 && line < maxLines) {
       measure?.overviewRows?.push({ session, line, selected: isSelected });
     }
-    if (addressBudget < Math.min(addressWidth, 3) || nameRoom < nameMinimum) {
+    if (compactRows) {
       const address = !session.tmuxSession && !scanning ? text('log', '日志') : '';
-      const phase = tableWidth <= 32 && !session.freshPrompt && session.pendingQuestionCount &&
+      const phase = tableWidth <= 32 && canUseTurn(session) && session.pendingQuestionCount &&
         session.turnActivity?.phase === 'awaiting-approval'
         ? theme.warning(text('Appr Q', '审批 Q') + session.pendingQuestionCount) : phaseLabels[index];
-      return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, ctxDisplays[index].trimStart()], isSelected);
+      return compactSelectedRow(session, tableWidth, [phase, prefixes[index], address, ctxDisplays[index].trimStart()],
+        isSelected, Boolean(paneAddress(session)));
     }
     const project = projectColumnWidth === prefixWidth ? prefixes[index] : truncate(projectNames[index], projectColumnWidth);
-    const destination = address(session, addressBudget);
+    const name = address(session, addressBudget);
+    const destination = duplicates.has(name) ? paneAddress(session) || name : name;
     const titleStyle = isSelected && !HAS_SELECTION_BACKGROUND
       ? (text: string) => theme.info(colors.bold(text))
       : colors.bold;
@@ -627,6 +616,7 @@ export function renderOverviewLayout(
       : projectStyle(project);
     const parts = [
       ...(projectColumnWidth ? [padEnd(projectCell, projectColumnWidth)] : []),
+      ...(branchWidth ? [theme.gitBranch(padEnd(fitSessionTitle(branchNames[index], branchWidth), branchWidth))] : []),
       ...(titleColumnWidth ? [padEnd(titleStyle(fittedTitles[index]), titleColumnWidth)] : []),
       ...(showModel ? [padEnd(modelDisplays[index], modelColumnWidth)] : []),
       padEnd(phaseLabels[index], phaseColumnWidth),

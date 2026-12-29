@@ -31,6 +31,7 @@ Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json
 | Target changed | Select the row again with arrows. Only a live, verified destination can open. | 重新选择在线目标。只有日志、窗口已复用或线程已变化时，查看详情后再操作 |
 | H or S opens something else | Use the default tmux prefix followed by uppercase H or S, or run `--panel --target %ID` or `--details --target %ID` in a shell. Personal bindings are preserved. | 确认 tmux 前缀和大写 H、S。已有个人绑定不会被覆盖，可从另一个 shell 指定窗格 ID 打开面板。 |
 | Another terminal has the panel | Close it there with `q` first. With multiple clients open the panel from the intended terminal. | 在原终端用 `q` 关闭。多个终端连接时从目标终端按快捷键打开。 |
+| `EMFILE` or `ENOSPC` while subscribing | Check `configPolling`, `shellPolling` and `pollMs` in `runtime.resources.subscriptions`. A reload retries the saved watcher mode after capacity recovers. | 在诊断的 `runtime.resources.subscriptions` 下查看配置、快照和会话日志的轮询状态。资源恢复后，重载会按保存的设置重新尝试。 |
 | Delayed file updates in containers | Try `CHOKIDAR_USEPOLLING=1 codex-hud --reload --target SESSION`. Check the live polling interval. | 定向重载时打开轮询，用 `--doctor --json` 核对当前间隔。 |
 | Missing alias or dependency | Run `./bin/codex-hud-sync` from the intended checkout. Reopen your shell. | 先确认安装目录。同步后重新打开终端。只有注释标记不代表别名可用 |
 | Wrong session after switching accounts | Compare the main process’s original data root with your current `CODEX_HOME` and `CODEX_SESSIONS_PATH`. | 检查符号链接是否改指其他账号。保留原主进程，需要切换账号时单独新建会话 |
@@ -38,6 +39,8 @@ Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json
 | Approval time seems short | Timing starts on the first confirmed pane prompt. A cold read cannot recover earlier waits. | 从实际观察到提示时开始计时，重开 HUD 无法补回此前的等待。 |
 | `legacy split` in `--list` | Finish the active work, save drafts and exit Codex. Use `codex-hud resume` in a new terminal in the original project. | 旧分屏会保留原布局。等任务结束、保存草稿并退出 Codex 后，从新终端进入原项目，用 `codex-hud resume` 恢复已保存的会话。 |
 | Default footer after `/resume` or `/new` | Check `--doctor`, `/statusline` and the launch options. If the original CLI lacks the provider argument, [reopen the conversation](CONFIGURATION.md#reopen-a-saved-conversation--重新打开已保存的对话). | 先用 `--doctor` 检查底栏，再核对 `/statusline` 和启动参数。原进程缺少底栏参数时，按[会话恢复步骤](CONFIGURATION.md#reopen-a-saved-conversation--重新打开已保存的对话)重新打开。 |
+| Panel says Copy mode | Close the panel, exit tmux copy mode and reopen. The HUD leaves your selection intact. If the screen check times out, press `r`. | 关面板后先退出 tmux 复制模式，再重新打开。HUD 会保留原有选区。若窗格核验超时，按 `r` 重试。 |
+| `!`, `~` or `M` in a narrow pane | A failure, a pending sync or multiple windows share the same thread. Widen the pane or inspect with `i` for details. | 分别代表异常、正在同步和多窗口共享。加宽窗格或在当前页按 `i` 查看详情。 |
 | `Binding` after `/resume` | The new snapshot appears in one ASCII usage row. When that marker is visible, the panel hides old details and waits for confirmation. If it persists, press `r` or run `codex-hud --doctor --strict`. | 正在确认新会话。底栏先用一行 ASCII 显示实时快照。面板检测到切换标记时隐藏上一会话的详情，确认后自动恢复。若持续等待，按 `r` 或运行严格诊断。 |
 | `Syncing` or `Ready` with `CTX -` | A verified session can be reading history, waiting for a complete log entry or waiting for its first turn. Inspect the history timeline with `i`. | 归属已确认，可能正在读历史、等待一条日志写完，或还没有首轮消息。快照未提供上下文时显示占位符。按 `i` 查看状态变化。 |
 | `Log error` | The observer confirmed the thread but could not read its history. Check the collector error in `i` and verify that the current log is readable. | 观察进程已确认会话，但读取历史失败。按 `i` 查看采集错误，检查当前日志能否读取。 |
@@ -45,7 +48,7 @@ Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json
 | Privacy check blocks a relaunch | The running HUD could still show titles or tool details. Use `CODEX_HUD_HIDE_TITLES=1 CODEX_HUD_TOOL_DETAILS=off codex-hud --new-session resume` in a separate terminal. | 原观察进程无法确认符合隐私要求时会阻止复用。从独立终端带上这两个选项启动新窗口，原窗口保持不变。 |
 | Different quota sources | Current shows native remaining percentages and sample age separately from the log reading. Expired windows are hidden. | 检查页分别标出原生快照剩余额度、请求时间和日志来源。过期读数不会用于补齐窗口。 |
 | One line of usage in a short pane | Below 15 rows Codex 0.180 shows one line. Increase the pane height for more detail. | 窗格不足 15 行时，单行 `CTX` 用量栏表示 HUD 正常工作，拉高即可恢复多行。 |
-| Boxes or missing icons over SSH | Press `v`, then `g` to check the client font. Cycle `i` and use `Enter` when offered. Choose `standard` or `ascii` for a portable set. | 字形由连接端绘制。按 `v`、`g` 检查实际字符，用 `i` 切换到标准或 ASCII，出现应用提示时按 `Enter`。 |
+| Boxes or missing icons over SSH | Press `v`, then `g` to check the client font. On that page, press `u` for standard Unicode, or cycle `i` to ASCII. Use `Enter` when offered. | 字形由连接端绘制。按 `v`、`g` 检查实际字符，在字形页按 `u` 选标准 Unicode，或用 `i` 切到 ASCII，出现应用提示时按 `Enter`。 |
 | Multiple windows on one thread | The footer uses the minimum width and height and a common style. Activity from a specific pane, private details and shortcuts stay hidden until there is one owner. | 显示“多窗口”时按各窗口的最小宽度、最小高度及共用样式排版，暂停窗格专属活动、私有详情和快捷键，避免串窗。 |
 | `settings-drift` | Compare `--reload --target SESSION --dry-run` against your launch settings. Keep the correct home and privacy options. | 运行设置与保存值不一致。先预检，核对数据目录、显示和隐私选项。 |
 
@@ -59,9 +62,9 @@ Compare saved reports locally with `node scripts/health-summary.mjs Mac=mac.json
 
 ## A reload failed / 重载失败
 
-For a native footer that still shows an older layout, run `codex-hud --reload-native --dry-run` and then `codex-hud --reload-native`. A different registration, checkout or socket blocks the update. Check the original launch environment and leave any custom registration intact.
+For a native footer that still shows an older layout, run `codex-hud --reload-native --dry-run` and then `codex-hud --reload-native`. The preview compares disk and registration only. The second command checks the provider serving each verified thread. A different registration, checkout or socket blocks the update. Check the original launch environment and leave any custom registration intact.
 
-原生底栏仍显示旧布局时，先运行 `codex-hud --reload-native --dry-run`，再运行 `codex-hud --reload-native`。发现不同注册、安装目录或套接字时会停止。请核对启动环境，保留已有自定义配置。
+原生底栏仍显示旧布局时，先运行 `codex-hud --reload-native --dry-run`，再运行 `codex-hud --reload-native`。预览只比对磁盘与注册配置，实际重载才逐个核验已绑定线程的运行版本。发现不同注册、安装目录或套接字时会停止。请核对启动环境，保留已有自定义配置。
 
 1. Find the exact session in `codex-hud --list` and run `codex-hud --reload --target SESSION --dry-run`. Check the directory, watcher mode, running build, privacy settings and Node path.
 2. Wait for binding verification after launch. If the observer is missing or the pane has been reused, inspect `codex-hud --doctor --strict --json` before taking action. Leave the foreground process and draft alone.

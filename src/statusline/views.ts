@@ -31,7 +31,7 @@ class ThreadView {
   private popup?: Popup;
   private readonly lifetime = new AbortController();
   private wasIdle = false;
-  private readonly rate = new OutputRate();
+  private rate = new OutputRate();
   private readonly activity: AsyncSnapshotCache<Activity>;
   private readonly git: AsyncSnapshotCache<string | undefined>;
   private fallback?: { controller: AbortController; cache: AsyncSnapshotCache<Activity> };
@@ -41,7 +41,7 @@ class ThreadView {
   private quota?: NativeQuota;
   private verified?: { at: number; activity: Activity };
   private failures = 0;
-  private pendingSince = 0;
+  private statusSince?: number;
 
   constructor(readonly id: string, readonly cwd: string, private readonly display: Display,
     readonly owner: string, route?: Route) {
@@ -56,9 +56,20 @@ class ThreadView {
     this.fallback = undefined;
   }
 
+  private setStatus(next: Reading['bindingStatus']) {
+    if (next === this.status) return;
+    this.status = next;
+    this.statusSince = next ? Date.now() : undefined;
+  }
+
   private unavailable(status: 'failed' | 'pending'): Activity {
-    if (status === 'pending' && this.status !== 'pending') this.pendingSince = Date.now();
-    this.status = status;
+    if (status === 'pending' && this.status !== 'pending') {
+      // The read that revoked ownership can finish after the last frame.
+      // Cancel its trailing publication now, without waiting for a redraw.
+      this.withdraw();
+      this.rate = new OutputRate();
+    }
+    this.setStatus(status);
     this.verified = undefined;
     this.failures = 0;
     this.releaseFallback();
@@ -72,7 +83,7 @@ class ThreadView {
         if (this.lifetime.signal.aborted) return {};
         if (value === 'failed') return this.unavailable('failed');
         if (validActivity(value)) {
-          this.status = undefined;
+          this.setStatus(undefined);
           this.failures = 0;
           this.verified = { at: Date.now(), activity: value };
           this.releaseFallback();
@@ -81,7 +92,7 @@ class ThreadView {
         if (value === null) {
           // A verified scan or a partial JSONL line can take arbitrarily
           // long. Never spawn a second reader while the observer is healthy.
-          this.status = 'scanning';
+          this.setStatus('scanning');
           this.failures = 0;
           this.releaseFallback();
           const last = this.verified;
@@ -95,8 +106,10 @@ class ThreadView {
         if (this.lifetime.signal.aborted) return {};
         if (error instanceof BindingRejected) return this.unavailable('pending');
         this.display.report('observer activity');
+        // Losing the transport cannot undo an explicit binding refusal.
+        if (this.status === 'pending') return {};
       }
-      this.status = 'unavailable';
+      this.setStatus('unavailable');
       this.verified = undefined;
       // Don't start another history scan for a single transport failure.
       if (++this.failures === 1) return {};
@@ -149,14 +162,13 @@ class ThreadView {
       void this.activity.refresh(transition).catch(() => { if (!this.lifetime.signal.aborted) report('thread history'); });
     }
     if (bindingStatus === 'pending') {
-      this.withdraw();
-      return toUiTree(renderUnrouted(snapshot, now, !recentDiagnostic(this.pendingSince, now)));
+      return toUiTree(renderUnrouted(snapshot, now, !recentDiagnostic(this.statusSince, now)));
     }
     void this.git.refresh().catch(() => { if (!this.lifetime.signal.aborted) report('Git branch'); });
     const current = health.status === 'fresh' ? this.activity.get() : {};
     const data: Reading = {
       ...current, now, keys: routes ? route?.keys : process.env.CODEX_HUD_PANEL_KEYS, tps: this.rate.update(snapshot.thread, now),
-      bindingStatus,
+      bindingStatus, statusSince: this.statusSince,
       branch: this.git.getHealth().status === 'fresh' ? this.git.get() : undefined,
     };
     if (popup) {

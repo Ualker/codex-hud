@@ -139,7 +139,16 @@ export class OverviewView {
     this.viewer = session;
     this.namespace = getCodexDataNamespace();
     this.history.restore(receipts, this.namespace);
+    this.releaseRows();
+  }
+
+  /** Drop both the collector snapshot and the decorated rows after a hidden
+   * interval. Receipts still track turns completed while the list is closed. */
+  releaseRows(): void {
+    this.rows = [];
     this.observed = undefined;
+    this.observedSelf = undefined;
+    this.inspection = undefined;
     this.order = undefined;
   }
 
@@ -174,7 +183,7 @@ export class OverviewView {
     const after = filteredSessions(this.rows, filter, this.query, this.selectedId);
     const start = after.findIndex(row => row.id === old.id);
     const task = after[start];
-    if (!task || task.tmuxSession !== old.tmuxSession) return;
+    if (!task || !sameTarget(task, old)) return;
     const goal = Math.min(before.indexOf(old), after.length - 1);
     const step = Math.sign(goal - start);
     let to = start;

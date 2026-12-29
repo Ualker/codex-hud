@@ -46,6 +46,7 @@ export interface Reading extends Activity {
   details?: boolean;
   keys?: string;
   bindingStatus?: keyof typeof bindingLabels;
+  statusSince?: number;
   now: number;
 }
 

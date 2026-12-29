@@ -106,9 +106,9 @@ export function renderHelp(data: HudData, width: number, maxLines = 5, panel = f
     text('V copy style from selection', '总览按 V 预览选中窗口的外观'),
     text('Enter applies here only', 'Enter 只应用到当前窗口')],
     [text('Preview', '预览'),
-      text('g glyphs · h height', 'g 检查字形 · h 切换高度'),
+      text('g glyphs · u standard in glyphs', 'g 检查字形 · 字形页 u 标准图标'),
       text('t theme · i icons · c width', 't 主题 · i 图标 · c 宽度'),
-      text('b high contrast', 'b 切换高对比度')]);
+      text('s sample · h height · b contrast', 's 示例 · h 高度 · b 高对比度')]);
   return renderPagedRows(text('HUD help', 'HUD 帮助'), '?', helpRows(groups, width), data.helpPage ?? 0, width, maxLines, {
     panel, inlineNavigation: true, shortTitle: text('Help', '帮助'),
     context: data.overviewPeersOnly ? text('Live peers', '其他在线会话') : overview ? text('Overview', '总览')

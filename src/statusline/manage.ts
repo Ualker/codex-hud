@@ -30,9 +30,13 @@ async function manage() {
     await daemon.open();
     const threads = [...new Set(targets.map(p => p.thread))];
     const { changed, build } = await daemon.prepare(threads, socket, true, node, action);
-    if (!launch) console.log((action === 'preview' ? 'Preview' : 'Verified') + ' native provider ' + build +
-      ' (' + threads.length + (threads.length === 1 ? ' thread' : ' threads') +
-      ', registration ' + (changed ? 'update' : 'unchanged') + ')');
+    if (!launch) {
+      const count = threads.length + (threads.length === 1 ? ' thread' : ' threads');
+      const registration = 'registration ' + (changed ? 'update' : 'unchanged');
+      console.log(action === 'preview'
+        ? 'Preview native provider ' + build + ' on disk (' + count + ', ' + registration + ', running build not probed)'
+        : 'Verified native provider ' + build + ' (' + count + ', ' + registration + ')');
+    }
   } finally { daemon.close(); }
 }
 

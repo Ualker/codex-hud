@@ -56,25 +56,6 @@ hud_height_limit() {
     printf '%d\n' "$((rows > reserve ? rows - reserve : 1))"
 }
 
-# Pick an installed UTF-8 locale without relying on C.UTF-8 existing on older macOS.
-detect_utf8_locale() {
-    if [[ -n "${HUD_UTF8_LOCALE:-}" ]]; then
-        printf '%s\n' "$HUD_UTF8_LOCALE"
-        return 0
-    fi
-    local available candidate
-    available=$(locale -a 2>/dev/null || true)
-    for candidate in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8 UTF-8; do
-        if printf '%s\n' "$available" | grep -Fxq "$candidate"; then
-            HUD_UTF8_LOCALE="$candidate"
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    HUD_UTF8_LOCALE="C.UTF-8"
-    printf '%s\n' "$HUD_UTF8_LOCALE"
-}
-
 parse_boolean_setting() {
     local name="$1"
     local raw="$2"

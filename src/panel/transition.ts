@@ -1,30 +1,103 @@
-import { panelTransition } from '../statusline/health.js';
-import type { startObserver } from '../observer/settings.js';
+import type { SessionFinder } from '../collectors/session-finder.js';
+import type { FooterFeed } from '../observer/footer.js';
+import { verifiedSelection } from '../observer/session-state.js';
+import type { PanelSample } from '../statusline/health.js';
 
-// A lease waiting for /resume may outlive its socket. A late probe must
-// neither reopen a closed panel nor release the next lease's input.
-export function waitForThread(owner: ReturnType<typeof startObserver>, channel: string,
-  verified: () => boolean, ready: () => void) {
-  const started = Date.now();
-  let closed = false;
-  let running = false;
-  let timer: NodeJS.Timeout;
-  const schedule = () => {
-    const age = Date.now() - started;
-    timer = setTimeout(check, age < 10_000 ? 400 : age < 30_000 ? 1200 : 4000).unref();
-  };
-  async function check() {
-    if (closed || running) return;
-    clearTimeout(timer);
-    running = true;
-    const visible = await panelTransition(owner, channel);
-    running = false;
-    if (closed) return;
-    if (visible === false && verified()) {
-      closed = true;
-      ready();
-    } else schedule();
+type Binding = ReturnType<SessionFinder['getDiagnostics']>;
+type CaptureIssue = Extract<PanelSample, { state: 'unknown' }>['reason'];
+export type PendingPanel = {
+  since: number;
+  reason: CaptureIssue | 'switching' | 'binding';
+  previous: string | null;
+  switching: boolean;
+};
+
+/** One owner check for a burst of panel requests. Only real CLI frames
+ * can renew provider evidence. A timer or a screen never proves ownership. */
+export class PanelSessions {
+  private lookup?: Promise<void>;
+  private lastStart = 0;
+
+  constructor(private readonly sample: () => Promise<PanelSample>,
+    private readonly finder: Pick<SessionFinder, 'check' | 'getDiagnostics'>,
+    private readonly feed: Pick<FooterFeed, 'report'>) {}
+
+  recheck(newLease = false) {
+    if (!newLease && this.lookup) return this.lookup;
+    const now = Date.now();
+    if (!newLease && now >= this.lastStart && now - this.lastStart < 350) return Promise.resolve();
+    this.lastStart = now;
+    // SessionFinder records errors in the binding. A failed lookup cannot
+    // pass verifiedSelection even if it retained the previous thread.
+    const lookup = this.finder.check(true).then(() => undefined).finally(() => {
+      if (this.lookup === lookup) this.lookup = undefined;
+    });
+    this.lookup = lookup;
+    return lookup;
   }
-  schedule();
-  return { check, close() { closed = true; clearTimeout(timer); } };
+
+  async prepare(): Promise<PendingPanel | undefined> {
+    const since = Date.now();
+    const previous = this.finder.getDiagnostics().sessionId;
+    // In a tiny pane even the entire Binding badge may be clipped. Always
+    // refresh ownership on open. Slow checks fall through to the waiting
+    // view instead of holding the popup connection open without output.
+    const lookup = this.recheck(true);
+    const sample = await this.sample();
+    if (sample.state === 'clear') {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([lookup, new Promise<void>(resolve => { timer = setTimeout(resolve, 200); })]);
+      } finally { clearTimeout(timer); }
+      if (!this.lookup && verifiedSelection(this.finder.getDiagnostics())) return;
+    }
+    const switching = sample.state === 'switching';
+    return { previous, since, switching, reason: sample.state === 'unknown' ? sample.reason : switching ? 'switching' : 'binding' };
+  }
+
+  private confirmed(wait: PendingPanel, binding: Binding) {
+    if (!verifiedSelection(binding)) return false;
+    if (!wait.switching || binding.sessionId !== wait.previous) return true;
+    // The embedded provider does not use the observer's IPC feed. Its own
+    // connection is re-read after initialization has cleared.
+    return binding.source === 'in-process-connection' || (this.feed.report(binding)?.at ?? 0) >= wait.since;
+  }
+
+  // A late result belongs to this lease only. It cannot re-open a closed
+  // panel or enable input for the next popup.
+  wait(wait: PendingPanel, ready: () => void, changed: () => void) {
+    let closed = false;
+    let running = false;
+    let timer: NodeJS.Timeout;
+    const schedule = () => {
+      const age = Date.now() - wait.since;
+      timer = setTimeout(() => void check(false), age < 10_000 ? 400 : age < 30_000 ? 1200 : 4000).unref();
+    };
+    const check = async (manual: boolean) => {
+      if (closed || running) return;
+      clearTimeout(timer);
+      running = true;
+      const before = wait.reason;
+      const sample = await this.sample();
+      if (closed) return;
+      if (manual || (sample.state === 'clear' && (this.lookup || before !== 'binding'))) await this.recheck();
+      if (closed) return;
+      if (sample.state === 'clear' && this.confirmed(wait, this.finder.getDiagnostics())) {
+        closed = true;
+        return ready();
+      }
+      if (sample.state === 'switching') wait.switching = true;
+      wait.reason = sample.state === 'unknown' ? sample.reason : sample.state === 'switching' ? 'switching' : 'binding';
+      running = false;
+      if (before !== wait.reason || manual) changed();
+      schedule();
+    };
+    schedule();
+    // A slow initial lookup or a selection event can complete well ahead
+    // of the next backoff tick. Sample the screen again before revealing it.
+    void this.recheck().then(() => {
+      if (!closed && (wait.reason === 'binding' || this.finder.getDiagnostics().sessionId !== wait.previous)) void check(false);
+    });
+    return { check: () => check(true), selected: () => check(false), close() { closed = true; clearTimeout(timer); } };
+  }
 }

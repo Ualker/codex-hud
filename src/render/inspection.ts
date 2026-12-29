@@ -1,7 +1,8 @@
 import type { HudData, ToolActivity } from '../types.js';
 import type { HistoryPhase } from '../observer/session-state.js';
+import type { FooterReason } from '../statusline/health.js';
 import { settingWord, text } from './locale.js';
-import { sessionTitle } from '../utils/privacy.js';
+import { sessionBranch, sessionTitle } from '../utils/privacy.js';
 import { COLLECTOR_ERROR_HINTS, COLLECTOR_LABELS } from './lines/activity-line.js';
 import { formatToolDuration, toolDisplayDetail, toolDetailsMode } from './lines/tool-display.js';
 import { isExpiredWindow, liveWindows } from '../collectors/rate-limit-windows.js';
@@ -21,6 +22,18 @@ const historyLabels: Record<HistoryPhase, string> = {
   awaiting: text('First message', '等待消息'), scanning: text('Reading', '读取中'),
   'catching-up': text('Catching up', '追赶历史'), appending: text('Appending', '写入中'),
   ready: text('Ready', '就绪'), failed: text('Failed', '失败'),
+};
+
+const footerReasons: Record<FooterReason, string> = {
+  'copy-mode': text('tmux copy mode', 'tmux 复制模式'),
+  'capture-timeout': text('screen check timed out', '读取窗格超时'),
+  'capture-failed': text('screen check failed', '读取窗格失败'),
+  'pane-changed': text('pane changed', '窗格已变化'),
+  narrow: text('narrow pane', '窗格过窄'),
+  composer: text('editing a draft', '正在编辑草稿'),
+  overlay: text('menu or selection', '菜单或选区'),
+  unrecognized: text('unrecognized layout', '布局无法识别'),
+  initializing: text('initializing', '初始化中'),
 };
 
 const bindingReasons = new Map([
@@ -43,7 +56,7 @@ const evidence = new Map([
   ['unverified-start', text('Process start time unavailable', '暂时无法确认进程启动时间')],
 ]);
 
-function bindingLabel(value: string): string {
+export function bindingLabel(value: string): string {
   return evidence.get(value) ?? text(value, bindingReasons.get(value) ?? value);
 }
 
@@ -94,6 +107,7 @@ function windowStatus(check: NonNullable<HudData['windowHealth']>, binding: HudD
     result?.settings === 'drift' ? text('Settings differ', '设置不一致') : undefined;
   if (issue) add(issue + icons.separator + text('r recheck   R recovery', 'r 重新检查   R 查看恢复步骤'), theme.warning);
   add(text('Footer ', '底栏 ') + state, attention ? theme.warning : footer?.visible === 'native' ? theme.success : theme.dim);
+  if (footer?.reason && footer.visible === 'unknown') add(footerReasons[footer.reason], theme.dim, true);
   if (footer?.ambiguous) add(text('Multiple windows on this thread. Private details hidden.',
     '多个窗口使用同一会话，已隐藏私有详情。'), theme.warning);
   const updating = phase === 'scanning' || phase === 'appending' || phase === 'catching-up';
@@ -384,6 +398,9 @@ export function renderInspection(data: HudData, width: number, maxLines = 5, pan
     }
     add(text('Directory: ', '目录 ') + (inOverview ? selected?.cwd ?? text('unknown', '未知') : data.project.cwd));
     if (session?.rolloutPath) add(text(`Rollout: ${session.rolloutPath}`, `日志 ${session.rolloutPath}`));
+    if (selected?.label) add(text('Label ', '标签 ') + selected.label);
+    const branch = !awaitingFirst && sessionBranch(selected?.initialBranch);
+    if (branch) add(text('Branch at start ', '启动时分支 ') + branch, theme.gitBranch);
     const title = !awaitingFirst && sessionTitle(session?.title);
     if (title && title !== selected?.label) add(text(`Title: ${title}`, `标题 ${title}`), theme.dim);
   }

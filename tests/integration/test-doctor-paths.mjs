@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stopTmux } from '../helpers/stop-tmux.mjs';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const wrapper = path.join(repo, 'bin/codex-hud');
@@ -107,7 +108,7 @@ esac
 
   const exitedBin = path.join(root, 'exited-bin');
   fs.mkdirSync(exitedBin);
-  const deadPane = ['$1', 'codex-hud-quiet task', '', '', '', '%8', '%9', '%9', '1', '', '', '', '', '', '', '24', '', ''].join('\t');
+  const deadPane = ['$1', 'codex-hud-quiet task', '', '', '', '%8', '%9', '%9', '1', '', '', '', '', '', '', '24', '', '', '/tmp/fixture/socket'].join('\t');
   fs.writeFileSync(path.join(exitedBin, 'tmux'), `#!/bin/sh
 case "$*" in
   *-V) echo 'tmux 3.8' ;;
@@ -119,7 +120,9 @@ esac
   assert.equal(exited.panes[0].tmuxSession, 'codex-hud-quiet task');
   assert.equal(exited.summary.fresh, 0);
 
-  tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', 'exec sleep 60');
+  // The alias checks model zsh even when this host lacks /bin/zsh or the
+  // fixture user has no login shell. Give tmux the executable directly.
+  tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', '/bin/sh', '-c', 'exec sleep 60');
   serverStarted = true;
   tmux('set-window-option', '-g', 'pane-base-index', '2');
   assert.match(doctor().text, /pane-base-index=2/);
@@ -244,6 +247,6 @@ esac
   assert.equal(legacyShare.stdout, '', 'never invoke a legacy doctor that ignores --share');
   console.log('test-doctor-paths: PASS');
 } finally {
-  if (serverStarted) tmux('kill-server');
+  if (serverStarted) await stopTmux(env.TMUX_TMPDIR);
   fs.rmSync(root, { recursive: true, force: true });
 }

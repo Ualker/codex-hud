@@ -9,9 +9,11 @@ import { canonicalSessionMeta, writeRolloutFile } from '../helpers/agent-rollout
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-quota-pools-'));
 process.env.HOME = root;
 process.env.CODEX_HOME = path.join(root, '.codex');
+process.env.XDG_STATE_HOME = path.join(root, 'state');
 delete process.env.TMUX;
 delete process.env.CODEX_SESSIONS_PATH;
 const { AccountQuota } = await import('../../dist/collectors/account-quota.js');
+const { panelQuota } = await import('../../dist/observer/footer.js');
 const { findLatestAccountRateLimits, selectRateLimits } = await import('../../dist/collectors/account-limits.js');
 const { latestWindowObservedAt } = await import('../../dist/collectors/rate-limit-windows.js');
 const { RolloutParser } = await import('../../dist/collectors/rollout.js');
@@ -38,6 +40,60 @@ function writeThread(index, readings) {
 }
 
 try {
+  // /resume can confirm a new thread well before it writes its first quota.
+  // Even an unscoped rescan would find the previous, exhausted pool here.
+  const old = writeThread(99, [record(1, 'alternate', 100)]);
+  const switching = new AccountQuota('switching', () => old);
+  const native = { at: now, quota: { pool: 'codex', windows: [{ name: '5h', left: 64 }, { name: '7d', left: 42 }] } };
+  switching.bind('A');
+  switching.read(limits('alternate', 70), at(90));
+  await switching.refresh();
+  assert.equal(switching.read().reading.limits.primary.used_percent, 100);
+  switching.bind(undefined);
+  assert.equal(switching.read().reading, undefined, 'an unresolved binding cannot display the old pool');
+  assert.equal(switching.hasAttempted(), false);
+  switching.bind('A');
+  assert.equal(switching.read().reading.limits.primary.used_percent, 100, 'reconnecting to A preserves its cache');
+  switching.bind('B');
+  assert.equal(switching.read().reading, undefined);
+  await switching.refresh(true);
+  assert.equal(switching.read().reading, undefined, 'a blind rescan must not reselect the previous pool');
+  assert.equal(switching.read(null, null, { ...native, quota: { pool: 'single', windows: [] } }).reading, undefined);
+  // A credit record on its own cannot identify a matching window pool.
+  fs.appendFileSync(old, JSON.stringify({ timestamp: at(0).toISOString(), type: 'event_msg', payload: {
+    type: 'token_count', rate_limits: { limit_id: 'premium', credits: { has_credits: false } },
+  } }) + '\n');
+  assert.equal(switching.read(null, null, native).reading, undefined);
+  await switching.refresh();
+  const fresh = switching.read(null, null, native);
+  assert.equal(fresh.reading, undefined);
+  assert.equal(fresh.projections, undefined);
+  const view = panelQuota({ rateLimits: fresh.reading?.limits }, native);
+  assert.equal(view.rateLimitsSource, 'native footer');
+  assert.equal(view.rateLimits.primary.used_percent, 36);
+  assert.equal(view.rateLimits.secondary.used_percent, 58);
+  const entered = switching.read(limits('alternate', 35), at(0), native);
+  assert.equal(entered.reading.limits.primary.used_percent, 35, 'an explicit log decides the pool, even after a native hint');
+  await switching.refresh();
+  fs.unlinkSync(old);
+
+  // Switch while the account scan is in flight. A late result must not
+  // replace the new binding or seed a shared cache for the next reader.
+  const delayed = writeThread(90, [record(3, 'race', 50)]);
+  const pending = new AccountQuota('race', () => delayed);
+  pending.bind('A');
+  pending.read(limits('race', 20), at(5));
+  const scanning = pending.refresh();
+  pending.bind('B');
+  await scanning;
+  assert.equal(pending.read().reading, undefined);
+  fs.appendFileSync(delayed, JSON.stringify(record(2, 'race', 85)) + '\n');
+  const peer = new AccountQuota('race', () => delayed);
+  peer.read(limits('race', 20), at(5));
+  await peer.refresh();
+  assert.equal(peer.read().reading.limits.primary.used_percent, 85, 'late scan did not publish stale shared data');
+  fs.unlinkSync(delayed);
+
   const bound = writeThread(0, [record(120, 'codex', 10)]);
   writeThread(1, [record(60, 'codex', 98), record(55, 'alternate', 15)]);
   // The first 32 files all belong to another pool. Neither its newest
@@ -45,7 +101,9 @@ try {
   const otherFiles = Array.from({ length: 32 }, (_, i) => writeThread(i + 2, [record((32 - i) / 10, 'alternate', 20)]));
   assert.equal((await findLatestAccountRateLimits()).limits.limit_id, 'alternate');
   const quota = new AccountQuota('test', () => bound);
+  quota.bind('parent');
   await quota.refresh();
+  assert.equal(quota.read().reading, undefined, 'an unscoped startup scan cannot infer a non-default pool');
   const initial = limits('codex', 10);
   quota.read(initial, at(120));
   await quota.refresh();
@@ -83,6 +141,14 @@ try {
   const shared = otherHud.read(initial, at(120));
   assert.equal(shared.reading.limits.primary.used_percent, 98);
   assert.deepEqual(shared.projections, a.projections);
+  quota.bind('next');
+  assert.equal(quota.read(null, null, native).reading, undefined);
+  await quota.refresh();
+  assert.equal(quota.read(null, null, native).reading.limits.primary.used_percent, 98,
+    'a verified pool can still use a matching account observation');
+  assert.equal(quota.read(null, null, { ...native, at: now - 31000 }).reading, undefined,
+    'an expired hint cannot vouch for a pool');
+  assert.equal(quota.read(null, null, native).reading.limits.primary.used_percent, 98);
   fs.appendFileSync(otherFiles[0], JSON.stringify(record(0, 'codex', 99)) + '\n');
   assert.equal((await findLatestAccountRateLimits([bound], 'codex')).limits.primary.used_percent, 99,
     'an append makes a previously unrelated file eligible immediately');

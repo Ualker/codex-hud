@@ -1,4 +1,4 @@
-// Opt-in regression for the real Codex 0.180 TUI. Only the synthetic
+// Offline regression for the real Codex 0.180 TUI. Only the synthetic
 // threads below exist in its private home. No user settings or model calls.
 import { stopTmux } from '../helpers/stop-tmux.mjs';
 import assert from 'node:assert/strict';
@@ -70,6 +70,7 @@ async function until(check, message, ms = 25000, interval = 120) {
 
 async function exercise(preference, heightMode) {
   const resize = heightMode === 'stable';
+  const boundaries = !resize && !preference;
   const cwd = fs.realpathSync(fs.mkdtempSync('/tmp/hud-cli-'));
   const home = path.join(cwd, '.codex');
   const bin = path.join(cwd, 'bin');
@@ -77,7 +78,7 @@ async function exercise(preference, heightMode) {
   const control = path.join(home, 'app-server-control/app-server-control.sock');
   const proxy = 'http://127.0.0.1:1';
   const env = { HOME: cwd, TMPDIR: cwd, TMUX_TMPDIR: cwd, CODEX_HOME: home,
-    CODEX_HUD_FOOTER_HEIGHT: heightMode, CODEX_HUD_BIND_TOGGLE: '0',
+    CODEX_HUD_FOOTER_HEIGHT: heightMode, CODEX_HUD_BIND_TOGGLE: boundaries ? 'auto' : '0',
     PATH: [bin, path.dirname(cli), process.env.PATH].join(path.delimiter), SHELL: '/bin/bash',
     LANG: process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8', TERM: 'xterm-256color',
     XDG_CACHE_HOME: cwd + '/cache', XDG_DATA_HOME: cwd + '/data', XDG_STATE_HOME: cwd + '/state',
@@ -158,6 +159,7 @@ async function exercise(preference, heightMode) {
       const report = JSON.parse(run(hud, '--doctor', '--strict', '--json'));
       const row = report.panes.find(p => p.pane === pane);
       assert.equal(report.strict.ok, true);
+      assert.deepEqual(report.hud.provider, { registration: 'current', running: 'not-probed' });
       assert.equal(row.footer.launch, 'override');
       assert.equal(row.footer.visible, 'native');
       assert.equal(row.footer.provider, 'shared');
@@ -213,17 +215,81 @@ async function exercise(preference, heightMode) {
       check();
       console.log('partial JSONL append and recovery PASS');
     }
-    const choose = async title => {
+    const choose = async (title, width) => {
       keys(title);
       await until(() => screen().split(title).length >= 3, 'Picker did not find ' + title);
+      if (width) {
+        tm('resize-window', '-t', pane, '-x', String(width), '-y', '26');
+        await until(() => field('pane_width') === String(width), 'Split width not applied');
+        await pause(160);
+      }
       keys('Enter');
       // Catch the CLI's own initialization frame, before the provider's
       // first Binding response. Opening Current here must not leak A.
       await until(() => {
         const frame = screen();
+        if (width) return frame.includes(title) && frame.includes('› Ask Codex') && !frame.includes('Resume a previous session');
         return frame.includes('Recorded answer ' + title) && frame.includes('› Ask Codex to do anything');
       }, 'Missing selected answer ' + title, 25000, 16);
     };
+    if (boundaries) {
+      // Open a real observer lease while the banner is folded or clipped.
+      // Check the complete stream, including the very first delta frame.
+      const pick = async (title, width) => {
+        keys('/resume');
+        await pause(250);
+        keys('Enter');
+        await see('Resume a previous session');
+        await choose(title, width);
+      };
+      let previous = first, used = 24;
+      for (const [width, percent] of [[19, 36], [24, 47], [27, 58], [32, 73]]) {
+        const title = 'Split' + width;
+        const next = seed(home, cwd, title, percent);
+        await pick(title, width);
+        const panel = await currentPanel(owner, pane, until, Math.floor(width * .94) - 2, 18);
+        try {
+          await panel.see(new RegExp(percent + '%'));
+          assert.ok(!panel.transcript().includes(previous), 'old thread in ' + width + '-column popup');
+          assert.ok(!panel.transcript().includes(used + '%'), 'old usage in ' + width + '-column popup');
+        } finally { panel.close(); }
+        tm('resize-window', '-t', pane, '-x', '139', '-y', '45');
+        await until(() => boundThread() === next && native(), 'Binding did not recover after split ' + width);
+        check();
+        previous = next;
+        used = percent;
+        console.log('first panel frame', width, 'columns PASS');
+      }
+
+      // Drive the actual prefix shortcut through a second, private PTY.
+      // Never clear copy mode on behalf of the user. The fixture leaves
+      // it explicitly, then verifies the same popup can recover.
+      const outerSocket = path.join(path.dirname(socket), 'outer');
+      const outer = (...args) => run('tmux', '-u', '-S', outerSocket, '-f', '/dev/null', ...args);
+      const view = () => outer('capture-pane', '-pt', 'client');
+      try {
+        outer('new-session', '-ds', 'client', '-x', '139', '-y', '46', '/usr/bin/env',
+          '-u', 'TMUX', '-u', 'TMUX_PANE', 'TERM=xterm-256color', 'tmux', '-u', '-S', socket,
+          '-f', '/dev/null', 'attach-session', '-t', field('session_id'));
+        await until(() => view().includes('Split32'), 'Second PTY did not attach');
+        await pick('FixtureStart');
+        tm('copy-mode', '-t', pane);
+        outer('send-keys', '-t', 'client', 'C-b', 'S');
+        await until(() => {
+          const frame = view();
+          assert.doesNotMatch(frame, /Split32|73% used/);
+          return /[Cc]opy mode/.test(frame) && frame.includes('Syncing session');
+        }, 'Copy mode did not protect the previous details', 10000, 20);
+        assert.equal(field('pane_in_mode'), '1');
+        tm('send-keys', '-t', pane, '-X', 'cancel');
+        await until(() => view().includes('[Current]') && view().includes('24%'), 'Copy-mode popup did not recover');
+        outer('send-keys', '-t', 'client', 'q');
+        await until(() => !view().includes('[Current]'), 'Popup not dismissed');
+        await until(() => boundThread() === first && native(), 'Failed to restore fixture after copy mode');
+        check();
+        console.log('copy mode and real prefix shortcut PASS');
+      } finally { await stopTmux(cwd, 'outer'); }
+    }
     let selected = first;
     for (const op of ['cancel', 'select', 'new']) {
       if (op === 'select') selected = seed(home, cwd, 'FixturePicked', 53);
@@ -337,6 +403,10 @@ async function exercise(preference, heightMode) {
   }
 }
 
-for (const preference of [undefined, 'default']) {
-  for (const height of ['auto', 'stable']) await exercise(preference, height);
+if (process.argv.length === 3 && process.argv[2] === '--smoke') await exercise(undefined, 'auto');
+else {
+  assert.equal(process.argv.length, 2, 'Expected no options or --smoke');
+  for (const preference of [undefined, 'default']) {
+    for (const height of ['auto', 'stable']) await exercise(preference, height);
+  }
 }

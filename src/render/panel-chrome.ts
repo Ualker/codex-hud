@@ -18,7 +18,7 @@ function shortcuts(data: HudData, tab: PanelTab, preview?: Preview): { keys: Sho
   const ascii = terminalStyle.ascii || !terminalStyle.color;
   if (preview) {
     const keys: Shortcut[] = [['t', text('theme', '主题')], ['i', text('icons', '图标')], ['g', text('glyphs', '字形')],
-      ['h', text('height', '高度')], ['c', text('width', '宽度')], ['b', text('contrast', '对比度')]];
+      ['s', text('sample', '示例')], ['h', text('height', '高度')], ['c', text('width', '宽度')], ['b', text('contrast', '对比度')]];
     if (preview.editable) keys.unshift(['Enter', text('apply', '应用')]);
     return { keys, exit: ['Esc/q', preview.editable ? text('cancel', '取消') : text('back', '返回')] };
   }

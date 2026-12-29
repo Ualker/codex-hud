@@ -11,7 +11,7 @@ JSONL revision checks read a bounded header and the previous append boundary, in
 - `binding.evidence` distinguishes a direct TUI connect line (`connect-line`), a unique resume after restart (`reconnect`), a process-time match (`startup-timing`) and an unavailable start time (`unverified-start`). A later conflicting resume can revoke a match. Reconnect history advances up to five pages of 2,000 records per refresh. The cursor survives refreshes and the HUD reports catch-up until it reaches the watermark.
 - The main pane shell starts Codex and the HUD supervisor. The supervisor starts the observer. Diagnostics verify this process chain, and a replacement observer must confirm the same thread or ready prompt before taking over.
 - A unique, verified window can supply an activity endpoint and style to a shared provider. With several verified owners of one thread, the footer uses the minimum width and height across those windows and compatible display settings, with a multi-window badge. It excludes pane-specific activity, titles, details files, and shortcuts. Embedded clients never supply shared routes. While waiting for a verified route, the provider renders one ASCII row with the new snapshot’s usage and `Binding`. It never looks up a private log by directory. New requests can refresh the route every 225 ms during the first 30 seconds and every 750 ms thereafter. After 30 seconds it suggests `codex-hud --doctor`. The deadline alone cannot establish a broken link. Working frames may prepare the next pane inventory up to 30 ms early. All threads on the provider share one pending read, with no repeating idle timer.
-- `runtime.binding.awaitingFirstTurn` marks a selected `thread/start` with an ID, only log evidence and no observed turn. The observer checks ownership and the exact thread and TUI before returning empty activity (`{}`). This keeps the footer connected while Codex waits to create the JSONL. Scanning, catching up and incomplete lines return `null`. The provider shows `Syncing` and can retain the same verified owner’s activity for up to six seconds. An explicit binding refusal returns to `Binding` and drops old activity. A failed collection shows `Log error`. Transport failures show `Unlinked`. Only two consecutive transport failures start an independent, cancellable read for that verified thread. A successful reply retires it. An unknown owner never starts a second scan.
+- `runtime.binding.awaitingFirstTurn` marks a selected `thread/start` with an ID, only log evidence and no observed turn. The observer checks ownership and the exact thread and TUI before returning empty activity (`{}`). This keeps the footer connected while Codex waits to create the JSONL. Scanning, catching up and incomplete lines return `null`. The provider shows `Syncing` and can retain the same verified owner’s activity for up to six seconds. An explicit binding refusal immediately removes the details file, cancels its delayed write and resets measured output speed and activity. Further connection errors keep `Binding` until the observer accepts the request. A failed collection shows `Log error`. Transport failures show `Unlinked`. Only two consecutive transport failures start an independent, cancellable read for that verified thread. A successful reply retires it. An unknown owner never starts a second scan.
 - The first panel lease loads rendering and input modules and starts full Git and project inventory. Input received during loading remains ordered. A closed observer still follows the session and publishes binding changes promptly. The open panel and a detected external viewer coalesce numeric updates over 250 ms. With a closed shared panel the interval is 1,250 ms. The last change is flushed even if requests stop. Thread, privacy-sensitive identity, activity state, permissions and style changes bypass that delay.
 - Observer replacement stages the Node path, environment and settings on the main pane. The candidate must reproduce the thread, TUI generation, connection, build and proposed settings, and answer a private IPC check. The controller commits the new channel and preferences in the same guarded tmux command block. If handoff fails the supervisor can restart the observer from the committed values. `settingsStatus` compares a settings fingerprint and title privacy with the live observer.
 - The observer records the last matching footer request and its provider build. Probes and panel visits do not count. On demand, `--list`, `--doctor` and the window inspection view read up to ten bottom rows of the managed pane. Only the footer classification enters diagnostics. These checks leave the Codex input and tmux status line untouched.
@@ -43,9 +43,11 @@ The launcher validates dependencies with the selected Node during startup, stage
 
 The launcher captures the immutable session and pane IDs in the original `new-session` command and uses them through setup and attach. Native publications target the registered main pane. The same tmux command queue checks session ID, live main process, supervisor, channel and data namespace before setting options. A rename updates the display name. A replacement with the old name receives no updates. Preference and read status changes to the same option are coalesced. If writing that option fails, the HUD retries the latest value once after 180 ms.
 
-Opening the panel samples at most ten rows of its own terminal. The CLI’s own `Initializing status line…` and the provisional `Binding` footer both suppress details, navigation and edits until the marker clears and the observer verifies a new thread or a matching request from the current TUI. Text on screen can only withhold access. It cannot identify a thread. No screen text is persisted. Both reattachment and same-pane relaunch verify explicitly requested title and tool privacy with the running observer.
+Opening the panel starts an ownership check and samples at most ten rows of its own terminal. A wrapped or clipped startup message, copy mode, a failed capture or a changed pane leaves the panel waiting. When the screen is clear, a slow lookup gets a waiting view after 200 ms. The panel retries with backoff. Pressing `r` requests a fresh check, coalescing a burst with the running lookup. The CLI’s own `Initializing status line…` and the provisional `Binding` footer both suppress details, navigation and edits until the marker clears and the observer verifies a new thread or a matching request from the current TUI. Text on screen can only withhold access. It cannot identify a thread. No screen text is persisted. Both reattachment and same-pane relaunch verify explicitly requested title and tool privacy with the running observer.
 
 ### Activity and quotas
+
+Reconnecting the same thread preserves its quota pool. A different thread invalidates old lookups, trends and pending publications. The new thread needs its own log signal or a fresh, verified native `codex` pool before account data can supplement the display. A credit balance alone cannot identify the pool of previously observed windows.
 
 The verified footer feed records the last four history state changes. Only the current TUI generation may supply its rounded native 5h and 7d values and reset times. Inspection labels these separately. When logs have no live allowance or alert, the panel can use a fresh named `codex` reading for the same pool. It cannot merge pools, issue notifications or infer trends from those rounded values.
 
@@ -72,6 +74,8 @@ The tmux prefix followed by H or S opens the lightweight client on the requestin
 `npm run build` records input and output fingerprints in `dist/.codex-hud-build.json`. Keep this file when moving `dist`. Startup checks the source, configuration, package files and emitted artifacts. Fast-forwarding a staged upgrade can change file timestamps without invalidating its build. `--list`, `--reload`, `--doctor` and the update reminder compare runtime code and the dependency lock. Identical code with different timestamps or declaration files does not require a reload.
 
 The first completed binding check publishes diagnostics promptly, followed by a ten-second interval or twenty seconds in deep idle. `--doctor --json` reports `diagnosticsAgeMs` and `diagnosticsStatus`. A report older than 30 seconds is stale. For new renderers the pane PID must match the renderer or its supervisor. A missing, dead, replaced or unverified owner cannot certify a fresh HUD.
+
+`hud.provider.registration` compares the local user file with the expected shared registration. Possible values are `current`, `update-needed`, `different`, `missing`, `unreadable` and `unknown`. The check is passive, so `hud.provider.running` is `not-probed`. Compare each pane’s `footer.requestBuild` and observer `buildStatus` separately. Only a live activation probes the provider resource.
 
 In JSON, `hud.buildPending` reports whether the source needs a build. `hud.buildId` identifies the installed code, even while source edits are pending. The `summary` aggregates fresh snapshots. Each pane has a `buildStatus`. Runtime fields include `binding.lastChange` (time and evidence source), `cadence.idleReason`, `resources` (RSS, SQLite worker and subscription counts), `probes.psTable`, `probes.psStart` and native `sqlite.slowQueries` categories. `probes.ps` already includes both ps subtypes. The first snapshot and attention changes publish outside the periodic interval.
 
@@ -109,7 +113,9 @@ On Unix, closing a second descriptor for an SQLite file can release another thre
 
 The state index keeps at most four snapshots of up to 256 rows each, keyed by database and result limit. A later cutoff can filter an unchanged snapshot in memory. A wider time window, a new database or a WAL commit requires a fresh read. The process fallback reuses a single thread candidate only while its database version, PID list and time window still match. Each pane trims old thread metadata to 128 entries, preserving its current binding and candidates. After 30 seconds, confirmed metadata can be reused if the sole state database has the same revision and its rollout still exists. This check also applies before deep idle.
 
-After 30 seconds outside overview, discard overview parsers and keep compact verified rows. Deep idle also releases completed overview parsers, drops local query results and releases native SQLite handles. If another session keeps the database busy, new idle handles use a 256 KiB page-cache target each. Waking restores normal defaults. These settings apply only to HUD read-only connections.
+While a verified thread awaits its first turn, keep the two-second lifecycle poll. Unchanged index revisions can skip SQL and let full discovery back off to once a minute. Check the first state change immediately. Continuous unrelated writes can reuse a negative lookup for five seconds. A file event, first turn or forced check bypasses that delay.
+
+After 30 seconds outside Overview, drop its inventory, parsers, snapshot and decorated rows. Read receipts survive. A closed panel releases its project and Git snapshots after the same interval and retains its last good configuration. Deep idle also releases completed overview parsers, drops local query results and releases native SQLite handles. If another session keeps the database busy, new idle handles use a 256 KiB page-cache target each. Waking restores normal defaults. These settings apply only to HUD read-only connections.
 
 The normal worker timeout is 30 seconds after the last completed read. In deep idle a quiet worker can retire after 8 seconds. An early restart restores the normal timeout to avoid cycling. Pending queries always finish before idle retirement. Only stable, verified connections can slow down full discovery. The ceiling rises to 18, 30, 45 and 60 seconds after 30 seconds, 2 minutes, 5 minutes and 10 minutes of quiet respectively. The two-second connection checks, explicit refreshes and file events remain active.
 
@@ -132,6 +138,8 @@ Automatic reattachment, bindings, overview and shared quota use one data scope d
 The shared daemon ledger records the TUI PID and birth time for each confirmed connection. After a daemon replacement, a surviving TUI recovers through its previous selection and a unique initial resume observed within 30 seconds of daemon startup. The first HUD to reconnect retains the predecessor ledger for its siblings. Each refresh matches that evidence against current requests, including a resume that arrived after initialization. Reconnection follows the foreground thread across side conversations. A reused PID with a different start time cannot inherit the old connection. For older ledgers without process births, the binder checks the TUI’s connect line against its live generation. If that line has rotated away, recovery also requires a unique connection at process birth and the TUI’s own matching transcript log.
 
 A confirmed `binding` in `@codex_hud_diagnostics` identifies the foreground TUI with `tuiPid` and `tuiStartedAt`, and the server connection with `daemonProcessUuid`, `daemonStartedAt` and `daemonConnectionId`. Birth times are epoch milliseconds. The selected thread and `daemonLogRowId` describe the same scan of `daemonLogPath`. Consumers can check for later selections before acting on that thread. A successful new prompt with a pending UUID carries the same evidence and a null session ID.
+
+Overview counts each session once. A pending question and approval on the same thread count as one waiting session. When names collide, the destination uses the full pane number. On wide terminals `@branch` distinguishes same-named projects by their initial branch. Hiding titles also hides that branch.
 
 On a narrow overview, clipped titles that look alike reveal their first differing text when space permits. A three-row search combines health and quota alerts on one row to keep the selection visible.
 
@@ -162,7 +170,7 @@ The offline [performance benchmark](./PERFORMANCE.md) covers frame rendering and
 - `binding.evidence` 分为终端直接连接记录（`connect-line`）、重启后的唯一恢复记录（`reconnect`）、启动时间推测（`startup-timing`）和启动时间不可用（`unverified-start`）。后续出现矛盾时会撤销推导的匹配。每轮最多读取 5 页重连历史，每页 2,000 条，保留游标，追赶期间显示等待状态。
 - 主窗格的 shell 启动 Codex 和 HUD 监督进程，监督进程再启动观察进程。诊断会核验这条进程链。重载时，新的观察进程须确认原线程或就绪状态后才能接管。
 - 共享服务仅从归属唯一且已核验的窗口获取活动数据。同一线程有多个已核验窗口时，底栏显示“多窗口”，采用各窗口的最小宽度、最小高度和共用样式，不引用任何单个窗口的活动端点、标题、详情文件或快捷键。内嵌客户端不参与共享路由。确认归属前，底栏只用一行 ASCII 显示新快照的用量和 `Binding`。前 30 秒收到请求时最短每 225 毫秒查一次，之后使用 750 毫秒的常规间隔，并提示 `codex-hud --doctor`。等待时间本身不能证明连接异常。工作中的请求可提前 30 毫秒准备下一份窗格列表，服务内所有会话共用一次预读，空闲时没有额外周期定时器。
-- `runtime.binding.awaitingFirstTurn` 表示已确认新会话，尚无首轮消息。身份核验通过后返回空活动 `{}`。读取、追赶历史和等待日志写完时返回 `null`，底栏显示 `Syncing`，同一已核实来源的旧活动最多保留 6 秒。观察进程明确拒绝归属时清空活动并回到 `Binding`。日志读取失败显示 `Log error`（读取失败）。通信失败显示 `Unlinked`（未连接），连续两次通信失败才独立读取该线程。观察进程恢复后立即取消备用读取。归属不明时不启动备用读取。
+- `runtime.binding.awaitingFirstTurn` 表示已确认新会话，尚无首轮消息。身份核验通过后返回空活动 `{}`。读取、追赶历史和等待日志写完时返回 `null`，底栏显示 `Syncing`，同一已核实来源的旧活动最多保留 6 秒。观察进程明确拒绝归属时，立即撤销详情文件与排队写入，清空活动和输出速率。若随后连接失败，继续保留 `Binding`，直到重新核实。日志读取失败显示 `Log error`（读取失败）。通信失败显示 `Unlinked`（未连接），连续两次通信失败才独立读取该线程。观察进程恢复后立即取消备用读取。归属不明时不启动备用读取。
 - 首次打开面板时加载渲染和输入模块，按原顺序处理加载时到达的按键，同时启动完整 Git、技能和规则采集。面板关闭时继续跟踪会话，绑定变更立即触发诊断发布。面板打开或检测到外部查看器时，详情文件在 250 毫秒内合并数值更新。共享面板关闭时延长到 1,250 毫秒，并保证写入最后一帧。线程、标题、工作目录、活动状态、权限、样式等改变时立即发布。
 - 观察进程重载时先把新 Node 路径、环境和设置暂存在主窗格。候选进程必须核对原线程、TUI 进程代次、连接、构建及拟应用设置，并响应私有通道检查。控制端在同一个带条件的 tmux 命令块内提交新通道与偏好。交接失败时，监督进程可从原有设置重新启动观察进程。`settingsStatus` 核对保存的设置指纹、标题隐私与运行状态。
 - 观察进程记录最近一次匹配的真实底栏请求和服务构建，探针、面板访问均不计入。`--list`、`--doctor` 和窗口检查页按需读取主窗格底部最多 10 行，只在诊断中记录底栏类型。检查时保留 Codex 输入内容和 tmux 状态栏设置。
@@ -194,9 +202,11 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 
 启动器在创建会话的同一条 `new-session` 命令中获取会话和主窗格 ID，初始化和连接时始终使用这些 ID。原生观察进程向登记的主窗格发布状态，同一条 tmux 命令队列内检查会话 ID、主进程、监督进程、通道和数据范围。改名只影响显示名，复用旧名字的会话不会收到写入。偏好和已读状态按选项合并连续变更，写入失败后等 180 毫秒，用最新值重试一次。
 
-打开面板时最多检查本窗格底部十行。从 Codex 显示 `Initializing status line…` 到共享底栏显示 `Binding` 期间，隐藏旧详情并暂停跳转和编辑。标记消失后，还要核实新线程，或收到当前终端发来的匹配请求，才恢复原视图。屏幕文字只能用来暂停显示，归属仍须独立验证。检查过程不保存屏幕文字。带隐私要求复连或在原主窗格重新启动时，会向运行中的观察进程核实标题和工具详情设置。
+打开面板时同时核验会话归属和本窗格底部最多十行。折行或裁切的初始化提示、复制模式、采样失败和窗格不匹配都会进入等待状态。即使屏幕正常，核验超过 200 毫秒也先显示等待页。自动复核逐步放慢，按 `r` 可主动核验，连续按键合并处理。从 Codex 显示 `Initializing status line…` 到共享底栏显示 `Binding` 期间，隐藏旧详情并暂停跳转和编辑。标记消失后，还要核实新线程，或收到当前终端发来的匹配请求，才恢复原视图。屏幕文字只能用来暂停显示，归属仍须独立验证。检查过程不保存屏幕文字。带隐私要求复连或在原主窗格重新启动时，会向运行中的观察进程核实标题和工具详情设置。
 
 ### 活动与额度
+
+同一会话重连可保留额度池。切换到其他会话后，旧查询、趋势和待发布的额度结果立即失效。只有新日志证据或近期已核验的原生 `codex` 额度池能恢复对应的账户查询。仅有余额变动不足以判断之前额度窗口的归属。
 
 底栏保留最近四次历史状态变化。检查页分别显示原生快照的 5 小时和 7 天剩余额度、更新时间以及日志读数。只有同一终端进程确认的近期 `codex` 额度池，且日志没有有效额度窗口、告警或其他明确额度池时，才用快照补充面板。快照不参与跨池合并、趋势预测和通知。
 
@@ -223,6 +233,8 @@ TUI 的连接时间与 daemon 首条请求、首次明确的 `startup-thread-sta
 `npm run build` 把输入和产物指纹写入 `dist/.codex-hud-build.json`。复制 `dist` 时要包含此文件。启动时核对源码、配置、包清单、锁文件和实际产物，暂存升级快进后即使源码时间变新也能直接复用。`--list`、`--reload`、`--doctor` 和更新提醒都按运行代码及依赖锁文件判断版本。只有时间或类型声明变化时，无需重载。
 
 首次完成绑定检查后会立即补发诊断，之后通常约 10 秒发布一次，深度空闲时约 20 秒一次。`--doctor --json` 用 `diagnosticsAgeMs` 和 `diagnosticsStatus` 表示诊断时间与状态。超过 30 秒的样本视为过期。新版渲染器还会核对 pane 的 PID 是否与渲染器或其父进程相符，避免把替换前的记录当作当前状态。
+
+`hud.provider.registration` 比较用户配置文件与当前安装的共享注册，区分一致（`current`）、待更新（`update-needed`）、其他配置（`different`）、缺失、无法读取和未知。被动检查不会启动服务，`hud.provider.running` 为 `not-probed`。可分别查看每个窗格的最近底栏请求 `footer.requestBuild` 和观察进程 `buildStatus`。实际重载时才探测服务。
 
 `hud.buildPending` 表示源码是否待构建，`hud.buildId` 标识磁盘上现有的运行代码。`summary` 只汇总有效期内且归属可信的诊断，`buildStatus` 标识各 pane 的构建状态。运行时新增 `binding.lastChange`（时间与绑定依据）、`cadence.idleReason`、`resources`（RSS、SQLite Worker、订阅目标数量）、`probes.psTable`、`probes.psStart` 和原生 `sqlite.slowQueries` 分类计数。`probes.ps` 已包含两类子计数，不应重复相加。首次检查和待处理状态改变时会提前发布。
 
@@ -260,7 +272,9 @@ Unix 上关闭同一文件的另一个描述符，可能释放进程内其他线
 
 状态索引按数据库和查询条数分开缓存，最多保留 4 份快照，每份最多 256 行。版本未变且查询时间范围缩小时，直接过滤已有结果。扩大时间范围、替换数据库或提交 WAL 后重新查询。按进程查找的备用路径只复用单库中的唯一候选，并核对数据库版本、PID 列表和时间范围。每个窗格的线程信息超过 128 条时优先清理旧记录，保留当前绑定和候选。已确认的线程信息在 30 秒后会复查，若只有一份状态数据库、版本未变且对应日志仍存在，就可以复用。进入深度空闲前也适用。
 
-退出总览 30 秒后释放总览专用解析器，保留已核验的精简行。进入深度空闲时释放总览已读完的解析器，清理本地查询缓存并释放 SQLite 连接。若其他会话持续写入，空闲时重新打开的各连接以 256 KiB 为页缓存目标，唤醒后恢复默认值。仅影响 HUD 的只读连接。
+已核验的空白会话仍每 2 秒检查生命周期。索引版本不变时可跳过 SQL，完整发现最慢每分钟执行一次。首次变更立即核验。若变化与当前会话无关且其他窗口持续写入，未查到记录的结果可以复用 5 秒。首轮活动、文件事件和主动核验会绕过这段等待。
+
+退出总览 30 秒后释放文件清单、解析器、快照与渲染行，保留已读记录。面板关闭 30 秒后释放项目与 Git 快照，保留上次成功读到的配置。进入深度空闲时释放总览已读完的解析器，清理本地查询缓存并释放 SQLite 连接。若其他会话持续写入，空闲时重新打开的各连接以 256 KiB 为页缓存目标，唤醒后恢复默认值。仅影响 HUD 的只读连接。
 
 原生 Worker 通常在最后一次查询完成 30 秒后回收。进入深度空闲后，安静的 Worker 可在 8 秒后退出。若短时间内重启，就恢复 30 秒等待，避免频繁启停。空闲回收不会打断待处理查询。仅归属稳定且已核实的连接可以放慢完整重查。安静 30 秒、2 分钟、5 分钟、10 分钟后，间隔上限分别为 18、30、45、60 秒。每 2 秒的连接检查、显式刷新和文件事件仍会执行。
 
@@ -285,7 +299,7 @@ Codex 0.178 可以在前台任务的连接上创建临时线程。HUD 从最外�
 
 自动重连、绑定公告、总览和额度共享统一使用 `CODEX_HOME` 与 `CODEX_SESSIONS_PATH` 的规范化目录作为数据范围；符号链接指向同一目录时视为同一范围。相同项目下的不同账号不会串接，总览顶部显示会话总数、待处理数与当前筛选；范围标识保留在诊断中。选择的会话已结束时，Enter 会提示不可用，不会自动跳到其他任务。旧 HUD 没有范围标识时不会被混入总览，重载后会自动发布新标识；`--doctor --json` 将其标为 `scopeVerified: false`。
 
-总览按会话 ID 去重，以活跃 pane 的已验证绑定为准；子代理在进入解析队列前排除，避免缓存淘汰后出现占位残影。
+总览按会话 ID 去重。同一会话既有待答问题又在等审批时，只算一个等待会话。名称截断后冲突时优先显示完整窗格编号，宽窗可用启动时的 `@分支` 区分同名项目。隐藏标题时同时隐藏分支。总览以活跃 pane 的已验证绑定为准；子代理在进入解析队列前排除，避免缓存淘汰后出现占位残影。
 
 窄总览中，截断后重名的标题优先显示有差异的部分。3 行窗口里搜索时，健康和额度告警共用一行，保留选中项。
 

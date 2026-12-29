@@ -93,6 +93,7 @@ export function isStaleSessionDatePath(
  */
 export class FileWatcher extends FileChanges {
   private watcher: FSWatcher | null = null;
+  private retiring?: Promise<void>;
   private missingParentTimer: NodeJS.Timeout | null = null;
 
   constructor(
@@ -122,7 +123,9 @@ export class FileWatcher extends FileChanges {
     if (!this.watcher) this.arm();
   }
 
-  private arm(): void {
+  get polling(): boolean { return this.watcher?.options.usePolling ?? false; }
+
+  private arm(fallback = false): void {
     if (this.missingParentTimer) {
       clearInterval(this.missingParentTimer);
       this.missingParentTimer = null;
@@ -137,10 +140,10 @@ export class FileWatcher extends FileChanges {
         if (!missingParents.has(file) && fs.existsSync(file)) initiallyPresent.add(file);
       }
     }
-    const watcher = watch(this.paths, {
+    const subscribe = () => watch(this.paths, {
       persistent: true,
       ignoreInitial: missingParents.size === 0,
-      usePolling: this.options.usePolling ?? false,
+      usePolling: fallback || this.options.usePolling === true,
       ...(this.options.depth !== undefined ? { depth: this.options.depth } : {}),
       interval: 1000,
       ...(this.options.awaitWriteFinish
@@ -153,14 +156,36 @@ export class FileWatcher extends FileChanges {
         : {}),
     });
 
+    // Chokidar reads the environment synchronously during construction.
+    // An explicit 0 must not send a failed subscription back to fs.watch.
+    // Preserve the user's setting for every other watcher and child.
+    const choice = process.env.CHOKIDAR_USEPOLLING;
+    let watcher: FSWatcher;
+    if (fallback && choice !== undefined && !usePolling()) {
+      try {
+        delete process.env.CHOKIDAR_USEPOLLING;
+        watcher = subscribe();
+      } finally { process.env.CHOKIDAR_USEPOLLING = choice; }
+    } else watcher = subscribe();
     this.watcher = watcher;
     watcher.on('error', (error) => {
       if (watcher !== this.watcher) return;
       reportWatcherError('File watcher error', error);
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code === 'ENOSPC' || code === 'EMFILE' || code === 'ENFILE' || code === 'ENOSYS' || code === 'ENOTSUP') {
-        this.options.onWatchLimit?.(this.paths);
+        if (this.options.onWatchLimit) this.options.onWatchLimit(this.paths);
+        else if (!fallback && !this.polling) {
+          // Keep config write stabilization and shell-snapshot filtering.
+          // The old instance cannot notify after the handoff.
+          this.watcher = null;
+          this.retiring = watcher.close().catch(error => reportWatcherError('File watcher close', error));
+          this.arm(true);
+        }
       }
+    });
+    if (fallback && this.options.awaitWriteFinish) watcher.once('ready', () => {
+      // A config write during re-subscription is part of the new baseline.
+      if (watcher === this.watcher) for (const file of this.paths) this.notify(file, 'change');
     });
     for (const event of ['add', 'change', 'unlink'] as const) {
       watcher.on(event, file => {
@@ -207,7 +232,7 @@ export class FileWatcher extends FileChanges {
     }
     const watcher = this.watcher;
     this.watcher = null;
-    await watcher?.close();
+    await Promise.all([watcher?.close(), this.retiring]);
   }
 
   get targetCount(): number { return this.paths.length; }
@@ -608,6 +633,7 @@ export class HudFileWatcher {
   getDiagnostics() {
     return {
       pollMs: this.rolloutWatcher.pollMs, overviewPollMs: this.overviewWatcher.pollMs,
+      configPolling: this.configWatcher.polling, shellPolling: this.shellSnapshotWatcher?.polling,
       directories: this.sessionWatcher?.directoryCount ?? 0,
       trackedRollouts: this.rolloutWatcher.targetCount,
       overviewRollouts: this.overviewWatcher.targetCount,

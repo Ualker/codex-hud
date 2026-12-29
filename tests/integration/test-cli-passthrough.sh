@@ -98,6 +98,7 @@ check_forwarding() {
   local code=0 actual expected
   rm -f "$MARKER"
   actual="$("$ROOT_DIR/bin/codex-hud" "$@" | cat)" || code=$?
+  case "$1" in --native|--new-session|--attach) shift ;; esac
   expected="$(printf '<%s>\n' "$@")"
   if [[ "$actual" != "$expected" || "$code" != 23 || -e "$MARKER" ]]; then
     echo "  FAIL: option forwarding: $* (exit=$code)"
@@ -117,6 +118,20 @@ check_forwarding --cloud exec --help
 check_forwarding --env 'demo project' exec --help
 check_forwarding --env=demo --cloud agents --help
 check_forwarding --cloud --env exec --profile work completion zsh
+for sub in resume fork; do
+  check_forwarding "$sub" --help
+  check_forwarding "$sub" -h
+  check_forwarding "$sub" --version
+  check_forwarding "$sub" -V
+  check_forwarding -m demo "$sub" --last -h
+  check_forwarding --native "$sub" 'session name' --model=demo --help
+  check_forwarding --new-session --profile=work "$sub" --all --version
+  check_forwarding --attach "$sub" -pwork --no-daemon --help
+  check_forwarding "$sub" -c 'key="--help"' --image 'two words' -V
+  check_forwarding "$sub" exec 'prompt containing --help' --version
+done
+check_forwarding resume --include-non-interactive --help
+check_forwarding 'a prompt' --help
 
 rm -f "$MARKER"
 "$ROOT_DIR/bin/codex-hud" -- exec >/dev/null 2>&1 || true
@@ -135,16 +150,33 @@ for prompt in exec 'exec this prompt'; do
 done
 
 echo "interactive entry points still get a HUD:"
-for args in "" "resume" "fork" "write me a test" "--cloud resume" "--env exec write a test"; do
+check_managed() {
   rm -f "$MARKER"
-  # shellcheck disable=SC2086
-  "$ROOT_DIR/bin/codex-hud" $args >/dev/null 2>&1 || true
+  "$ROOT_DIR/bin/codex-hud" "$@" >/dev/null 2>&1 || true
   if [[ -e "$MARKER" ]]; then
-    echo "  ok: codex ${args:-(no args)} builds a session"
+    echo "  ok: codex ${*:-(no args)} builds a session"
   else
-    echo "  FAIL: codex ${args:-(no args)} did not build a session"
+    echo "  FAIL: codex ${*:-(no args)} did not build a session"
     failures=$((failures + 1))
   fi
+}
+check_managed
+check_managed 'write me a test'
+check_managed --cloud resume
+check_managed --env exec write a test
+check_managed -- resume --help
+for sub in resume fork; do
+  check_managed "$sub"
+  check_managed "$sub" --last
+  check_managed "$sub" exec
+  check_managed "$sub" help
+  check_managed "$sub" 'session name' 'explain --help'
+  check_managed "$sub" -- --help
+  check_managed "$sub" --last -- -V
+  check_managed "$sub" --model --help
+  check_managed "$sub" --profile=-h
+  check_managed "$sub" -m--version
+  check_managed "$sub" --config 'model="--help"'
 done
 
 echo "wrapper flags are still the wrapper's:"

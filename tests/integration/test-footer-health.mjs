@@ -96,10 +96,40 @@ setInterval(() => {
     await panel.see(/Syncing session\s+[1-9]\d*s/);
     assert.doesNotMatch(panel.transcript(), /\[Current\]|Title:|CTX /);
   } finally { panel.close(); }
+  for (const lines of [['  Initializing status', '  line…'], ['  Initializing', '  status line…']]) {
+    const folded = await check(lines, 'unknown');
+    assert.equal(folded.transitioning, true);
+    const narrow = await currentPanel(channel, a.main, until);
+    try {
+      await narrow.see(/Syncing session/);
+      assert.doesNotMatch(narrow.transcript(), /\[Current\]|Title:|CTX /);
+    } finally { narrow.close(); }
+  }
   await check(['  GPT · Ready SECRET'], 'classic', 'footer-default');
   await check(['  ✦ GPT Ready', '  CTX 已用 ▮▮▮ 23%'], 'native');
+  tmux('copy-mode', '-t', a.main);
+  const tiny = await currentPanel(channel, a.main, until, 19, 9);
+  try {
+    await tiny.see(/r retry  Esc close/);
+    assert.match(tiny.transcript(), /Copy mode/i);
+    assert.match(tiny.transcript(), /reopen/);
+    assert.doesNotMatch(tiny.transcript(), /\[Current\]|Title:|CTX /);
+  } finally { tiny.close(); }
+  const copying = await currentPanel(channel, a.main, until);
+  try {
+    await copying.see(/copy mode/i);
+    copying.key('irr');
+    const report = JSON.parse(control(['--doctor', '--json']));
+    assert.equal(report.panes[0].footer.reason, 'copy-mode');
+    assert.equal(tmux('display-message', '-pt', a.main, '#{pane_in_mode}'), '1');
+    assert.doesNotMatch(copying.transcript(), /\[Current\]|Title:|CTX /);
+    tmux('send-keys', '-t', a.main, '-X', 'cancel');
+    copying.key('r');
+    await copying.see(/\[Current\]/);
+    a.assertIntact();
+  } finally { copying.close(); }
   await check(['  Status line unavailable · /statusline'], 'failed', 'footer-failed');
-  await check(['  GPT · Ready'], 'unknown', null, 'SECRET draft');
+  assert.equal((await check(['  GPT · Ready'], 'unknown', null, 'SECRET draft')).reason, 'composer');
   const share = control(['--doctor', '--share']);
   assert.doesNotMatch(share, /SECRET|footer-default/);
   assert.equal(JSON.parse(share).sessions.footers.unknown, 1);

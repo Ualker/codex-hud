@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import type { RateLimitSnapshot } from '../types.js';
+import type { FooterRequest } from '../statusline/telemetry.js';
 import { parseRfc3339Ms, validRateLimits } from '../protocol/rollout-record.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
+import { recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { claimSharedRefresh, readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { resolveHudStateFile } from '../utils/state-dir.js';
 import {
@@ -33,18 +35,45 @@ function poolKey(pool: string | undefined): string {
   return pool === undefined ? 'unscoped' : createHash('sha256').update(pool).digest('hex').slice(0, 24);
 }
 
+// The startup scan can discover the default account. After a switch, wait
+// for evidence of the new thread's pool before consulting any account log.
+type Lookup = { pool?: string };
+
 /** Bind account lookups to the session's pool and forecasts to the displayed pool. */
 export class AccountQuota {
-  private pool?: string;
+  private lookup?: Lookup = {};
+  private sessionId?: string;
+  private suspended = false;
+  private logPool?: string;
   private trendPool?: string;
   private trend?: QuotaTrendTracker;
   private readonly cache = new AsyncSnapshotCache<AccountRateLimits | null>(
-    null, () => this.load(this.pool), { ttlMs: 0 }
+    null, () => this.load(this.lookup), { ttlMs: 0 }
   );
 
   constructor(private readonly namespace: string, private readonly boundPath: () => string | undefined) {}
 
-  private async load(pool: string | undefined): Promise<AccountRateLimits | null> {
+  bind(sessionId: string | undefined): void {
+    // A temporarily missing selection can still reconnect to the same ID.
+    this.suspended = !sessionId;
+    if (!sessionId || sessionId === this.sessionId) return;
+    if (this.sessionId) {
+      this.logPool = undefined;
+      this.resetLookup();
+    }
+    this.sessionId = sessionId;
+  }
+
+  private resetLookup(lookup?: Lookup) {
+    this.lookup = lookup;
+    this.cache.reset(null);
+    this.trend = undefined;
+    this.trendPool = undefined;
+  }
+
+  private async load(lookup?: Lookup): Promise<AccountRateLimits | null> {
+    if (!lookup) return null;
+    const { pool } = lookup;
     const key = `account-limits-${this.namespace}-${poolKey(pool)}`;
     // Use the same clock as the polling schedule. A slow read must not
     // keep the snapshot fresh through the next scheduled attempt.
@@ -63,8 +92,12 @@ export class AccountQuota {
           if (fresh) return fresh;
         }
       }
+      if (lookup !== this.lookup) return null;
       const path = this.boundPath();
       const reading = await findLatestAccountRateLimits(path ? [path] : [], pool);
+      // AsyncSnapshotCache protects the local result. Guard publication to
+      // other HUDs as well, including A -> B -> A in the same named pool.
+      if (lookup !== this.lookup) return null;
       if (reading === undefined) throw new Error('Unable to finish reading account quota from rollouts.');
       writeSharedSnapshot(key, reading, started);
       return reading;
@@ -74,24 +107,33 @@ export class AccountQuota {
   }
 
   refresh(force = false): Promise<AccountRateLimits | null> {
+    if (this.suspended || !this.lookup) return Promise.resolve(null);
     return this.cache.refresh(force);
   }
 
   hasAttempted(): boolean {
-    return this.cache.getHealth().status !== 'pending';
+    return !this.suspended && this.cache.getHealth().status !== 'pending';
   }
 
-  read(limits?: RateLimitSnapshot | null, observedAt?: Date | null) {
-    // A bare credit event can belong to a different pool from its windows.
-    // During /new or rebind transitions where rollout limits are briefly absent,
-    // keep the last known pool instead of resetting the account quota cache twice.
-    const nextPool = limits && hasRateLimitSignal(limits) ? limits.limit_id ?? undefined : undefined;
-    if (nextPool !== undefined && nextPool !== this.pool) {
-      this.pool = nextPool;
-      this.cache.reset(null);
+  read(limits?: RateLimitSnapshot | null, observedAt?: Date | null, request?: FooterRequest) {
+    if (this.suspended) return { reading: undefined, projections: undefined };
+    // A bare credit event can name a different pool from its windows.
+    // Only an authoritative log signal sticks until the next thread. A
+    // verified footer may name a pool while fresh, never contribute numbers.
+    if (limits?.limit_id != null && hasRateLimitSignal(limits)) this.logPool = limits.limit_id;
+    const native = request && recentDiagnostic(request.at) ? request.quota?.pool : undefined;
+    const pool = this.logPool ?? (native === 'codex' ? native : undefined);
+    if (pool !== undefined && pool !== this.lookup?.pool) {
+      this.resetLookup({ pool });
       void this.refresh(true).catch(() => { /* The bound reading remains available. */ });
     }
-    const account = this.cache.get();
+    const cached = this.cache.get();
+    // A pool-specific scan may also return a bare credit event. Keep that
+    // event for a bound log, never use it as evidence of a native pool.
+    const matchesNative = native === 'codex' && cached?.limits.limit_id === native;
+    const startup = this.lookup && this.lookup.pool === undefined && !request?.quota &&
+      (cached?.limits.limit_id == null || cached.limits.limit_id === 'codex');
+    const account = this.logPool !== undefined || matchesNative || startup ? cached : null;
     const reading = selectRateLimits(limits, observedAt, account);
     if (!reading) return { reading, projections: undefined };
 

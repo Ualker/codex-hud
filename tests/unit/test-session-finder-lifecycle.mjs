@@ -86,8 +86,8 @@ try {
   log('temporary-structured-work', temporary, { pid: helperOnlyPid });
   assert.equal(await tentative.check(), null, 'late proof must revoke a tentative binding with no alternative');
   tentative.setIdleFor(600_000);
-  assert.equal(tentative.fullResolveIntervalMaxMs, 12_000, 'deep idle alone cannot prove thread ownership');
-  assert.equal(tentative.quiet, false);
+  assert.equal(tentative.discovery.limitMs, 12_000, 'deep idle alone cannot prove thread ownership');
+  assert.equal(tentative.discovery.quiet, false);
   assert.equal(await finder(SessionFinder, helperOnlyPid).check(true), null,
     'when only a helper survives, process history must not bind it as a new session');
   log(26, oldId);
@@ -96,18 +96,18 @@ try {
   const shared = resolveHudStateFile(`shared-in-process-${process.pid}-ledger-${getCodexDataNamespace()}.json`);
   const firstSnapshot = fs.readFileSync(shared);
   const sqlCount = () => getProbeDiagnostics().sqlite?.count ?? 0;
-  live.fullResolveIntervalMs = 12_000;
+  live.discovery.intervalMs = 12_000;
   for (const [quiet, expected] of [[29_999, 12_000], [30_000, 18_000], [120_000, 30_000], [300_000, 45_000],
     [600_000, 60_000], [0, 12_000]]) {
     live.setIdleFor(quiet);
-    assert.equal(live.fullResolveIntervalMs, expected, 'process scan budget for ' + quiet);
+    assert.equal(live.discovery.intervalMs, expected, 'process scan budget for ' + quiet);
   }
   live.setIdleFor(600_000);
   await releaseIdleSqliteWorker();
   const idleQueries = sqlCount();
   // Exercise both the frequent poll and the expensive cadence becoming due.
   await live.check();
-  live.lastFullResolveAt = 0;
+  live.discovery.lastAt = 0;
   assert.equal((await live.check())?.path, oldPath);
   assert.equal(sqlCount(), idleQueries, 'unchanged deep-idle binding issues no SQLite query');
   assert.equal(getSqliteWorkerResources().active, false, 'a retired worker stays retired');
@@ -184,8 +184,8 @@ try {
 
   // Exercise the incremental path while full resolution is deeply idle.
   live.setIdleFor(600_000);
-  live.lastFullResolveAt = Date.now();
-  live.fullResolveIntervalMs = 60000;
+  live.discovery.lastAt = Date.now();
+  live.discovery.intervalMs = 60000;
   live.getProcessTree = async () => { throw new Error('fast polling must not rescan processes'); };
   log(43, null, success);
   assert.equal(await live.check(), null);
@@ -242,12 +242,19 @@ try {
   log(52, newId, { method: 'thread/resume' });
   assert.equal((await firstTurnFinder.check(true))?.sessionId, newId);
   assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, false);
+  firstTurnFinder.setIdleFor(600_000);
+  assert.equal(firstTurnFinder.discovery.quiet, false, 'a resumed thread without a file is not a new prompt');
   log(53, freshId);
   assert.equal((await firstTurnFinder.check(true))?.sessionId, freshId);
   assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, true);
+  firstTurnFinder.setIdleFor(600_000);
+  assert.equal(firstTurnFinder.discovery.quiet, true);
   log(54, freshId, { method: 'turn/start' });
   assert.equal((await firstTurnFinder.check(true))?.sessionId, freshId);
   assert.equal(firstTurnFinder.getDiagnostics().awaitingFirstTurn, false);
+  assert.equal(firstTurnFinder.discovery.quiet, false, 'the first turn exits idle before the rollout exists');
+  firstTurnFinder.setIdleFor(600_000);
+  assert.equal(firstTurnFinder.discovery.quiet, false, 'a delayed file cannot restore idle after the turn');
   const firstPath = rollout(freshId);
   await firstTurnFinder.noteRolloutAppeared(firstPath);
   assert.equal(availableRollout(await firstTurnFinder.check(true))?.path, firstPath);
@@ -361,7 +368,7 @@ try {
     CREATE TABLE thread_spawn_edges(child_thread_id TEXT);`;
   executeSql(state, `${stateSchema}
     INSERT INTO threads VALUES (${quote(oldId)}, ${quote(movedPath)}, 'cli', 0);`);
-  recovered.lastFullResolveAt = 0;
+  recovered.discovery.lastAt = 0;
   assert.equal((await recovered.check())?.path, movedPath, 'an unchanged logs DB cannot hide a new authoritative rollout path');
   const lateEdge = '01a10000-0000-7000-8000-000000000007';
   const latePath = rollout(lateEdge, source);
@@ -433,7 +440,7 @@ try {
     owner.setIdleFor(600_000);
     await releaseIdleSqliteWorker();
     const multiQueries = sqlCount();
-    owner.lastFullResolveAt = 0;
+    owner.discovery.lastAt = 0;
     assert.equal((await owner.check())?.sessionId, oldId);
     assert.equal(sqlCount(), multiQueries, 'unchanged alternative schemas cause no deep-idle SQLite queries');
     assert.equal(getSqliteWorkerResources().active, false);
@@ -454,7 +461,7 @@ try {
     const prior = getInProcessTuiDiagnostics().rechecks;
     try {
       Date.now = () => due;
-      owner.lastFullResolveAt = due;
+      owner.discovery.lastAt = due;
       assert.equal((await owner.check())?.sessionId, oldId);
       assert.ok(getInProcessTuiDiagnostics().rechecks > prior);
       assert.equal(needsInProcessTuiRecheck([canonical], due), false);
@@ -479,20 +486,20 @@ try {
   assert.equal(waiting.getDiagnostics().waitingReason, 'Waiting for confirmed connection ownership');
   assert.equal(waiting.getDiagnostics().reliability, 'pending');
   for (const expected of [6000, 9000, 12000, 12000]) {
-    waiting.lastFullResolveAt = 0;
+    waiting.discovery.lastAt = 0;
     assert.equal(await waiting.check(), null);
-    assert.equal(waiting.fullResolveIntervalMs, expected);
+    assert.equal(waiting.discovery.intervalMs, expected);
   }
-  waiting.lastFullResolveAt = Date.now() - 4001;
+  waiting.discovery.lastAt = Date.now() - 4001;
   await waiting.check();
   assert.equal(pendingProbes, 5, 'an unchanged pending client avoids the four-second full ps scan');
   executeSql(pendingLogs, "INSERT INTO logs VALUES (2, 1, 0, 'INFO', 'other', 'noise', NULL, 'pid:0:other');");
   await waiting.check();
   assert.equal(pendingProbes, 5, 'an unrelated append does not wake a full process scan');
-  assert.equal(waiting.fullResolveIntervalMs, 12000);
+  assert.equal(waiting.discovery.intervalMs, 12000);
   await waiting.check(true);
   assert.equal(pendingProbes, 6, 'a watcher can always request a fresh probe');
-  assert.equal(waiting.fullResolveIntervalMs, 4000);
+  assert.equal(waiting.discovery.intervalMs, 4000);
   waiting.pendingOwnership.pids.push('2147483647');
   await waiting.check();
   assert.equal(pendingProbes, 7, 'a disconnected process bypasses the backoff');

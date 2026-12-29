@@ -148,6 +148,8 @@ export interface SessionOverviewItem {
   title?: string;
   /** Explicit user label, safe to retain when prompt titles are hidden. */
   label?: string;
+  /** Git branch recorded by Codex at session start. Never a live Git probe. */
+  initialBranch?: string;
   model?: string;
   turnActivity?: TurnActivity;
   /** Raw log values survive temporary pane detector overrides and shared-cache handoff. */

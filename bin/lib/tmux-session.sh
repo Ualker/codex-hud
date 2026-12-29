@@ -273,14 +273,27 @@ legacy_resize_hook_command() {
 # same helper can perform other work and must keep its slot.
 remove_resize_hooks() {
     local session="$1" root="$2" reason hook command legacy_c legacy_utf8 rows slot previous target
+    # Only legacy hook cleanup needs locale-dependent printf %q. Probe once
+    # per uninstall, including on older macOS without C.UTF-8.
+    if [[ -z "${HUD_UTF8_LOCALE:-}" ]]; then
+        local available candidate
+        available=$(locale -a 2>/dev/null || true)
+        HUD_UTF8_LOCALE=C.UTF-8
+        for candidate in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8 UTF-8; do
+            if [[ $'\n'"$available"$'\n' == *$'\n'"$candidate"$'\n'* ]]; then
+                HUD_UTF8_LOCALE="$candidate"
+                break
+            fi
+        done
+    fi
     target=$(exact_session_target "$session")
     for reason in client-resized pane-resized; do
         hook="$reason"
         [[ "$reason" != pane-resized ]] || hook=after-resize-pane
         command=$(resize_hook_command "$root/bin/codex-hud-resize" "$session" "$reason") || return 1
         legacy_c=$(LC_ALL=C; legacy_resize_hook_command "$root/bin/codex-hud-resize" "$session" "$reason") || return 1
-        legacy_utf8=$(LC_ALL="${HUD_UTF8_LOCALE:-C.UTF-8}"; legacy_resize_hook_command "$root/bin/codex-hud-resize" "$session" "$reason") || return 1
-        rows=$(LC_ALL="${HUD_UTF8_LOCALE:-C.UTF-8}" tmux show-hooks -t "$target" "$hook" 2>/dev/null) || continue
+        legacy_utf8=$(LC_ALL="$HUD_UTF8_LOCALE"; legacy_resize_hook_command "$root/bin/codex-hud-resize" "$session" "$reason") || return 1
+        rows=$(LC_ALL="$HUD_UTF8_LOCALE" tmux show-hooks -t "$target" "$hook" 2>/dev/null) || continue
         while read -r slot previous; do
             [[ "$slot" =~ \[([0-9]+)\]$ ]] || continue
             if [[ "$previous" == "$command" || "$previous" == "$legacy_c" || "$previous" == "$legacy_utf8" ]]; then

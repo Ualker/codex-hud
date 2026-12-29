@@ -28,6 +28,17 @@ for (const suffix of ['', '…', '...']) {
 }
 assert.equal(transitionVisible(['› Initializing status line…', 'shortcuts']), false);
 assert.equal(transitionVisible(['Initializing status line…', 'history', 'prompt', 'shortcuts']), false);
+// The real 0.180 TUI folds the banner before it sends a provider request.
+for (const rows of [
+  ['  Initializing status', '  line…'], ['  Initializing', '  status line…'],
+  ['  Initializing', '  status', '  line...'], ['  Initializing status…'],
+  ['  CTX 38% 5h 64%', '  7d 42% Binding'], ['  CTX - Bind…'],
+]) {
+  assert.equal(transitionVisible([...rows, '  ← for agents']), true, rows.join('/'));
+}
+assert.equal(transitionVisible(['  Initializing', '› status line…', '  ← for agents']), false);
+assert.equal(transitionVisible(['  C38% BindingName', '  ← for agents']), false);
+assert.equal(transitionVisible(['  CTX 38% used', '  Binding changes', '  ← for agents']), false);
 const full = statuslineFixture();
 full.state.thread.usage.context.used_percentage = 100;
 full.state.account.rate_limits[0].primary_limit.used_percent = 0;

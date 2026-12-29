@@ -5,6 +5,7 @@ import { currentBuildId } from '../../scripts/build-identity.mjs';
 import { isRecord } from '../protocol/tool-call.js';
 import { effectiveIcons, footerColors, metricOrder, stableHeight } from '../utils/terminal-style.js';
 import { styleKeys } from '../observer/settings.js';
+import { readRegularText } from '../utils/regular-file.js';
 
 // Pin the executing files at process startup. A later install must not let
 // an old MCP child report the new build just because dist changed on disk.
@@ -51,6 +52,27 @@ export function managedRegistration(command: string, popup: boolean, socket: str
     throw new Error('Different codex-hud MCP registration, left unchanged');
   }
   return { ...base, args: [...base.args, '--build', providerBuild] };
+}
+
+/** Inspect only the user file. Neither this check nor a matching build tag
+ * proves what a running daemon actually loaded. Never return custom values. */
+export async function registrationStatus(file: string, socket?: string) {
+  let existing: unknown;
+  try {
+    const { parse } = await import('@iarna/toml');
+    const config = parse(await readRegularText(file));
+    if (isRecord(config.mcp_servers)) existing = config.mcp_servers['codex-hud'];
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable';
+  }
+  if (existing === undefined) return 'missing';
+  if (!socket || !providerBuild) return 'unknown';
+  try {
+    const expected = managedRegistration(process.execPath, true, socket, existing);
+    return isDeepStrictEqual(expected, existing) ? 'current' : 'update-needed';
+  } catch {
+    return 'different';
+  }
 }
 
 // Embedded launches pass a single override and never edit the user file.

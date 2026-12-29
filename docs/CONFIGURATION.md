@@ -25,6 +25,7 @@ When two absolute Node paths resolve to the same running executable, the HUD kee
 | Launch / 启动 | Behavior | 行为 |
 | --- | --- | --- |
 | `codex`, `codex-hud resume` | Shared provider with a panel. Falls back to an embedded provider if daemon setup fails or a personal registration conflicts. | 共享底栏服务及面板。共享服务不可用或同名注册冲突时，用内嵌服务。 |
+| `codex-hud resume --help`, `codex-hud fork -h` | Forward CLI help and version flags directly. Option values and text after `--` stay literal. | 帮助和版本查询直接交给 Codex，不新建 HUD。选项值与 `--` 后的文字按原样传递。 |
 | `codex-hud --no-daemon` | Embedded provider plus the panel. A profile or custom CLI config can also select this path. | 面板和内嵌底栏。指定配置档或临时配置也可能使用此路径。 |
 | `codex-hud --native`, `codex-hud --native resume` | Local footer only, no managed panel or persistent registration. Put `--native` first. | 仅在本次启动内启用底栏，无托管面板，不写注册。把 `--native` 放在最前面。 |
 | `--remote`, `--cloud` | Preserve the requested endpoint and authentication. The launcher does not install a provider on an external server. | 原样传递指定的远端和认证参数，不在外部服务上安装底栏。 |
@@ -49,15 +50,15 @@ Press the tmux prefix, then `Shift+H` for Overview or `Shift+S` for Current. The
 
 Use `o`, `s`, `a`, `f` and `B` for Overview, Current, Agents, Attention and History. When several terminals share a session, the shortcut identifies the client by PID and creation time. Navigation checks the client again immediately before switching. If this cannot be verified, use the shortcut on the intended terminal.
 
-Press `v` to preview sample data at the main pane’s real width and height. The popup may crop the right side. Use `i` for icons, `t` for theme, `h` for height, `b` for high contrast, `g` for glyphs and `c` for a simulated 48-column split. In Overview, `V` previews another selected live HUD’s icons, theme, height, contrast and footer colors. `Enter` saves only these display settings to the current window when a shared provider and color are active. `Esc`, `q` or `v` cancels. Embedded providers and color-disabled terminals show settings for the next launch. Privacy, locale, paths, commands and the source window stay unchanged.
+Press `v` to preview sample data at the main pane’s real width and height. The popup may crop the right side. Press `s` to cycle through agents, weekly quota only, no quota, exhaustion, binding, log failure, disconnection and synchronization. On the glyph page, `u` selects standard Unicode and keeps the progress bars. Sample selection is temporary. Use `i` for icons, `t` for theme, `h` for height, `b` for high contrast, `g` for glyphs and `c` for a simulated 48-column split. In Overview, `V` previews another selected live HUD’s icons, theme, height, contrast and footer colors. `Enter` saves only these display settings to the current window when a shared provider and color are active. `Esc`, `q` or `v` cancels. Embedded providers and color-disabled terminals show settings for the next launch. Privacy, locale, paths, commands and the source window stay unchanged.
 
-Outside the preview, `i` inspects the selected target. In Current press `r` to refresh or `R` to see recovery instructions. Neither sends input to Codex. In Overview `*` marks a pin and `+` an unread item. `f` opens live peers needing attention. `n` and `N` move through matching items, including log-only sessions.
+Outside the preview, `i` inspects the selected target. The overview can show `@branch` for similar projects using the branch recorded at startup. `CODEX_HUD_HIDE_TITLES=1` hides that hint and automatic titles. Manual labels stay visible. In Current press `r` to refresh or `R` to see recovery instructions. Neither sends input to Codex. In Overview `*` marks a pin and `+` an unread item. `f` opens live peers needing attention. `n` and `N` move through matching items, including log-only sessions.
 
 用 `o`、`s`、`a`、`f`、`B` 直达总览、当前、子代理、待办和历史。多个终端同时连接时，快捷键会记录发起客户端的 PID 和创建时间，跳转前再核验一次。无法确认时请在目标终端直接按快捷键。
 
-按 `v` 用示例数据预览主窗格实际宽高下的底栏，弹窗较窄时可能裁掉右侧。按 `i` 切换图标，`t` 切换主题，`h` 切换高度，`b` 切换高对比度，`g` 检查真实字形和进度条，`c` 模拟 48 列分屏。总览中按 `V` 预览选中在线 HUD 的图标、主题、高度、对比度和底栏配色。共享底栏启用颜色时，`Enter` 只把这几项应用到当前窗口。不会复制语言、隐私、目录或命令，也不会改动来源窗口。`Esc`、`q` 或 `v` 取消。内嵌底栏或禁用颜色时，可按预览给出的设置启动新窗口。
+按 `v` 用示例数据预览主窗格实际宽高下的底栏，弹窗较窄时可能裁掉右侧。按 `s` 轮看子代理、仅周额度、无额度、额度耗尽、绑定中、日志读取失败、采集器未连接和同步中八种示例。字形页按 `u` 切回标准 Unicode，保留进度条。示例选择不会保存。按 `i` 切换图标，`t` 切换主题，`h` 切换高度，`b` 切换高对比度，`g` 检查真实字形和进度条，`c` 模拟 48 列分屏。总览中按 `V` 预览选中在线 HUD 的图标、主题、高度、对比度和底栏配色。共享底栏启用颜色时，`Enter` 只把这几项应用到当前窗口。不会复制语言、隐私、目录或命令，也不会改动来源窗口。`Esc`、`q` 或 `v` 取消。内嵌底栏或禁用颜色时，可按预览给出的设置启动新窗口。
 
-平时按 `i` 查看选中目标。在当前窗口的检查页按 `r` 刷新，`R` 查看恢复步骤，两者均不会向 Codex 发送输入。总览中 `*` 表示置顶，`+` 表示未读。按 `f` 查看其他在线会话的待办，`n` 和 `N` 在匹配的待处理项之间跳转，包含纯日志会话。
+平时按 `i` 查看选中目标。总览中 `@分支` 取自会话启动记录，供区分同名项目。`CODEX_HUD_HIDE_TITLES=1` 会隐藏分支与自动标题，保留手动标签。在当前窗口的检查页按 `r` 刷新，`R` 查看恢复步骤，两者均不会向 Codex 发送输入。总览中 `*` 表示置顶，`+` 表示未读。按 `f` 查看其他在线会话的待办，`n` 和 `N` 在匹配的待处理项之间跳转，包含纯日志会话。
 
 In Current, the native snapshot supplies the model, reasoning level and service tier. Until it arrives, only values observed for the active session can appear. Global defaults can differ from this invocation. Explicit access warnings remain visible.
 
@@ -164,9 +165,9 @@ CHOKIDAR_USEPOLLING=1 codex-hud --new-session
 CHOKIDAR_USEPOLLING=0 codex-hud --reload --target SESSION --dry-run
 ```
 
-If the OS reports a watch limit or unsupported file notifications, the affected log subscriptions automatically switch to polling and recheck their files. The bound session and overview fall back independently. Inspect `pollMs` and `overviewPollMs` under `runtime.resources.subscriptions`. A reload retries native notifications unless polling was requested. Mounts that silently lose events still need an explicit `CHOKIDAR_USEPOLLING=1`.
+If the OS reports a watch limit or unsupported file notifications, affected subscriptions switch to polling independently. This includes `config.toml` and shell snapshots. See `runtime.resources.subscriptions.configPolling` and `shellPolling`. File changes during config and log handoff trigger a recheck. The next reload still uses the original polling preference. The bound session and overview fall back independently. Inspect `pollMs` and `overviewPollMs` under `runtime.resources.subscriptions`. A reload retries native notifications unless polling was requested. Mounts that silently lose events still need an explicit `CHOKIDAR_USEPOLLING=1`.
 
-当系统报告监听资源不足或不支持文件通知时，受影响的日志会自动改用轮询并立即补查一次。当前会话和总览独立处理，实际间隔分别看 `runtime.resources.subscriptions` 下的 `pollMs` 和 `overviewPollMs`。未指定轮询时，重载会重试系统监听。挂载目录静默丢事件时仍需主动设置 `CHOKIDAR_USEPOLLING=1`。
+当系统报告监听资源不足或不支持文件通知时，受影响的订阅会独立改用轮询，配置与日志会补查一次。`runtime.resources.subscriptions` 下的 `configPolling` 和 `shellPolling` 分别表示配置文件和 shell 快照是否在轮询。当前会话和总览独立处理，实际间隔分别看 `runtime.resources.subscriptions` 下的 `pollMs` 和 `overviewPollMs`。未指定轮询时，重载会重试系统监听。挂载目录静默丢事件时仍需主动设置 `CHOKIDAR_USEPOLLING=1`。
 
 For tracked rollout files, the interval is 250 ms while working, 500 ms for the first 30 seconds of quiet, 1.5 s thereafter and 4 s after ten idle minutes. Peer files use at least 1 s unless explicitly configured. A change of cadence preserves the last file identity. Discovery of new paths uses separate directory watches.
 

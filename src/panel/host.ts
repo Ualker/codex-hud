@@ -5,6 +5,7 @@ import { createServer, type Socket } from 'node:net';
 import { text } from '../render/locale.js';
 import { endpoint } from './endpoint.js';
 import type { Activity } from '../statusline/activity.js';
+import type { PendingPanel } from './transition.js';
 
 export type StartView = 'overview' | 'current';
 export interface Terminal {
@@ -16,9 +17,9 @@ export interface Terminal {
 
 interface Events {
   privacy?(): { hideTitles: boolean; hideTools: boolean };
-  prepare?(): Promise<void | boolean>;
+  prepare?(): Promise<PendingPanel | undefined>;
   footer?(request: unknown): Activity | 'failed' | null | undefined;
-  open(view: StartView, terminal: Terminal, waiting?: boolean): void;
+  open(view: StartView, terminal: Terminal, waiting?: PendingPanel): void;
   input(chunk: string): void;
   resize(): void;
   close(): void;
@@ -133,7 +134,7 @@ export class PanelHost {
         loading = true;
         void this.events.prepare().then(waiting => {
           if (this.current !== socket || socket.destroyed) return;
-          this.events.open(op, terminal, waiting === true);
+          this.events.open(op, terminal, waiting);
           loading = false;
           drain();
           socket.resume();

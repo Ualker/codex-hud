@@ -9,6 +9,13 @@ export const bindingLabels = {
   pending: [linkingBadge, '绑定中'], ambiguous: ['Multi-pane', '多窗口'],
   scanning: ['Syncing', '同步中'], failed: ['Log error', '读取失败'], unavailable: ['Unlinked', '未连接'],
 } as const;
+// Compact labels are for verified, space-constrained panes only. The
+// provisional, unrouted frame always uses the full ASCII linkingBadge.
+export const compactBindingLabels = {
+  pending: ['Bind', '绑定', '~'], ambiguous: ['Multi', '多窗', 'M'], scanning: ['Sync', '同步', '~'],
+  failed: ['Log!', '失败', '!'], unavailable: ['Link!', '断联', '!'],
+} as const satisfies Record<keyof typeof bindingLabels, readonly [string, string, string]>;
+
 export function provisionalUsage(row: string) {
   const value = row.trim();
   const at = value.indexOf(' ' + linkingBadge);
@@ -26,7 +33,7 @@ const percentage = new RegExp('^' + percentPattern + '$');
 // In a narrow split the renderer can fit just C38%, or put an exhausted
 // allowance first. Only accept a complete row of one to three labeled values.
 const metric = '(?:C(?:' + percentPattern + '|—|-)|(?:5h|7d) ' + percentPattern + ')';
-const statuses = Object.values(bindingLabels).flat().join('|');
+const statuses = [...Object.values(bindingLabels), ...Object.values(compactBindingLabels)].flat().join('|');
 const narrowUsage = new RegExp('^' + metric + '(?: ' + metric + '){0,2}(?: +(?:' + statuses + '))?$');
 
 export function nativeUsageRow(row: string) {

@@ -4,13 +4,14 @@ import type { SessionFinder } from '../collectors/session-finder.js';
 import type { SlowProjectSnapshot } from '../collectors/slow-project.js';
 import type { CodexConfig, CollectorHealthMap, ToolActivity } from '../types.js';
 import { AsyncSnapshotCache } from '../utils/async-snapshot-cache.js';
-import { GIT_SLOW_MS, PROJECT_DEEP_IDLE_MS, PROJECT_STALE_MS, type CadencePlan } from '../utils/idle-policy.js';
+import { GIT_SLOW_MS, PANEL_RETENTION_MS, PROJECT_DEEP_IDLE_MS, PROJECT_STALE_MS, type CadencePlan } from '../utils/idle-policy.js';
 import { collectorDue } from '../utils/refresh-metrics.js';
 
 // Only the interactive panel consumes full git status, skills, rules and
 // hook inventories. Native frames independently ask for a cheap Git HEAD.
 export class PanelProject {
   private visible = false;
+  private releaseAt?: number;
   private dirty = true;
   private lastGoodConfig: CodexConfig = {};
   private lastCompletion = 0;
@@ -57,11 +58,15 @@ export class PanelProject {
 
   async open() {
     this.visible = true;
+    this.releaseAt = undefined;
     this.lastGit = this.lastProject = Date.now();
     await Promise.allSettled([this.git.refresh(), this.refreshProject()]);
   }
 
-  close() { this.visible = false; }
+  close() {
+    if (this.visible) this.releaseAt = Date.now() + PANEL_RETENTION_MS;
+    this.visible = false;
+  }
 
   async move(cwd: string, real: string) {
     this.cwd = cwd;
@@ -88,7 +93,14 @@ export class PanelProject {
   }
 
   tick(now: number, plan: CadencePlan) {
-    if (!this.visible) return;
+    if (!this.visible) {
+      if (this.releaseAt !== undefined && now >= this.releaseAt) {
+        this.releaseAt = undefined;
+        this.git.reset(emptyGitStatus());
+        this.slow.reset(this.initial());
+      }
+      return;
+    }
     if (collectorDue(now, this.lastGit, plan.gitMs)) {
       this.lastGit = now;
       void this.git.refresh().catch(() => { /* Reported by health(). */ });

@@ -112,6 +112,11 @@ function phaseSummary(current, previous = []) {
     ...(childCpu && { reapedChildCpuMs: delta(item => item.reapedChildCpuMs) }),
     cpuPercentPerHud: Number((100 * cpuMs / (durationMs * current.length)).toFixed(3)),
     rssEndMiB: Number(current.reduce((sum, item) => sum + item.rssMiB, 0).toFixed(2)),
+    mainHeapUsedEndMiB: Number(current.reduce((sum, item) => sum + item.mainHeapUsedMiB, 0).toFixed(2)),
+    ...(previous.length > 0 && {
+      rssChangeMiB: delta(item => item.rssMiB),
+      mainHeapUsedChangeMiB: delta(item => item.mainHeapUsedMiB),
+    }),
     stdoutWrites: delta(item => item.stdoutWrites),
     popupWrites: delta(item => item.popupWrites),
     ...(current[0].paintedRows !== undefined && {

@@ -22,6 +22,7 @@ const name = `codex-hud-project-a-${createHash('md5').update(a).digest('hex').sl
 function select(cwd) {
   return execFileSync('/bin/bash', ['-c', `source "$HUD_SCOPE_FUNCTIONS"
     HUD_DIR="$HUD_SCOPE_REPO"
+    set_session_directory "$PWD"
     tmux() {
       if [[ "$1" == show-option && "$*" == *codex-hud-other-account* ]]; then
         echo "$*" >> "$HOME/extra-lookup"

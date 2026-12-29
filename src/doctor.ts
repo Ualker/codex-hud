@@ -13,6 +13,7 @@ import { checkDeployment, decodeOption, inspectProcesses, publisherIssue, type R
 import { DIAGNOSTICS_OPTION, DIAGNOSTICS_TTL_MS, supervisorPid } from './utils/diagnostics-contract.js';
 import { describeFooter, footerIssue, footerLine, inspectFooter, summarizeFooters, type FooterHealth } from './statusline/health.js';
 import { settingsId, settingsStatus as compareSettings } from './observer/settings.js';
+import { registrationStatus } from './statusline/registration.js';
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors: string[] = [];
@@ -38,6 +39,18 @@ async function checkRuntimeImports() {
   }
 }
 
+async function providerReport(socket?: string) {
+  return {
+    registration: codexHome ? await registrationStatus(path.join(codexHome, 'config.toml'), socket) : 'unknown',
+    running: 'not-probed',
+  };
+}
+
+function providerLine(build: string | null, provider: Awaited<ReturnType<typeof providerReport>>) {
+  return 'HUD on disk ' + (build?.slice(0, 12) ?? 'unknown') + ' · shared registration ' + provider.registration +
+    ' · running build not probed';
+}
+
 async function printPathChecks(): Promise<void> {
   await checkRuntimeImports();
   if (codexHome) console.log(`Codex home: ${codexHome}`);
@@ -60,15 +73,16 @@ async function printPathChecks(): Promise<void> {
     console.error(live.error);
     if (!errors.includes(live.error)) errors.push(live.error);
   } else {
+    console.log(providerLine(live.buildId, await providerReport(live.socket)));
     for (const line of formatRuntime(live.summary)) console.log(line);
-    for (const { pane, footer, settingsStatus } of live.panes) {
+    for (const { pane, footer, settingsStatus, buildStatus } of live.panes) {
       if (settingsStatus === 'drift') {
         const message = pane + ' · saved HUD settings differ from the running observer. Review --reload --dry-run.';
         console.error(message);
         errors.push(message);
       }
       if (!footer) continue;
-      console.log(footerLine(pane, footer));
+      console.log(footerLine(pane, footer) + ' · observer ' + buildStatus);
       const issue = footerIssue(footer);
       if (issue) {
         console.error('  ' + issue.message);
@@ -96,6 +110,7 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
   const report = { schemaVersion: 1, generatedAt: new Date().toISOString(), node: process.version, namespace,
     sqlite,
     hud: { root, buildId: live.buildId, buildPending: !matchesBuild(root),
+      provider: share ? undefined : await providerReport(live.socket),
       version: attempt(() => JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version),
       buildModifiedAt: live.mtime === null ? null : new Date(live.mtime).toISOString() },
     codexHome, sessionsDir,
@@ -137,7 +152,10 @@ async function printReport(strict: boolean, json: boolean, share = false): Promi
     return;
   }
   console.log(`Strict deployment check ${result.ok ? 'passed' : 'failed'} · ${result.checked} HUDs checked`);
-  for (const { pane, footer } of live.panes) if (footer) console.log(footerLine(pane, footer));
+  if (report.hud.provider) console.log(providerLine(live.buildId, report.hud.provider));
+  for (const { pane, footer, buildStatus } of live.panes) if (footer) {
+    console.log(footerLine(pane, footer) + ' · observer ' + buildStatus);
+  }
   for (const issue of result.issues) {
     const target = [issue.tmuxSession, issue.pane].filter(Boolean).join(' ');
     console.log(`  [${issue.code}] ${target ? target + ' · ' : ''}${issue.message}`);
@@ -166,6 +184,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
   const buildId = currentBuildId(root);
   const panes = [];
   const sessions = new Map<string, Registration>();
+  let socket: string | undefined;
   let errorMessage: string | undefined;
   try {
     const noStart = await exec('tmux', ['-N', '-V'], { timeout: 3000 }).then(() => ['-N'], () => []);
@@ -174,7 +193,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
     const keys = ['session_id', 'session_name', '@codex_hud_layout', '@codex_hud_root', '@codex_hud_namespace',
       '@codex_hud_main_pane', '@codex_hud_pane', 'pane_id', 'pane_dead', 'pane_pid', '@codex_hud_supervisor',
       '@codex_hud_bound', DIAGNOSTICS_OPTION, '@codex_hud_provider', '@codex_hud_channel', 'pane_height',
-      '@codex_hud_settings', '@codex_hud_hide_titles'];
+      '@codex_hud_settings', '@codex_hud_hide_titles', 'socket_path'];
     const format = keys.map(key => '#{' + key + '}').join('\t');
     const { stdout } = await exec('tmux', [...noStart, '-u', 'list-panes', '-a', '-F',
       `#{?@codex_hud_unmanaged,,${format}}`], {
@@ -184,12 +203,13 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
       if (!row) continue;
       const fields = row.split('\t');
       const [id, name, layout, checkout, marker, main, companion, pane, dead, pid, supervisor, bound, diagnostic,
-        provider, channel, height, saved, privacy] = fields;
+        provider, channel, height, saved, privacy, server] = fields;
       // A dead pane can have an empty pane_pid on tmux 3.8.
       if (fields.length !== keys.length || !/^%\d+$/.test(pane) || !/^[01]$/.test(dead) || !/^\d*$/.test(pid)) {
         if (strict) throw new Error('Incomplete tmux pane inventory.');
         continue;
       }
+      socket ??= server;
       const native = layout === 'native';
       const publisher = native ? main : companion;
       // A user split may come first and may shadow session options. The
@@ -260,7 +280,7 @@ async function inspectRuntime(namespace: string, strict = false, children = fals
   }
   if (children) await sampleChildren(panes);
   const summary = { ...summarizeRuntime(panes, root, buildId), ...summarizeFooters(panes) };
-  return { mtime, buildId, panes, sessions: registrations, inventory, summary, error: errorMessage };
+  return { mtime, buildId, socket, panes, sessions: registrations, inventory, summary, error: errorMessage };
 }
 
 async function watchRuntime(seconds: number) {

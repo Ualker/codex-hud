@@ -10,8 +10,9 @@ import { panelChrome, panelKeyBar, type PanelTab } from './panel-chrome.js';
 import type { HudData, RenderOptions, LayoutConfig, LayoutMode, SessionOverviewItem } from '../types.js';
 import { text } from './locale.js';
 import { renderHud } from './header.js';
+import { bindingLabel } from './inspection.js';
 import { hasQuotaStop, renderCompactAlerts } from './lines/quota-line.js';
-import { compactHeaderControls, fitNotice, markHiddenRows } from './viewport.js';
+import { compactHeaderControls, fitNotice, markHiddenRows, wrapOverlayText } from './viewport.js';
 import type { MouseControl } from '../utils/mouse-input.js';
 import {
   advanceSpinnerFrame,
@@ -341,7 +342,7 @@ export interface RenderedFrame {
 export interface PanelView {
   terminal: Terminal;
   tab: PanelTab;
-  waitingSince?: number;
+  waiting?: import('../panel/transition.js').PendingPanel;
   preview?: import('./preview.js').FooterPreview;
   details?: string[];
   page: number;
@@ -350,16 +351,26 @@ export interface PanelView {
 export function renderToStdout(data: HudData, panel?: PanelView): RenderedFrame {
   const width = panel?.terminal.columns ?? getTerminalWidth();
   const height = panel?.terminal.rows ?? getTerminalHeight();
-  if (panel?.waitingSince) {
-    const elapsed = Math.max(0, Date.now() - panel.waitingSince);
+  if (panel?.waiting) {
+    const elapsed = Math.max(0, Date.now() - panel.waiting.since);
     const slow = elapsed >= 10_000;
+    const reason = panel.waiting.reason;
+    const hint = reason === 'copy-mode' ? text('Copy mode · close the panel, leave copy mode and reopen.', '复制模式中。关闭面板，退出复制模式后重试。')
+      : reason === 'capture-timeout' ? text('Screen check timed out. Press r to retry.', '读取窗格超时，按 r 重试。')
+      : reason === 'capture-failed' || reason === 'pane-changed' ? text('Cannot confirm this pane. Press r to retry.', '无法核验窗格，按 r 重试。')
+      : data.bindingInfo?.error ? text('Session check failed. Press r to retry.', '会话核验失败，按 r 重试。')
+      : data.bindingInfo?.waitingReason ? bindingLabel(data.bindingInfo.waitingReason)
+      : text('Waiting for the current Codex thread. Previous details are hidden.', '正在确认 Codex 当前会话，已隐藏上个会话的详情。');
+    const body = wrapOverlayText(hint, width);
+    if (slow) body.push(...wrapOverlayText(text('Still waiting. Check codex-hud --doctor if this persists.',
+      '等待时间较长。若持续如此，请运行 codex-hud --doctor。'), width));
+    const actions = width < 28 ? text('r retry  Esc close', 'r 重试 Esc 关闭') : text('r  Check again    Esc  Close', 'r  重新检查    Esc  关闭');
     const lines = [
-      colors.bold(text('Syncing session', '正在同步会话') + '  ' + formatCompactAge(elapsed)),
-      text('Waiting for the current Codex thread. Previous details are hidden.', '正在确认 Codex 当前会话，已隐藏上个会话的详情。'),
-      ...(slow ? [text('Still waiting. Check codex-hud --doctor if this persists.', '等待时间较长。若持续如此，请运行 codex-hud --doctor。')] : []),
-      colors.dim(text('r  Check again    Esc  Close', 'r  重新检查    Esc  关闭')),
+      ...(height >= 3 ? [colors.bold(text('Syncing session', '正在同步会话') + '  ' + formatCompactAge(elapsed))] : []),
+      ...body.slice(0, Math.max(1, height - 2)),
+      ...(height >= 2 ? [colors.dim(actions)] : []),
     ];
-    return paintRows(truncateLines(lines.slice(0, height), width), width, height, height, lines.length, false, panel);
+    return paintRows(truncateLines(lines, width), width, height, height, lines.length, false, panel);
   }
   pageChrome = panel && panelChrome(data, width, height, panel.tab, panel.preview);
   const top = pageChrome?.top.length ?? 0;

@@ -33,6 +33,7 @@ function reviveOverview(value: unknown): SharedOverview | null {
     !Object.values(snapshot.revisions).every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))) return null;
   for (const row of snapshot.sessions) {
     if (!row || typeof row.id !== 'string' ||
+      (row.initialBranch !== undefined && typeof row.initialBranch !== 'string') ||
       (row.rolloutPath !== undefined && typeof row.rolloutPath !== 'string')) return null;
     if (row.targets === undefined) continue;
     if (!Array.isArray(row.targets) || !row.targets.every(target => target && typeof target.tmuxSession === 'string' &&

@@ -164,6 +164,24 @@ assert.ok(view.snapshot(sample([{ ...done, turnActivity: activity('idle', 'turn-
   'completion between two scans is detected once');
 assert.ok(!view.snapshot(sample([active], 600), []).sessions[0].unread);
 
+// Closing a panel releases the decorated and shared rows without losing
+// the earlier completion baseline or explicit read receipts.
+const hidden = new OverviewView();
+const observeHidden = row => hidden.snapshot({ ...sample([row]), namespace: 'private' }, []).sessions[0];
+observeHidden(active);
+hidden.inspect(active);
+hidden.releaseRows();
+assert.equal(hidden.selection('all'), undefined);
+assert.equal(hidden.inspected(sample([active]), 'all').state, 'empty');
+assert.ok(observeHidden(done).unread, 'a completion while closed still becomes unread');
+assert.ok(hidden.acknowledge(done.id));
+hidden.releaseRows();
+assert.ok(!observeHidden(done).unread, 'reopening a read completion keeps it read');
+assert.ok(hidden.toggleUnread(done, 'all'));
+hidden.releaseRows();
+assert.ok(observeHidden(done).unread, 'a manual mark survives the release');
+assert.ok(!hidden.snapshot({ ...sample([done]), namespace: 'other' }, []).sessions[0].unread);
+
 const local = { rolloutPath: '/alpha', turnActivity: activity('responding', 'turn-a'), lastActivityAt: new Date(200) };
 const preview = (row, latest = local) => view.snapshot(sample([row]), [], 'alpha', latest).sessions[0];
 assert.equal(preview(active).turnActivity.phase, 'responding', 'short idle wake uses the latest bound parse');

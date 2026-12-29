@@ -170,7 +170,7 @@ try {
     );
   }
 
-  // --- Adaptive resolve cadence (white-box: fullResolveIntervalMs). ---
+  // --- Adaptive resolve cadence (white-box: discovery.intervalMs). ---
   {
     const home = makeTempCodexHome();
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hud-cwd-adaptive-'));
@@ -190,21 +190,21 @@ try {
     assert.ok(first, 'the fallback path must bind the fresh rollout');
     assert.equal(first.path, fs.realpathSync(firstRollout));
     assert.equal(
-      finder.fullResolveIntervalMs,
+      finder.discovery.intervalMs,
       4000,
       'the first bind is a change and stays at the base cadence'
     );
 
     await finder.check(true);
     assert.equal(
-      finder.fullResolveIntervalMs,
+      finder.discovery.intervalMs,
       6000,
       'a stable binding backs the cadence off'
     );
     await finder.check(true);
     await finder.check(true);
     assert.equal(
-      finder.fullResolveIntervalMs,
+      finder.discovery.intervalMs,
       12000,
       'the backoff is capped at the maximum cadence'
     );
@@ -217,7 +217,7 @@ try {
     assert.ok(switched, 'the newer rollout must take over the binding');
     assert.equal(switched.path, fs.realpathSync(secondRollout));
     assert.equal(
-      finder.fullResolveIntervalMs,
+      finder.discovery.intervalMs,
       4000,
       'a binding change restores the base cadence'
     );
@@ -254,6 +254,63 @@ try {
   assert.equal(current.commands, snapshot.commands, 'removing a departed peer needs no new ps walk');
   assert.equal(snapshot.tuiPids.length, 2, 'do not mutate a previous ownership proof');
   assert.equal(await finder.getProcessTree(pid, now + 200), current, 'stable live clients reuse the snapshot');
+}
+
+// A forced check requested while a poll is in flight must complete with
+// the new selection. A rejected poll cannot swallow the queued recheck.
+for (const outcome of ['resolve', 'reject', 'stop']) {
+  const finder = new SessionFinder('/work');
+  const calls = [];
+  let finish;
+  finder.runCheck = force => {
+    calls.push(force);
+    if (force) return { sessionId: 'new' };
+    return new Promise((resolve, reject) => {
+      finish = () => outcome === 'reject' ? reject(new Error('poll failed')) : resolve({ sessionId: 'old' });
+    });
+  };
+  const poll = finder.check();
+  await Promise.resolve();
+  assert.equal(finder.check(), poll);
+  const forced = finder.check(true);
+  for (let i = 0; i < 20; i++) assert.equal(finder.check(true), forced);
+  if (outcome === 'stop') finder.stop();
+  finish();
+  assert.equal((await poll)?.sessionId, outcome === 'reject' ? undefined : 'old');
+  assert.equal((await forced)?.sessionId, outcome === 'stop' ? 'old' : 'new');
+  assert.equal(finder.getDiagnostics().error, null);
+  assert.deepEqual(calls, outcome === 'stop' ? [false] : [false, true]);
+}
+
+// An add event can arrive during the asynchronous lookup that first
+// discovers there is no rollout. The queued pass must invalidate that miss.
+{
+  const finder = new SessionFinder('/work');
+  const id = '019d7291-a135-7fe1-b46f-8f3eca4fa451';
+  let finish;
+  finder.resolvePaneThreadBinding = async () => {
+    if (!finish) {
+      await new Promise(resolve => { finish = resolve; });
+      finder.threadFactsCache.set(id, { rank: 0, rolloutPath: null, isSubagent: false, fetchedAt: Date.now() });
+    }
+    return { threadId: null, keepCurrent: false, daemonClient: true };
+  };
+  const saved = process.env.CODEX_HUD_MAIN_PANE;
+  process.env.CODEX_HUD_MAIN_PANE = '%412';
+  try {
+    const running = finder.check(true);
+    await Promise.resolve();
+    finder.currentThreadId = id;
+    const appeared = finder.noteRolloutAppeared('/tmp/rollout-2026-10-31T10-00-00-' + id + '.jsonl');
+    finish();
+    await running;
+    assert.equal(await appeared, true);
+    assert.equal(finder.threadFactsCache.has(id), false, 'late negative facts are cleared on replay');
+    assert.equal(finder.getDiagnostics().error, null);
+  } finally {
+    if (saved === undefined) delete process.env.CODEX_HUD_MAIN_PANE;
+    else process.env.CODEX_HUD_MAIN_PANE = saved;
+  }
 }
 
 console.log('test-session-finder-scan-cache: PASS');

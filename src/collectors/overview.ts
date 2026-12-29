@@ -5,7 +5,7 @@ import { buildContextUsage } from '../context-usage.js';
 import { getCodexDataNamespace } from '../utils/codex-path.js';
 import { writeSharedSnapshot } from '../utils/shared-snapshot.js';
 import { withDetectorPhases } from '../utils/detector-phases.js';
-import { sessionTitle } from '../utils/privacy.js';
+import { sessionBranch, sessionTitle } from '../utils/privacy.js';
 import { fleetQuestionRevisions } from './fleet-question-closures.js';
 import { OverviewRollouts, type OverviewFile } from './overview-rollouts.js';
 import { overviewKey, overviewRevision, readOverview, type SharedOverview } from './overview-snapshot.js';
@@ -352,6 +352,7 @@ export class OverviewCollector {
       sessions.push(applyPaneState({
         id: result.session.id, rolloutPath: file.path, cwd: result.session.cwd,
         projectName: path.basename(result.session.cwd), title: sessionTitle(result.session.title), model: result.session.model,
+        initialBranch: sessionBranch(result.session.git?.branch),
         turnActivity: result.turnActivity ?? undefined, rolloutPhase: result.turnActivity?.phase,
         rolloutPendingQuestionCount: result.pendingQuestionCount,
         lastActivityAt: result.lastEventTime ?? result.turnActivity?.lastActivityAt,

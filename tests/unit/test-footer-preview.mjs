@@ -70,6 +70,39 @@ assert.ok(editable.input('i'));
 assert.doesNotMatch(body(editable.render(110, 14)), /[^\x20-\x7e\n]/);
 assert.match(body(editable.render(110, 14)), /#####-----.*~ 2h/);
 assert.deepEqual(settings(), before);
+const examples = new FooterPreview(current, true, { width: 114, height: 40 });
+const defaults = examples.choice;
+const sample = () => body(examples.render(110, 14));
+assert.match(sample(), /\[s\] Agents.*\n.*Working.*\nCTX .*5h .*7d .*[\s\S]*Agents 2/);
+for (const [expected, absent] of [
+  [/7d only.*\n.*Working.*\nCTX .*7d .*Full access/, /5h /],
+  [/No quota.*\n.*Working.*\nCTX .*38%/, /5h |7d /],
+  [/Exhausted.*\n.*Working.*\nCTX .*7d .* 0%/, /7d .* 18%/],
+  [/Binding.*\nCTX .*5h .*7d .*Binding/, /Agents 2|Full access/],
+  [/Log error.*\n.*Ready.*\nCTX .*Log error/, /Agents 2/],
+  [/Unlinked.*\n.*Ready.*\nCTX .*Unlinked/, /Agents 2/],
+  [/Syncing.*\n.*Ready.*\nCTX .*Syncing/, /Agents 2/],
+]) {
+  assert.ok(examples.input('s'));
+  assert.match(sample(), expected);
+  assert.doesNotMatch(sample(), absent);
+  assert.deepEqual(examples.choice, defaults, 'sample selection is never a saved setting');
+}
+assert.ok(examples.input('S'));
+assert.match(sample(), /Agents 2/);
+assert.equal(examples.input('u'), false);
+assert.ok(examples.input('g'));
+assert.ok(examples.input('i'));
+assert.match(sample(), /Project.*.*\nState.*\nCTX.*\nAgents.*\nKeys.*⌃B.*⇧H.*⇧S.*\n.*u standard/);
+assert.ok(examples.input('u'));
+assert.equal(examples.choice.mode, 'standard');
+assert.doesNotMatch(sample(), /\p{Private_Use}/u);
+assert.match(sample(), /▮{10}.*50%/);
+assert.ok(examples.input('s'));
+assert.match(sample(), /7d only/);
+assert.ok(chinese.input('s'));
+assert.match(body(chinese.render(114, 14)), /仅周额度.*\n.*工作中.*\nCTX .*7d 剩余/);
+assert.doesNotMatch(body(chinese.render(114, 14)), /5h /);
 const actual = new FooterPreview(current, true, { width: 114, height: 14 });
 assert.match(body(actual.render(108, 12)), /pane 114x14 clipped/);
 assert.match(stripAnsi(actual.render(108, 12)[1]), /^CTX .*38%.*5h.*7d/);

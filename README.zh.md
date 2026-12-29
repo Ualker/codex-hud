@@ -50,7 +50,7 @@ codex-hud --attach
 | `/` | 搜索标题、标签、项目、会话 ID 或 tmux 目标。用方向键预览，`Enter` 确认，再按一次打开 |
 | `?` / `i` | 帮助或检查选中目标。在本窗口的检查页按 `r` 刷新底栏、会话归属、构建、CPU 和内存，`R` 查看恢复步骤，不会向 Codex 发送按键。 |
 | `o` / `s` / `a` / `f` / `B` | 直达总览、当前、子代理、待办、历史。 |
-| `v` | 用示例数据按主窗格实际宽高预览。按 `i` 切图标，`g` 检查字形，`t` 切主题，`b` 切高对比度，`h` 切高度，`c` 模拟 48 列分屏。 |
+| `v` | 按主窗格宽高预览。`s` 切换 8 种示例，`i` 切换图标，`g` 检查字形，字形页按 `u` 选标准 Unicode。`t` 换主题，`b` 调对比度，`h` 切高度，`c` 模拟 48 列分屏。 |
 | `V` | 在总览选中其他在线 HUD，预览它的外观。出现应用提示时，按 `Enter` 只保存到当前窗口，`Esc` 取消。 |
 | `a` / `P` | 查看子代理或当前任务的完整计划 |
 | `f` / `n` / `N` | `f` 查看其他在线会话的待办。`n`、`N` 在当前列表中向后、向前查找待处理项，普通总览也能查到只有日志的会话 |
@@ -61,7 +61,9 @@ codex-hud --attach
 | `z` / `t` / `d` / `c` | 切换专注模式、工具文字、详情密度或紧凑布局 |
 | `Esc` / `q` | 退出当前操作或关闭面板。编辑时用 `Esc` 取消 |
 
-`/resume` 期间，共享底栏先用一行 ASCII 保留实时用量。`Binding` 表示正在核验新会话，`Syncing` 表示正在读取历史或等待日志写完。在当前页按 `i` 可查看最近的状态变化和额度来源。
+`/resume` 期间，共享底栏先用一行 ASCII 保留实时用量。`Binding` 表示正在核验新会话，`Syncing` 表示正在读取历史或等待日志写完。在当前页按 `i` 可查看最近的状态变化和额度来源。若面板提示复制模式，先关面板，退出 tmux 复制模式后再打开。极窄时，`!` 表示异常，`~` 表示正在同步，`M` 表示多窗口共享。
+
+总览按会话统计工作、等待、异常和空闲数量。同名项目有不同分支时，宽窗会显示启动时记录的 `@分支`。按 `i` 可查看完整标题和手动标签。
 
 可用 `CODEX_HUD_COLORS='ctx=#71DDFF,5h=#84EECC,7d=#C6ACFF'` 自定义原生底栏颜色。高对比度模式使用内置配色和形状不同的进度条。详见[配置说明](docs/CONFIGURATION.md)。
 
@@ -69,11 +71,11 @@ codex-hud --attach
 
 底栏的 `CTX` 表示已用上下文，`5h` 和 `7d` 表示剩余额度。额度或权限缺少可靠来源时会省略或显示 `?`。
 
-- **图标**　默认使用标准 Unicode。SSH 连接也由本地终端绘制字符。若有缺字，先在 `v` 预览页按 `g` 检查字形，或设置 `CODEX_HUD_ICONS=ascii`。使用 Nerd Font 时可选 `CODEX_HUD_ICONS=nerd`。只想让新窗口默认用完整图标、保留旧窗口的选择时，请设置 `CODEX_HUD_DEFAULT_ICONS=nerd`。
+- **图标**　默认使用标准 Unicode。SSH 连接也由本地终端绘制字符。若有缺字，依次按 `v`、`g`、`u` 切回标准 Unicode，出现应用提示时按 `Enter`。仍有缺字可设置 `CODEX_HUD_ICONS=ascii`。使用 Nerd Font 时可选 `CODEX_HUD_ICONS=nerd`。只想让新窗口默认用完整图标、保留旧窗口的选择时，请设置 `CODEX_HUD_DEFAULT_ICONS=nerd`。
 - **主题与布局**　浅色终端可以设置 `CODEX_HUD_THEME=blue-purple-light`。用 `CODEX_HUD_METRICS=cache,speed` 选择指标和顺序。`CODEX_HUD_FOOTER_HEIGHT=stable` 在空间足够时保留三行。
 - **矮窗口**　Codex 0.180 的窗格不足 15 行时，底栏优先用一行显示 `CTX` 和剩余额度。15～20 行时用两行，拉高后自动恢复原布局。
 
-[浅色底栏](./doc/fig/native-light.svg) · [窄窗](./doc/fig/overview-narrow.svg) · [子代理](./doc/fig/agents-zh.svg) · [待办](./doc/fig/attention-zh.svg) · [历史](./doc/fig/history-zh.svg) · [专注](./doc/fig/focus-zh.svg)
+[周额度和异常提示](./doc/fig/weekly-zh.svg) · [浅色底栏](./doc/fig/native-light.svg) · [窄窗](./doc/fig/overview-narrow.svg) · [子代理](./doc/fig/agents-zh.svg) · [待办](./doc/fig/attention-zh.svg) · [历史](./doc/fig/history-zh.svg) · [专注](./doc/fig/focus-zh.svg)
 
 ## 隐私与诊断
 

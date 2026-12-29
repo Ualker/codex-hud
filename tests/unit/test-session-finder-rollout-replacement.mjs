@@ -44,7 +44,7 @@ try {
   const finder = new SessionFinder(root, s => changes.push(s?.path ?? null));
   finder.resolvePaneThreadBinding = async () => {
     resolutions++;
-    await finder.annotateCandidates([{ threadId: id, lastTs: Date.now() }]);
+    await finder.threadFactsCache.annotate(finder.currentThreadId, [{ threadId: id, lastTs: Date.now() }]);
     return { threadId: id, keepCurrent: true };
   };
   assert.equal((await finder.check(true))?.path, old, 'the database path wins over a newer filename');
@@ -83,7 +83,7 @@ try {
   await finder.noteRolloutAppeared(next);
   assert.equal(finder.getCurrentSession()?.path, next, 'a corrected file can be rebound');
   fs.copyFileSync(decoy, next);
-  finder.lastFullResolveAt = 0;
+  finder.discovery.lastAt = 0;
   assert.equal(await finder.check(), null, 'periodic checks also catch in-place rewrites without a watcher');
   fs.copyFileSync(current, next);
   assert.equal((await finder.check(true))?.path, next);
@@ -95,7 +95,7 @@ try {
   finder.resolvePaneThreadBinding = async () => ({ threadId: id, keepCurrent: true });
   executeSql(db, `UPDATE threads SET rollout_path='${q(current)}' WHERE id='${id}';`);
   finder.threadFactsCache.clear();
-  await finder.annotateCandidates([{ threadId: id, lastTs: Date.now() }]);
+  await finder.threadFactsCache.annotate(finder.currentThreadId, [{ threadId: id, lastTs: Date.now() }]);
   assert.equal((await finder.check(true))?.path, current);
   finder.resolvePaneThreadBinding = async () => ({ threadId: null, keepCurrent: false, daemonClient: true });
   assert.equal(await finder.check(true), null, 'ambiguous daemon reconnect must clear a previously bound rollout');
@@ -116,7 +116,7 @@ try {
   fs.copyFileSync(old, customFile);
   const isolated = new SessionFinder(root);
   isolated.resolvePaneThreadBinding = async () => {
-    await isolated.annotateCandidates([{ threadId: id, lastTs: Date.now() }]);
+    await isolated.threadFactsCache.annotate(isolated.currentThreadId, [{ threadId: id, lastTs: Date.now() }]);
     return { threadId: id, keepCurrent: true };
   };
   assert.equal((await isolated.check(true))?.path, fs.realpathSync(customFile),

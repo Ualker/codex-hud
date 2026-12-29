@@ -2,6 +2,13 @@
 
 ## 2026-12-29
 
+- Recheck the active thread on panel open and on `r`. Hide previous details in narrow splits and copy mode. Cancel delayed detail writes on a rejected binding and isolate account quotas across thread changes.
+- Keep alerts, remaining weekly quota and full-access indicators legible. Preview eight scenarios with `s` and return to standard Unicode with `g` then `u`. Overview counts distinct sessions and disambiguates similar projects by pane and recorded branch.
+- Keep config and shell snapshot updates working when native file watches run out. Reduce idle discovery work, release closed panel data, pass CLI help through directly, and distinguish saved registration from live provider evidence. Run a real Codex smoke test on code changes.
+- 打开面板和按 `r` 时重新核验当前会话。修复窄窗、复制模式下短暂显示旧详情的问题。归属被拒绝后立即撤销待写入的详情，切换会话时隔离额度池。
+- 窄窗优先保留告警，优化单周额度和完全访问权限的显示。预览页按 `s` 切换八种示例，按 `g`、`u` 选标准 Unicode。总览按会话统计状态，用窗格编号和启动时分支区分同名项目。
+- 文件监听资源耗尽时，配置文件和 shell 快照可自动转为轮询。减少空会话后台查询，释放长期关闭的面板数据。帮助和版本查询直接交给 Codex，诊断分开报告注册和运行证据。代码更新自动运行真实 Codex 冒烟测试。
+
 - Keep verified new threads connected before the first message. Empty sessions no longer show `Unlinked` after five seconds or trigger a fallback history scan.
 - 修复新会话空闲 5 秒后误报 `Unlinked` 的问题。已核实归属的空会话保持就绪，首条消息前省去底栏的额外历史扫描。
 - Retire in-place split migration, temporary provider changes and the tmux usage fallback. Reopen saved conversations with `codex-hud resume`. Footer reports now count only visible states and provider builds.

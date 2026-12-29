@@ -67,6 +67,7 @@ const titles = chinese ? ['检查紧凑布局', '验证异步采集', '准备发
   ['Review compact layout', 'Check async collectors', 'Release checklist'];
 const sessions = titles.map((title, i) => ({
   id: `session-demo-00${i + 1}`, projectName: 'codex-hud', cwd: '/work/codex-hud', title,
+  initialBranch: ['main', 'perf/scan', 'release'][i],
   model: 'gpt-6.3-astra', tmuxSession: `codex-hud-demo-20260909${100000 + i * 1000}-${11223 + i}`,
   tmuxPane: `%${11 + i * 2}`, pinned: i === 0, unread: i === 2,
   turnActivity: { phase: ['running-tool', 'awaiting-approval', 'idle'][i] },
@@ -252,6 +253,18 @@ const rule = [{ value: '─'.repeat(96), color: '#30363D' }];
 const frame = [...wide, rule, ...split, rule, ...short];
 writePreview(chinese ? 'native-zh' : 'native', chinese ? 'Codex HUD / 原生状态栏 / 宽屏、分屏与高对比度单行示例' :
   'Codex HUD / native status line / wide, split and high-contrast single row', frame.map(row => row.map(paint).join('')).join('\n'), 96, frame.length);
+
+const weekly = structuredClone(idle);
+delete weekly.account.rate_limits[0].primary_limit;
+weekly.thread.permissions = { display_name: 'Full access' };
+const sample = { now, branch: 'main', keys: 'HS', details: true };
+const weeklyRows = [
+  ...renderStatusline(weekly, sample, 122),
+  [{ value: '─'.repeat(122), color: '#30363D' }],
+  ...renderStatusline(weekly, { ...sample, bindingStatus: 'failed', statusSince: now - 12_000 }, 122),
+];
+writePreview(chinese ? 'weekly-zh' : 'weekly', chinese ? 'Codex HUD / 周额度与日志错误提示' :
+  'Codex HUD / weekly quota and log error', weeklyRows.map(row => row.map(paint).join('')).join('\n'), 122, weeklyRows.length);
 
 if (!chinese) {
   const pale = renderStatusline(state, active, 110, { color: true, ascii: false, light: true });

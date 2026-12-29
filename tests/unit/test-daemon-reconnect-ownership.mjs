@@ -36,7 +36,7 @@ selection(current, order[2], next + 50_000, 'thread/start', 'new-root', 8);
 
 const witness = new Map([[clients[0].pid, new Set([roots[0]])]]);
 const selector = new SessionFinder();
-selector.annotateCandidates = async ([{ threadId }]) => [{
+selector.threadFactsCache.annotate = async (_, [{ threadId }]) => [{
   isSubagent: threadId === 'child', rank: threadId === 'side' ? 0 : 2,
 }];
 const pair = (previous, book = current, items = clients, at = next, evidence = witness) =>
@@ -82,7 +82,7 @@ assert.equal((await pair([restored], manual, clients, again)).size, 0, 'late fir
 const finder = new SessionFinder();
 const link = { ledger: current, processUuid: current.processUuid, connectionId: order[2] };
 let resume;
-finder.annotateCandidates = async () => {
+finder.threadFactsCache.annotate = async () => {
   await new Promise(resolve => { resume = resolve; });
   return [{ isSubagent: false, rank: 2 }];
 };
@@ -110,7 +110,7 @@ assert.equal(finder.getDiagnostics().daemonLogRowId, undefined, 'a new display c
     book.scope = 'daemon';
     selection(book, 4, next, 'thread/resume', thread, 5);
     const owner = { ledger: book, processUuid: book.processUuid, connectionId: 4 };
-    finder.annotateCandidates = async () => [{ isSubagent: false, rank: 2 }];
+    finder.threadFactsCache.annotate = async () => [{ isSubagent: false, rank: 2 }];
     assert.equal((await finder.connectionBinding(owner)).threadId, null,
       'a pruned /new cannot restore an unloaded old resume, even without a daemon restart');
     fs.writeFileSync(path.join(locks, thread + '.lock'), '');

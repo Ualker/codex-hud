@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 import { WebSocketServer } from 'ws';
+import TOML from '@iarna/toml';
 
-import { providerBuild, registration } from '../../dist/statusline/registration.js';
+import { providerBuild, registration, registrationStatus } from '../../dist/statusline/registration.js';
 
 // macOS runner TMPDIR plus Codex's fixed suffix exceeds the Unix socket limit.
 const home = realpathSync(mkdtempSync('/tmp/hud-rpc-'));
@@ -86,6 +87,19 @@ try {
   const tagged = structuredClone(config.mcp_servers[key]);
   assert.match(providerBuild, /^[a-f0-9]{64}$/);
   assert.deepEqual(tagged.args.slice(-2), ['--build', providerBuild]);
+  const file = join(home, 'provider-test.toml');
+  const status = () => registrationStatus(file, '/tmp/fixture/socket');
+  const save = server => writeFileSync(file, TOML.stringify({ mcp_servers: { [key]: server } }));
+  assert.equal(await status(), 'missing');
+  writeFileSync(file, 'incomplete = ');
+  assert.equal(await status(), 'unreadable');
+  save(tagged);
+  assert.equal(await status(), 'current');
+  assert.equal(await registrationStatus(file, '/other-socket'), 'different');
+  assert.equal(await registrationStatus(file), 'unknown');
+  save({ ...tagged, args: [...tagged.args.slice(0, -1), 'a'.repeat(64)] });
+  assert.equal(await status(), 'update-needed');
+  assert.deepEqual(verified, ['active', 'active'], 'passive file checks do not contact a running provider');
   const alias = join(home, 'node');
   symlinkSync(process.execPath, alias);
   assert.equal((await daemon.prepare(['active'], '/tmp/fixture/socket', true, alias, 'preview')).changed, false);
@@ -98,6 +112,8 @@ try {
     { ...tagged, command: alias, env_vars: [] }, { ...tagged, command: alias, args: [...tagged.args, '--custom'] },
   ]) {
     config.mcp_servers[key] = foreign;
+    save(foreign);
+    assert.equal(await status(), 'different');
     await assert.rejects(prepare('reload'), /left unchanged/);
     assert.deepEqual(config.mcp_servers[key], foreign);
   }
@@ -114,6 +130,10 @@ try {
   assert.equal((await prepare('reload', targets)).changed, false);
   assert.equal(reloads, 2, 'up-to-date providers stay running');
   runningBuild = '0'.repeat(64);
+  const beforePreview = [writes.length, reloads, verified.length];
+  assert.deepEqual(await prepare('preview'), { changed: false, build: providerBuild });
+  assert.deepEqual([writes.length, reloads, verified.length], beforePreview,
+    'a registration preview cannot certify or start the running provider');
   const beforeStale = writes.length;
   await assert.rejects(prepare('reload'), /different build/);
   assert.deepEqual(writes.slice(beforeStale), ['mcp_servers.codex-hud.args', 'mcp_servers.codex-hud.args']);

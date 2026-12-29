@@ -107,4 +107,19 @@ tmux set-option -p -t "$second" @codex_hud_supervisor 1
 resize client-resized
 [[ "$(height)" == 7 ]]
 [[ "$(tmux display-message -pt lab '#{pane_id}')" == "$main" ]]
+
+# Uninstall can retire many split sessions. Probe locales once and remove
+# only exact generated commands, preserving neighboring user hook slots.
+unset HUD_UTF8_LOCALE
+locale_calls="$root/locale.calls"
+locale() { echo "$*" >> "$locale_calls"; command locale "$@"; }
+tmux set-hook -t lab 'client-resized[17]' 'display-message "user hook"'
+before=$(tmux show-hooks -t lab client-resized)
+old="$root/old checkout"
+tmux set-hook -t lab 'client-resized[4]' "$(LC_ALL=C; legacy_resize_hook_command "$old/bin/codex-hud-resize" lab client-resized)"
+tmux set-hook -t lab 'client-resized[6]' "$(resize_hook_command "$old/bin/codex-hud-resize" lab client-resized)"
+remove_resize_hooks lab "$old"
+remove_resize_hooks lab "$old"
+[[ "$(cat "$locale_calls")" == "-a" ]] || { echo 'Expected one locale probe during cleanup' >&2; exit 1; }
+[[ "$(tmux show-hooks -t lab client-resized)" == "$before" ]] || { echo 'Resize hook cleanup mismatch' >&2; exit 1; }
 echo 'test-panel-bindings: PASS (exact migration, personal keys, main pane and installed resize hooks)'

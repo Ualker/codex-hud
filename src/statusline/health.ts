@@ -5,12 +5,15 @@ import { frameHealth, type FrameHealth } from './telemetry.js';
 
 const exec = promisify(execFile);
 export type VisibleFooter = 'native' | 'classic' | 'failed' | 'unknown';
-type FooterObservation = { visible: VisibleFooter; transitioning?: boolean };
+type CaptureIssue = 'copy-mode' | 'capture-timeout' | 'capture-failed' | 'pane-changed';
+export type FooterReason = CaptureIssue | 'narrow' | 'composer' | 'overlay' | 'unrecognized' | 'initializing';
+type FooterObservation = { visible: VisibleFooter; transitioning?: boolean; reason?: FooterReason };
+export type PanelSample = { state: 'clear' | 'switching' } | { state: 'unknown'; reason: CaptureIssue };
 
 // Codex paints the new transcript before asking the provider for its
 // first frame. The old observer can still be perfectly healthy here.
 function initializing(line: string) {
-  return /^Initializing status line(?:…|\.\.\.)?$/.test(line.trim());
+  return /^Initializing(?: status line(?:…|\.\.\.)?|(?: status)?(?:…|\.\.\.))$/.test(line.trim());
 }
 
 // Classify only the footer below the active, empty composer. A quoted
@@ -38,42 +41,73 @@ export function classifyFooter({ lines, x, y, cursor }: {
 // Only a negative hint. Never identify the owner from visible text. A
 // draft may move the cursor, but cannot restore a stale session's actions.
 export function transitionVisible(lines: string[]) {
-  return lines.slice(-3).some(line => initializing(line) || provisionalUsage(line));
+  // Codex wraps the banner at word boundaries in 19/24-column splits.
+  // Only join contiguous fragments. Do not pull a standalone match out
+  // of older transcript rows, or treat a quoted prompt as a status.
+  const tail = lines.slice(-4).map(line => line.trim());
+  for (let i = 0; i < tail.length; i++) {
+    if (!tail[i]) continue;
+    let row = tail[i];
+    for (let j = i; j < Math.min(tail.length, i + 3); j++) {
+      if (j !== i) {
+        if (!tail[j]) break;
+        row += ' ' + tail[j];
+      }
+      if (i === 0 && tail.length === 4 && j === i) continue;
+      if (initializing(row) || provisionalUsage(row)) return true;
+      const clipped = / Bind(?:i|in)?(?:…|\.\.\.)$/.exec(row);
+      if (clipped && nativeUsageRow(row.slice(0, clipped.index))) return true;
+    }
+  }
+  return false;
 }
+
+interface Screen { lines: string[]; x: number; y: number; cursor: boolean; width: number }
 
 // Screen contents stay local. A single call samples at most ten visible
 // rows even when a popup opens while its main terminal is being resized.
-async function sample(main: string, pid: number, channel: string, height?: number, supervisor?: number) {
+async function sample(main: string, pid: number, channel: string, height?: number, supervisor?: number): Promise<Screen | CaptureIssue> {
   if (!/^%\d+$/.test(main) || !Number.isSafeInteger(pid) || pid <= 0 ||
-      (height !== undefined && (!Number.isSafeInteger(height) || height < 7)) || !/^[a-f0-9]{32}$/.test(channel)) return;
+      (height !== undefined && (!Number.isSafeInteger(height) || height < 7)) || !/^[a-f0-9]{32}$/.test(channel)) return 'pane-changed';
   // tmux 3.2a treats a format passed straight to capture-pane -S as
   // zero. Expand the start row in tmux's command parser (-C) for this
   // exact pane, including when the popup has a different height.
   const start = '#{?#{>:#{pane_height},10},#{e|-:#{pane_height},10},0}';
   try {
     const meta = ['pane_pid', 'pane_height', 'pane_in_mode', 'pane_dead', '@codex_hud_channel',
-      '@codex_hud_main_pane', 'cursor_flag', 'cursor_x', 'cursor_y', '@codex_hud_supervisor'].map(k => '#{' + k + '}').join(' ');
+      '@codex_hud_main_pane', 'cursor_flag', 'cursor_x', 'cursor_y', '@codex_hud_supervisor', 'pane_width']
+      .map(k => '#{' + k + '}').join(' ');
     const { stdout } = await exec('tmux', ['-u', 'display-message', '-pt', main, meta,
       ';', 'run-shell', '-C', '-t', main, 'capture-pane -pt ' + main + ' -S ' + start], { timeout: height ? 1500 : 450, maxBuffer: 128 * 1024 });
     const lines = stdout.split('\n');
-    const [owner, rows, mode, dead, claim, pane, cursor, x, y, parent] = lines.shift()!.split(' ');
-    if (owner !== String(pid) || dead !== '0' || claim !== channel || pane !== main || mode !== '0' ||
+    const [owner, rows, mode, dead, claim, pane, cursor, x, y, parent, width] = lines.shift()!.split(' ');
+    if (owner !== String(pid) || dead !== '0' || claim !== channel || pane !== main ||
         (height !== undefined && rows !== String(height)) || (supervisor !== undefined && parent !== String(supervisor)) ||
-        lines.length !== Math.min(Number(rows), 10) + 1) return;
+        lines.length !== Math.min(Number(rows), 10) + 1) return 'pane-changed';
+    if (mode !== '0') return 'copy-mode';
     while (lines.at(-1) === '') lines.pop();
-    return { lines, x: Number(x), y: Number(y) - Math.max(0, Number(rows) - 10), cursor: cursor === '1' };
-  } catch { /* Interrupted capture: no evidence of a regression. */ }
+    return { lines, width: Number(width), x: Number(x), y: Number(y) - Math.max(0, Number(rows) - 10), cursor: cursor === '1' };
+  } catch (error) {
+    return error instanceof Error && 'killed' in error && error.killed ? 'capture-timeout' : 'capture-failed';
+  }
 }
 
 export async function inspectFooter(main: string, pid: number, height: number, channel: string): Promise<FooterObservation> {
   const screen = await sample(main, pid, channel, height);
-  if (!screen) return { visible: 'unknown' };
-  return { visible: classifyFooter(screen), ...(transitionVisible(screen.lines) ? { transitioning: true } : {}) };
+  if (typeof screen === 'string') return { visible: 'unknown', reason: screen };
+  const visible = classifyFooter(screen);
+  if (transitionVisible(screen.lines)) return { visible, transitioning: true, ...(visible === 'unknown' && { reason: 'initializing' as const }) };
+  if (visible !== 'unknown') return { visible };
+  // Never export the draft, menu label or terminal contents.
+  const reason = screen.width < 28 ? 'narrow' : !screen.cursor ? 'overlay' :
+    screen.lines[screen.y]?.startsWith('› ') && screen.x !== 2 ? 'composer' : 'unrecognized';
+  return { visible, reason };
 }
 
-export async function panelTransition(owner: { main: string; mainPid: number; supervisor: number }, channel: string) {
+export async function panelTransition(owner: { main: string; mainPid: number; supervisor: number }, channel: string): Promise<PanelSample> {
   const screen = await sample(owner.main, owner.mainPid, channel, undefined, owner.supervisor);
-  return screen && transitionVisible(screen.lines);
+  if (typeof screen === 'string') return { state: 'unknown', reason: screen };
+  return { state: transitionVisible(screen.lines) ? 'switching' : 'clear' };
 }
 
 export type FooterHealth = FrameHealth & FooterObservation & {
@@ -88,8 +122,8 @@ export function describeFooter(provider: FooterHealth['provider'], launch: Foote
   return { provider, launch, ...observation, ...frameHealth(observation.transitioning ? undefined : request, build) };
 }
 
-export function footerStatus({ visible, transitioning }: FooterObservation) {
-  return 'footer ' + visible + (transitioning ? ' · binding pending' : '');
+export function footerStatus({ visible, transitioning, reason }: FooterObservation) {
+  return 'footer ' + visible + (reason ? ' (' + reason + ')' : '') + (transitioning ? ' · binding pending' : '');
 }
 
 export function footerIssue(footer: FooterHealth) {

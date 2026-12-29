@@ -15,6 +15,8 @@ import type { AgentActivity, SessionOverviewItem } from '../types.js';
 import { isWorkingPhase, withDetectorPhases } from './detector-phases.js';
 
 export const DEEP_IDLE_AFTER_MS = 10 * 60_000;
+// Keep a quick tab round trip warm. Longer absences release panel-only data.
+export const PANEL_RETENTION_MS = 30_000;
 export const PROJECT_DEEP_IDLE_MS = 5 * 60_000;
 export const PROJECT_STALE_MS = PROJECT_DEEP_IDLE_MS + 30_000;
 

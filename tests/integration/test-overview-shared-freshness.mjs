@@ -16,7 +16,8 @@ fs.mkdirSync(path.join(root, 'bin'));
 const file = path.join(process.env.CODEX_SESSIONS_PATH, 'root.jsonl');
 const bindings = path.join(root, 'bindings');
 const record = (type, payload) => JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n';
-fs.writeFileSync(file, record('session_meta', { id: 'root', cwd: root }) + record('event_msg', { type: 'task_complete', turn_id: 'old' }));
+fs.writeFileSync(file, record('session_meta', { id: 'root', cwd: root, git: { branch: 'fix/test' } }) +
+  record('event_msg', { type: 'task_complete', turn_id: 'old' }));
 const pane = (name, id, state) => `${name} ${id} 0 ${id} ${Buffer.from(JSON.stringify({
   namespace: getCodexDataNamespace(), tmuxSession: name, sessionId: 'root', rolloutPath: file, ...state,
 })).toString('base64')}`;
@@ -30,6 +31,7 @@ const a = new OverviewCollector({ now: () => now }), b = new OverviewCollector({
 const phase = snapshot => snapshot.sessions[0].turnActivity.phase;
 try {
   assert.equal(phase(await a.refresh(['root'])), 'idle');
+  assert.equal((await a.refresh(['root'])).sessions[0].initialBranch, 'fix/test');
   now += 1600;
   assert.equal(phase(await b.refresh(['root'])), 'idle', 'both collectors now have an idle local parser');
   fs.appendFileSync(file, record('event_msg', { type: 'task_started', turn_id: 'fresh' }));

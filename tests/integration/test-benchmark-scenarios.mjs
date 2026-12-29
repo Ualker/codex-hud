@@ -84,6 +84,14 @@ assert.equal(native.run.phases.idle.skippedFrames, 0);
 assert.ok(native.run.phases.active.provider.stdoutWrites > 0);
 assert.ok(native.run.phases.panels.panelBytes > 0);
 assert.ok(native.run.phases.panels.paintedRows > 0);
+for (const provider of [false, true]) {
+  const phase = name => provider ? native.run.phases[name].provider : native.run.phases[name];
+  assert.ok(phase('panels').mainHeapUsedEndMiB > 0);
+  for (const field of ['rss', 'mainHeapUsed']) {
+    const change = phase('idle')[field + 'EndMiB'] - phase('panels')[field + 'EndMiB'];
+    assert.ok(Math.abs(change - phase('idle')[field + 'ChangeMiB']) < 0.02, field);
+  }
+}
 assert.ok(native.run.provider.cpuMs > 0 && native.run.provider.rssMiB > 0);
 for (const sample of [native.run.footer.startup, native.run.footer.switch, native.run.footer.wake]) {
   assert.ok(sample.frames > 0 && sample.firstResponseMs > 0);

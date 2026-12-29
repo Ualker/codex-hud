@@ -65,7 +65,7 @@ try {
     finder.threadFactsCache.set(String(i), { rank: 2, fetchedAt: Date.now(), isSubagent: false });
   }
   finder.currentThreadId = '1';
-  await finder.annotateCandidates([{ threadId: '0', lastTs: 1 }]);
+  await finder.threadFactsCache.annotate(finder.currentThreadId, [{ threadId: '0', lastTs: 1 }]);
   assert.equal(finder.threadFactsCache.size, 128);
   assert.ok(finder.threadFactsCache.has('1') && finder.threadFactsCache.has('0'), 'keep current thread and ranked candidate');
   console.log('test-state-index-interval: PASS');

@@ -10,9 +10,13 @@ export function isHistoryPhase(value: unknown): value is HistoryPhase {
   return phases.some(phase => phase === value);
 }
 
-export function verifiedThread(binding: Binding) {
-  return !!binding.sessionId && binding.reliability === 'verified' && !binding.error &&
+export function verifiedSelection(binding: Binding) {
+  return (!!binding.sessionId || binding.awaitingSessionId) && binding.reliability === 'verified' && !binding.error &&
     !binding.waitingReason && recentDiagnostic(binding.lastCheckAt);
+}
+
+export function verifiedThread(binding: Binding) {
+  return !!binding.sessionId && verifiedSelection(binding);
 }
 
 // A verified thread can still be waiting for a file, a complete line, or
