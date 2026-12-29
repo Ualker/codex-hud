@@ -46,12 +46,15 @@ export function transitionVisible(lines: string[]) {
 async function sample(main: string, pid: number, channel: string, height?: number, supervisor?: number) {
   if (!/^%\d+$/.test(main) || !Number.isSafeInteger(pid) || pid <= 0 ||
       (height !== undefined && (!Number.isSafeInteger(height) || height < 7)) || !/^[a-f0-9]{32}$/.test(channel)) return;
-  const start = height === undefined ? '#{?#{>:#{pane_height},10},#{e|-:#{pane_height},10},0}' : String(Math.max(0, height - 10));
+  // tmux 3.2a treats a format passed straight to capture-pane -S as
+  // zero. Expand the start row in tmux's command parser (-C) for this
+  // exact pane, including when the popup has a different height.
+  const start = '#{?#{>:#{pane_height},10},#{e|-:#{pane_height},10},0}';
   try {
     const meta = ['pane_pid', 'pane_height', 'pane_in_mode', 'pane_dead', '@codex_hud_channel',
       '@codex_hud_main_pane', 'cursor_flag', 'cursor_x', 'cursor_y', '@codex_hud_supervisor'].map(k => '#{' + k + '}').join(' ');
     const { stdout } = await exec('tmux', ['-u', 'display-message', '-pt', main, meta,
-      ';', 'capture-pane', '-pt', main, '-S', start], { timeout: height ? 1500 : 450, maxBuffer: 128 * 1024 });
+      ';', 'run-shell', '-C', '-t', main, 'capture-pane -pt ' + main + ' -S ' + start], { timeout: height ? 1500 : 450, maxBuffer: 128 * 1024 });
     const lines = stdout.split('\n');
     const [owner, rows, mode, dead, claim, pane, cursor, x, y, parent] = lines.shift()!.split(' ');
     if (owner !== String(pid) || dead !== '0' || claim !== channel || pane !== main || mode !== '0' ||
