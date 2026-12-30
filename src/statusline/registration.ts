@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { basename, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { installedBuild } from '../../scripts/build-identity.mjs';
@@ -11,15 +12,20 @@ import { readRegularText } from '../utils/regular-file.js';
 // an old MCP child report the new build just because dist changed on disk.
 export const { id: providerBuild, version: providerVersion } = installedBuild(fileURLToPath(new URL('../../', import.meta.url)));
 
-export function registration(command: string, popup: boolean, socket?: string) {
+export const WINDOWS_RUNTIME_ENV = [
+  'USERPROFILE', 'HOME', 'LOCALAPPDATA', 'APPDATA', 'SystemRoot', 'ComSpec', 'PATHEXT', 'COLUMNS', 'LINES',
+] as const;
+
+export function registration(command: string, popup: boolean, socket?: string, platform = process.platform) {
   const args = [fileURLToPath(new URL('server.js', import.meta.url))];
   if (socket) args.push('--tmux', socket);
   if (popup) args.push('--popup');
+  const platformEnv = platform === 'win32' ? WINDOWS_RUNTIME_ENV : [];
   return {
     command, args,
     // A shared daemon's terminal settings describe the process that started
     // it. Each renderer reports the display settings of its own window.
-    env_vars: ['CODEX_HOME', 'CODEX_SESSIONS_PATH', ...(socket
+    env_vars: ['CODEX_HOME', 'CODEX_SESSIONS_PATH', ...platformEnv, ...(socket
       ? ['CODEX_HUD_LANG', 'CODEX_HUD_HIDE_TITLES', 'CODEX_HUD_AGENT_INACTIVITY_TIMEOUT_MS']
       : [...styleKeys, 'CODEX_HUD_PANEL_KEYS', 'TERM'])],
   };
@@ -30,7 +36,7 @@ export function registration(command: string, popup: boolean, socket?: string) {
 // the registered spelling, since the daemon only updates .args.
 function registeredCommand(command: string, existing: unknown) {
   const saved = isRecord(existing) ? existing.command : undefined;
-  if (typeof saved !== 'string' || saved === command || !saved.startsWith('/') || !command.startsWith('/')) return command;
+  if (typeof saved !== 'string' || saved === command || !isAbsolute(saved) || !isAbsolute(command)) return command;
   try {
     if (realpathSync.native(saved) === process.execPath && realpathSync.native(command) === process.execPath) return saved;
   } catch { /* An unresolved path cannot establish ownership. */ }
@@ -76,7 +82,7 @@ export async function registrationStatus(file: string, socket?: string) {
 }
 
 // Embedded launches pass a single override and never edit the user file.
-if (process.argv[1]?.endsWith('/registration.js') && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && basename(process.argv[1]) === 'registration.js' && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   effectiveIcons(process.env);
   stableHeight(process.env.CODEX_HUD_FOOTER_HEIGHT);
   metricOrder(process.env.CODEX_HUD_METRICS);

@@ -13,6 +13,9 @@ import * as os from 'os';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 
+const IS_WINDOWS = process.platform === 'win32';
+const privateReadFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
 /** Refuse shared/symlink targets; migrate our existing directories to 0700. */
 export function ensurePrivateDirectory(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -20,20 +23,23 @@ export function ensurePrivateDirectory(dir: string): void {
   if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid())) {
     throw new Error('HUD state directory is not owned by the current user');
   }
-  if ((stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
+  if (!IS_WINDOWS && (stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
 }
 
 /** Reads also repair permissions on caches created by earlier HUD versions. */
 export function readPrivateState(file: string): string {
+  if (IS_WINDOWS && fs.lstatSync(file).isSymbolicLink()) {
+    throw new Error('HUD state path is not a regular file');
+  }
   // Check the actual descriptor. A FIFO can block open() before fstat runs.
-  const fd = openInputSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  const fd = openInputSync(file, privateReadFlags);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('HUD state path is not a regular file');
     if (process.getuid && stat.uid !== process.getuid()) {
       throw new Error('HUD state file is not owned by the current user');
     }
-    if ((stat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
+    if (!IS_WINDOWS && (stat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
     return readTextSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -62,6 +68,8 @@ function stateDirCandidates(): string[] {
   const xdgState = process.env.XDG_STATE_HOME;
   if (xdgState) {
     candidates.push(path.join(xdgState, 'codex-hud'));
+  } else if (IS_WINDOWS && process.env.LOCALAPPDATA) {
+    candidates.push(path.join(process.env.LOCALAPPDATA, 'codex-hud'));
   } else if (home) {
     candidates.push(path.join(home, '.local', 'state', 'codex-hud'));
   }

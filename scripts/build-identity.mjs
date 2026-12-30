@@ -36,7 +36,7 @@ function filesUnder(root, directory, include) {
   const files = [];
   function visit(dir) {
     for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
-      const file = path.join(dir, entry.name);
+      const file = dir + '/' + entry.name;
       if (entry.isDirectory()) visit(file);
       else if (entry.name !== manifestName && include.test(entry.name)) files.push(file);
     }

@@ -1,10 +1,11 @@
 import { basename } from 'node:path';
+import { stripExtendedPathPrefix } from '../utils/codex-path.js';
 import { terminalStyle, truncate, visualLength, type TerminalStyle } from '../render/colors.js';
 import { formatCompoundDuration } from '../utils/format-age.js';
 import { metrics as defaultMetrics } from '../utils/terminal-style.js';
 import { appearance, cell, ribbon, Row, width, type Line, type Style } from './cells.js';
 import { bindingLabels, compactBindingLabels, linkingBadge } from './format.js';
-import { label, measurements, statusName, validCount, type Reading, type Snapshot } from './snapshot.js';
+import { effectivePermission, label, measurements, statusName, validCount, type Reading, type Snapshot } from './snapshot.js';
 import { compactUsageWidth, usage } from './usage.js';
 
 function modelName(model: Snapshot['thread']['model']): string {
@@ -82,7 +83,7 @@ function identity({ thread }: Snapshot, data: Reading, columns: number, style: S
   // a feature branch when it carries more specific worktree information.
   const ordinary = branch === 'main' || branch === 'master';
   const feature = ordinary ? '' : take(branch, branchPrefix, 5, 18);
-  const project = take(label(basename(thread.workspace.cwd)), folder, 6, 20);
+  const project = take(label(basename(stripExtendedPathPrefix(thread.workspace.cwd))), folder, 6, 20);
   const git = ordinary ? take(branch, branchPrefix, 5, 18) : feature;
   if (project) segment(project, ribbon.project);
   if (git) segment(git, ribbon.branch);
@@ -160,7 +161,7 @@ export function renderStatusline(snapshot: Snapshot, data: Reading, columns: num
   const expanded = height >= 21 && (busy || terminal.stableHeight);
   const badge = healthBadge(data, style, available, height < 15 ? compactUsageWidth(metrics) : 0);
   const badgeSpace = badge.length ? width(badge) + 1 : 0;
-  const permission = label(thread.permissions?.display_name);
+  const permission = effectivePermission(snapshot, data);
   const fullAccess = /^(?:full[ -]access|danger-full-access|完全访问(?:权限)?)$/i.test(permission);
   const policy = permission ? [cell(permission, fullAccess ? style.warn : muted, fullAccess)] : [];
   const policySpace = fullAccess ? width(policy) + 2 : 0;

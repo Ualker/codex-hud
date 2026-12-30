@@ -21,6 +21,16 @@ cd codex-hud
 ./bin/codex-hud-install
 ```
 
+Windows supports the **native footer mode** (no `tmux` required, Node.js 20.19+):
+
+```powershell
+git clone --branch main https://github.com/Ualker/codex-hud.git
+cd codex-hud
+node scripts/windows-setup.mjs install
+```
+
+The Windows installer builds the runtime, registers `[mcp_servers.codex-hud]` and `tui.status_line_provider` in `%USERPROFILE%\.codex\config.toml` while preserving comments, and installs `codex-hud.cmd`, `codex-hud-sync.cmd` and `codex-hud-uninstall.cmd` into `%USERPROFILE%\.local\bin`. Running `codex` in any terminal then enables the HUD by default; manage it with `codex-hud --doctor`, `codex-hud --hud-version`, `codex-hud-sync` and `codex-hud-uninstall` (the `tmux` overview/details popup remains macOS/Linux only).
+
 The installer writes shell aliases. Open a fresh terminal, change to a project and run `codex`. Use `codex help` for the CLI or `codex-hud --help` for the launcher. Commands such as `codex exec` and `codex --version` run directly.
 
 Run `codex-hud --hud-version` for the HUD version, Git revision and installed build. Add `--json` for scripts. `codex-hud --version` reports the Codex CLI version.

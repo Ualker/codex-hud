@@ -3,6 +3,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildInputs, describeBuild, lockedVersion, manifestName, matchesBuild, outputFiles, readManifest, verifyRuntimeImports } from './build-identity.mjs';
 
+const posixPath = value => value.split(path.sep).join('/');
+
 function compile(root) {
   const inputs = buildInputs(root);
   lockedVersion(root); // Reject a partial version bump before tsc writes to dist.
@@ -14,7 +16,7 @@ function compile(root) {
   if (result.error) throw result.error;
   const emitted = new Set();
   for (const line of result.stdout.split(/\r?\n/)) {
-    if (line.startsWith('TSFILE: ')) emitted.add(path.relative(root, line.slice(8)));
+    if (line.startsWith('TSFILE: ')) emitted.add(posixPath(path.relative(root, line.slice(8))));
     else if (line) console.log(line);
   }
   if (result.status !== 0) return result.status ?? 1;

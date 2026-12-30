@@ -1,7 +1,7 @@
 /** Filesystem discovery and canonical rollout identity, independent of pane binding. */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { getCodexHome, getSessionsDir } from '../utils/codex-path.js';
+import { getCodexHome, getSessionsDir, stripExtendedPathPrefix } from '../utils/codex-path.js';
 import { fileWasReplaced, sameFileVersion, readFileVersion, type FileVersion } from '../utils/file-version.js';
 import { MAX_JSONL_RECORD_BYTES, JsonlReadError } from '../utils/jsonl-tail.js';
 import { logHudError } from '../utils/hud-log.js';
@@ -20,18 +20,23 @@ export interface SessionFile {
   auxiliary?: AuxiliaryThread;
 }
 
+const IS_WINDOWS = process.platform === 'win32';
+const pathKey = (value: string) => IS_WINDOWS ? value.toLowerCase() : value;
+
 /** A different sessions root must not inherit the default index or archive. */
 export function customSessionsRoot(): string | null {
   if (!process.env.CODEX_SESSIONS_PATH) return null;
   const root = getSessionsDir();
-  return root === normalizePath(path.join(getCodexHome(), 'sessions')) ? null : root;
+  const defaultRoot = normalizePath(path.join(getCodexHome(), 'sessions'));
+  return defaultRoot && pathKey(root) === pathKey(defaultRoot) ? null : root;
 }
 
 /** Resolve symlinks before testing membership, including directory aliases. */
 export function scopedRolloutPath(file: string, root: string | null): string | null {
   const resolved = normalizePath(file);
   if (!resolved || !root) return resolved;
-  return resolved.startsWith(root.endsWith(path.sep) ? root : root + path.sep) ? resolved : null;
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return pathKey(resolved).startsWith(pathKey(prefix)) ? resolved : null;
 }
 
 export function normalizePath(input?: string | null): string | null {
@@ -39,10 +44,11 @@ export function normalizePath(input?: string | null): string | null {
     return null;
   }
 
+  const cleaned = stripExtendedPathPrefix(input);
   try {
-    return fs.realpathSync(input);
+    return fs.realpathSync(cleaned);
   } catch {
-    return path.resolve(input);
+    return path.resolve(cleaned);
   }
 }
 
@@ -334,7 +340,11 @@ export function findMostRecentRollout(
     // Filter by CWD if provided
     let sessions = rolloutsInDay;
     if (normalizedTarget) {
-      sessions = sessions.filter(r => peekRolloutCwd(r.path) === normalizedTarget);
+      const targetKey = pathKey(normalizedTarget);
+      sessions = sessions.filter(r => {
+        const cwd = peekRolloutCwd(r.path);
+        return cwd !== null && pathKey(cwd) === targetKey;
+      });
     }
 
     allSessions = allSessions.concat(sessions);
@@ -385,9 +395,13 @@ export function findActiveRollouts(
   }
 
   // Filter to recently modified and CWD
+  const targetKey = normalizedTarget ? pathKey(normalizedTarget) : null;
   return rollouts
     .filter((r) => {
-      if (normalizedTarget && peekRolloutCwd(r.path) !== normalizedTarget) return false;
+      if (targetKey) {
+        const cwd = peekRolloutCwd(r.path);
+        if (cwd === null || pathKey(cwd) !== targetKey) return false;
+      }
       return true;
     })
     .sort((a, b) => b.modifiedAt.getTime() - a.modifiedAt.getTime());

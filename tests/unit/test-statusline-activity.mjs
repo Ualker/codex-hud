@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createActivityReader } from '../../dist/statusline/activity.js';
+import { createActivityReader, permissionDisplayName, summarizeActivity } from '../../dist/statusline/activity.js';
+import { FooterFeed } from '../../dist/observer/footer.js';
 import { RolloutParser } from '../../dist/collectors/rollout.js';
 import { dateDirectory } from '../../dist/collectors/rollout-discovery.js';
 import { releaseIdleSqliteWorker } from '../../dist/collectors/sqlite.js';
@@ -124,6 +125,40 @@ try {
     .map(r => JSON.stringify(r) + '\n').join(''));
   fs.symlinkSync(outside, file(root));
   assert.deepEqual(await readRoot(), {}, 'the default root also rejects a symlink to an outside rollout');
+
+  // Observed runtime permissions fall back when Codex omits thread.permissions.
+  assert.equal(permissionDisplayName('danger-full-access'), 'Full Access');
+  assert.equal(permissionDisplayName('disabled'), 'Full Access');
+  assert.equal(permissionDisplayName('read-only'), 'Read Only');
+  assert.equal(permissionDisplayName('workspace-write'), 'Workspace');
+  assert.equal(permissionDisplayName(undefined), undefined);
+
+  const permId = randomUUID();
+  const permReader = createActivityReader(permId);
+  append(permId,
+    canonicalSessionMeta({ id: permId, timestamp: at(0) }),
+    { type: 'turn_context', timestamp: at(1), payload: { approval_policy: 'never', sandbox_policy: { type: 'danger-full-access' }, permission_profile: { type: 'disabled' } } });
+  assert.deepEqual(await permReader(), { permission: 'Full Access' }, 'rollout turn_context supplies runtime permission');
+  append(permId,
+    event({ type: 'thread_settings_applied', thread_settings: { sandbox_mode: 'read-only' } }));
+  assert.deepEqual(await permReader(), { permission: 'Read Only' }, 'later runtime settings supersede earlier sandbox');
+
+  const feed = new FooterFeed();
+  const binding = {
+    sessionId: permId, tuiPid: 1234, tuiStartedAt: 999999,
+    reliability: 'verified', awaitingSessionId: false, awaitingFirstTurn: true,
+    lastCheckAt: Date.now(),
+  };
+  const req = { thread: permId, tui: 1234, birth: 999999, build: null };
+  assert.deepEqual(feed.read(req, binding, null, undefined, false, 'danger-full-access'), { permission: 'Full Access' },
+    'pre-first-turn verified thread uses observed CLI permission');
+  assert.deepEqual(feed.read(req, binding, null, undefined, false, undefined), {},
+    'pre-first-turn verified thread without CLI permission emits empty activity');
+  const parsed = { session: { id: permId, sandboxMode: 'read-only' } };
+  assert.deepEqual(summarizeActivity(parsed, undefined, 'danger-full-access'), { permission: 'Read Only' },
+    'rollout runtime sandbox overrides initial CLI fallback');
+  assert.deepEqual(summarizeActivity({ session: { id: permId } }, undefined, 'danger-full-access'), { permission: 'Full Access' },
+    'CLI fallback fills in before rollout records a sandbox');
 } finally {
   await releaseIdleSqliteWorker();
   cleanupAgentTestRoot(home);

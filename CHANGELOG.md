@@ -2,6 +2,11 @@
 
 ## Unreleased / 待发布
 
+- Add Windows native footer support (`scripts/windows-setup.mjs`, `bin/codex-hud-win.mjs`), extended-path normalization (`\\?\`), and dynamic parent-console size tracking so Windows Terminal width and height resizes reflow the footer instead of staying fixed at `120x30`.
+- Fall back to the verified thread's observed runtime permission (`sandbox_policy` / `permission_profile` or live CLI policy before the first turn) when Codex omits `thread.permissions` on shared remote daemons (`--remote unix://` with `--sandbox danger-full-access`).
+- 新增 Windows 原生底栏支持（`scripts/windows-setup.mjs`、`bin/codex-hud-win.mjs`）、`\\?\` 扩展路径兼容，以及父控制台动态宽高探测，修复 Windows Terminal 拉宽/拉窄时底栏锁死在 `120×30` 布局的问题。
+- 当 Codex 在共享 daemon（`--remote unix://`）配合 `--sandbox danger-full-access` 下省略 `thread.permissions` 时，回退显示当前已核验会话观测到的运行期权限（rollout 权限或首轮前的实时 CLI 权限参数），并在原生快照提供权限时保持原生值优先。
+
 ## v2.0.1
 
 - Keep the main HUD visible when Codex archives a persisted `/side` chat. Follow normal `/fork` branches, including after a nested side chat, observer reload or daemon reconnect.

@@ -11,6 +11,7 @@ import type { GitStatus } from '../types.js';
 import { startProbe } from '../utils/probe-latency.js';
 import { collectSharedSnapshot, readSharedSnapshot } from '../utils/shared-snapshot.js';
 import { isRecord } from '../protocol/tool-call.js';
+import { stripExtendedPathPrefix } from '../utils/codex-path.js';
 
 const GIT_STATUS_ARGS = [
   'status',
@@ -75,7 +76,8 @@ export function sharedGitStatus(cwd: string, directory: string): Promise<GitStat
 // companion snapshot if available and share only the cheap HEAD probe otherwise.
 async function readHead(cwd: string, signal?: AbortSignal): Promise<{ branch: string | null }> {
   signal?.throwIfAborted();
-  const options = { cwd, timeout: 1200, maxBuffer: 8192, env: gitEnvironment(), signal };
+  const dir = stripExtendedPathPrefix(cwd);
+  const options = { cwd: dir, timeout: 1200, maxBuffer: 8192, env: gitEnvironment(), signal, windowsHide: true };
   try {
     const { stdout } = await gitExec('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], options);
     return { branch: stdout.trim() };
@@ -92,14 +94,15 @@ async function readHead(cwd: string, signal?: AbortSignal): Promise<{ branch: st
 }
 
 export async function footerBranch(cwd: string, managed: boolean, signal?: AbortSignal): Promise<string | undefined> {
-  if (!managed || process.env.GIT_DIR || process.env.GIT_WORK_TREE) return (await readHead(cwd, signal)).branch ?? undefined;
-  const key = gitShareKey(await realpath(cwd));
+  const dir = stripExtendedPathPrefix(cwd);
+  if (!managed || process.env.GIT_DIR || process.env.GIT_WORK_TREE) return (await readHead(dir, signal)).branch ?? undefined;
+  const key = gitShareKey(await realpath(dir));
   signal?.throwIfAborted();
   const full = readSharedSnapshot(key, BRANCH_TTL_MS, reviveGitStatus);
   if (full) return full.branch ?? undefined;
   const head = await collectSharedSnapshot(key + '-head', BRANCH_TTL_MS, raw =>
     isRecord(raw) && (raw.branch === null || typeof raw.branch === 'string') ? { branch: raw.branch } : null,
-    () => readHead(cwd, signal), signal);
+    () => readHead(dir, signal), signal);
   return head.branch ?? undefined;
 }
 
@@ -191,11 +194,12 @@ export function collectGitStatusAsync(cwd?: string): Promise<GitStatus> {
       'git',
       GIT_STATUS_ARGS,
       {
-        cwd: cwd || process.cwd(),
+        cwd: stripExtendedPathPrefix(cwd || process.cwd()),
         encoding: 'utf8',
         timeout: GIT_TIMEOUT_MS,
         maxBuffer: GIT_MAX_BUFFER,
         env: gitEnvironment(),
+        windowsHide: true,
       },
       (error, stdout, stderr) => {
         finishProbe();

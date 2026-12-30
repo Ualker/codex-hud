@@ -10,6 +10,7 @@ import { readSharedSnapshot, writeSharedSnapshot } from '../utils/shared-snapsho
 import { logHudError } from '../utils/hud-log.js';
 
 const exec = promisify(execFile);
+const IS_WINDOWS = process.platform === 'win32';
 const TIMEOUT_MS = 8000;
 const CACHE_MS = 750;
 const WORKER_IDLE_MS = 30_000;
@@ -192,7 +193,9 @@ function fileIdentity(stat: fs.BigIntStats): string {
 }
 
 function readHeader(file: string, size: number) {
-  const files = headerFiles;
+  // On Windows, close() does not drop another thread's SQLite locks and keeping
+  // WAL/SHM handles open can block checkpoint truncation.
+  const files = IS_WINDOWS ? undefined : headerFiles;
   let fd: number | undefined;
   try {
     const stat = fs.statSync(file, { bigint: true });
@@ -310,7 +313,7 @@ async function execute(file: string, statements: string[]): Promise<string | nul
   }
   try {
     const result = await exec('sqlite3', ['-readonly', '-cmd', `.timeout ${SQLITE_BUSY_TIMEOUT_MS}`, '-separator', '\x1f', file, statements.join(';\n') + ';'], {
-      encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024,
+      encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, windowsHide: true,
     });
     recordSqliteAccess(file);
     return result.stdout.trimEnd();

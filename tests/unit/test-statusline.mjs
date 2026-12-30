@@ -220,6 +220,23 @@ for (const light of [true, false]) {
 }
 const idle = structuredClone(state);
 idle.thread.agent.state = 'ready';
+// When Codex omits thread.permissions (e.g. --remote unix:// + danger-full-access),
+// fall back to verified runtime permission in both footer and Details while keeping
+// native thread.permissions authoritative whenever present.
+{
+  const missingPerm = structuredClone(idle);
+  delete missingPerm.thread.permissions;
+  const fallbackRow = renderStatusline(missingPerm, { now: data.now, permission: 'Full Access' }, 110);
+  assert.match(plain(fallbackRow)[1], /Full Access/);
+  assert.equal(fallbackRow[1].find(c => c.value === 'Full Access')?.bold, true);
+  assert.match(detailLines(missingPerm, { now: data.now, permission: 'Full Access' }).join('\n'), /Permissions  Full Access/);
+  const nativeWins = structuredClone(idle);
+  nativeWins.thread.permissions = { display_name: 'Read Only', type: 'managed', file_system: { type: 'restricted' }, network: 'restricted' };
+  const nativeRow = plain(renderStatusline(nativeWins, { now: data.now, permission: 'Full Access' }, 110));
+  assert.match(nativeRow[1], /Read Only/);
+  assert.doesNotMatch(nativeRow[1], /Full Access/);
+  assert.match(detailLines(nativeWins, { now: data.now, permission: 'Full Access' }).join('\n'), /Permissions  Read Only/);
+}
 assert.equal(renderStatusline(idle, data, 90).length, 3, 'keep active agents visible');
 const quiet = plain(renderStatusline(idle, { now: data.now }, 90));
 assert.equal(quiet.length, 2);

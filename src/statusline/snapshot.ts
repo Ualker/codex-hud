@@ -54,6 +54,13 @@ export function label(value: unknown): string {
   return typeof value === 'string' ? sanitizeTerminalText(sanitizeDisplayText(value, 256) ?? '') : '';
 }
 
+// Codex's native snapshot is authoritative when present. On shared remote
+// daemons Codex 0.180 can omit thread.permissions for danger-full-access, in
+// which case the verified runtime permission observed for the same thread fills in.
+export function effectivePermission(snapshot: Snapshot, data: Pick<Reading, 'permission'>): string {
+  return label(snapshot.thread.permissions?.display_name) || label(data.permission);
+}
+
 const states = { starting: '启动中', thinking: '思考中', working: '工作中', waiting: '等待中', ready: '就绪' };
 export function statusName(state: Snapshot['thread']['agent']['state'], chinese: boolean): string {
   return chinese ? states[state] : state[0].toUpperCase() + state.slice(1);

@@ -15,7 +15,7 @@ import { OutputRate, quotaSnapshot, validThreadId, type NativeQuota, type Readin
 
 interface Display {
   routes?: AsyncSnapshotCache<Route[]>;
-  terminalSize: () => { width: number; height?: number } | undefined;
+  terminalSize: () => { width: number; height?: number } | undefined | Promise<{ width: number; height?: number } | undefined>;
   popup?: (owner: number) => Popup;
   report: (source: string) => void;
 }
@@ -23,10 +23,11 @@ interface Display {
 function validActivity(value: unknown): value is Activity {
   const count = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
   if (!isRecord(value) || !Object.keys(value).every(k =>
-    ['mcps', 'skills', 'startedAt', 'ttftMs', 'agents', 'plan'].includes(k))) return false;
+    ['mcps', 'skills', 'startedAt', 'ttftMs', 'agents', 'plan', 'permission'].includes(k))) return false;
   return [value.mcps, value.skills, value.startedAt, value.ttftMs].every(n => n === undefined || count(n)) &&
     (value.agents === undefined || (Array.isArray(value.agents) && value.agents.every(a => typeof a === 'string'))) &&
-    (value.plan === undefined || (isRecord(value.plan) && count(value.plan.done) && count(value.plan.total)));
+    (value.plan === undefined || (isRecord(value.plan) && count(value.plan.done) && count(value.plan.total))) &&
+    (value.permission === undefined || (typeof value.permission === 'string' && value.permission.length > 0 && value.permission.length <= 64));
 }
 
 class ThreadView {
@@ -158,7 +159,7 @@ class ThreadView {
     this.popup = undefined;
   }
 
-  render(snapshot: Snapshot, route?: Route) {
+  async render(snapshot: Snapshot, route?: Route) {
     // Respond from the current snapshot immediately. Slow reads never hold
     // the MCP request open or populate another thread's cache.
     const { routes, terminalSize, popup, report } = this.display;
@@ -219,7 +220,7 @@ class ThreadView {
     if (pending || (claim && health.lastSuccessAt)) {
       return toUiTree(renderUnrouted(snapshot, now, pending && !recentDiagnostic(this.statusSince, now) ? 'expired' : 'binding'));
     }
-    const size = routes ? route : terminalSize();
+    const size = routes ? route : await terminalSize();
     const columns = size ? Math.max(1, size.width - 4) : routes ? 32 : 56;
     return toUiTree(renderStatusline(snapshot, data, columns, route?.style ?? terminalStyle, size?.height));
   }

@@ -6,7 +6,7 @@ import { resetIcon } from '../utils/terminal-style.js';
 import { sessionTitle } from '../utils/privacy.js';
 import { writePrivateState } from '../utils/state-dir.js';
 import { claimFile, holdPublication, type Publication } from '../utils/publication.js';
-import { label, measurements, statusName, validThreadId, type Reading, type Snapshot } from './snapshot.js';
+import { effectivePermission, label, measurements, statusName, validThreadId, type Reading, type Snapshot } from './snapshot.js';
 
 export function detailLines(state: Snapshot, reading: Reading, style: TerminalStyle = terminalStyle): string[] {
   const chinese = style.chinese ?? isChinese;
@@ -44,7 +44,7 @@ export function detailLines(state: Snapshot, reading: Reading, style: TerminalSt
   add('Total output', '累计输出', usage.total?.output_tokens);
   add('Est. cost (USD)', '估算费用 USD', usage.cost?.total_cost_usd);
   add('Credits', '点数', usage.cost?.total_credits);
-  add('Permissions', '权限', permissions?.display_name);
+  add('Permissions', '权限', effectivePermission(state, reading));
   add('File system', '文件系统', permissions?.file_system?.type);
   add('Network', '网络', permissions?.network);
   add('Approval', '审批', approval?.policy);
@@ -152,7 +152,7 @@ export class Popup {
     const { agent, name, approval, permissions, workspace } = state.thread;
     // Coalesce counters and rates only. An identity, policy, tool or task
     // transition must reach a viewer on the very next frame.
-    const identity = JSON.stringify([agent.state, name, approval, permissions, workspace.cwd, style, state.thread.model,
+    const identity = JSON.stringify([agent.state, name, approval, permissions, reading.permission, workspace.cwd, style, state.thread.model,
       state.app?.cli_version, state.config?.profile, reading.branch, reading.agents, reading.plan, reading.mcps, reading.skills]);
     // Switching back within the heartbeat interval must republish immediately.
     const current = this.owned?.current() ?? false;

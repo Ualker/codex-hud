@@ -4,7 +4,7 @@ import { open, type FileHandle } from 'node:fs/promises';
 // Codex inputs may be symlinks. Validate the opened descriptor so a concurrent
 // replacement cannot bypass the check. O_NONBLOCK avoids waiting on a FIFO
 // before fstat can reject it. The caller owns a successfully returned handle.
-const readFlags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK;
+const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
 
 function regular(stat: fs.Stats): fs.Stats {
   if (!stat.isFile()) throw Object.assign(new Error('Input path is not a regular file'), { code: 'EINVAL' });

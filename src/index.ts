@@ -1577,8 +1577,13 @@ async function setupTerminal() {
       const [waiting] = await Promise.all([panelSessions!.prepare(), prepareView()]);
       return waiting;
     },
-    footer: request => !reloadPending && !isShuttingDown && !freshPromptDetector.isPaneOnFreshSession()
-      ? footerFeed?.read(request, sessionFinder.getDiagnostics(), rolloutParser.getCached(), cachedAgentActivity, historyFailed()) : undefined,
+    footer: request => {
+      if (reloadPending || isShuttingDown || freshPromptDetector.isPaneOnFreshSession()) return undefined;
+      const command = codexLiveness.getCodexCommand();
+      const fallbackSandboxMode = command ? extractCodexCliPolicy(command)?.sandboxMode : undefined;
+      return footerFeed?.read(request, sessionFinder.getDiagnostics(), rolloutParser.getCached(),
+        cachedAgentActivity, historyFailed(), fallbackSandboxMode);
+    },
     open(view, terminal, waiting) {
       renderer?.invalidateRenderedFrame();
       panel = { terminal, tab: view, page: 0 };

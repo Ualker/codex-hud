@@ -20,16 +20,34 @@ export interface Activity {
   plan?: { done: number; total: number };
   ttftMs?: number;
   startedAt?: number;
+  permission?: string;
+}
+
+export function permissionDisplayName(sandboxMode?: string): string | undefined {
+  if (!sandboxMode) return undefined;
+  switch (sandboxMode) {
+    case 'danger-full-access':
+    case 'disabled':
+      return 'Full Access';
+    case 'read-only':
+      return 'Read Only';
+    case 'workspace-write':
+      return 'Workspace';
+    default:
+      return sanitizeDisplayText(sandboxMode, 64) || undefined;
+  }
 }
 
 // The provider and observer use the same projection. Never send a prompt,
 // plan text, a command or a file path over the panel control connection.
-export function summarizeActivity(data: RolloutParseResult, active?: AgentActivity): Activity {
+export function summarizeActivity(data: RolloutParseResult, active?: AgentActivity, fallbackSandboxMode?: string): Activity {
   const labels = active?.tree?.filter(node => node.status === 'running' || node.status === 'starting')
     .map(node => sanitizeDisplayText(node.label, 96) || 'agent');
   const result: Activity = {};
   if (labels?.length) result.agents = labels;
   if (data.observed?.ttftMs != null) result.ttftMs = data.observed.ttftMs;
+  const permission = permissionDisplayName(data.session?.sandboxMode ?? fallbackSandboxMode);
+  if (permission) result.permission = permission;
   const turn = data.turnActivity;
   if (turn?.turnStartedAtMs !== undefined && (isWorkingPhase(turn.phase) || turn.phase === 'awaiting-approval')) {
     result.startedAt = turn.turnStartedAtMs;

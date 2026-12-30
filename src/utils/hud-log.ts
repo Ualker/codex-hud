@@ -20,6 +20,8 @@ import { ensurePrivateDirectory } from './state-dir.js';
 const LOG_SIZE_LIMIT_BYTES = 5 * 1024 * 1024;
 
 const LOG_FILE_NAME = 'hud.log';
+const IS_WINDOWS = process.platform === 'win32';
+const safeOpenMask = (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
 /**
  * Candidate log files, most preferred first. The last default uses the
@@ -38,6 +40,8 @@ function logFileCandidates(): string[] {
   const xdgState = process.env.XDG_STATE_HOME;
   if (xdgState) {
     candidates.push(path.join(xdgState, 'codex-hud'));
+  } else if (IS_WINDOWS && process.env.LOCALAPPDATA) {
+    candidates.push(path.join(process.env.LOCALAPPDATA, 'codex-hud'));
   } else if (home) {
     candidates.push(path.join(home, '.local', 'state', 'codex-hud'));
   }
@@ -82,7 +86,7 @@ export async function readHudLogTail(): Promise<{ file?: string; lines: string[]
         const dir = await fs.promises.lstat(path.dirname(file));
         if (!dir.isDirectory() || (process.getuid && dir.uid !== process.getuid())) continue;
       }
-      handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      handle = await fs.promises.open(file, fs.constants.O_RDONLY | safeOpenMask);
       const stat = await handle.stat();
       if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) continue;
       const lines: string[] = [];
@@ -117,10 +121,10 @@ export function logHudError(scope: string, error: unknown): void {
   try {
     // Never wait for a reader if a FIFO was substituted for the log.
     fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT |
-      fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+      safeOpenMask, 0o600);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return;
-    fs.fchmodSync(fd, 0o600);
+    if (!IS_WINDOWS) fs.fchmodSync(fd, 0o600);
     if (stat.size >= LOG_SIZE_LIMIT_BYTES) {
       fs.ftruncateSync(fd, 0);
       fs.writeSync(fd, `${new Date().toISOString()} [hud-log] previous contents truncated at ${LOG_SIZE_LIMIT_BYTES} bytes\n`);

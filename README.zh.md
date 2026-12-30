@@ -13,13 +13,23 @@
 
 ## 安装与启动
 
-macOS 和 Linux 使用同一个 `main` 分支。需要支持自定义状态栏的 Codex CLI、tmux 和 Node.js 20.19.0 或以上版本。已用 Codex CLI 0.180.0、tmux 3.2a 和 3.7c 验证。Node 没有可用的内置 SQLite 时还需要 `sqlite3` 命令。
+macOS 和 Linux 使用同一个 `main` 分支，需要支持自定义状态栏的 Codex CLI、tmux 和 Node.js 20.19.0 或以上版本。已用 Codex CLI 0.180.0、tmux 3.2a 和 3.7c 验证。Node 没有可用的内置 SQLite 时还需要 `sqlite3` 命令。
 
 ```bash
 git clone --branch main https://github.com/Ualker/codex-hud.git
 cd codex-hud
 ./bin/codex-hud-install
 ```
+
+Windows 支持**原生底栏模式**（无需 `tmux`，Node.js 20.19+）：
+
+```powershell
+git clone --branch main https://github.com/Ualker/codex-hud.git
+cd codex-hud
+node scripts/windows-setup.mjs install
+```
+
+Windows 安装器会构建运行时、在 `%USERPROFILE%\.codex\config.toml` 中保留原有注释并注册 `[mcp_servers.codex-hud]` 与 `tui.status_line_provider`，同时在 `%USERPROFILE%\.local\bin` 写入 `codex-hud.cmd`、`codex-hud-sync.cmd` 和 `codex-hud-uninstall.cmd`。安装后在任意终端直接运行 `codex` 默认即带 HUD；也可以用 `codex-hud --doctor`、`codex-hud --hud-version`、`codex-hud-sync`、`codex-hud-uninstall` 管理（基于 `tmux` 的总览与详情弹窗仅限 macOS / Linux）。
 
 安装器会写入 shell 别名。打开新终端，在项目目录运行 `codex`。默认界面为英文，想常用中文可把 `export CODEX_HUD_LANG=zh` 写进 shell 配置。容器需要轮询时，在启动环境设置 `CHOKIDAR_USEPOLLING=1` 即可。
 

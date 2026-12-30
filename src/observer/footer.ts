@@ -1,7 +1,7 @@
 import type { RolloutParseResult } from '../collectors/rollout.js';
 import type { SessionFinder } from '../collectors/session-finder.js';
 import { isRecord } from '../protocol/tool-call.js';
-import { summarizeActivity, type Activity } from '../statusline/activity.js';
+import { permissionDisplayName, summarizeActivity, type Activity } from '../statusline/activity.js';
 import { sessionPhase, verifiedThread } from './session-state.js';
 import { recentDiagnostic } from '../utils/diagnostics-contract.js';
 import { nativeQuota, type FooterRequest } from '../statusline/telemetry.js';
@@ -20,7 +20,7 @@ export class FooterFeed {
   }
 
   read(request: unknown, binding: Binding, data: RolloutParseResult | null,
-    agents: AgentActivity | undefined, failed: boolean): Activity | 'failed' | null | undefined {
+    agents: AgentActivity | undefined, failed: boolean, fallbackSandboxMode?: string): Activity | 'failed' | null | undefined {
     if (!isRecord(request) || !binding.sessionId || !binding.tuiPid || !binding.tuiStartedAt ||
         request.thread !== binding.sessionId || request.tui !== binding.tuiPid || request.birth !== binding.tuiStartedAt ||
         !(request.build === null || (typeof request.build === 'string' && /^[a-f0-9]{64}$/.test(request.build)))) return;
@@ -34,12 +34,16 @@ export class FooterFeed {
     const changes = unchanged ? recent.changes : [...(recent?.changes ?? []).slice(-3), { phase, at }];
     this.last = { thread: binding.sessionId, tui: binding.tuiPid, birth: binding.tuiStartedAt,
       request: { at, build: request.build, phase, since, changes, quota: nativeQuota(request.quota, at) } };
-    // A verified thread before its first turn has no activity to report.
+    // A verified thread before its first turn has no activity to report, but
+    // can still supply its observed CLI permission when Codex omits it.
     // An authenticated history error is distinct from an unavailable IPC
     // endpoint. The observer already retries its own collection.
     if (phase === 'failed') return 'failed';
-    if (phase === 'awaiting') return {};
-    return phase === 'ready' && data ? summarizeActivity(data, agents) : null;
+    if (phase === 'awaiting') {
+      const permission = permissionDisplayName(fallbackSandboxMode);
+      return permission ? { permission } : {};
+    }
+    return phase === 'ready' && data ? summarizeActivity(data, agents, fallbackSandboxMode) : null;
   }
 
   report(binding: Binding) {

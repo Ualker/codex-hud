@@ -3,17 +3,24 @@ import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 
+/** Strip Windows extended-length \\?\ prefixes so Node realpathSync and git accept the path. */
+export function stripExtendedPathPrefix(input: string): string {
+  if (process.platform !== 'win32' || !input.startsWith('\\\\?\\')) return input;
+  return input.startsWith('\\\\?\\UNC\\') ? '\\\\' + input.slice(8) : input.slice(4);
+}
+
 function resolveExistingDirectory(candidate?: string): string | null {
   if (!candidate) {
     return null;
   }
 
   try {
-    if (!fs.existsSync(candidate)) {
+    const cleaned = stripExtendedPathPrefix(candidate);
+    if (!fs.existsSync(cleaned)) {
       return null;
     }
 
-    const resolved = fs.realpathSync(candidate);
+    const resolved = fs.realpathSync(cleaned);
     const stats = fs.statSync(resolved);
     if (stats.isDirectory()) {
       return resolved;
